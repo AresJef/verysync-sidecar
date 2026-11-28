@@ -34,6 +34,9 @@
   download option can preserve a managed partial file across a transport
   interruption and resume from a checked offset when the source still matches.
 
+- Check each selected Local Sync action against the native result and summary.
+  New receipts keep the original selection; older receipts still support readback.
+
 ## 0.1.1
 
 - Keep single-file downloads on the file path. Use the archive methods to

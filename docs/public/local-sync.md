@@ -10,7 +10,10 @@ you are using.
 
 Use `preview_local_sync_and_verify` to generate one bounded preview and read
 its action pages. Review the actions, then pass that preview ID and your exact
-selection to `execute_local_sync_preview`. The report keeps the original reply,
+selection to `execute_local_sync_preview`. A completed report means that each
+selected action had a matching successful result and the native summary agreed.
+Check the individual results if VerySync reports a different action, an
+unsuccessful action, or incomplete results. The report keeps the original reply,
 the identified native run and the checked action results. It distinguishes
 cancellation and partial failure. Check actual destination data when you need
 proof that selected files arrived.

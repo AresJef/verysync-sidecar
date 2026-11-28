@@ -415,6 +415,17 @@ impl LocalSyncSelection {
             exclude,
         })
     }
+    pub(crate) fn receipt_selection(&self) -> crate::local_sync_workflows::ReceiptSelection {
+        let ranges = if self.all {
+            &self.exclude
+        } else {
+            &self.include
+        };
+        crate::local_sync_workflows::ReceiptSelection {
+            all: self.all,
+            ranges: ranges.iter().map(|range| range.0).collect(),
+        }
+    }
     pub(crate) fn selected_count(&self, count: u64) -> Result<u64> {
         let ranges = if self.all {
             &self.exclude

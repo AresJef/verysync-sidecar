@@ -12,10 +12,11 @@ use super::local_sync_control::{
 use super::{mutation_error, workflow_write_result, Client};
 use crate::{
     control_operation::version_fingerprint, local_sync::invalid,
-    operation_options::OperationContext, timestamps::parse_rfc3339, Error, LocalSyncJobId,
-    LocalSyncOperation, LocalSyncPreview, LocalSyncPreviewId, LocalSyncPreviewReport, LocalSyncRun,
-    LocalSyncRunOutcome, LocalSyncRunReceipt, LocalSyncRunReport, LocalSyncSelection,
-    LocalSyncSummary, LocalSyncWorkflowOptions, ManagementWriteEvidence, OperationPhase, Result,
+    operation_options::OperationContext, timestamps::parse_rfc3339, Error, LocalSyncActionResult,
+    LocalSyncJobId, LocalSyncOperation, LocalSyncPreview, LocalSyncPreviewId,
+    LocalSyncPreviewReport, LocalSyncRun, LocalSyncRunOutcome, LocalSyncRunReceipt,
+    LocalSyncRunReport, LocalSyncSelection, LocalSyncSummary, LocalSyncWorkflowOptions,
+    ManagementWriteEvidence, OperationPhase, Result,
 };
 use crate::{
     CreateLocalSyncJob, LocalSyncAction, LocalSyncActionRange, LocalSyncConflictReport,
@@ -942,7 +943,7 @@ impl Client {
                     ));
                 }
                 report.receipt = Some(LocalSyncRunReceipt {
-                    schema: 1,
+                    schema: 2,
                     device: self.instance().device_id.clone(),
                     version_sha256: version_fingerprint(&self.instance().version.version),
                     job: job.clone(),
@@ -951,6 +952,7 @@ impl Client {
                     started: run.started.clone(),
                     selection_count: count,
                     preview_count: current.count,
+                    selection: Some(selection.receipt_selection()),
                 });
                 Ok(run)
             })
@@ -966,9 +968,10 @@ impl Client {
             _ => LocalSyncRunOutcome::Unconfirmed,
         };
         report.initial = Some(original);
-        if let Some(receipt) = report.receipt.clone() {
+        if let Some(receipt) = report.receipt.take() {
             self.finish_local_sync_run(&receipt, page, &context, &mut report)
                 .await;
+            report.receipt = Some(receipt);
         }
         drop(guard);
         context.phase(OperationPhase::Finished);
@@ -984,6 +987,7 @@ impl Client {
         options: LocalSyncWorkflowOptions,
     ) -> Result<LocalSyncRunReport> {
         options.verify_limits()?;
+        receipt.verify()?;
         if receipt.selection_count > options.max_results {
             return Err(invalid(
                 "the original run exceeds the selected observation limit",
@@ -1061,11 +1065,6 @@ impl Client {
                     .checked_sub(excluded)
                     .filter(|_| selected_skipped.is_some());
                 let result_count = terminal.count;
-                report.selected_summary = selected_skipped.map(|skipped| LocalSyncSummary {
-                    completed,
-                    failed,
-                    skipped,
-                });
                 report.terminal = Some(terminal);
                 if (accounted != Some(receipt.selection_count) && !cancelled && !has_native_error)
                     || accounted.is_some_and(|count| result_count > count)
@@ -1076,6 +1075,8 @@ impl Client {
                 }
                 let mut offset = 0;
                 let mut read_ids = HashSet::new();
+                let mut disagreement = None;
+                let mut observed = LocalSyncSummary { completed: 0, failed: 0, skipped: 0 };
                 while offset < result_count {
                     let limit = u64::from(page_size).min(result_count - offset) as u16;
                     let results = self
@@ -1083,22 +1084,31 @@ impl Client {
                         .await?;
                     if results.is_empty() || results.len() > usize::from(limit) {
                         return Err(invalid(
-                            "the terminal Local Sync results page has an unexpected length",
+                            "a Local Sync result page is missing actions or exceeds the requested size",
                         ));
                     }
-                    let mut next_ids = HashSet::with_capacity(results.len());
-                    if results.iter().any(|action| {
-                        action.action_id >= receipt.preview_count
-                            || read_ids.contains(&action.action_id)
-                            || !next_ids.insert(action.action_id)
-                    }) {
-                        return Err(invalid(
-                            "the Local Sync results repeat an action or select a different plan",
-                        ));
-                    }
-                    read_ids.extend(next_ids);
                     offset += results.len() as u64;
-                    report.results.extend(results);
+                    for action in results {
+                        if action.action_id >= receipt.preview_count
+                            || receipt.selection.as_ref().is_some_and(|scope| !scope.contains(action.action_id))
+                        {
+                            disagreement.get_or_insert("a Local Sync result refers to an action outside the original selection");
+                            continue;
+                        }
+                        if !read_ids.insert(action.action_id) {
+                            disagreement.get_or_insert("the Local Sync results repeat an action");
+                            continue;
+                        }
+                        match count_local_sync_result(&action, &mut observed) {
+                            Ok(()) => report.results.push(action),
+                            Err(reason) => {
+                                disagreement.get_or_insert(reason);
+                            }
+                        }
+                    }
+                    if receipt.selection_known() {
+                        report.verified_completed = observed.completed;
+                    }
                 }
                 let final_check = self.local_sync_run(&receipt.job).await?;
                 check_run_identity(&final_check, receipt)?;
@@ -1111,6 +1121,25 @@ impl Client {
                         "the Local Sync terminal snapshot changed while reading results",
                     ));
                 }
+                if let Some(reason) = disagreement {
+                    return Err(invalid(reason));
+                }
+                if !receipt.selection_known() {
+                    return Err(invalid(
+                        "this older receipt does not contain the original Local Sync action selection",
+                    ));
+                }
+                if observed.completed != completed
+                    || observed.failed != failed
+                    || selected_skipped.map_or(observed.skipped != 0, |total| observed.skipped > total)
+                {
+                    return Err(invalid(
+                        "the Local Sync action results disagree with the native run summary",
+                    ));
+                }
+                report.selected_summary = selected_skipped.map(|skipped| LocalSyncSummary {
+                    completed, failed, skipped,
+                });
                 Ok(if cancelled {
                     LocalSyncRunOutcome::Cancelled
                 } else if failed == 0
@@ -1132,7 +1161,7 @@ impl Client {
                 if let Some(terminal) = &report.terminal {
                     report.outcome = if terminal.cancelled == Some(true) {
                         LocalSyncRunOutcome::Cancelled
-                    } else if terminal.summary.completed > 0 {
+                    } else if report.verified_completed > 0 {
                         LocalSyncRunOutcome::PartiallyCompleted
                     } else {
                         LocalSyncRunOutcome::Unconfirmed
@@ -1284,6 +1313,30 @@ fn local_job_matches(expected: &serde_json::Value, observed: &LocalSyncJob) -> R
     let value = serde_json::to_value(observed)
         .map_err(|_| invalid("the authenticated Local Sync job cannot be compared"))?;
     Ok(requested_subset(expected, &value))
+}
+
+fn count_local_sync_result(
+    action: &LocalSyncActionResult,
+    observed: &mut LocalSyncSummary,
+) -> std::result::Result<(), &'static str> {
+    use serde_json::Value;
+    let failed = match action.extra.get("error") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(message)) => !message.is_empty(),
+        _ => return Err("a Local Sync action has an invalid native error field"),
+    };
+    let skipped = match action.extra.get("skipped") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err("a Local Sync action has an invalid native skip field"),
+    };
+    match (failed, skipped) {
+        (true, true) => return Err("a Local Sync action is both failed and skipped"),
+        (true, false) => observed.failed += 1,
+        (false, true) => observed.skipped += 1,
+        (false, false) => observed.completed += 1,
+    }
+    Ok(())
 }
 
 fn check_run_identity(run: &LocalSyncRun, receipt: &LocalSyncRunReceipt) -> Result<()> {

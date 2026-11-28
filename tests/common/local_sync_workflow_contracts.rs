@@ -359,3 +359,261 @@ async fn local_sync_run_control_does_not_adopt_a_replacement_operation() -> Test
     }
     Ok(())
 }
+
+fn s301_terminal(id: &str, count: u64, completed: u64, failed: u64, skipped: u64) -> Reply {
+    Reply::json(json!({
+        "id":id,"jobId":"job-a","started":"2026-01-02T03:04:05Z",
+        "finished":"2026-01-02T03:05:00Z","count":count,
+        "summary":{"completed":completed,"failed":failed,"skipped":skipped},
+        "cancelled":false
+    }))
+}
+
+fn s301_action(id: u64, error: Option<&str>) -> serde_json::Value {
+    json!({"actionId":id,"path":format!("fixture-{id}"),"kind":"copy","bytes":7,"error":error})
+}
+
+#[tokio::test]
+async fn s301_selected_action_identity_and_native_summary_must_agree() -> TestResult {
+    use verysync_sidecar::LocalSyncActionRange;
+    use LocalSyncRunOutcome as Outcome;
+    let include = LocalSyncSelection::including(vec![LocalSyncActionRange::single(1)])?;
+    let exclude = LocalSyncSelection::all_except(vec![LocalSyncActionRange::single(0)])?;
+    let all = LocalSyncSelection::all();
+    let single = || s301_terminal("run-a", 1, 1, 0, 1);
+    let double = || s301_terminal("run-a", 2, 2, 0, 0);
+    for (name, selection, terminal, pages, expected, verified) in [
+        (
+            "right include",
+            &include,
+            single(),
+            vec![Some(s301_action(1, None))],
+            Outcome::Completed,
+            vec![1],
+        ),
+        (
+            "wrong equal-count member",
+            &include,
+            single(),
+            vec![Some(s301_action(0, None))],
+            Outcome::Unconfirmed,
+            vec![],
+        ),
+        (
+            "error contradicts summary",
+            &include,
+            single(),
+            vec![Some(s301_action(1, Some("private-synthetic-error")))],
+            Outcome::Unconfirmed,
+            vec![1],
+        ),
+        (
+            "right exclude",
+            &exclude,
+            single(),
+            vec![Some(s301_action(1, None))],
+            Outcome::Completed,
+            vec![1],
+        ),
+        (
+            "right all",
+            &all,
+            double(),
+            vec![Some(s301_action(1, None)), Some(s301_action(0, None))],
+            Outcome::Completed,
+            vec![1, 0],
+        ),
+        (
+            "mixed action results",
+            &all,
+            s301_terminal("run-a", 2, 1, 1, 0),
+            vec![
+                Some(s301_action(0, None)),
+                Some(s301_action(1, Some("private-synthetic-error"))),
+            ],
+            Outcome::PartiallyCompleted,
+            vec![0, 1],
+        ),
+        (
+            "same row twice",
+            &all,
+            double(),
+            vec![Some(s301_action(0, None)), Some(s301_action(0, None))],
+            Outcome::PartiallyCompleted,
+            vec![0],
+        ),
+        (
+            "missing second row",
+            &all,
+            double(),
+            vec![Some(s301_action(0, None)), None],
+            Outcome::PartiallyCompleted,
+            vec![0],
+        ),
+        (
+            "out of preview",
+            &all,
+            double(),
+            vec![Some(s301_action(0, None)), Some(s301_action(2, None))],
+            Outcome::PartiallyCompleted,
+            vec![0],
+        ),
+    ] {
+        let mut replies = connection();
+        replies.extend([
+            identity(),
+            plan("preview-a", "2090-01-01T00:00:00Z"),
+            identity(),
+            run("run-a", 0, 0, false),
+            identity(),
+            terminal,
+        ]);
+        let reads = pages.len();
+        let complete_read = pages.iter().all(Option::is_some);
+        for page in pages {
+            replies.extend([
+                identity(),
+                Reply::json(json!(page.into_iter().collect::<Vec<_>>())),
+            ]);
+        }
+        if complete_read {
+            let final_state = if std::ptr::eq(selection, &all) {
+                if name == "mixed action results" {
+                    s301_terminal("run-a", 2, 1, 1, 0)
+                } else {
+                    double()
+                }
+            } else {
+                single()
+            };
+            replies.extend([identity(), final_state]);
+        }
+        let server = ScriptedServer::start(replies).await?;
+        let client = Client::connect(server.options()?).await?;
+        let report = client
+            .execute_local_sync_preview(
+                &LocalSyncJobId::parse("job-a")?,
+                &LocalSyncPreviewId::parse("preview-a")?,
+                selection,
+                LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4)))
+                    .page_size(1),
+            )
+            .await?;
+        let actual = report
+            .results
+            .iter()
+            .map(|r| r.action_id)
+            .collect::<Vec<_>>();
+        println!(
+            "s301 {name}: outcome={:?} actual={actual:?} detail={:?} user_output={report}",
+            report.outcome, report.observation_error
+        );
+        assert_eq!(report.outcome, expected, "{name}");
+        assert_eq!(actual, verified, "{name}");
+        assert!(!format!("{report:?} {report}").contains("private-synthetic-error"));
+        let requests = server.finish().await?;
+        let run_posts = requests
+            .iter()
+            .filter(|r| r.starts_with("POST /prefix/rest/localsync/jobs/job-a/run "))
+            .collect::<Vec<_>>();
+        assert_eq!(run_posts.len(), 1, "{name}");
+        assert_eq!(
+            requests.iter().filter(|r| r.contains("/results?")).count(),
+            reads
+        );
+        let (_, raw_body) = run_posts[0]
+            .split_once("\r\n\r\n")
+            .ok_or("missing run body")?;
+        let body: serde_json::Value = serde_json::from_str(raw_body)?;
+        assert_eq!(body["selection"], serde_json::to_value(selection)?);
+        assert_eq!(body["previewId"], "preview-a");
+        println!("s301 {name}: one Run POST with requested selection, {reads} results GET");
+    }
+    Ok(())
+}
+
+// Captured by calling encode() on the original RC14 public workflow.
+const RC14_SUBSET_RECEIPT: &[u8] = br#"{"schema":1,"device":"AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA","version_sha256":[5,244,74,187,105,144,210,109,88,61,127,183,2,28,207,81,1,225,62,45,129,212,23,140,41,216,83,34,229,141,129,191],"job":"job-a","preview":"preview-a","run":"run-a","started":"2026-01-02T03:04:05Z","selection_count":1,"preview_count":2}"#;
+
+#[tokio::test]
+async fn s301_rc14_receipt_is_read_only_and_reports_unknown_selection() -> TestResult {
+    use verysync_sidecar::LocalSyncRunReceipt;
+    let old = LocalSyncRunReceipt::decode(RC14_SUBSET_RECEIPT)?;
+    assert_eq!(old.encode()?, RC14_SUBSET_RECEIPT);
+    let old: LocalSyncRunReceipt = serde_json::from_slice(RC14_SUBSET_RECEIPT)?;
+    let single = || s301_terminal("run-a", 1, 1, 0, 1);
+    let mut replies = connection();
+    replies.extend(connection());
+    replies.extend([
+        identity(),
+        single(),
+        identity(),
+        Reply::json(json!([s301_action(1, None)])),
+        identity(),
+        single(),
+    ]);
+    let server = ScriptedServer::start(replies).await?;
+    let client = Client::connect(server.options()?).await?;
+    let report = client
+        .observe_local_sync_execution(
+            &old,
+            LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4))),
+        )
+        .await?;
+    assert_eq!(report.outcome, LocalSyncRunOutcome::Unconfirmed);
+    assert_eq!(report.terminal.as_ref().unwrap().summary.completed, 1);
+    assert_eq!(report.results[0].action_id, 1);
+    assert!(report.selected_summary.is_none() && report.initial.is_none());
+    assert!(
+        !report.write.dispatched && server.finish().await?.iter().all(|r| r.starts_with("GET "))
+    );
+    assert!(report.to_string().contains("older receipt"));
+    println!("s301 original RC14 schema-1 round trip, retained 1 row, original selection unknown, POST=0, {report}");
+    Ok(())
+}
+
+#[test]
+fn s301_receipt_accepts_exact_range_bound_and_rejects_bad_or_oversize_proof() -> TestResult {
+    use verysync_sidecar::LocalSyncRunReceipt;
+    let mut raw: serde_json::Value = serde_json::from_slice(RC14_SUBSET_RECEIPT)?;
+    raw["schema"] = json!(2);
+    raw["preview_count"] = json!(u64::MAX);
+    raw["selection_count"] = json!(10_000);
+    let range_list: Vec<_> = (0..10_000)
+        .map(|n| {
+            let id = u64::MAX - 20_000 + n * 2;
+            [id, id]
+        })
+        .collect();
+    raw["selection"] = json!({"all": false, "ranges":range_list});
+    let bytes = serde_json::to_vec(&raw)?;
+    assert!(bytes.len() > 32 * 1024 && bytes.len() < 448 * 1024);
+    let receipt = LocalSyncRunReceipt::decode(&bytes)?;
+    let roundtrip: serde_json::Value = serde_json::from_slice(&receipt.encode()?)?;
+    assert_eq!(roundtrip, raw);
+    let mut changed = raw.clone();
+    changed["selection"]["ranges"][1] = changed["selection"]["ranges"][0].clone();
+    assert!(LocalSyncRunReceipt::decode(&serde_json::to_vec(&changed)?).is_err());
+    changed = raw.clone();
+    changed["selection"]["ranges"][1] = json!([9, 8]);
+    assert!(LocalSyncRunReceipt::decode(&serde_json::to_vec(&changed)?).is_err());
+    changed = raw.clone();
+    changed["selection"]["ranges"][9_999] = json!([u64::MAX, u64::MAX]);
+    assert!(LocalSyncRunReceipt::decode(&serde_json::to_vec(&changed)?).is_err());
+    changed = raw.clone();
+    changed["selection_count"] = json!(1);
+    assert!(LocalSyncRunReceipt::decode(&serde_json::to_vec(&changed)?).is_err());
+    changed.as_object_mut().unwrap().remove("selection");
+    assert!(LocalSyncRunReceipt::decode(&serde_json::to_vec(&changed)?).is_err());
+    changed = raw;
+    changed["schema"] = json!(3);
+    assert!(LocalSyncRunReceipt::decode(&serde_json::to_vec(&changed)?).is_err());
+    let mut oversized = bytes.clone();
+    oversized.resize(448 * 1024 + 1, b' ');
+    assert!(LocalSyncRunReceipt::decode(&oversized).is_err());
+    let mut oversized_legacy = RC14_SUBSET_RECEIPT.to_vec();
+    oversized_legacy.resize(32 * 1024 + 1, b' ');
+    assert!(LocalSyncRunReceipt::decode(&oversized_legacy).is_err());
+    println!("s301 valid 10000-range receipt encoded in {} bytes, range/version and encoded-size controls refused", bytes.len());
+    Ok(())
+}

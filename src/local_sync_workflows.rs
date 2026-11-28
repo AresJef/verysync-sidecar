@@ -293,6 +293,49 @@ pub enum LocalSyncRunOutcome {
     Unconfirmed,
 }
 
+const LEGACY_RECEIPT_BYTES: usize = 32 * 1024;
+// 10,000 ranges with two 20-digit endpoints, plus the escaped bounded IDs.
+const RECEIPT_BYTES: usize = 448 * 1024;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReceiptSelection {
+    pub(crate) all: bool,
+    pub(crate) ranges: Vec<[u64; 2]>,
+}
+
+impl ReceiptSelection {
+    fn count(&self, preview_count: u64) -> Option<u64> {
+        if self.ranges.len() > 10_000 || self.ranges.windows(2).any(|pair| pair[0][1] >= pair[1][0])
+        {
+            return None;
+        }
+        let covered = self
+            .ranges
+            .iter()
+            .try_fold(0_u64, |total, &[first, last]| {
+                if first > last || last >= preview_count {
+                    return None;
+                }
+                total.checked_add(last - first + 1)
+            })?;
+        if self.all {
+            preview_count.checked_sub(covered)
+        } else {
+            Some(covered)
+        }
+    }
+
+    pub(crate) fn contains(&self, action: u64) -> bool {
+        let index = self.ranges.partition_point(|range| range[1] < action);
+        let in_range = self
+            .ranges
+            .get(index)
+            .is_some_and(|range| range[0] <= action);
+        self.all != in_range
+    }
+}
+
 /// An application-owned reference to one acknowledged run. Store the encoded
 /// form in a private location. It contains IDs but no credentials or authority
 /// to submit another run. A later observer uses an independently selected client.
@@ -308,6 +351,8 @@ pub struct LocalSyncRunReceipt {
     pub(crate) started: String,
     pub(crate) selection_count: u64,
     pub(crate) preview_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) selection: Option<ReceiptSelection>,
 }
 
 impl LocalSyncRunReceipt {
@@ -325,14 +370,22 @@ impl LocalSyncRunReceipt {
     }
 
     /// Encode a bounded, versioned reference for private persistence.
+    ///
+    /// A new version-2 receipt carries the original selection as ranges.
+    /// A decoded version-1 receipt can still be encoded in its original format.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(self)
-            .map_err(|_| crate::local_sync::invalid("could not encode the Local Sync run receipt"))
+        self.verify()?;
+        let bytes = serde_json::to_vec(self).map_err(|_| {
+            crate::local_sync::invalid("could not encode the Local Sync run receipt")
+        })?;
+        self.verify_size(bytes.len())?;
+        Ok(bytes)
     }
 
-    /// Read a previously persisted version-1 receipt.
+    /// Read a version-1 or version-2 receipt. Version 1 retained counts only.
+    /// A subset of a preview cannot be confirmed from a version-1 receipt.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > 32 * 1024 {
+        if bytes.len() > RECEIPT_BYTES {
             return Err(crate::local_sync::invalid(
                 "the Local Sync run receipt exceeds its size limit",
             ));
@@ -340,16 +393,45 @@ impl LocalSyncRunReceipt {
         let receipt: Self = serde_json::from_slice(bytes).map_err(|_| {
             crate::local_sync::invalid("the Local Sync run receipt has an invalid format")
         })?;
-        if receipt.schema != 1
-            || !(1..=50_000).contains(&receipt.selection_count)
-            || receipt.selection_count > receipt.preview_count
-            || crate::timestamps::parse_rfc3339(&receipt.started).is_none()
+        receipt.verify_size(bytes.len())?;
+        receipt.verify()?;
+        Ok(receipt)
+    }
+
+    fn verify_size(&self, size: usize) -> Result<()> {
+        let limit = if self.schema == 1 {
+            LEGACY_RECEIPT_BYTES
+        } else {
+            RECEIPT_BYTES
+        };
+        if size > limit {
+            return Err(crate::local_sync::invalid(
+                "the Local Sync run receipt exceeds its size limit",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        let scope = match (self.schema, &self.selection) {
+            (1, None) => true,
+            (2, Some(scope)) => scope.count(self.preview_count) == Some(self.selection_count),
+            _ => false,
+        };
+        if !scope
+            || !(1..=50_000).contains(&self.selection_count)
+            || self.selection_count > self.preview_count
+            || crate::timestamps::parse_rfc3339(&self.started).is_none()
         {
             return Err(crate::local_sync::invalid(
                 "the Local Sync run receipt has unsupported version or fields",
             ));
         }
-        Ok(receipt)
+        Ok(())
+    }
+
+    pub(crate) fn selection_known(&self) -> bool {
+        self.selection.is_some() || self.selection_count == self.preview_count
     }
 }
 
@@ -379,8 +461,10 @@ pub struct LocalSyncRunReport {
     /// Counts for the selected work when the native summary covers the
     /// exclusions. The native summary can count unselected actions as skipped.
     pub selected_summary: Option<LocalSyncSummary>,
-    /// Individually checked action rows already obtained for the acknowledged run.
+    /// Action rows already checked for the acknowledged run. A legacy subset
+    /// receipt can show native rows without proving original selection membership.
     pub results: Vec<LocalSyncActionResult>,
+    pub(crate) verified_completed: u64,
     /// The observation error, including an expired deadline or replaced run.
     pub observation_error: Option<Error>,
 }
@@ -395,6 +479,7 @@ impl Default for LocalSyncRunReport {
             terminal: None,
             selected_summary: None,
             results: Vec::new(),
+            verified_completed: 0,
             observation_error: None,
         }
     }
@@ -407,12 +492,7 @@ impl LocalSyncRunReport {
         match self.outcome {
             LocalSyncRunOutcome::Completed => OperationCompletion::Completed,
             LocalSyncRunOutcome::PartiallyCompleted => OperationCompletion::PartiallyCompleted,
-            LocalSyncRunOutcome::Cancelled
-                if self
-                    .terminal
-                    .as_ref()
-                    .is_some_and(|run| run.summary.completed > 0) =>
-            {
+            LocalSyncRunOutcome::Cancelled if self.verified_completed > 0 => {
                 OperationCompletion::PartiallyCompleted
             }
             LocalSyncRunOutcome::Unconfirmed => OperationCompletion::Unconfirmed,
@@ -425,12 +505,12 @@ impl fmt::Display for LocalSyncRunReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self.outcome {
             LocalSyncRunOutcome::Completed => "VerySync completed the selected run and its action results were verified.",
-            LocalSyncRunOutcome::PartiallyCompleted => "The selected run has a partial result. Review the action rows and any observation error.",
+            LocalSyncRunOutcome::PartiallyCompleted => "Some selected actions are confirmed. Check the action results for this run to see what still needs verification.",
             LocalSyncRunOutcome::Failed => "The selected run ended with unsuccessful actions. Review the action results.",
             LocalSyncRunOutcome::Cancelled => "VerySync reports that the selected run was cancelled. Review the actions it already performed.",
             LocalSyncRunOutcome::NotSubmitted => "The call ended before submitting the Local Sync run.",
             LocalSyncRunOutcome::Rejected => "VerySync declined the run. Check the selected job's permissions and license.",
-            LocalSyncRunOutcome::Unconfirmed => "The selected run could not be confirmed. Check the job before submitting another execution.",
+            LocalSyncRunOutcome::Unconfirmed => "The selected run could not be fully verified. Check the action results for this run before submitting another execution.",
         };
         f.write_str(text)?;
         if let Some(summary) = &self.selected_summary {
@@ -445,6 +525,9 @@ impl fmt::Display for LocalSyncRunReport {
                 " The full preview summary reports {} completed, {} failed and {} skipped.",
                 run.summary.completed, run.summary.failed, run.summary.skipped
             )?;
+        }
+        if let Some(Error::InvalidConfiguration { reason }) = &self.observation_error {
+            write!(f, " The check stopped because {reason}.")?;
         }
         if self.outcome == LocalSyncRunOutcome::NotSubmitted {
             if let Some(Err(source)) = &self.initial {
