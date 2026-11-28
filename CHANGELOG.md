@@ -39,6 +39,9 @@
 - Stop the exact active Local Sync run from a client clone while the original
   call waits for its result. Cancelling the wait leaves native execution alone.
 
+- Check a peer introduction with typed read-only diagnostics for changes to
+  the selected folder, peer relationship, or engine generation.
+
 ## 0.1.1
 
 - Keep single-file downloads on the file path. Use the archive methods to

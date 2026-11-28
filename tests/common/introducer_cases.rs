@@ -69,13 +69,17 @@ async fn introduction(
     introduced: &DeviceId,
 ) -> TestResult<[bool; 3]> {
     let report = client
-        .observe_folder_introduction(
+        .observe_folder_introduction_detailed(
             folder,
             via,
             introduced,
             OperationOptions::new(Duration::from_secs(5)),
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            eprintln!("native read-only introduction observation: {error} ({error:?})");
+            error
+        })?;
     assert_eq!(
         report.has_selected_introduction(),
         report.introducer_trusted == Some(true)
@@ -500,6 +504,7 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         "native introducer effects: {}",
         serde_json::json!({
             "configured_peer_reported_requested_trust": true,
+            "used_detailed_read_only_observation": true,
             "skip_introduction_removals": keep,
             "direct_data_from_introduced_peer_without_introducer_folder": direct_data_observed,
             "fresh_persisted_session_and_new_file_after_withdrawal": fresh_session_observed,

@@ -469,3 +469,69 @@ jobs:
           name: sdk-upgrade-evidence-${{ matrix.package }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/sdk-upgrade-evidence
           if-no-files-found: error
+
+  introduction-windows-amd64:
+    name: Section 30.1 introduction diagnostics on Windows AMD64
+    needs: package
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      TEST_TOOLCHAIN: 1.85.0-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v4
+        with:
+          name: sdk-completion-package
+          path: ${{ runner.temp }}/sdk-completion-package
+      - name: Verify the AMD64 runner, package and fixed engine
+        run: |
+          set -eo pipefail
+          rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
+          cargo +"$TEST_TOOLCHAIN" fetch --locked
+          evidence="$RUNNER_TEMP/sdk-introduction"
+          mkdir -p "$evidence"
+          rustc +"$TEST_TOOLCHAIN" -vV | tee "$evidence/toolchain.log"
+          grep -Fx 'host: x86_64-pc-windows-msvc' "$evidence/toolchain.log"
+          python -c 'import platform; assert platform.system() == "Windows" and platform.machine().upper() == "AMD64"; print(platform.win32_ver())' \
+            | tee "$evidence/windows-version.log"
+          python scripts/prepare-test-engine.py prepare --package windows-amd64-standard \
+            --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" | tee "$evidence/engine.json"
+          python scripts/prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" \
+            --work "$RUNNER_TEMP/sdk-introduction-consumer" --sdk-completion \
+            --crate "$RUNNER_TEMP/sdk-completion-package/candidate.crate" \
+            --identity "$RUNNER_TEMP/sdk-completion-package/package.json" \
+            | tee "$evidence/unpack.log"
+      - name: Check actual public read-only diagnostics and compatibility
+        run: |
+          set -eo pipefail
+          cargo +"$TEST_TOOLCHAIN" test --locked --offline \
+            --manifest-path "$RUNNER_TEMP/sdk-introduction-consumer/consumer/Cargo.toml" \
+            --test transport_contract introduction_ -- --nocapture \
+            | tee "$RUNNER_TEMP/sdk-introduction/introduction-contracts.log"
+      - name: Observe a real withdrawal and check original files and exits
+        if: always() && env.VERYSYNC_TEST_BINARY != ''
+        run: |
+          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" \
+            --test-target p2p_three_nodes --test-filter native_trusted_introducer_adds_third_device_and_follows_withdrawal \
+            --sdk-completion-consumer "$RUNNER_TEMP/sdk-introduction-consumer/consumer" \
+            --evidence-dir "$RUNNER_TEMP/sdk-introduction/native"
+      - name: Check the exact test executable has exited
+        if: always() && env.VERYSYNC_TEST_BINARY != ''
+        run: |
+          set -o pipefail
+          python scripts/prepare-test-engine.py check-cleanup \
+            | tee "$RUNNER_TEMP/sdk-introduction/final-target-cleanup.log"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: sdk-introduction-windows-amd64-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-introduction
+          if-no-files-found: error

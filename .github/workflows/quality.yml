@@ -2,7 +2,7 @@ name: Quality
 
 on:
   push:
-    branches: [main, 'ci/formal-candidate/**', 'ci/sdk-completion-full-20261128-p1']
+    branches: [main, 'ci/formal-candidate/**', 'ci/sdk-completion-full-20261128-p1', 'ci/sdk-completion-full-20261128-rc14-corrections']
   pull_request:
   workflow_dispatch:
 

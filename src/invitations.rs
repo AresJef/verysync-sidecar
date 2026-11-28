@@ -234,6 +234,118 @@ pub(crate) struct FolderPeer {
     pub(crate) extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// The step at which the SDK stopped checking a folder introduction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FolderIntroductionReadStage {
+    /// Validate the selection and check the engine's identity and generation.
+    CheckIdentity,
+    /// Read the first folder and device snapshot.
+    FirstSnapshot,
+    /// Read peer connections separately from configuration.
+    Connections,
+    /// Read the folder and device snapshot again.
+    SecondSnapshot,
+    /// Recheck the engine generation after matching snapshots.
+    FinalIdentity,
+    /// Compare the two selected snapshots.
+    CompareSnapshots,
+}
+
+/// Which fact changed during the read-only check. No private values are exposed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FolderIntroductionChange {
+    /// The engine generation changed.
+    EngineGeneration,
+    /// The selected folder path changed.
+    FolderPath,
+    /// The trust setting for the selected introducer changed.
+    IntroducerTrust,
+    /// The policy for retaining withdrawn introductions changed.
+    WithdrawalPolicy,
+    /// The selected peer's registration appeared or disappeared.
+    PeerRegistration,
+    /// Whether the registration came from the selected introducer changed.
+    PeerOrigin,
+    /// The selected peer's membership in the folder changed.
+    FolderAssociation,
+}
+
+impl FolderIntroductionChange {
+    fn description(self) -> &'static str {
+        match self {
+            Self::EngineGeneration => "the engine generation",
+            Self::FolderPath => "the folder path",
+            Self::IntroducerTrust => "trust in the introducer",
+            Self::WithdrawalPolicy => "the withdrawal policy",
+            Self::PeerRegistration => "the peer registration",
+            Self::PeerOrigin => "which introducer the peer is attributed to",
+            Self::FolderAssociation => "the peer's folder membership",
+        }
+    }
+}
+
+/// Why a read-only introduction check could not confirm a stable result.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum FolderIntroductionObservationError {
+    /// The snapshots disagreed or the engine changed during the check.
+    Changed {
+        /// The step that detected the change.
+        stage: FolderIntroductionReadStage,
+        /// Exact categories that differed in the observations.
+        changes: Vec<FolderIntroductionChange>,
+    },
+    /// The check could not read one of its required inputs.
+    ReadFailed {
+        /// The step where the error occurred.
+        stage: FolderIntroductionReadStage,
+        /// The original SDK error for that step.
+        source: crate::Error,
+    },
+}
+
+impl FolderIntroductionObservationError {
+    pub(crate) fn into_legacy_error(self) -> crate::Error {
+        match self {
+            Self::Changed { .. } => crate::Error::ConfigurationChanged,
+            Self::ReadFailed { source, .. } => source,
+        }
+    }
+}
+
+impl std::fmt::Display for FolderIntroductionObservationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Changed { changes, .. } => {
+                f.write_str("The folder introduction changed while it was being checked.")?;
+                if let Some((first, rest)) = changes.split_first() {
+                    write!(f, " The observations differ for {}", first.description())?;
+                    for change in rest {
+                        write!(f, ", {}", change.description())?;
+                    }
+                    f.write_str(".")?;
+                }
+                f.write_str(" Read its current status again before relying on the result.")
+            }
+            Self::ReadFailed { source, .. } => write!(
+                f,
+                "The folder introduction check could not finish. {source}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FolderIntroductionObservationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Changed { .. } => None,
+            Self::ReadFailed { source, .. } => Some(source),
+        }
+    }
+}
+
 /// The current status of a selected peer and folder at one receiving instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

@@ -258,3 +258,204 @@ async fn folder_peer_encryption_invalid_post_write_readback_is_uncertain_and_red
     }
     Ok(())
 }
+
+fn s301_introduction_script(case: &str, introducer: &str, peer: &str) -> Vec<Reply> {
+    let generation = |value: &str| Reply::json(json!({"myID":ID,"startTime":value}));
+    let original = || generation("synthetic-generation-one");
+    let device = |id: &str, is_introducer: bool, source: Option<&str>| {
+        json!({
+            "deviceID":id,"name":"synthetic-private-device","addresses":["dynamic"],
+            "compression":"metadata","paused":false,"introducer":is_introducer,"introducedBy":source
+        })
+    };
+    let devices = |present: bool| {
+        let mut rows = vec![device(introducer, true, None)];
+        if present {
+            rows.push(device(peer, false, Some(introducer)));
+        }
+        Reply::json(json!({"devices":rows}))
+    };
+    let folder = |path: &str, present: bool| {
+        Reply::json(json!({
+            "folders":[{"id":FOLDER,"label":"synthetic-private-folder","path":path,"paused":false,
+            "devices":if present {json!([{"deviceID":peer}])} else {json!([])}}]
+        }))
+    };
+    let mut replies = vec![version(), original(), version(), original(), original()];
+    if case == "read refused" {
+        replies.push(Reply {
+            status: 403,
+            ..Reply::json(json!({"error":"synthetic-private-response"}))
+        });
+        return replies;
+    }
+    let before = case != "stable withdrawal";
+    let after = before && case != "relationship";
+    replies.extend([
+        devices(before),
+        folder("/synthetic-secret-original-path", before),
+        original(),
+        Reply::json(json!({"connections":{}})),
+        devices(after),
+        folder(
+            if case == "path" {
+                "/synthetic-secret-replacement-path"
+            } else {
+                "/synthetic-secret-original-path"
+            },
+            after,
+        ),
+    ]);
+    if !matches!(case, "relationship" | "path") {
+        replies.push(if case == "generation" {
+            generation("synthetic-generation-two")
+        } else {
+            original()
+        });
+    }
+    replies
+}
+
+#[tokio::test]
+async fn s301_legacy_introduction_keeps_exact_error_and_no_writes() -> TestResult {
+    use verysync_sidecar::OperationOptions;
+    let introducer = ID.replacen('A', "B", 1);
+    let peer = ID.replacen('A', "C", 1);
+    for case in [
+        "relationship",
+        "path",
+        "generation",
+        "read refused",
+        "stable withdrawal",
+    ] {
+        let replies = s301_introduction_script(case, &introducer, &peer);
+        let reads = replies.len();
+        let server = ScriptedServer::start(replies).await?;
+        let client = Client::connect(server.options()?).await?;
+        let report = client
+            .observe_folder_introduction(
+                &FolderId::parse(FOLDER)?,
+                &DeviceId::parse(&introducer)?,
+                &DeviceId::parse(&peer)?,
+                OperationOptions::new(Duration::from_secs(4)),
+            )
+            .await;
+        match case {
+            "stable withdrawal" => assert!(report?.both_absent()),
+            "read refused" => assert!(matches!(report, Err(Error::AccessDenied { .. }))),
+            _ => {
+                let error = report.unwrap_err();
+                assert!(matches!(error, Error::ConfigurationChanged));
+                println!("s301 legacy {case}: {error}");
+            }
+        }
+        let requests = server.finish().await?;
+        assert_eq!(requests.len(), reads);
+        assert!(requests.iter().all(|r| r.starts_with("GET ")));
+        println!("s301 legacy {case}: {reads} GET, zero modifications");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn s301_detailed_introduction_reports_stage_changes_source_and_no_writes() -> TestResult {
+    use std::error::Error as _;
+    use verysync_sidecar::{
+        FolderIntroductionChange as Change, FolderIntroductionObservationError as Failure,
+        FolderIntroductionReadStage as Stage, OperationOptions,
+    };
+    let introducer = ID.replacen('A', "B", 1);
+    let peer = ID.replacen('A', "C", 1);
+    for (case, stage, expected) in [
+        (
+            "relationship",
+            Stage::CompareSnapshots,
+            vec![
+                Change::PeerRegistration,
+                Change::PeerOrigin,
+                Change::FolderAssociation,
+            ],
+        ),
+        ("path", Stage::CompareSnapshots, vec![Change::FolderPath]),
+        (
+            "generation",
+            Stage::FinalIdentity,
+            vec![Change::EngineGeneration],
+        ),
+        ("read refused", Stage::FirstSnapshot, vec![]),
+        ("stable withdrawal", Stage::FinalIdentity, vec![]),
+    ] {
+        let replies = s301_introduction_script(case, &introducer, &peer);
+        let reads = replies.len();
+        let server = ScriptedServer::start(replies).await?;
+        let client = Client::connect(server.options()?).await?;
+        let result = client
+            .observe_folder_introduction_detailed(
+                &FolderId::parse(FOLDER)?,
+                &DeviceId::parse(&introducer)?,
+                &DeviceId::parse(&peer)?,
+                OperationOptions::new(Duration::from_secs(4)),
+            )
+            .await;
+        if case == "stable withdrawal" {
+            assert!(result?.both_absent());
+        } else {
+            let error = result.unwrap_err();
+            let display = error.to_string();
+            let debug = format!("{error:?}");
+            for private in [
+                &*introducer,
+                &*peer,
+                FOLDER,
+                "synthetic-secret-",
+                "synthetic-private-response",
+            ] {
+                assert!(
+                    !display.contains(private) && !debug.contains(private),
+                    "{case}"
+                );
+            }
+            println!(
+                "s301 detailed {case}: Display={display} Debug={debug} Source={:?}",
+                error.source()
+            );
+            match error {
+                Failure::Changed {
+                    stage: actual,
+                    changes,
+                } => {
+                    assert_eq!(actual, stage);
+                    assert_eq!(changes, expected);
+                    assert!(display.starts_with(
+                        "The folder introduction changed while it was being checked."
+                    ));
+                    assert!(display
+                        .contains("Read its current status again before relying on the result."));
+                    assert!(
+                        !display.contains("No replacement")
+                            && !display.contains("apply the change")
+                    );
+                }
+                Failure::ReadFailed {
+                    stage: actual,
+                    ref source,
+                } if case == "read refused" => {
+                    assert_eq!(actual, stage);
+                    assert!(matches!(source, Error::AccessDenied { .. }));
+                    assert!(matches!(
+                        error
+                            .source()
+                            .and_then(|value| value.downcast_ref::<Error>()),
+                        Some(Error::AccessDenied { .. })
+                    ));
+                }
+                _ => return Err(format!("unexpected diagnostic for {case}").into()),
+            }
+        }
+        let requests = server.finish().await?;
+        assert_eq!(requests.len(), reads);
+        assert!(requests.iter().all(|r| r.starts_with("GET ")));
+        println!("s301 detailed {case}: {reads} GET, zero modifications");
+    }
+    Ok(())
+}

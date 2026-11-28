@@ -87,7 +87,7 @@ to check which request was sent.
 | 70 | [Check a dedicated Local-API read](local-api.md) with `LocalApiClient::connect` and `preflight_folder_need`. | Verify endpoint, version, device, and the selected read. Distinguish a complete access refusal from a native license requirement. |
 | 71 | [Read a pending native link](native-helpers.md) with `pending_native_link`. | Read the current link or empty result. Keep the link private and explicitly decide whether to use it. |
 | 72 | [Inspect or reset a stopped database](core-maintenance.md) with `run_database_command`. | Check the exact command and its native result. A stopped-state operation can change clean-backup eligibility. |
-| 73 | [Verify an introduced peer](invitations.md) with `observe_folder_introduction`. | Check the specific device origin and folder membership. Compare observations to establish addition or withdrawal. |
+| 73 | [Verify an introduced peer](invitations.md) with `observe_folder_introduction_detailed` or `observe_folder_introduction`. | Check the specific device origin and folder membership. Compare observations to establish addition or withdrawal. |
 | 74 | [Read native paths from stopped state](native-helpers.md) with `inspect_native_storage_paths`. | Check the real CLI exit and effective locations on that engine. Check clean-stop backup eligibility separately. |
 
 ## Run from an unpacked package

@@ -71,5 +71,5 @@ id	native_case_selectors	controlled_case_selectors	additional_scope
 70	authentication_engine:native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_state	transport_contract:local_api_action_contracts	Ordinary reads and license denial. Dedicated entitled effects need separate credentials.
 71	engine_control:actual_native_helpers_consume_nonempty_link_inbox_without_following_or_registering	transport_contract:native_helper_contracts_preserve_values_without_logging_or_automatic_link_actions	Selected pending link read only, with no registering or following.
 72	maintenance_engine:public_stopped_database_commands_capture_counts_metadata_and_reset_effects		Explicit stopped-state DB action, independent bytes and real result.
-73	p2p_three_nodes:introducer_cases::		Actual origin and association under withdrawal, retention and direct data.
+73	p2p_three_nodes:introducer_cases::	transport_contract:s301_legacy_introduction;transport_contract:s301_detailed_introduction	Actual origin and association under withdrawal, retention and direct data.
 74	maintenance_engine:actual_stopped_native_storage_paths_preserve_owned_state_and_identity		Bound to stopped private engine with native exit and actual state paths.

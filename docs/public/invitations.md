@@ -131,3 +131,10 @@ withdrawal options, the recorded introduction source and folder membership,
 and any current connections. Compare snapshots before and after the native
 peer exchange to verify what was added or removed. The read does not change
 any peer settings. A separate file check is needed to verify delivery.
+
+Use `observe_folder_introduction_detailed` when the caller needs to explain
+an interrupted check. It reports the read stage and which facts changed,
+such as the selected peer's registration, the folder path, or the engine
+generation. When a read fails, the original error is available as its cause.
+If the snapshots disagree, read the current introduction status again before
+relying on the result. This check makes no changes.

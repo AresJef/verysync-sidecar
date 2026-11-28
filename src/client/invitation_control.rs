@@ -2,7 +2,8 @@
 use super::{workflow_write_result, Client};
 use crate::invitations::FolderPeer;
 use crate::{
-    DeviceId, Error, FolderId, FolderIntroductionReport, FolderPeerChange,
+    DeviceId, Error, FolderId, FolderIntroductionChange, FolderIntroductionObservationError,
+    FolderIntroductionReadStage, FolderIntroductionReport, FolderPeerChange,
     FolderPeerEncryptionUpdate, FolderPeerUpdate, FolderPeerWorkflowReport, IgnoredFolder,
     IgnoredFolderUpdate, IntroductionSource, OperationOptions, OperationPhase, PendingDeviceInfo,
     PendingDismissal, PendingFolderOffers, ResponseDiagnostic, Result,
@@ -24,53 +25,117 @@ impl Client {
         peer: &DeviceId,
         options: OperationOptions,
     ) -> Result<FolderIntroductionReport> {
+        self.observe_folder_introduction_detailed(folder, introducer, peer, options)
+            .await
+            .map_err(FolderIntroductionObservationError::into_legacy_error)
+    }
+
+    /// Check the same exact folder introduction with typed read-only diagnostics.
+    ///
+    /// If snapshots differ, the error names the changed facts without exposing
+    /// device IDs or the folder path. A failed read keeps its original error.
+    /// A change found in the snapshots ends the check before the final identity
+    /// read. The SDK makes no modification and performs no automatic reread.
+    pub async fn observe_folder_introduction_detailed(
+        &self,
+        folder: &FolderId,
+        introducer: &DeviceId,
+        peer: &DeviceId,
+        options: OperationOptions,
+    ) -> std::result::Result<FolderIntroductionReport, FolderIntroductionObservationError> {
+        use FolderIntroductionChange as Change;
+        use FolderIntroductionObservationError as Failure;
+        use FolderIntroductionReadStage as Stage;
+
         const READ: &str = "verify the selected folder introduction";
-        self.require_remote_device(introducer)?;
-        self.require_remote_device(peer)?;
+        let input_error = |source| Failure::ReadFailed {
+            stage: Stage::CheckIdentity,
+            source,
+        };
+        self.require_remote_device(introducer)
+            .map_err(input_error)?;
+        self.require_remote_device(peer).map_err(input_error)?;
         if introducer == peer {
-            return Err(Error::InvalidConfiguration {
+            return Err(input_error(Error::InvalidConfiguration {
                 reason: "select distinct introducer and introduced device identities",
-            });
+            }));
         }
-        let context = options.start()?;
-        let result =
-            context
-                .wait(context.deadline, READ, async {
-                    context.phase(OperationPhase::Checking);
-                    self.observe_control_identity().await?;
-                    let generation = self.system_status().await?.start_time.ok_or(
-                        Error::InvalidConfiguration {
+        let context = options.start().map_err(input_error)?;
+        let mut stage = Stage::CheckIdentity;
+        let result = context
+            .wait(context.deadline, READ, async {
+                context.phase(OperationPhase::Checking);
+                self.observe_control_identity().await?;
+                let generation =
+                    self.system_status()
+                        .await?
+                        .start_time
+                        .ok_or(Error::InvalidConfiguration {
                             reason: "the selected instance did not report its start time",
-                        },
-                    )?;
-                    let (before_path, mut report) = self
-                        .read_folder_introduction(folder, introducer, peer)
-                        .await?;
-                    context.phase(OperationPhase::Verifying);
-                    let connections = self.connections().await?;
-                    let (after_path, current) = self
-                        .read_folder_introduction(folder, introducer, peer)
-                        .await?;
-                    if before_path != after_path
-                        || current != report
-                        || self.system_status().await?.start_time.as_deref()
-                            != Some(generation.as_str())
-                    {
-                        return Err(Error::ConfigurationChanged);
-                    }
-                    report.introducer_connected = connections
-                        .connections
-                        .get(introducer)
-                        .map(|state| state.connected);
-                    report.peer_connected = connections
-                        .connections
-                        .get(peer)
-                        .map(|state| state.connected);
-                    Ok(report)
-                })
-                .await;
+                        })?;
+                stage = Stage::FirstSnapshot;
+                let (before_path, mut report) = self
+                    .read_folder_introduction(folder, introducer, peer)
+                    .await?;
+                context.phase(OperationPhase::Verifying);
+                stage = Stage::Connections;
+                let connections = self.connections().await?;
+                stage = Stage::SecondSnapshot;
+                let (after_path, current) = self
+                    .read_folder_introduction(folder, introducer, peer)
+                    .await?;
+                let changes: Vec<_> = [
+                    (before_path != after_path, Change::FolderPath),
+                    (
+                        report.introducer_trusted != current.introducer_trusted,
+                        Change::IntroducerTrust,
+                    ),
+                    (
+                        report.keep_withdrawn_introductions != current.keep_withdrawn_introductions,
+                        Change::WithdrawalPolicy,
+                    ),
+                    (
+                        report.device_registered != current.device_registered,
+                        Change::PeerRegistration,
+                    ),
+                    (
+                        report.device_origin_matches != current.device_origin_matches,
+                        Change::PeerOrigin,
+                    ),
+                    (
+                        report.folder_associated != current.folder_associated,
+                        Change::FolderAssociation,
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(changed, category)| changed.then_some(category))
+                .collect();
+                if !changes.is_empty() {
+                    return Ok(Err(Failure::Changed {
+                        stage: Stage::CompareSnapshots,
+                        changes,
+                    }));
+                }
+                stage = Stage::FinalIdentity;
+                if self.system_status().await?.start_time.as_deref() != Some(generation.as_str()) {
+                    return Ok(Err(Failure::Changed {
+                        stage,
+                        changes: vec![Change::EngineGeneration],
+                    }));
+                }
+                report.introducer_connected = connections
+                    .connections
+                    .get(introducer)
+                    .map(|state| state.connected);
+                report.peer_connected = connections
+                    .connections
+                    .get(peer)
+                    .map(|state| state.connected);
+                Ok(Ok(report))
+            })
+            .await;
         context.phase(OperationPhase::Finished);
-        result
+        result.map_err(|source| Failure::ReadFailed { stage, source })?
     }
 
     async fn read_folder_introduction(

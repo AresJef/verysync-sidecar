@@ -233,9 +233,11 @@ pub use ignores::{
     IgnoreWorkflowReport,
 };
 pub use invitations::{
-    DeviceIgnoreUpdate, FolderIntroductionReport, FolderPeerChange, FolderPeerEncryptionUpdate,
-    FolderPeerUpdate, FolderPeerWorkflowReport, IgnoredDevice, IgnoredFolder, IgnoredFolderUpdate,
-    PendingDeviceInfo, PendingDismissal, PendingFolderOffer, PendingFolderOffers,
+    DeviceIgnoreUpdate, FolderIntroductionChange, FolderIntroductionObservationError,
+    FolderIntroductionReadStage, FolderIntroductionReport, FolderPeerChange,
+    FolderPeerEncryptionUpdate, FolderPeerUpdate, FolderPeerWorkflowReport, IgnoredDevice,
+    IgnoredFolder, IgnoredFolderUpdate, PendingDeviceInfo, PendingDismissal, PendingFolderOffer,
+    PendingFolderOffers,
 };
 pub use ldap::{GuiAuthModeUpdate, LdapConfiguration, LdapPatch, LdapTransport};
 pub use licenses::{
