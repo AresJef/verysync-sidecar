@@ -42,13 +42,14 @@ async fn wait_for_disconnect(links: &[(&Client, &DeviceId)]) -> TestResult {
     .await?
 }
 
-async fn reconnect(client: &Client, via: &DeviceId) -> TestResult {
+async fn reconnect(client: &Client, via: &DeviceId, other: &Client, own: &DeviceId) -> TestResult {
     assert!(client.pause_device(via).await?.configuration.paused);
-    eprintln!("native introducer reconnect: waiting for paused peer disconnect");
-    wait_for_disconnect(&[(client, via)]).await?;
+    eprintln!("native introducer reconnect: waiting for both peers to observe the disconnect");
+    wait_for_disconnect(&[(client, via), (other, own)]).await?;
     assert!(!client.resume_device(via).await?.configuration.paused);
-    eprintln!("native introducer reconnect: waiting for resumed peer connection");
-    connected(client, via).await?;
+    eprintln!("native introducer reconnect: waiting for both peers to observe a new connection");
+    tokio::try_join!(connected(client, via), connected(other, own))?;
+    println!("native introducer reconnect: both authenticated TCP peer observations agree");
     Ok(())
 }
 
@@ -109,6 +110,7 @@ async fn wait_for_introduction(
     let begin = std::time::Instant::now();
     let mut reads = 0;
     let mut transitions = 0;
+    let mut last_stable = None;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             reads += 1;
@@ -120,7 +122,7 @@ async fn wait_for_introduction(
                     );
                     return Ok(values);
                 }
-                Ok(_) => {}
+                Ok(values) => last_stable = Some(values),
                 Err(error) => {
                     let expected_transition = matches!(
                         error.downcast_ref::<FolderIntroductionObservationError>(),
@@ -142,7 +144,7 @@ async fn wait_for_introduction(
         }
     })
     .await
-    .map_err(|_| format!("the native introduction did not reach {expected:?} in the original observation window (reads={reads}, relationship_transitions={transitions})"))?
+    .map_err(|_| format!("the native introduction did not reach {expected:?} in the original observation window (reads={reads}, relationship_transitions={transitions}, last_stable={last_stable:?})"))?
 }
 
 #[tokio::test]
@@ -172,10 +174,7 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
     let mut receiver = ManagedInstance::start(options(&root.join("a"))?).await?;
     let mut introducer = ManagedInstance::start(options(&root.join("b"))?).await?;
     let mut third = ManagedInstance::start(options(&root.join("c"))?).await?;
-    if probe_direct_data {
-        // This controlled handoff requires a fresh connection within the
-        // existing observation window. Keep the withdrawal fixtures on their
-        // original scheduling.
+    if probe_direct_data || std::env::var_os("VERYSYNC_DIAGNOSTIC_INTRO_REDIAL").is_some() {
         for node in [&receiver, &introducer, &third] {
             super::private_redial::configure(node.client()).await?;
         }
@@ -302,7 +301,13 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
     .await?;
 
     set_introducer(receiver.client(), &introducer_id, true, keep).await?;
-    reconnect(receiver.client(), &introducer_id).await?;
+    reconnect(
+        receiver.client(),
+        &introducer_id,
+        introducer.client(),
+        &receiver_id,
+    )
+    .await?;
     samples.push((
         PathBuf::from("after-trust.bin"),
         b"introducer after trust bytes".repeat(2048),
@@ -448,7 +453,13 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
             .await?;
             fresh_session_observed = true;
         } else {
-            reconnect(receiver.client(), &introducer_id).await?;
+            reconnect(
+                receiver.client(),
+                &introducer_id,
+                introducer.client(),
+                &receiver_id,
+            )
+            .await?;
         }
         withdrawal = Some(
             wait_for_introduction(

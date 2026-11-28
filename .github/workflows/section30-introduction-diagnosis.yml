@@ -66,10 +66,14 @@ jobs:
           cp "$GITHUB_WORKSPACE/tests/common/introducer_cases.rs" "$fixture"
           shasum -a 256 "$fixture" | tee "$out/external-fixture.sha256"
           total=0
-          for run in full withdrawal-1 withdrawal-2 withdrawal-3; do
+          for run in default-full default-withdrawal-1 default-withdrawal-2 fixed-full fixed-withdrawal-1 fixed-withdrawal-2; do
             selector='introducer_cases::'
-            if [ "$run" != full ]; then
+            if [[ "$run" != *-full ]]; then
               selector=native_trusted_introducer_adds_third_device_and_follows_withdrawal
+            fi
+            unset VERYSYNC_DIAGNOSTIC_INTRO_REDIAL
+            if [[ "$run" == fixed-* ]]; then
+              export VERYSYNC_DIAGNOSTIC_INTRO_REDIAL=1
             fi
             result=0
             python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" \
