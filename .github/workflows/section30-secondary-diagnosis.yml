@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   diagnostic:
@@ -16,7 +17,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {package: macos-amd64-standard, runner: macos-15-intel, rust: x86_64-apple-darwin, target: devices, filter: actual_receipt_disconnect_and_remove_preserves_files}
           - {package: windows-arm64-standard, runner: windows-11-arm, rust: aarch64-pc-windows-msvc, target: download_engine, filter: official_fixed_archive_prepares_and_runs_the_exact_native_program}
     env:
       TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
@@ -36,6 +36,13 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.13'
+      - name: Fetch the immutable crate from the RC17 package job
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: sdk-completion-package
+          path: ${{ runner.temp }}/candidate
+          run-id: '46188980769'
+          github-token: ${{ github.token }}
       - name: Identify the sealed RC17 crate and matching official engine
         working-directory: sealed
         run: |
@@ -47,8 +54,6 @@ jobs:
           rustc +"$TEST_TOOLCHAIN" -vV | tee "$out/rustc.txt"
           grep -Fx "host: ${{ matrix.rust }}" "$out/rustc.txt"
           cargo +"$TEST_TOOLCHAIN" fetch --locked
-          python scripts/prepare-control-reliability-consumer.py --toolchain "$TEST_TOOLCHAIN" \
-            --package-only --work "$RUNNER_TEMP/package-build" --evidence "$RUNNER_TEMP/candidate"
           python -c 'import hashlib,pathlib,sys; digest=hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(); print(digest); sys.exit(digest != "d8b37c243e2385898668d3d187d8f04693568ff3f2575a08a3def3abf20320a0")' "$RUNNER_TEMP/candidate/candidate.crate"
           cp "$RUNNER_TEMP/candidate/package.json" "$out/candidate.json"
           python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}" \
