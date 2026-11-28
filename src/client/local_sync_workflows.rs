@@ -1149,7 +1149,7 @@ impl Client {
                 }
                 if observed.completed != completed
                     || observed.failed != failed
-                    || selected_skipped.map_or(observed.skipped != 0, |total| observed.skipped > total)
+                    || observed.skipped > selected_skipped.unwrap_or(0)
                 {
                     return Err(invalid(
                         "the Local Sync action results disagree with the native run summary",

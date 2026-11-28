@@ -507,7 +507,7 @@ impl fmt::Display for LocalSyncRunReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self.outcome {
             LocalSyncRunOutcome::Completed => "VerySync completed the selected run and its action results were verified.",
-            LocalSyncRunOutcome::PartiallyCompleted => "Some selected actions are confirmed. Check the action results for this run to see what still needs verification.",
+            LocalSyncRunOutcome::PartiallyCompleted => "Some selected actions succeeded. Check the results for any failed or unverified actions.",
             LocalSyncRunOutcome::Failed => "The selected run ended with unsuccessful actions. Review the action results.",
             LocalSyncRunOutcome::Cancelled => "VerySync reports that the selected run was cancelled. Review the actions it already performed.",
             LocalSyncRunOutcome::NotSubmitted => "The call ended before submitting the Local Sync run.",
