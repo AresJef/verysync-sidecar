@@ -12,7 +12,11 @@ import time
 
 PHASES = ("before-control", "begin", "end", "after-control")
 CASES = ("cli-partial", "upload-drop")
-BUSINESS_CASE = "s30-install-drop"
+BUSINESS_CASES = {
+    "s30-install-drop": "Target",
+    "s30-install-previous": "Previous",
+    "s30-install-missing": "Unconfirmed(FileUnverified)",
+}
 
 
 def record_linux(command, root):
@@ -155,7 +159,9 @@ def start(command):
         raise ValueError("the native process observers require an isolated GitHub runner")
     root = Path(os.environ["VERYSYNC_S29_TRACE_DIR"])
     root.mkdir(mode=0o700)
-    business = os.environ.get("VERYSYNC_S30_TRACE") == "1"
+    business = os.environ.get("VERYSYNC_S30_TRACE")
+    if business and business not in BUSINESS_CASES:
+        raise ValueError("unknown named business upgrade witness")
     if sys.platform == "linux":
         method = "strace"
         status, events, diagnostic = record_linux(command, root)
@@ -163,7 +169,7 @@ def start(command):
     else:
         method = {"darwin": "darwin_kqueue", "win32": "windows_job_total"}[sys.platform]
         status, brackets, diagnostic = record_bracketed(
-            command, root, (BUSINESS_CASE,) if business else CASES
+            command, root, (business,) if business else CASES
         )
         events = []
     (root / "intermediate.json").write_text(json.dumps({
@@ -172,7 +178,8 @@ def start(command):
         "diagnostic": diagnostic,
         "events": events,
         "brackets": brackets,
-        "business": business,
+        "business": bool(business),
+        "business_case": business,
     }), encoding="utf-8")
     return status
 
@@ -281,31 +288,60 @@ def verify_bracket(name, method, brackets, begin, end, *, original_program_runni
         raise ValueError(f"{name}: kernel accounting did not prove short-child controls and zero creation: {frames}")
 
 
-def verify_business_case(rows, events, method, brackets):
-    name = BUSINESS_CASE
+def verify_business_case(name, rows, events, method, brackets):
+    if name not in BUSINESS_CASES:
+        raise ValueError(f"unknown business upgrade case {name}")
+    target = name == "s30-install-drop"
     case = [row for row in rows if row["case"] == name]
-    required = ("calibration-child", "begin-business-operation", "native-response-withheld",
-                "end-business-operation", "calibration-after", "verified-within-original-call")
+    delivery_stage = "native-response-withheld" if target else "controlled-no-upstream-upload"
+    required = ("calibration-child", "begin-business-operation", "first-admission-read-withheld",
+                "admission-retry-native-reply", delivery_stage, "end-business-operation",
+                "calibration-after", "verified-within-original-call")
     stages = {row["stage"]: row for row in case if row["stage"] in required}
     if set(stages) != set(required) or len({row["pid"] for row in case}) != 1 or any(
         sum(row["stage"] == stage for row in case) != 1 for stage in required
     ):
         raise ValueError(f"{name}: missing unique calibrated business-operation evidence")
-    before, begin, upstream, end, after, final = (stages[key] for key in required)
-    if not before["unix_ns"] <= begin["unix_ns"] < upstream["unix_ns"] < end["unix_ns"] <= after["unix_ns"]:
-        raise ValueError(f"{name}: upload response and observer windows do not agree")
+    before, begin, first, retry, upstream, end, after, final = (stages[key] for key in required)
+    ordered = [entry["unix_ns"] for entry in (begin, first, retry, upstream, end)]
+    if (not before["unix_ns"] <= ordered[0]
+            or any(left >= right for left, right in zip(ordered, ordered[1:]))
+            or ordered[-1] > after["unix_ns"]):
+        raise ValueError(f"{name}: admission, upload, and observer windows do not agree")
+    if (first["detail"]["forwarded_reads"], first["detail"]["reply_bytes"]) != (0, 0):
+        raise ValueError(f"{name}: the first read was not silent")
+    if (retry["detail"]["native_status"], retry["detail"]["native_version"],
+            retry["detail"]["forwarded_reads"]) != (200, "v2.33.1", 1):
+        raise ValueError(f"{name}: the successful retry did not come from the pinned original engine")
     observed = final["detail"]
+    resulting_hash = observed["observed_disk_sha256"]
+    expected_hash = {"s30-install-drop": observed["target_sha256"],
+                     "s30-install-previous": observed["previous_sha256"],
+                     "s30-install-missing": None}[name]
+    routed = [["GET", "/rest/system/version"], ["GET", "/rest/system/version"],
+              ["GET", "/rest/system/status"], ["POST", "/rest/system/upgrade/upload"]]
     if (end["detail"]["operation_id"] != observed["operation_id"]
+            or observed["disk_operation_id"] != observed["operation_id"]
+            or observed["admission_attempts"] != 2
+            or not observed["first_admission_timed_out"]
             or not observed["payload_preserved"] or not observed["original_reply_unknown"]
-            or observed["observed_disk_sha256"] != observed["target_sha256"]
+            or resulting_hash != expected_hash
+            or observed["comparison"] != BUSINESS_CASES[name]
             or observed["previous_sha256"] == observed["target_sha256"]
-            or observed["routes"] != [["GET", "/rest/system/version"],
-                                      ["GET", "/rest/system/version"],
-                                      ["GET", "/rest/system/status"],
-                                      ["POST", "/rest/system/upgrade/upload"]]
-            or upstream["detail"]["upstream_status"] != 200
-            or upstream["detail"]["downstream_bytes"] != 0):
+            or observed["routes"] != routed
+            or observed["forwarded_uploads"] != int(target)
+            or observed["fixture_shutdowns"] != int(not target)):
         raise ValueError(f"{name}: installation/response/verification evidence is inconsistent")
+    if target:
+        if upstream["detail"]["upstream_status"] != 200 or upstream["detail"]["downstream_bytes"] != 0:
+            raise ValueError(f"{name}: missing original native acknowledgement withheld from the SDK")
+    else:
+        fault = upstream["detail"]
+        if (fault["sdk_uploads"], fault["forwarded_uploads"], fault["fixture_shutdowns"]) != (1, 0, 1):
+            raise ValueError(f"{name}: rejected upload or independent fixture shutdown not proved")
+        if (fault["program_temporarily_unavailable"] != (name == "s30-install-missing")
+                or fault["stable_third_file_written_by_fixture"]):
+            raise ValueError(f"{name}: wrong controlled program file condition")
     if method == "strace":
         for control, lower, upper in (
             (before, before["unix_ns"] - 5_000_000_000, begin["unix_ns"]),
@@ -326,6 +362,11 @@ def verify_business_case(rows, events, method, brackets):
         "case": name, "operation_id": end["detail"]["operation_id"],
         "begin_unix_ns": begin["unix_ns"], "end_unix_ns": end["unix_ns"],
         "upload_submissions": 1, "sdk_process_creations": 0,
+        "additional_uploads_during_readback": 0,
+        "admission_attempts": 2, "first_admission_timed_out": True,
+        "native_retry_status": retry["detail"]["native_status"],
+        "disk_comparison": observed["comparison"], "disk_sha256": resulting_hash,
+        "forwarded_uploads": observed["forwarded_uploads"], "fixture_shutdowns": observed["fixture_shutdowns"],
         "scope": "observed caller activity; native response and exit are separate evidence",
         "calibration_pids": [before["detail"]["pid"], after["detail"]["pid"]],
         "kernel_brackets": [row for row in brackets if row["case"] == name],
@@ -350,7 +391,7 @@ def verify(args):
                   "test_exit": evidence["test_exit"]}
     else:
         try:
-            cases = [verify_business_case(rows, events, evidence["observer"], evidence.get("brackets", []))] if business else [
+            cases = [verify_business_case(evidence["business_case"], rows, events, evidence["observer"], evidence.get("brackets", []))] if business else [
                 check_case(name, rows, events, evidence["observer"], evidence.get("brackets", []))
                 for name in CASES
             ]

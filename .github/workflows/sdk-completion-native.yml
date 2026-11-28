@@ -214,18 +214,27 @@ jobs:
       - name: Count SDK process creation independently of the engine
         run: |
           result=0
-          trace="$RUNNER_TEMP/sdk-upgrade-process-trace"
-          raw="$RUNNER_TEMP/sdk-upgrade-evidence/process-witness"
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" \
-            --test-target upgrade_engine --test-filter native_business_install_reports_verified_target_after_lost_reply \
-            --upgrade-consumer "$RUNNER_TEMP/sdk-upgrade-consumer/consumer" \
-            --upgrade-process-trace "$trace" --evidence-dir "$raw" || result=1
-          if [ -f "$trace/observer.stderr" ]; then
-            cp "$trace/observer.stderr" "$raw/observer.stderr"
-          fi
-          python scripts/trace-upgrade-recovery.py --verify --trace "$trace/intermediate.json" \
-            --log "$raw/upgrade-engine.log" --output "$raw/independent-process-witness.json" \
-            --scoped-trace "$raw/owned-process-events.json" || result=1
+          while read -r case target; do
+            trace="$RUNNER_TEMP/sdk-upgrade-process-trace-$case"
+            raw="$RUNNER_TEMP/sdk-upgrade-evidence/process-witness$case"
+            if [ "$case" = target ]; then
+              raw="$RUNNER_TEMP/sdk-upgrade-evidence/process-witness"
+            fi
+            python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" \
+              --test-target upgrade_engine --test-filter "$target" \
+              --upgrade-consumer "$RUNNER_TEMP/sdk-upgrade-consumer/consumer" \
+              --upgrade-process-trace "$trace" --evidence-dir "$raw" || result=1
+            if [ -f "$trace/observer.stderr" ]; then
+              cp "$trace/observer.stderr" "$raw/observer.stderr"
+            fi
+            python scripts/trace-upgrade-recovery.py --verify --trace "$trace/intermediate.json" \
+              --log "$raw/upgrade-engine.log" --output "$raw/independent-process-witness.json" \
+              --scoped-trace "$raw/owned-process-events.json" || result=1
+          done <<'CASES'
+          target native_business_install_reports_verified_target_after_lost_reply
+          -previous native_business_install_reports_previous_after_unanswered_upload
+          -missing native_business_install_preserves_unknown_when_program_file_is_unavailable
+          CASES
           exit "$result"
       - name: Verify the two isolated executable trees exited
         if: always() && env.VERYSYNC_TEST_BINARY != ''

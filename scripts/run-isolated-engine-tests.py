@@ -482,6 +482,13 @@ class BlockRequest(socketserver.StreamRequestHandler):
         self.wfile.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 
 
+BUSINESS_UPGRADE_TRACES = {
+    "native_business_install_reports_verified_target_after_lost_reply": "s30-install-drop",
+    "native_business_install_reports_previous_after_unanswered_upload": "s30-install-previous",
+    "native_business_install_preserves_unknown_when_program_file_is_unavailable": "s30-install-missing",
+}
+
+
 def main():
     # Cargo/native diagnostics are decoded as UTF-8 below. Windows redirected
     # console defaults can be a legacy code page; preserve Unicode diagnostics
@@ -541,10 +548,7 @@ def main():
         raise ValueError("use --blocked-upgrade-check to select the provider-blocked CLI case")
     if args.upgrade_process_trace and (
         args.test_target != "upgrade_engine"
-        or args.test_filter not in {
-            "native_same_attempt_observes",
-            "native_business_install_reports_verified_target_after_lost_reply",
-        }
+        or args.test_filter not in {"native_same_attempt_observes", *BUSINESS_UPGRADE_TRACES}
         or not args.upgrade_consumer
         or os.environ.get("GITHUB_ACTIONS") != "true"
     ):
@@ -628,8 +632,8 @@ def main():
                 raise ValueError("the private native tracing runner requires launcher paths without spaces")
             env[runner] = " ".join(launcher)
             env["VERYSYNC_S29_TRACE_DIR"] = str(args.upgrade_process_trace)
-            if args.test_filter == "native_business_install_reports_verified_target_after_lost_reply":
-                env["VERYSYNC_S30_TRACE"] = "1"
+            if args.test_filter in BUSINESS_UPGRADE_TRACES:
+                env["VERYSYNC_S30_TRACE"] = BUSINESS_UPGRADE_TRACES[args.test_filter]
         opener = None
         for name in ("VERYSYNC_TEST_OPENER_CAPTURE_DIR", "VERYSYNC_TEST_OPENER_EXECUTABLE", "VERYSYNC_TEST_OPENER_SYSTEM_ROOT", "VERYSYNC_TEST_OPENER_OWNED_CHILD", "VERYSYNC_TEST_OPENER_RUNTIME_PROBE", "VERYSYNC_TEST_BROWSER_HOLD", "VERYSYNC_TEST_BROWSER_ACTOR", "VERYSYNC_TEST_BROWSER_ISOLATION"):
             env.pop(name, None)

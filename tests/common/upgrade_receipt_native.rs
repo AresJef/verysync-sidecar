@@ -478,13 +478,9 @@ async fn forward_native_management(
     case: &str,
 ) -> TestResult {
     let mut upstream = TcpStream::connect(native).await?;
-    let rewritten = head
-        .lines()
-        .filter(|line| !line.is_empty() && !line.to_ascii_lowercase().starts_with("connection:"))
-        .collect::<Vec<_>>()
-        .join("\r\n")
-        + "\r\nConnection: close\r\n\r\n";
-    upstream.write_all(rewritten.as_bytes()).await?;
+    upstream
+        .write_all(private_management_headers(&head).as_bytes())
+        .await?;
     if !upload {
         tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
         return Ok(());
@@ -507,6 +503,107 @@ async fn forward_native_management(
     )?;
     client.shutdown().await?;
     Ok(())
+}
+
+fn private_management_headers(head: &str) -> String {
+    head.lines()
+        .filter(|line| !line.is_empty() && !line.to_ascii_lowercase().starts_with("connection:"))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+        + "\r\nConnection: close\r\n\r\n"
+}
+
+async fn handle_business_admission(
+    client: &mut TcpStream,
+    native: SocketAddr,
+    head: &str,
+    case: &str,
+    version_requests: &mut u8,
+) -> TestResult<bool> {
+    if !head.starts_with("GET /rest/system/version ") {
+        return Ok(false);
+    }
+    *version_requests += 1;
+    match *version_requests {
+        1 => {
+            // No response bytes are written before the SDK's first read times out.
+            receipt_event(
+                case,
+                "first-admission-read-withheld",
+                serde_json::json!({
+                    "forwarded_reads":0,"reply_bytes":0
+                }),
+            )?;
+            assert!(client.read_u8().await.is_err());
+        }
+        2 => {
+            let mut upstream = TcpStream::connect(native).await?;
+            upstream
+                .write_all(private_management_headers(head).as_bytes())
+                .await?;
+            let mut reply = Vec::new();
+            upstream.take(65_537).read_to_end(&mut reply).await?;
+            let response = std::str::from_utf8(&reply)?;
+            assert!(
+                reply.len() <= 65_536
+                    && response.starts_with("HTTP/1.1 200 ")
+                    && response.contains("v2.33.1")
+            );
+            client.write_all(&reply).await?;
+            client.shutdown().await?;
+            receipt_event(
+                case,
+                "admission-retry-native-reply",
+                serde_json::json!({
+                    "native_status":200,"native_version":"v2.33.1","forwarded_reads":1,
+                    "reply_sha256":hex(Sha256::digest(&reply).into())
+                }),
+            )?;
+        }
+        _ => return Err("the active upgrade exceeded two version reads".into()),
+    }
+    Ok(true)
+}
+
+async fn begin_business_upgrade(case: &str, traced: bool) -> TestResult {
+    if traced {
+        process_observer_barrier(case, "before-control").await?;
+        calibrate_process_creation(case, "calibration-child")?;
+        process_observer_barrier(case, "begin").await?;
+    }
+    receipt_event(case, "begin-business-operation", serde_json::json!({}))
+}
+
+async fn end_business_upgrade(case: &str, operation: &UpgradeReceipt, traced: bool) -> TestResult {
+    receipt_event(
+        case,
+        "end-business-operation",
+        serde_json::json!({
+            "operation_id":operation.operation_id()
+        }),
+    )?;
+    if traced {
+        process_observer_barrier(case, "end").await?;
+        calibrate_process_creation(case, "calibration-after")?;
+        process_observer_barrier(case, "after-control").await?;
+    }
+    Ok(())
+}
+
+fn verify_business_admission_routes(routes: &[(String, String)]) {
+    let actual = routes
+        .iter()
+        .map(|(method, path)| (method.as_str(), path.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        [
+            ("GET", "/rest/system/version"),
+            ("GET", "/rest/system/version"),
+            ("GET", "/rest/system/status"),
+            ("POST", "/rest/system/upgrade/upload"),
+        ]
+    );
 }
 
 fn fixed_upload_length(head: &str) -> TestResult<u64> {
@@ -569,14 +666,16 @@ async fn native_business_install_reports_verified_target_after_lost_reply() -> T
             let upload = routed == ("POST", "/rest/system/upgrade/upload");
             if apply_faults.load(Ordering::SeqCst) {
                 requests.send((routed.0.to_owned(), routed.1.to_owned()))?;
-                if routed == ("GET", "/rest/system/version") {
-                    versions += 1;
-                    if versions == 1 {
-                        // The normally polled connection is silent until the
-                        // SDK closes this timed-out first request.
-                        let _ = stream.read_u8().await;
-                        continue;
-                    }
+                if handle_business_admission(
+                    &mut stream,
+                    native,
+                    &head,
+                    "s30-install-drop",
+                    &mut versions,
+                )
+                .await?
+                {
+                    continue;
                 }
             }
             forward_native_management(stream, native, head, upload, "s30-install-drop").await?;
@@ -593,16 +692,7 @@ async fn native_business_install_reports_verified_target_after_lost_reply() -> T
     .await?;
     let tracing = std::env::var_os("VERYSYNC_S29_PHASE_DIR").is_some()
         || std::env::var_os("VERYSYNC_S30_TRACE").is_some();
-    if tracing {
-        process_observer_barrier("s30-install-drop", "before-control").await?;
-        calibrate_process_creation("s30-install-drop", "calibration-child")?;
-        process_observer_barrier("s30-install-drop", "begin").await?;
-        receipt_event(
-            "s30-install-drop",
-            "begin-business-operation",
-            serde_json::json!({}),
-        )?;
-    }
+    begin_business_upgrade("s30-install-drop", tracing).await?;
     armed.store(true, Ordering::SeqCst);
     let job = core.install_kernel_upgrade(
         archive,
@@ -613,32 +703,9 @@ async fn native_business_install_reports_verified_target_after_lost_reply() -> T
         result = job => result?,
         end = &mut server => { end??; return Err("native witness stopped before the report".into()); }
     };
-    if tracing {
-        receipt_event(
-            "s30-install-drop",
-            "end-business-operation",
-            serde_json::json!({
-                "operation_id":report.installation.receipt.operation_id()
-            }),
-        )?;
-        process_observer_barrier("s30-install-drop", "end").await?;
-        calibrate_process_creation("s30-install-drop", "calibration-after")?;
-        process_observer_barrier("s30-install-drop", "after-control").await?;
-    }
+    end_business_upgrade("s30-install-drop", &report.installation.receipt, tracing).await?;
     let actual: Vec<_> = std::iter::from_fn(|| witnessed.try_recv().ok()).collect();
-    let routes: Vec<_> = actual
-        .iter()
-        .map(|(method, path)| (method.as_str(), path.as_str()))
-        .collect();
-    assert_eq!(
-        routes,
-        [
-            ("GET", "/rest/system/version"),
-            ("GET", "/rest/system/version"),
-            ("GET", "/rest/system/status"),
-            ("POST", "/rest/system/upgrade/upload"),
-        ]
-    );
+    verify_business_admission_routes(&actual);
     assert_eq!(report.outcome, KernelInstallationOutcome::Installed);
     assert_eq!(report.admission_attempts, 2);
     assert!(matches!(
@@ -689,7 +756,10 @@ async fn native_business_install_reports_verified_target_after_lost_reply() -> T
             "routes": actual, "native_exit":exit.code,"target_sha256":hex(target),
             "previous_sha256":hex(old), "payload_preserved":true,
             "original_reply_unknown":true, "sdk_result":report.outcome.to_string(),
-            "observed_disk_sha256":disk.current_sha256.map(hex),
+            "admission_attempts":report.admission_attempts, "first_admission_timed_out":true,
+            "original_dispatch":report.installation.receipt.dispatch(), "comparison":format!("{:?}",disk.comparison),
+            "observed_disk_sha256":disk.current_sha256.map(hex), "disk_operation_id":disk.operation_id,
+            "forwarded_uploads":1, "fixture_shutdowns":0, "sample_sha256":hex(before),
             "operation_id":report.installation.receipt.operation_id()
         }),
     )?;
@@ -736,7 +806,19 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
         DiskControl::Unavailable => "s30-install-missing",
         DiskControl::Other => "s30-install-other",
     };
+    let tracing = disk_control != DiskControl::Other
+        && (std::env::var_os("VERYSYNC_S29_PHASE_DIR").is_some()
+            || std::env::var_os("VERYSYNC_S30_TRACE").is_some());
+    if tracing {
+        await_process_observer().await?;
+    }
     let root = tempfile::Builder::new().prefix("u30d").tempdir()?;
+    let sample = root.path().join("retained.txt");
+    std::fs::write(
+        &sample,
+        b"owned synthetic file retained in all upgrade branches",
+    )?;
+    let sample_digest = hash(&sample)?;
     let (mut core, settings, program) = owned_old(root.path(), true).await?;
     let old = hash(&program)?;
     let target = baseline_asset()?;
@@ -765,13 +847,25 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
     let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let armed = Arc::new(AtomicBool::new(false));
+    let apply_faults = Arc::clone(&armed);
     let position = program.clone();
     let restored = program.with_file_name("owned-old-preserved");
     let displaced = restored.clone();
     let mut witness = tokio::spawn(async move {
+        let mut versions = 0;
         loop {
             let (mut conn, _) = listener.accept().await?;
             let head = bounded_request_head(&mut conn).await?;
+            if apply_faults.load(Ordering::SeqCst) {
+                let mut route = head.split_whitespace();
+                let method = route.next().ok_or("missing private method")?;
+                let path = route.next().ok_or("missing private route")?;
+                requests.send((method.to_owned(), path.to_owned()))?;
+                if handle_business_admission(&mut conn, native, &head, case, &mut versions).await? {
+                    continue;
+                }
+            }
             if !head.starts_with("POST /rest/system/upgrade/upload ") {
                 assert!(head.starts_with("GET "));
                 forward_native_management(conn, native, head, false, case).await?;
@@ -781,7 +875,7 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
             let received =
                 tokio::io::copy(&mut (&mut conn).take(length), &mut tokio::io::sink()).await?;
             assert_eq!(received, length);
-            requests.send(received)?;
+            assert!(received > 0);
             // Model an unanswered request which did not reach the engine; stop
             // the fixture separately so the SDK can observe a settled program.
             // This independent fixture client has its own mutation lock.
@@ -823,6 +917,8 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
             .expected_device_id(identity),
     )
     .await?;
+    begin_business_upgrade(case, tracing).await?;
+    armed.store(true, Ordering::SeqCst);
     let run = core.install_kernel_upgrade(
         archive,
         &target,
@@ -832,6 +928,7 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
         result = run => result?,
         end = &mut witness => { end??; return Err("controlled witness stopped early".into()); }
     };
+    end_business_upgrade(case, &report.installation.receipt, tracing).await?;
     assert!(matches!(
         report.installation.result,
         Err(Error::MutationOutcomeUnknown { .. })
@@ -840,11 +937,26 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
         report.installation.receipt.outcome(),
         UpgradeOutcome::Unknown
     );
-    assert_eq!(report.admission_attempts, 1);
+    assert_eq!(report.admission_attempts, 2);
+    assert!(matches!(
+        report.first_admission_failure,
+        Some(Error::Timeout { .. })
+    ));
+    assert_eq!(
+        report.installation.receipt.dispatch(),
+        UpgradeDispatch::Http {
+            status: None,
+            complete: false
+        }
+    );
     let disk = report
         .disk
         .as_ref()
         .ok_or("expected SDK disk observation")?;
+    assert_eq!(
+        disk.operation_id,
+        report.installation.receipt.operation_id()
+    );
     match disk_control {
         DiskControl::Previous => {
             assert_eq!(
@@ -877,9 +989,23 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
             std::fs::rename(restored, &program)?;
         }
     }
-    assert!(observed.try_recv()? > target.archive_bytes());
-    assert!(observed.try_recv().is_err());
+    let routes: Vec<_> = std::iter::from_fn(|| observed.try_recv().ok()).collect();
+    verify_business_admission_routes(&routes);
     assert_eq!(hash(&program)?, old);
+    assert_eq!(hash(&sample)?, sample_digest);
+    receipt_event(
+        case,
+        "verified-within-original-call",
+        serde_json::json!({
+            "operation_id":report.installation.receipt.operation_id(), "disk_operation_id":disk.operation_id,
+            "routes":routes, "admission_attempts":report.admission_attempts, "first_admission_timed_out":true,
+            "previous_sha256":hex(old), "target_sha256":report.installation.receipt.target_program_sha256().map(hex),
+            "observed_disk_sha256":disk.current_sha256.map(hex), "comparison":format!("{:?}",disk.comparison),
+            "sdk_result":report.outcome.to_string(), "original_reply_unknown":true,
+            "original_dispatch":report.installation.receipt.dispatch(), "forwarded_uploads":0,
+            "fixture_shutdowns":1,"payload_preserved":true,"sample_sha256":hex(sample_digest)
+        }),
+    )?;
     let ended = report.original_exit.as_ref().ok_or("missing owned exit")?;
     assert!(ended.tree_stopped && ended.state_released && !ended.forced);
     assert!(exact_program_pids(&program).await?.is_empty());
