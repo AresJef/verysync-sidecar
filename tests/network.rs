@@ -823,6 +823,20 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     assert!(!target_file.try_exists()?);
     let original: Vec<_> = (0..262_181_u32).map(|i| (i ^ (i >> 7)) as u8).collect();
     std::fs::write(&source_file, &original)?;
+    // Give the first synthetic file a distinct timestamp before the engine
+    // indexes it. An equal-length rewrite with the same timestamp can leave
+    // the native file index unchanged, which does not exercise relay recovery.
+    let original_time = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(3))
+        .ok_or("invalid system time for the first private relay file")?;
+    std::fs::File::options()
+        .write(true)
+        .open(&source_file)?
+        .set_times(std::fs::FileTimes::new().set_modified(original_time))?;
+    let first_modified = std::fs::metadata(&source_file)?
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
 
     let keys = a.client().generate_share().await?;
     let rw = a.client().validate_share_key(&keys.read_write_key).await?;
@@ -841,7 +855,9 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     b.client()
         .share_folder_with(&bf.configuration.id, &a_id)
         .await?;
-    wait_for_pair_file(&target_file, &original).await?;
+    wait_for_pair_file(&target_file, &original)
+        .await
+        .map_err(|error| format!("the first private relay file did not arrive: {error}"))?;
 
     let plan_path = root.join("observe-relayed-file.json");
     let mut plan = json!({"sender":a_plan,"receiver":b_plan,"transport":"relay",
@@ -859,11 +875,30 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
 
     let next: Vec<_> = original.iter().map(|v| v ^ 0x5a).collect();
     std::fs::write(&source_file, &next)?;
+    let updated_modified = std::fs::metadata(&source_file)?
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    assert!(
+        updated_modified.saturating_sub(first_modified) >= 3,
+        "the private relay input must have separate whole-second versions"
+    );
+    println!(
+        "private relay recovery input: {}",
+        json!({
+            "original_mtime_seconds": first_modified,
+            "updated_mtime_seconds": updated_modified,
+            "updated_bytes": next.len(),
+            "updated_sha256": format!("{:x}", Sha256::digest(std::fs::read(&source_file)?)),
+        })
+    );
     a.client().request_scan(&af.configuration.id).await?;
     assert_eq!(std::fs::read(&target_file)?, original);
     a.client().resume_device(&b_id).await?;
     b.client().resume_device(&a_id).await?;
-    wait_for_pair_file(&target_file, &next).await?;
+    wait_for_pair_file(&target_file, &next)
+        .await
+        .map_err(|error| format!("the updated private relay file did not arrive: {error}"))?;
 
     plan["expected_sha256"] = json!(format!("{:x}", Sha256::digest(&next)));
     std::fs::write(&plan_path, serde_json::to_vec(&plan)?)?;
@@ -911,6 +946,8 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
             "typed_relay_preferences_and_runtime_readback":true,"first_authenticated_relay_types":[first.sender.peer_connection_type,first.receiver.peer_connection_type],
             "recovered_file_bytes":recovered.bytes,
             "recovered_file_sha256":recovered.file_sha256,
+            "original_sender_mtime_seconds":first_modified,
+            "updated_sender_mtime_seconds":updated_modified,
             "recovered_authenticated_relay_types":[recovered.sender.peer_connection_type,recovered.receiver.peer_connection_type],
             "relay_proxied_bytes_before_first":baseline,
             "relay_proxied_bytes_after_first":first_traffic,
