@@ -162,6 +162,68 @@ async fn await_process_observer() -> TestResult {
     Ok(())
 }
 
+// The fixture must observe its original process without launching an inventory
+// command inside the independently monitored SDK window.
+#[cfg(unix)]
+struct FixtureExit(libc::pid_t);
+
+#[cfg(unix)]
+impl FixtureExit {
+    fn open(pid: u32) -> io::Result<Self> {
+        let pid = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| io::Error::other("invalid private process ID"))?;
+        Ok(Self(pid))
+    }
+
+    #[allow(unsafe_code)] // Read-only observation of the fixture's native PID.
+    fn exited(&self) -> io::Result<bool> {
+        // SAFETY: Signal zero only observes the task-owned process. A recycled
+        // PID can delay confirmation, and no signal is sent.
+        if unsafe { libc::kill(self.0, 0) } == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ESRCH) => Ok(true),
+            _ => Err(error),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct FixtureExit(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl FixtureExit {
+    #[allow(unsafe_code)] // Read-only synchronization with the fixture's native PID.
+    fn open(pid: u32) -> io::Result<Self> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        // SAFETY: The fixture owns this PID and requests read-only synchronization.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: A successful call returns one newly owned non-inheritable handle.
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
+    }
+
+    #[allow(unsafe_code)] // Read-only observation of the retained process.
+    fn exited(&self) -> io::Result<bool> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: The handle remains open for this zero-time wait.
+        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
 // Libtest's listing mode runs no tests and creates no engine state. It gives
 // the external observer a real short-lived child on both sides of the window.
 fn calibrate_process_creation(name: &str, stage: &str) -> TestResult {
@@ -838,6 +900,8 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
             .expected_device_id(identity.clone()),
     )
     .await?;
+    let fixture_exit = FixtureExit::open(core.process_id())?;
+    assert!(!fixture_exit.exited()?);
     let native_port = settings
         .management_endpoint()
         .http_url()
@@ -881,7 +945,7 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
             // This independent fixture client has its own mutation lock.
             fixture_control.request_shutdown().await?;
             tokio::time::timeout(Duration::from_secs(8), async {
-                while !exact_program_pids(&position).await?.is_empty() {
+                while !fixture_exit.exited()? {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
@@ -901,6 +965,7 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
                 "controlled-no-upstream-upload",
                 serde_json::json!({
                     "sdk_uploads":1,"forwarded_uploads":0,"fixture_shutdowns":1,
+                    "original_pid_observed_exited_without_a_subprocess":true,
                     "input_bytes_consumed":received,
                     "program_temporarily_unavailable":disk_control == DiskControl::Unavailable,
                     "stable_third_file_written_by_fixture":disk_control == DiskControl::Other

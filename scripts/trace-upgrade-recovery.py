@@ -339,9 +339,10 @@ def verify_business_case(name, rows, events, method, brackets):
         fault = upstream["detail"]
         if (fault["sdk_uploads"], fault["forwarded_uploads"], fault["fixture_shutdowns"]) != (1, 0, 1):
             raise ValueError(f"{name}: rejected upload or independent fixture shutdown not proved")
-        if (fault["program_temporarily_unavailable"] != (name == "s30-install-missing")
+        if (not fault["original_pid_observed_exited_without_a_subprocess"]
+                or fault["program_temporarily_unavailable"] != (name == "s30-install-missing")
                 or fault["stable_third_file_written_by_fixture"]):
-            raise ValueError(f"{name}: wrong controlled program file condition")
+            raise ValueError(f"{name}: wrong process exit or controlled program file condition")
     if method == "strace":
         for control, lower, upper in (
             (before, before["unix_ns"] - 5_000_000_000, begin["unix_ns"]),

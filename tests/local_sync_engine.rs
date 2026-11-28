@@ -78,7 +78,10 @@ async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_ru
         assert_eq!(report.terminal.as_ref().map(|run| run.summary.skipped), Some(1));
         assert_eq!(report.selected_summary.as_ref().map(|summary| summary.skipped), Some(0));
         assert_eq!(report.terminal.as_ref().map(|run| &run.id), Some(receipt.run()));
-        assert_eq!(Sha256::digest(std::fs::read(target.join("selected.txt"))?), Sha256::digest(one));
+        let selected_source = Sha256::digest(std::fs::read(source.join("selected.txt"))?);
+        let selected_target = Sha256::digest(std::fs::read(target.join("selected.txt"))?);
+        assert_eq!(selected_source, Sha256::digest(one));
+        assert_eq!(selected_target, selected_source);
         assert!(!target.join("unselected.txt").exists());
         assert_eq!(std::fs::read(target.join("outside.bin"))?, b"target sentinel");
         let private_bytes = receipt.encode()?;
@@ -92,6 +95,21 @@ async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_ru
         assert!(!observed.write.dispatched && observed.initial.is_none());
         assert_eq!(observed.results.len(), 1);
         assert_eq!(observed.receipt.as_ref().map(|receipt| receipt.run()), Some(receipt.run()));
+        let unselected_source = std::fs::read(source.join("unselected.txt"))?;
+        assert_eq!(unselected_source, two);
+        assert!(!target.join("unselected.txt").exists());
+        let sentinel = std::fs::read(target.join("outside.bin"))?;
+        assert_eq!(sentinel, b"target sentinel");
+        println!("native selected Local Sync evidence: {}", serde_json::json!({
+            "selected_action_id": selected,
+            "observed_result_action_id": observed.results[0].action_id,
+            "selected_source_sha256": format!("{selected_source:x}"),
+            "selected_target_sha256": format!("{selected_target:x}"),
+            "unselected_source_sha256": format!("{:x}", Sha256::digest(&unselected_source)),
+            "unselected_target_present": false,
+            "target_sentinel_sha256": format!("{:x}", Sha256::digest(&sentinel)),
+            "read_only_observation_dispatched_write": observed.write.dispatched,
+        }));
         let next = core.client().preview_local_sync_and_verify(&job.job_id, bounds()).await?;
         assert_eq!(next.completion(), OperationCompletion::Completed, "{next:?}");
         let newer_plan = next.preview.ok_or("new native preview missing")?;

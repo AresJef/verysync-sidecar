@@ -28,6 +28,19 @@ fn snapshot(root: &Path) -> TestResult<BTreeMap<String, (u64, [u8; 32])>> {
     }
     Ok(result)
 }
+
+fn snapshot_entries(files: &BTreeMap<String, (u64, [u8; 32])>) -> Vec<serde_json::Value> {
+    files
+        .iter()
+        .map(|(name, (bytes, digest))| {
+            let sha256 = digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            serde_json::json!({"name": name, "bytes": bytes, "sha256": sha256})
+        })
+        .collect()
+}
 fn completed(root: &Path) -> TestResult<usize> {
     let mut count = 0;
     for n in 0..16 {
@@ -391,16 +404,33 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
         matches!(gap,LocalSyncEventStreamItem::Gap(g) if g.reason==EventGapReason::EngineStartTimeChanged && g.resume_from.last_sequence==0 && g.resume_from.engine_started_at!=cursor.engine_started_at)
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    assert_eq!(snapshot(&source)?, before);
-    assert_eq!(snapshot(&peer.share)?, final_files);
+    let source_after_restart = snapshot(&source)?;
+    let target_after_restart = snapshot(&peer.share)?;
+    assert_eq!(source_after_restart, before);
+    assert_eq!(target_after_restart, final_files);
     println!(
         "public native Local Sync runtime evidence: {}",
         serde_json::json!({"protocol":format!("{protocol:?}"),"actual_inflight_payload_before_pause":true,"actual_paused_state_and_file_hash_stability":true,"actual_resume_advances_files":true,"actual_stop_cancelled_exact_run":true,"same_client_run_wait_pending_before_stop":true,"same_native_cancelled_run_in_both_reports":true,"unselected_file_retained_only_in_source":true,"actual_stopped_file_hash_stability":true,"actual_source_and_destination_only_retained":true,"wrong_operation_refused_before_control":true,"actual_native_pause_resume_finish_events":true,"actual_consumed_cursor_not_buffered_tail":true,"actual_native_future_cursor_reset":true,"actual_native_restart_continuity_gap":true,"actual_pending_read_cancelled_without_core_stop":true,"paused_complete_files":paused_count,"stopped_complete_files":final_count,"peer_platform":peer.python_platform})
+    );
+    println!(
+        "native Local Sync file digests: {}",
+        serde_json::json!({
+            "protocol": format!("{protocol:?}"),
+            "source_before_run": snapshot_entries(&before),
+            "source_after_restart": snapshot_entries(&source_after_restart),
+            "target_while_paused": snapshot_entries(&paused),
+            "target_after_stop": snapshot_entries(&final_files),
+            "target_after_restart": snapshot_entries(&target_after_restart),
+            "run_reply_status": waited.write.status,
+            "stop_reply_status": stopped.write.status,
+            "stop_ack_complete": stopped.write.response_complete,
+        })
     );
     let exit = core.shutdown(Duration::from_secs(10)).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     peer.stop()?;
     std::fs::remove_dir_all(root)?;
+    println!("native Local Sync {protocol:?}: owned engine and peer exited; fixture removed");
     Ok(())
 }
 
