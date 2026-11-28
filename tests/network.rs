@@ -681,12 +681,32 @@ async fn wait_for_relay_traffic(client: &Client, previous_bytes: u64) -> TestRes
     Ok(bytes)
 }
 
+fn relay_probe_clock(time: std::time::SystemTime) -> TestResult<(u64, u32)> {
+    let timestamp = time.duration_since(std::time::UNIX_EPOCH)?;
+    Ok((timestamp.as_secs(), timestamp.subsec_nanos()))
+}
+
 #[tokio::test]
 async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestResult {
     use sha2::{Digest, Sha256};
     use verysync_sidecar::{
         JoinFolderOptions, OperationCompletion, OperationOptions, PreferenceChange,
         PreferenceRuntime, RelayProbeResult, RelayServerPatch, TargetPath, TransportPatch,
+    };
+    let clock_mode =
+        std::env::var("VERYSYNC_SECTION30_RELAY_CLOCK").unwrap_or_else(|_| "natural".into());
+    assert!(matches!(
+        clock_mode.as_str(),
+        "natural" | "same" | "distinct"
+    ));
+    let begun = std::time::Instant::now();
+    let phase = |name: &str, detail: serde_json::Value| {
+        println!(
+            "relay diagnostic phase: {}",
+            json!({
+                "phase": name, "clock_mode": clock_mode, "ms": begun.elapsed().as_millis(), "detail": detail,
+            })
+        );
     };
     let root = tempfile::Builder::new().prefix("vsnr-").tempdir()?.keep();
     let mut relay = ManagedInstance::start(options(&root.join("relay"))?).await?;
@@ -737,6 +757,7 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
         Some(Ok(PreferenceRuntime::RelayServer(_)))
     ));
     let runtime = relay_ready(relay.client(), listen).await?;
+    phase("relay-endpoint", json!({"advertised_owned_listener":true}));
     let effective = runtime
         .options
         .as_ref()
@@ -785,6 +806,7 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
         );
         instance.restart(Duration::from_secs(30)).await?;
     }
+    phase("both-restarted", json!({}));
     b.client()
         .create_device(
             &CreateDeviceOptions::new(a_id.clone()).settings(
@@ -805,7 +827,9 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
             ),
         )
         .await?;
+    phase("await-sender-connection", json!({}));
     let connected = connection(a.client(), &b_id, true).await?;
+    phase("await-receiver-connection", json!({}));
     let receiver = connection(b.client(), &a_id, true).await?;
     for snapshot in [&connected, &receiver] {
         for peer in snapshot.connections.values().filter(|v| v.connected) {
@@ -815,6 +839,7 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
             ));
         }
     }
+    phase("await-active-relay-traffic-before-first-file", json!({}));
     let baseline = wait_for_relay_traffic(relay.client(), 0).await?;
     let (a_plan, source) = pair_node(&a, &root.join("a-receipt.json")).await?;
     let (b_plan, target) = pair_node(&b, &root.join("b-receipt.json")).await?;
@@ -841,6 +866,10 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     b.client()
         .share_folder_with(&bf.configuration.id, &a_id)
         .await?;
+    phase(
+        "await-first-file",
+        json!({"sender_mtime":relay_probe_clock(std::fs::metadata(&source_file)?.modified()?)?}),
+    );
     wait_for_pair_file(&target_file, &original).await?;
 
     let plan_path = root.join("observe-relayed-file.json");
@@ -849,20 +878,53 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     std::fs::write(&plan_path, serde_json::to_vec(&plan)?)?;
     let first = acceptance_pair::run(&plan_path).await?;
     assert_eq!(first.bytes, original.len() as u64);
+    phase(
+        "await-relay-traffic-after-first-file",
+        json!({"bytes":first.bytes}),
+    );
     let first_traffic = wait_for_relay_traffic(relay.client(), baseline).await?;
 
     a.client().pause_device(&b_id).await?;
     b.client().pause_device(&a_id).await?;
+    phase("await-disconnection", json!({}));
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
     assert!(acceptance_pair::run(&plan_path).await.is_err());
 
     let next: Vec<_> = original.iter().map(|v| v ^ 0x5a).collect();
-    std::fs::write(&source_file, &next)?;
+    let original_mtime = std::fs::metadata(&source_file)?.modified()?;
+    if clock_mode == "natural" {
+        std::fs::write(&source_file, &next)?;
+    } else {
+        let selected_mtime = if clock_mode == "same" {
+            original_mtime
+        } else {
+            original_mtime
+                .checked_add(Duration::from_secs(3))
+                .ok_or("fixture clock overflow")?
+        };
+        let staged = root.join("synthetic-clock-case.bin");
+        std::fs::write(&staged, &next)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&staged)?
+            .set_times(std::fs::FileTimes::new().set_modified(selected_mtime))?;
+        std::fs::rename(staged, &source_file)?;
+    }
+    let next_mtime = std::fs::metadata(&source_file)?.modified()?;
+    phase(
+        "changed-source",
+        json!({
+            "old":relay_probe_clock(original_mtime)?, "new":relay_probe_clock(next_mtime)?,
+            "sender_sha256":format!("{:x}", Sha256::digest(std::fs::read(&source_file)?)),
+            "source_bytes":next.len(),
+        }),
+    );
     a.client().request_scan(&af.configuration.id).await?;
     assert_eq!(std::fs::read(&target_file)?, original);
     a.client().resume_device(&b_id).await?;
     b.client().resume_device(&a_id).await?;
+    phase("await-recovery-file", json!({}));
     wait_for_pair_file(&target_file, &next).await?;
 
     plan["expected_sha256"] = json!(format!("{:x}", Sha256::digest(&next)));
@@ -870,6 +932,10 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     let recovered = acceptance_pair::run(&plan_path).await?;
     assert_ne!(first.file_sha256, recovered.file_sha256);
     assert_eq!(first.bytes, recovered.bytes);
+    phase(
+        "await-relay-traffic-after-recovery",
+        json!({"bytes":recovered.bytes}),
+    );
     let recovery_traffic = wait_for_relay_traffic(relay.client(), first_traffic).await?;
 
     a.client().pause_device(&b_id).await?;
@@ -903,6 +969,7 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     let exit = relay.shutdown(Duration::from_secs(10)).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
+    phase("owned-exit", json!({}));
     println!(
         "public private relay file evidence: {}",
         json!({

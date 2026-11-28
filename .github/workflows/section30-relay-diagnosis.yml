@@ -1,0 +1,74 @@
+name: Section 30.1 private relay diagnosis
+on:
+  push:
+    branches: [ci/section-30-1-private-relay-diagnosis]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    name: Observe the original relay fixture phases on native macOS ARM64
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      TEST_TOOLCHAIN: 1.85.0-aarch64-apple-darwin
+      VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 963e850958289596d8a66d470b181318b6b6ab20
+          path: sealed
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Identify the original package and native program
+        working-directory: sealed
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          out="$RUNNER_TEMP/relay-diagnosis"
+          mkdir "$out"
+          sw_vers | tee "$out/macos.txt"
+          rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
+          cargo +"$TEST_TOOLCHAIN" fetch --locked
+          python scripts/prepare-control-reliability-consumer.py --toolchain "$TEST_TOOLCHAIN" \
+            --package-only --work "$RUNNER_TEMP/package-build" --evidence "$RUNNER_TEMP/candidate"
+          echo "a0e08c5f70c19e9a89fb8a877df129b475874b830846dff15a9e7306d6f8b2f3  $RUNNER_TEMP/candidate/candidate.crate" | shasum -a 256 -c
+          cp "$RUNNER_TEMP/candidate/package.json" "$out/candidate.json"
+          python scripts/prepare-test-engine.py prepare --package macos-arm64-standard \
+            --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" | tee "$out/engine.json"
+          python scripts/prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" \
+            --identity "$RUNNER_TEMP/candidate/package.json" --crate "$RUNNER_TEMP/candidate/candidate.crate" \
+            --work "$RUNNER_TEMP/consumer" --sdk-completion | tee "$out/unpack.json"
+      - name: Capture baseline and clock controls without treating them as qualification
+        working-directory: sealed
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/relay-diagnosis"
+          consumer="$RUNNER_TEMP/consumer/consumer"
+          cp "$GITHUB_WORKSPACE/tests/network.rs" "$consumer/tests/network.rs"
+          shasum -a 256 "$consumer/tests/network.rs" | tee "$out/external-fixture.sha256"
+          for case in natural-1 natural-2 natural-3 natural-4 same-1 distinct-1 same-2 distinct-2; do
+            result=0
+            VERYSYNC_SECTION30_RELAY_CLOCK="${case%-*}" \
+              python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" \
+                --test-target network --test-filter actual_owned_private_relay_session_with_tcp_and_udp_disabled \
+                --sdk-completion-consumer "$consumer" --evidence-dir "$out/$case" \
+              || result=$?
+            printf '%s\t%s\n' "$case" "$result" | tee -a "$out/trials.tsv"
+            python scripts/prepare-test-engine.py check-cleanup | tee "$out/$case-cleanup.log"
+          done
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: section30-1-relay-diagnosis
+          path: ${{ runner.temp }}/relay-diagnosis
+          if-no-files-found: error
