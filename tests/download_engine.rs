@@ -93,7 +93,8 @@ async fn official_fixed_archive_prepares_and_runs_the_exact_native_program(
         "public Rust program preparation evidence: {}",
         serde_json::json!({"fixed_official_runtime_download":true,"complete_archive_sha_verified":true,"exact_inner_sha_matches_independent_fixture":true,"only_regular_executable_materialized":true,"private_executable_permissions":true,"spaces_and_unicode_native_paths":true,"actual_baseline_program_started":true,"actual_management_authenticated":true,"actual_normal_tree_exit":true,"diagnostic_handle_released_before_stop_returns":true,"synthetic_sample_retained":true})
     );
-    std::fs::remove_dir_all(&root).inspect_err(|error| {
+    let cleanup = std::fs::remove_dir_all(&root);
+    if let Err(error) = &cleanup {
         // A stopped tree and successful diagnostic rename remain separate from
         // test-root deletion. Preserve a sharing failure without retry or waiver.
         eprintln!(
@@ -104,6 +105,63 @@ async fn official_fixed_archive_prepares_and_runs_the_exact_native_program(
                 "capture_remains":state.join(".verysync-sidecar-core.log").exists(),
                 "state_entry_count":std::fs::read_dir(&state).ok().map(|entries|entries.count())})
         );
-    })?;
+        #[cfg(windows)]
+        {
+            let first_probe = delete_access_codes(&root);
+            drop(instance);
+            let after_dropping_instance = delete_access_codes(&root);
+            drop(prepared);
+            let after_dropping_preparation = delete_access_codes(&root);
+            eprintln!(
+                "post-assertion non-mutating native DELETE access checks: {}",
+                serde_json::json!({"first_probe":first_probe,
+                    "after_dropping_instance":after_dropping_instance,
+                    "after_dropping_preparation":after_dropping_preparation})
+            );
+        }
+    }
+    cleanup?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn delete_access_codes(root: &std::path::Path) -> serde_json::Value {
+    use std::{collections::BTreeMap, os::windows::fs::OpenOptionsExt};
+    let mut failures = BTreeMap::<String, usize>::new();
+    let mut checked = 0;
+    let mut entries = vec![root.to_owned()];
+    while let Some(path) = entries.pop() {
+        if checked == 512 {
+            break;
+        }
+        checked += 1;
+        if let Ok(children) = std::fs::read_dir(&path) {
+            entries.extend(children.flatten().map(|entry| entry.path()));
+        }
+        // Request DELETE access with full sharing and close immediately. No
+        // delete-on-close flag is set, so the probe cannot remove an entry.
+        if let Err(error) = std::fs::OpenOptions::new()
+            .access_mode(0x0001_0000)
+            .share_mode(7)
+            .custom_flags(0x0220_0000)
+            .open(&path)
+        {
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            let name = path.file_name().and_then(|v| v.to_str());
+            let category = match name {
+                Some(".verysync-sidecar-core.log") => "sdk_capture",
+                Some("config.xml") => "native_configuration",
+                Some("LOCK") => "native_database_lock",
+                Some("verysync.exe") => "downloaded_program",
+                _ if relative.as_os_str().is_empty() => "test_root",
+                _ if relative.starts_with("private state") => "other_private_state",
+                _ => "other_fixture_entry",
+            };
+            *failures
+                .entry(format!("{category}:{:?}", error.raw_os_error()))
+                .or_default() += 1;
+        }
+    }
+    serde_json::json!({"entry_count_checked":checked,"unvisited_entry_count":entries.len(),
+        "failure_codes_by_role":failures})
 }

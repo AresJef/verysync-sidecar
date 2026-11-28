@@ -556,6 +556,59 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
                     std::future::ready(Ok(()))
                 })
                 .await;
+            println!(
+                "synthetic device removal receipt: {}",
+                json!({
+                    "saved_checkpoints":checkpoints.len(),
+                    "operation":finished.receipt.log_event(),
+                    "returned_success":finished.result.is_ok(),
+                })
+            );
+            if let Err(error) = &finished.result {
+                eprintln!("synthetic device removal returned its original error: {error}");
+                for (role, client, peer, before, since) in [
+                    ("source", a.client(), &b_id, &a_before, a_since),
+                    ("receiver", b.client(), &a_id, &b_before, b_since),
+                ] {
+                    let before = before["connections"]
+                        .get(peer.as_str())
+                        .and_then(|value| value["startedAt"].as_str());
+                    let diagnostic = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        removal_state_diagnostic(
+                            role,
+                            client,
+                            peer,
+                            before,
+                            since,
+                            removal_started,
+                        ),
+                    )
+                    .await;
+                    if let Ok(Ok(observed)) = diagnostic {
+                        println!("synthetic failed removal diagnostic: {observed}");
+                    } else {
+                        println!("synthetic failed removal diagnostic: role={role} observation_unavailable=true");
+                    }
+                }
+                let source_preserved =
+                    std::fs::read(a_path.join("sample.bin")).is_ok_and(|bytes| bytes == sample);
+                let receiver_preserved =
+                    std::fs::read(b_path.join("sample.bin")).is_ok_and(|bytes| bytes == sample);
+                let mut exits = Vec::new();
+                for instance in [&mut b, &mut a] {
+                    let result = instance.shutdown(Duration::from_secs(10)).await;
+                    exits.push(result.is_ok_and(|exit| {
+                        exit.tree_stopped && !exit.forced && exit.code == Some(0)
+                    }));
+                }
+                let directory_removed =
+                    exits.iter().all(|exited| *exited) && std::fs::remove_dir_all(&root).is_ok();
+                println!(
+                    "synthetic failed removal cleanup: source_preserved={source_preserved} receiver_preserved={receiver_preserved} normal_exits={exits:?} directory_removed={directory_removed}"
+                );
+                return finished.result.map(|_| ()).map_err(Into::into);
+            }
             assert_eq!(checkpoints.len(), 3);
             let saved = ControlOperationReceipt::decode(&checkpoints[2].encode()?)?;
             let progress = saved

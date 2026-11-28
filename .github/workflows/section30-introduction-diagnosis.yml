@@ -2,6 +2,7 @@ name: Section 30.1 native introduction diagnosis
 on:
   push:
     branches: [ci/section-30-1-introduction-diagnosis]
+    paths: ['.github/workflows/section30-introduction-diagnosis.yml', 'tests/common/introducer_cases.rs']
 
 permissions:
   contents: read

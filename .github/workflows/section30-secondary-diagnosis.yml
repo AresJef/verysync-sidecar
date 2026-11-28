@@ -1,0 +1,84 @@
+name: Section 30.1 owned removal and download diagnosis
+on:
+  push:
+    branches: [ci/section-30-1-introduction-diagnosis]
+    paths: ['.github/workflows/section30-secondary-diagnosis.yml', 'tests/devices.rs', 'tests/download_engine.rs']
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    name: Observe owned removal or managed download (${{ matrix.package }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {package: macos-amd64-standard, runner: macos-15-intel, rust: x86_64-apple-darwin, target: devices, filter: actual_receipt_disconnect_and_remove_preserves_files}
+          - {package: windows-arm64-standard, runner: windows-11-arm, rust: aarch64-pc-windows-msvc, target: download_engine, filter: official_fixed_archive_prepares_and_runs_the_exact_native_program}
+    env:
+      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
+      VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 7877633c65f5aad8e9922b6278c62fadb8609227
+          path: sealed
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Identify the sealed RC17 crate and matching official engine
+        working-directory: sealed
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/secondary-diagnosis"
+          mkdir "$out"
+          python -c 'import platform; print(platform.platform(), platform.machine())' | tee "$out/host.txt"
+          rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
+          rustc +"$TEST_TOOLCHAIN" -vV | tee "$out/rustc.txt"
+          grep -Fx "host: ${{ matrix.rust }}" "$out/rustc.txt"
+          cargo +"$TEST_TOOLCHAIN" fetch --locked
+          python scripts/prepare-control-reliability-consumer.py --toolchain "$TEST_TOOLCHAIN" \
+            --package-only --work "$RUNNER_TEMP/package-build" --evidence "$RUNNER_TEMP/candidate"
+          python -c 'import hashlib,pathlib,sys; digest=hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(); print(digest); sys.exit(digest != "d8b37c243e2385898668d3d187d8f04693568ff3f2575a08a3def3abf20320a0")' "$RUNNER_TEMP/candidate/candidate.crate"
+          cp "$RUNNER_TEMP/candidate/package.json" "$out/candidate.json"
+          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}" \
+            --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" | tee "$out/engine.json"
+          python scripts/prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" \
+            --identity "$RUNNER_TEMP/candidate/package.json" --crate "$RUNNER_TEMP/candidate/candidate.crate" \
+            --work "$RUNNER_TEMP/consumer" --sdk-completion | tee "$out/unpack.json"
+      - name: Preserve actual outcomes over four new isolated trials
+        working-directory: sealed
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/secondary-diagnosis"
+          consumer="$RUNNER_TEMP/consumer/consumer"
+          fixture="tests/${{ matrix.target }}.rs"
+          cp "$GITHUB_WORKSPACE/$fixture" "$consumer/$fixture"
+          python -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$consumer/$fixture" | tee "$out/fixture.sha256"
+          total=0
+          for trial in 1 2 3 4; do
+            result=0
+            python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" \
+              --test-target "${{ matrix.target }}" --test-filter "${{ matrix.filter }}" \
+              --sdk-completion-consumer "$consumer" --evidence-dir "$out/trial-$trial" || result=$?
+            printf '%s\t%s\n' "$trial" "$result" | tee -a "$out/trials.tsv"
+            python scripts/prepare-test-engine.py check-cleanup | tee "$out/trial-$trial-cleanup.log"
+            if [ "$result" -ne 0 ]; then total=1; fi
+          done
+          exit "$total"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: section30-1-secondary-${{ matrix.package }}
+          path: ${{ runner.temp }}/secondary-diagnosis
+          if-no-files-found: error
