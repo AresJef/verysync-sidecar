@@ -3,6 +3,7 @@ use super::{associate, connected, options, private_tcp, received, TestResult};
 use std::{fs, path::PathBuf, time::Duration};
 use verysync_sidecar::{
     Client, DeviceAdvancedPatch, DeviceId, DevicePatch, DeviceTransport, FolderId,
+    FolderIntroductionChange, FolderIntroductionObservationError, FolderIntroductionReadStage,
     JoinFolderOptions, ManagedInstance, OperationOptions, TargetPath,
 };
 
@@ -96,6 +97,52 @@ async fn introduction(
         report.device_origin_matches == Some(true),
         report.folder_associated,
     ])
+}
+
+async fn wait_for_introduction(
+    client: &Client,
+    folder: &FolderId,
+    via: &DeviceId,
+    introduced: &DeviceId,
+    expected: [bool; 3],
+) -> TestResult<[bool; 3]> {
+    let begin = std::time::Instant::now();
+    let mut reads = 0;
+    let mut transitions = 0;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            reads += 1;
+            match introduction(client, folder, via, introduced).await {
+                Ok(values) if values == expected => {
+                    println!(
+                        "native introduction converged from read-only observations: expected={expected:?} reads={reads} relationship_transitions={transitions} elapsed_ms={}",
+                        begin.elapsed().as_millis()
+                    );
+                    return Ok(values);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let expected_transition = matches!(
+                        error.downcast_ref::<FolderIntroductionObservationError>(),
+                        Some(FolderIntroductionObservationError::Changed {
+                            stage: FolderIntroductionReadStage::CompareSnapshots,
+                            changes,
+                        }) if !changes.is_empty() && changes.iter().all(|change| matches!(change,
+                            FolderIntroductionChange::PeerRegistration
+                            | FolderIntroductionChange::PeerOrigin
+                            | FolderIntroductionChange::FolderAssociation))
+                    );
+                    if !expected_transition {
+                        return Err(error);
+                    }
+                    transitions += 1;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| format!("the native introduction did not reach {expected:?} in the original observation window (reads={reads}, relationship_transitions={transitions})"))?
 }
 
 #[tokio::test]
@@ -269,26 +316,14 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         &samples,
     )
     .await?;
-    let mut after = [false; 3];
-    if let Ok(observed) = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            after = introduction(
-                receiver.client(),
-                receiver_folder,
-                &introducer_id,
-                &third_id,
-            )
-            .await?;
-            if after == [true; 3] {
-                return TestResult::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    {
-        observed?;
-    }
+    let after = wait_for_introduction(
+        receiver.client(),
+        receiver_folder,
+        &introducer_id,
+        &third_id,
+        [true; 3],
+    )
+    .await?;
 
     let mut withdrawal = None;
     let mut fresh_session_observed = false;
@@ -415,27 +450,16 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         } else {
             reconnect(receiver.client(), &introducer_id).await?;
         }
-        let mut prior = after;
-        if let Ok(observed) = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                prior = introduction(
-                    receiver.client(),
-                    receiver_folder,
-                    &introducer_id,
-                    &third_id,
-                )
-                .await?;
-                if prior == [keep; 3] {
-                    return TestResult::Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        {
-            observed?;
-        }
-        withdrawal = Some(prior);
+        withdrawal = Some(
+            wait_for_introduction(
+                receiver.client(),
+                receiver_folder,
+                &introducer_id,
+                &third_id,
+                [keep; 3],
+            )
+            .await?,
+        );
     }
     for (name, bytes) in &samples {
         assert_eq!(fs::read(source_path.join(name))?, *bytes);

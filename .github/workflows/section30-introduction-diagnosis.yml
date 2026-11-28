@@ -1,0 +1,88 @@
+name: Section 30.1 native introduction diagnosis
+on:
+  push:
+    branches: [ci/section-30-1-introduction-diagnosis]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    name: Inspect the bounded introduction observation (${{ matrix.package }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {package: macos-arm64-standard, runner: macos-15, rust: aarch64-apple-darwin}
+          - {package: macos-amd64-standard, runner: macos-15-intel, rust: x86_64-apple-darwin}
+    env:
+      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
+      VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 7877633c65f5aad8e9922b6278c62fadb8609227
+          path: sealed
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Identify the sealed RC17 crate and matching official engine
+        working-directory: sealed
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/introduction-diagnosis"
+          mkdir "$out"
+          uname -m | tee "$out/machine.txt"
+          sw_vers | tee "$out/macos.txt"
+          rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
+          rustc +"$TEST_TOOLCHAIN" -vV | tee "$out/rustc.txt"
+          grep -Fx "host: ${{ matrix.rust }}" "$out/rustc.txt"
+          cargo +"$TEST_TOOLCHAIN" fetch --locked
+          python scripts/prepare-control-reliability-consumer.py --toolchain "$TEST_TOOLCHAIN" \
+            --package-only --work "$RUNNER_TEMP/package-build" --evidence "$RUNNER_TEMP/candidate"
+          echo "d8b37c243e2385898668d3d187d8f04693568ff3f2575a08a3def3abf20320a0  $RUNNER_TEMP/candidate/candidate.crate" | shasum -a 256 -c
+          cp "$RUNNER_TEMP/candidate/package.json" "$out/candidate.json"
+          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}" \
+            --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" | tee "$out/engine.json"
+          python scripts/prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" \
+            --identity "$RUNNER_TEMP/candidate/package.json" --crate "$RUNNER_TEMP/candidate/candidate.crate" \
+            --work "$RUNNER_TEMP/consumer" --sdk-completion | tee "$out/unpack.json"
+      - name: Observe all three real behaviors with fresh isolates
+        working-directory: sealed
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/introduction-diagnosis"
+          consumer="$RUNNER_TEMP/consumer/consumer"
+          fixture="$consumer/tests/common/introducer_cases.rs"
+          cp "$GITHUB_WORKSPACE/tests/common/introducer_cases.rs" "$fixture"
+          shasum -a 256 "$fixture" | tee "$out/external-fixture.sha256"
+          total=0
+          for run in full withdrawal-1 withdrawal-2 withdrawal-3; do
+            selector='introducer_cases::'
+            if [ "$run" != full ]; then
+              selector=native_trusted_introducer_adds_third_device_and_follows_withdrawal
+            fi
+            result=0
+            python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" \
+              --test-target p2p_three_nodes --test-filter "$selector" \
+              --sdk-completion-consumer "$consumer" --evidence-dir "$out/$run" || result=$?
+            printf '%s\t%s\n' "$run" "$result" | tee -a "$out/trials.tsv"
+            python scripts/prepare-test-engine.py check-cleanup | tee "$out/$run-cleanup.log"
+            if [ "$result" -ne 0 ]; then total=1; fi
+          done
+          exit "$total"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: section30-1-introduction-${{ matrix.package }}
+          path: ${{ runner.temp }}/introduction-diagnosis
+          if-no-files-found: error
