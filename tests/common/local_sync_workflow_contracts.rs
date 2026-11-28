@@ -267,6 +267,8 @@ async fn local_sync_run_control_does_not_adopt_a_replacement_operation() -> Test
     for (case, outcome) in [
         ("normal", LocalSyncRunControlOutcome::Observed),
         ("lost reply", LocalSyncRunControlOutcome::Observed),
+        ("headers only", LocalSyncRunControlOutcome::Observed),
+        ("complete refusal", LocalSyncRunControlOutcome::Rejected),
         ("replacement", LocalSyncRunControlOutcome::Unconfirmed),
         ("wrong before", LocalSyncRunControlOutcome::NotSubmitted),
         ("already", LocalSyncRunControlOutcome::AlreadyMatched),
@@ -295,29 +297,39 @@ async fn local_sync_run_control_does_not_adopt_a_replacement_operation() -> Test
             ]);
         }
         if !matches!(case, "wrong before" | "already") {
-            replies.push(if case == "lost reply" {
-                Reply {
+            replies.push(match case {
+                "lost reply" => Reply {
                     status: 0,
                     ..Reply::json(json!({}))
-                }
-            } else {
-                Reply::json(json!({}))
+                },
+                "headers only" => Reply {
+                    body: Vec::new(),
+                    headers: "Content-Length: 2\r\n".to_owned(),
+                    ..Reply::json(json!({}))
+                },
+                "complete refusal" => Reply {
+                    status: 403,
+                    ..Reply::json(json!({"error":"synthetic refusal"}))
+                },
+                _ => Reply::json(json!({})),
             });
-            replies.extend([
-                generation(),
-                identity(),
-                status(
-                    if case == "replacement" {
-                        "operation-b"
-                    } else {
-                        own
-                    },
-                    "idle",
-                    true,
-                ),
-            ]);
-            if case != "replacement" {
-                replies.extend([identity(), cancelled(), generation()]);
+            if case != "complete refusal" {
+                replies.extend([
+                    generation(),
+                    identity(),
+                    status(
+                        if case == "replacement" {
+                            "operation-b"
+                        } else {
+                            own
+                        },
+                        "idle",
+                        true,
+                    ),
+                ]);
+                if case != "replacement" {
+                    replies.extend([identity(), cancelled(), generation()]);
+                }
             }
         }
         let server = ScriptedServer::start(replies).await?;
@@ -336,19 +348,34 @@ async fn local_sync_run_control_does_not_adopt_a_replacement_operation() -> Test
             report.write.dispatched,
             !matches!(case, "wrong before" | "already")
         );
-        if case == "lost reply" {
+        if matches!(case, "lost reply" | "headers only") {
             assert!(matches!(
                 &report.original,
                 Err(Error::MutationOutcomeUnknown { .. })
             ));
         }
-        if matches!(case, "normal" | "lost reply" | "already") {
+        if case == "headers only" {
+            assert_eq!(report.write.status, Some(200));
+            assert!(!report.write.response_complete);
+        }
+        if case == "complete refusal" {
+            assert!(report.write.response_complete);
+            assert!(matches!(report.original, Err(Error::AccessDenied { .. })));
+            assert!(report.observed_run.is_none());
+        }
+        if matches!(case, "normal" | "lost reply" | "headers only" | "already") {
             assert_eq!(
                 report.observed_run.as_ref().and_then(|run| run.cancelled),
                 Some(true)
             );
         }
         let requests = server.finish().await?;
+        println!(
+            "s301 {case}: Stop evidence={:?}, outcome={:?}, requests={}",
+            report.write,
+            report.outcome,
+            requests.len()
+        );
         assert_eq!(
             requests
                 .iter()
@@ -615,5 +642,418 @@ fn s301_receipt_accepts_exact_range_bound_and_rejects_bad_or_oversize_proof() ->
     oversized_legacy.resize(32 * 1024 + 1, b' ');
     assert!(LocalSyncRunReceipt::decode(&oversized_legacy).is_err());
     println!("s301 valid 10000-range receipt encoded in {} bytes, range/version and encoded-size controls refused", bytes.len());
+    Ok(())
+}
+
+fn s301_generation(name: &str) -> Reply {
+    Reply::json(json!({"myID":ID,"startTime":name}))
+}
+
+fn s301_status(operation: &str, state: &str, cancelled: bool) -> Reply {
+    Reply::json(json!({
+        "jobId":"job-a","operationId":operation,"state":state,"lastRunCancelled":cancelled,
+    }))
+}
+
+fn s301_cancelled() -> Reply {
+    Reply::json(json!({
+        "id":"run-a","jobId":"job-a","started":"2026-01-02T03:04:05Z",
+        "finished":"2026-01-02T03:05:00Z","count":0,
+        "summary":{"completed":0,"failed":0,"skipped":2},"cancelled":true,
+    }))
+}
+
+#[tokio::test]
+async fn s301_stop_reaches_original_run_while_same_client_is_awaiting_it() -> TestResult {
+    use verysync_sidecar::{
+        LocalSyncOperationControl, LocalSyncOperationId, LocalSyncRunControlOutcome, LocalSyncRunId,
+    };
+    let mut replies = connection();
+    let generation = || s301_generation("generation-one");
+    replies.extend([
+        identity(),
+        plan("preview-a", "2090-01-01T00:00:00Z"),
+        generation(),
+        run("run-a", 0, 0, false),
+        generation(),
+        s301_cancelled(),
+    ]);
+    let held_read = replies.len();
+    replies.extend([
+        connection().remove(0),
+        generation(),
+        generation(),
+        generation(),
+        s301_status("operation-a", "running", false),
+        generation(),
+        run("run-a", 0, 0, false),
+        generation(),
+        Reply::json(json!({})),
+        generation(),
+        generation(),
+        s301_status("operation-a", "idle", true),
+        generation(),
+        s301_cancelled(),
+        generation(),
+        generation(),
+        s301_cancelled(),
+    ]);
+    let (observe_pending, pending) = tokio::sync::oneshot::channel();
+    let (finish_observation, release) = tokio::sync::oneshot::channel();
+    let server =
+        ScriptedServer::with_deferred_reply(replies, (held_read, observe_pending, release)).await?;
+    let client = Client::connect(server.options()?).await?;
+    let job = LocalSyncJobId::parse("job-a")?;
+    let preview = LocalSyncPreviewId::parse("preview-a")?;
+    let run_id = LocalSyncRunId::parse("run-a")?;
+    let operation = LocalSyncOperationId::parse("operation-a")?;
+    let selection = LocalSyncSelection::all();
+    let wait_budget = Duration::from_secs(5);
+    let stop_budget = Duration::from_millis(1600);
+    let started = std::time::Instant::now();
+    let waiting = client.execute_local_sync_preview(
+        &job,
+        &preview,
+        &selection,
+        LocalSyncWorkflowOptions::new(4, OperationOptions::new(wait_budget)),
+    );
+    tokio::pin!(waiting);
+    let control = async {
+        pending.await?;
+        let stopping = client
+            .clone()
+            .control_local_sync_run_and_verify(
+                &job,
+                &operation,
+                &run_id,
+                LocalSyncOperationControl::Stop,
+                OperationOptions::new(stop_budget),
+            )
+            .await;
+        println!(
+            "s301 original observer held on run GET; Stop elapsed={:?}, wait remaining={:?}",
+            started.elapsed(),
+            wait_budget.saturating_sub(started.elapsed())
+        );
+        let _ = finish_observation.send(());
+        let stop = stopping?;
+        println!(
+            "s301 held-observation Stop outcome={:?}, dispatched={}",
+            stop.outcome, stop.write.dispatched
+        );
+        assert_eq!(
+            stop.outcome,
+            LocalSyncRunControlOutcome::Observed,
+            "{stop:?}"
+        );
+        assert!(stop.write.dispatched && stop.write.response_complete);
+        assert_eq!(stop.observed_run.as_ref().map(|run| &run.id), Some(&run_id));
+        assert_eq!(
+            stop.observed_run.as_ref().and_then(|run| run.cancelled),
+            Some(true)
+        );
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let (waiting, stop) = tokio::join!(waiting, control);
+    stop?;
+    let waiting = waiting?;
+    assert_eq!(
+        waiting.outcome,
+        LocalSyncRunOutcome::Cancelled,
+        "{waiting:?}"
+    );
+    assert_eq!(waiting.terminal.as_ref().map(|run| &run.id), Some(&run_id));
+    let requests = server.finish().await?;
+    let writes = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.starts_with("POST "))
+        .collect::<Vec<_>>();
+    assert_eq!(writes.len(), 2);
+    assert!(writes[0]
+        .1
+        .starts_with("POST /prefix/rest/localsync/jobs/job-a/run "));
+    assert!(requests[held_read - 1].starts_with("GET /prefix/rest/localsync/jobs/job-a/run "));
+    assert!(writes[0].0 < held_read && held_read <= writes[1].0);
+    assert!(writes[1]
+        .1
+        .starts_with("POST /prefix/rest/localsync/jobs/job-a/stop "));
+    println!("s301 barrier order Run POST={} held run GET={} Stop POST={}; one of each write; both observers see cancelled run-a",
+        writes[0].0+1, held_read, writes[1].0+1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn s301_wrong_run_generation_or_ended_run_never_sends_stop() -> TestResult {
+    use verysync_sidecar::{
+        LocalSyncOperationControl, LocalSyncOperationId, LocalSyncRunControlOutcome, LocalSyncRunId,
+    };
+    for (name, observed_run, generation, final_generation, ended) in [
+        (
+            "wrong run",
+            "run-b",
+            "generation-one",
+            "generation-one",
+            false,
+        ),
+        (
+            "changed generation",
+            "run-a",
+            "generation-one",
+            "generation-two",
+            false,
+        ),
+        (
+            "run predates engine",
+            "run-a",
+            "2026-01-03T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            false,
+        ),
+        (
+            "already ended naturally",
+            "run-a",
+            "generation-one",
+            "generation-one",
+            true,
+        ),
+    ] {
+        let initial = || s301_generation(generation);
+        let mut replies = connection();
+        replies.extend([
+            connection().remove(0),
+            initial(),
+            initial(),
+            initial(),
+            s301_status("operation-a", if ended { "idle" } else { "running" }, false),
+            initial(),
+            run(observed_run, if ended { 2 } else { 0 }, 0, ended),
+        ]);
+        if observed_run == "run-a" {
+            replies.push(s301_generation(final_generation));
+        }
+        let server = ScriptedServer::start(replies).await?;
+        let client = Client::connect(server.options()?).await?;
+        let report = client
+            .control_local_sync_run_and_verify(
+                &LocalSyncJobId::parse("job-a")?,
+                &LocalSyncOperationId::parse("operation-a")?,
+                &LocalSyncRunId::parse("run-a")?,
+                LocalSyncOperationControl::Stop,
+                OperationOptions::new(Duration::from_secs(3)),
+            )
+            .await?;
+        assert_eq!(
+            report.outcome,
+            LocalSyncRunControlOutcome::NotSubmitted,
+            "{name}: {report:?}"
+        );
+        assert!(!report.write.dispatched);
+        let requests = server.finish().await?;
+        assert!(requests.iter().all(|request| request.starts_with("GET ")));
+        println!("s301 {name}: Stop POST=0 ({:?})", report.original);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn s301_cancel_wait_sends_no_stop_and_pre_ack_lock_still_serializes_control() -> TestResult {
+    use verysync_sidecar::{
+        LocalSyncOperationControl, LocalSyncOperationId, LocalSyncRunControlOutcome, LocalSyncRunId,
+    };
+    for waiting_cancel_only in [true, false] {
+        let mut replies = connection();
+        replies.extend([
+            identity(),
+            plan("preview-a", "2090-01-01T00:00:00Z"),
+            identity(),
+            run("run-a", 0, 0, false),
+        ]);
+        let (ready, seen) = tokio::sync::oneshot::channel();
+        let (release, finish) = tokio::sync::oneshot::channel();
+        let server = if waiting_cancel_only {
+            replies.extend([identity(), run("run-a", 0, 0, false)]);
+            let index = replies.len();
+            ScriptedServer::with_signal(replies, Some((index, ready))).await?
+        } else {
+            let index = replies.len();
+            replies.extend([identity(), s301_cancelled(), identity(), s301_cancelled()]);
+            ScriptedServer::with_deferred_reply(replies, (index, ready, finish)).await?
+        };
+        let client = Client::connect(server.options()?).await?;
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let job = LocalSyncJobId::parse("job-a")?;
+        let preview = LocalSyncPreviewId::parse("preview-a")?;
+        let selection = LocalSyncSelection::all();
+        let waiting = client.execute_local_sync_preview(
+            &job,
+            &preview,
+            &selection,
+            LocalSyncWorkflowOptions::new(
+                2,
+                OperationOptions::new(Duration::from_secs(4)).cancel_wait_on(cancelled),
+            ),
+        );
+        let action = async {
+            seen.await?;
+            if waiting_cancel_only {
+                cancel.send(true)?;
+            } else {
+                let control = client
+                    .clone()
+                    .control_local_sync_run_and_verify(
+                        &job,
+                        &LocalSyncOperationId::parse("operation-a")?,
+                        &LocalSyncRunId::parse("run-a")?,
+                        LocalSyncOperationControl::Stop,
+                        OperationOptions::new(Duration::from_millis(200)),
+                    )
+                    .await?;
+                assert_eq!(control.outcome, LocalSyncRunControlOutcome::NotSubmitted);
+                assert!(matches!(control.original, Err(Error::Timeout { .. })));
+                assert!(!control.write.dispatched);
+                let _ = release.send(());
+            }
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let (waiting, action) = tokio::join!(waiting, action);
+        action?;
+        let waiting = waiting?;
+        if waiting_cancel_only {
+            assert!(matches!(
+                waiting.observation_error,
+                Some(Error::OperationWaitCancelled { .. })
+            ));
+        } else {
+            assert_eq!(waiting.outcome, LocalSyncRunOutcome::Cancelled);
+        }
+        let requests = server.finish().await?;
+        let writes = requests
+            .iter()
+            .filter(|r| r.starts_with("POST "))
+            .collect::<Vec<_>>();
+        assert_eq!(writes.len(), 1);
+        assert!(writes[0].starts_with("POST /prefix/rest/localsync/jobs/job-a/run "));
+        println!("s301 cancel only={waiting_cancel_only}, Run POST=1 Stop POST=0");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn s301_changed_generation_cannot_supply_result_pages_for_original_receipt() -> TestResult {
+    let mut replies = connection();
+    replies.extend([
+        identity(),
+        plan("preview-a", "2090-01-01T00:00:00Z"),
+        s301_generation("first"),
+        run("run-a", 0, 0, false),
+        s301_generation("first"),
+        s301_terminal("run-a", 2, 2, 0, 0),
+        s301_generation("second"),
+    ]);
+    let server = ScriptedServer::start(replies).await?;
+    let client = Client::connect(server.options()?).await?;
+    let report = client
+        .execute_local_sync_preview(
+            &LocalSyncJobId::parse("job-a")?,
+            &LocalSyncPreviewId::parse("preview-a")?,
+            &LocalSyncSelection::all(),
+            LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4))),
+        )
+        .await?;
+    assert_eq!(report.outcome, LocalSyncRunOutcome::Unconfirmed);
+    assert!(report.results.is_empty() && report.terminal.is_some());
+    assert!(report.to_string().contains("generation changed"));
+    let seen = server.finish().await?;
+    assert!(seen.iter().all(|r| !r.contains("/results?")));
+    assert_eq!(seen.iter().filter(|r| r.starts_with("POST ")).count(), 1);
+    println!("s301 no result read from replaced generation, Run POST=1 Stop POST=0, {report}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn s301_new_receipt_is_reopened_by_a_separate_process_with_zero_writes() -> TestResult {
+    use verysync_sidecar::LocalSyncActionRange;
+    let single = || s301_terminal("run-a", 1, 1, 0, 1);
+    let observed_replies = || {
+        [
+            identity(),
+            single(),
+            identity(),
+            Reply::json(json!([s301_action(1, None)])),
+            identity(),
+            single(),
+        ]
+    };
+    let mut original_replies = connection();
+    original_replies.extend([
+        identity(),
+        plan("preview-a", "2090-01-01T00:00:00Z"),
+        identity(),
+        run("run-a", 0, 0, false),
+    ]);
+    original_replies.extend(observed_replies());
+    let original = ScriptedServer::start(original_replies).await?;
+    let client = Client::connect(original.options()?).await?;
+    let report = client
+        .execute_local_sync_preview(
+            &LocalSyncJobId::parse("job-a")?,
+            &LocalSyncPreviewId::parse("preview-a")?,
+            &LocalSyncSelection::including(vec![LocalSyncActionRange::single(1)])?,
+            LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4))),
+        )
+        .await?;
+    assert_eq!(report.outcome, LocalSyncRunOutcome::Completed);
+    let bytes = report.receipt.ok_or("run receipt was absent")?.encode()?;
+    let requests = original.finish().await?;
+    assert_eq!(
+        requests.iter().filter(|r| r.starts_with("POST ")).count(),
+        1
+    );
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("local-sync-run-receipt.json");
+    std::fs::write(&path, bytes)?;
+
+    let mut replies = connection();
+    replies.extend(connection());
+    replies.extend(observed_replies());
+    let reader = ScriptedServer::start(replies).await?;
+    let test_binary = std::env::current_exe()?;
+    let address = reader.base.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(test_binary)
+            .args([
+                "--ignored",
+                "--exact",
+                "s301_private_receipt_observer_child",
+                "--nocapture",
+            ])
+            .env("VERYSYNC_S301_CHILD_RECEIPT", path)
+            .env("VERYSYNC_S301_CHILD_LOOPBACK", address)
+            .output()
+    })
+    .await??;
+    assert!(
+        output.status.success(),
+        "private receipt observer exited {:?}",
+        output.status.code()
+    );
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    let child = stdout
+        .lines()
+        .find_map(|line| line.split_once("exact action; pid="))
+        .ok_or("private child proof absent")?;
+    assert_ne!(child.1.parse::<u32>()?, std::process::id());
+    let reads = reader.finish().await?;
+    assert!(reads.iter().all(|r| r.starts_with("GET ")));
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|r| r.contains("/runs/run-a/results?"))
+            .count(),
+        1
+    );
+    println!("s301 new consumer child PID {} reopened same receipt, one exact results GET and zero writes", child.1);
+    root.close()?;
     Ok(())
 }

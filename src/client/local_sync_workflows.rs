@@ -282,6 +282,16 @@ impl Client {
                     ));
                 }
                 self.require_local_sync_generation(&generation).await?;
+                // A restarted engine can still report an older run record.
+                // Its start cannot precede this engine if it is active here.
+                if current.finished == UNFINISHED
+                    && matches!((parse_rfc3339(&current.started), parse_rfc3339(&generation)),
+                        (Some(run_start), Some(engine_start)) if run_start < engine_start)
+                {
+                    return Err(invalid(
+                        "the selected active Local Sync run predates the current engine",
+                    ));
+                }
                 if local_sync_control_outcome(control, &status, &current) == Some(Outcome::Observed)
                 {
                     observed = Some(status);
@@ -884,6 +894,9 @@ impl Client {
     /// decides whether the preview is usable. A lost or invalid acknowledgement
     /// without the native run ID cannot establish which run belongs to this
     /// request. The SDK returns an uncertain result and sends no new execution.
+    /// After the run is identified, the wait releases the shared write lock.
+    /// Another clone can explicitly stop that run while this call observes it.
+    /// Cancelling the wait itself leaves the native run alone.
     /// File delivery to the chosen target requires its own evidence.
     pub async fn execute_local_sync_preview(
         &self,
@@ -897,11 +910,10 @@ impl Client {
         let context = options.operation.start()?;
         let mut report = LocalSyncRunReport::default();
         let dispatch_deadline = context.dispatch_deadline();
-        let mut guard = None;
         let attempt = context
             .wait(dispatch_deadline, RUN, async {
                 context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
+                let _guard = self.connection.mutation_lock.lock().await;
                 let current = self.local_sync_preview(job).await?;
                 if &current.id != preview || current.scan_issue_count != 0 {
                     return Err(invalid(
@@ -914,7 +926,7 @@ impl Client {
                         "the selected Local Sync actions exceed the result limit or are empty",
                     ));
                 }
-                self.system_status().await?;
+                let status = self.system_status().await?;
                 require_unexpired(&current)?;
                 let url = self.local_sync_url(&["jobs", job.as_str(), "run"], &[])?;
                 let body = serde_json::json!({"previewId":preview,"selection":selection});
@@ -953,6 +965,7 @@ impl Client {
                     selection_count: count,
                     preview_count: current.count,
                     selection: Some(selection.receipt_selection()),
+                    generation_sha256: status.start_time.as_deref().map(version_fingerprint),
                 });
                 Ok(run)
             })
@@ -973,7 +986,6 @@ impl Client {
                 .await;
             report.receipt = Some(receipt);
         }
-        drop(guard);
         context.phase(OperationPhase::Finished);
         Ok(report)
     }
@@ -1032,7 +1044,9 @@ impl Client {
         let result = context
             .wait(context.deadline, CHECK_RUN, async {
                 let terminal = loop {
-                    let run = self.local_sync_run(&receipt.job).await?;
+                    let run = self.local_sync_run_in_generation(
+                        &receipt.job, receipt.generation_sha256.as_ref()
+                    ).await?;
                     check_run_identity(&run, receipt)?;
                     if run.finished != UNFINISHED {
                         break run;
@@ -1080,7 +1094,9 @@ impl Client {
                 while offset < result_count {
                     let limit = u64::from(page_size).min(result_count - offset) as u16;
                     let results = self
-                        .local_sync_run_results(&receipt.job, &receipt.run, offset, limit)
+                        .local_sync_run_results_in_generation(
+                            &receipt.job, &receipt.run, offset, limit, receipt.generation_sha256.as_ref(),
+                        )
                         .await?;
                     if results.is_empty() || results.len() > usize::from(limit) {
                         return Err(invalid(
@@ -1110,7 +1126,9 @@ impl Client {
                         report.verified_completed = observed.completed;
                     }
                 }
-                let final_check = self.local_sync_run(&receipt.job).await?;
+                let final_check = self.local_sync_run_in_generation(
+                        &receipt.job, receipt.generation_sha256.as_ref()
+                    ).await?;
                 check_run_identity(&final_check, receipt)?;
                 let original = report
                     .terminal

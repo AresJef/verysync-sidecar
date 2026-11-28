@@ -66,6 +66,8 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     for n in 0..16 {
         std::fs::write(source.join(format!("file-{n:02}.bin")), &payload)?;
     }
+    let unselected = b"explicitly excluded from the first native run";
+    std::fs::write(source.join("not-selected.bin"), unselected)?;
     let before = snapshot(&source)?;
     let mut peer = storage_service::Service::start(protocol, &root, Duration::from_millis(40))?;
     std::fs::write(peer.share.join("sentinel.bin"), b"runtime destination-only")?;
@@ -99,10 +101,45 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     })
     .await??;
     let preview = core.client().local_sync_preview(&job.job_id).await?;
-    let run = core
+    let actions = core
         .client()
-        .run_local_sync_preview_all(&job.job_id, &preview.id)
+        .local_sync_preview_actions(&job.job_id, &preview.id, 0, 100)
         .await?;
+    let unselected_id = actions
+        .iter()
+        .find(|action| action.path == "not-selected.bin")
+        .ok_or("fixture preview omitted the excluded file")?
+        .id;
+    let selection =
+        LocalSyncSelection::all_except(vec![LocalSyncActionRange::single(unselected_id)])?;
+    let (progress, mut phases) = tokio::sync::mpsc::channel(16);
+    let waiting_client = core.client().clone();
+    let control_client = waiting_client.clone();
+    let wait_job = job.job_id.clone();
+    let mut waiting = tokio::spawn(async move {
+        waiting_client
+            .execute_local_sync_preview(
+                &wait_job,
+                &preview.id,
+                &selection,
+                LocalSyncWorkflowOptions::new(
+                    32,
+                    OperationOptions::new(Duration::from_secs(45)).report_progress_to(progress),
+                ),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(phase) = phases.recv().await {
+            if phase == OperationPhase::Verifying {
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+            }
+        }
+        Err("native run was not acknowledged before its waiter exited".into())
+    })
+    .await??;
+    let run = control_client.local_sync_run(&job.job_id).await?;
+    assert!(!waiting.is_finished());
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if completed(&peer.share)? > 0 {
@@ -211,8 +248,11 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
         }
     })
     .await??;
-    let stopped = core
-        .client()
+    assert!(
+        !waiting.is_finished(),
+        "the original SDK waiter must still be observing when Stop starts"
+    );
+    let stopped = control_client
         .control_local_sync_run_and_verify(
             &job.job_id,
             &operation,
@@ -238,6 +278,21 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
         stopped.observed_run.as_ref().map(|result| &result.id),
         Some(&run.id)
     );
+    let waited = tokio::time::timeout(Duration::from_secs(7), &mut waiting).await???;
+    assert_eq!(waited.outcome, LocalSyncRunOutcome::Cancelled, "{waited:?}");
+    assert!(waited.write.dispatched && waited.write.response_complete);
+    assert_eq!(
+        waited.receipt.as_ref().map(LocalSyncRunReceipt::run),
+        Some(&run.id)
+    );
+    assert_eq!(
+        waited.terminal.as_ref().map(|receipt| &receipt.id),
+        Some(&run.id)
+    );
+    assert!(!waited
+        .results
+        .iter()
+        .any(|row| row.action_id == unselected_id));
     let final_run = core.client().local_sync_run(&job.job_id).await?;
     assert_eq!(final_run.id, run.id);
     assert_eq!(final_run.cancelled, Some(true));
@@ -247,6 +302,8 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     assert_eq!(snapshot(&peer.share)?, final_files);
     let final_count = completed(&peer.share)?;
     assert!(final_count >= paused_count && final_count < 16);
+    assert!(!peer.share.join("not-selected.bin").exists());
+    assert_eq!(std::fs::read(source.join("not-selected.bin"))?, unselected);
     assert_eq!(snapshot(&source)?, before);
     assert_eq!(
         std::fs::read(peer.share.join("sentinel.bin"))?,
@@ -338,7 +395,7 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     assert_eq!(snapshot(&peer.share)?, final_files);
     println!(
         "public native Local Sync runtime evidence: {}",
-        serde_json::json!({"protocol":format!("{protocol:?}"),"actual_inflight_payload_before_pause":true,"actual_paused_state_and_file_hash_stability":true,"actual_resume_advances_files":true,"actual_stop_cancelled_exact_run":true,"actual_stopped_file_hash_stability":true,"actual_source_and_destination_only_retained":true,"wrong_operation_refused_before_control":true,"actual_native_pause_resume_finish_events":true,"actual_consumed_cursor_not_buffered_tail":true,"actual_native_future_cursor_reset":true,"actual_native_restart_continuity_gap":true,"actual_pending_read_cancelled_without_core_stop":true,"paused_complete_files":paused_count,"stopped_complete_files":final_count,"peer_platform":peer.python_platform})
+        serde_json::json!({"protocol":format!("{protocol:?}"),"actual_inflight_payload_before_pause":true,"actual_paused_state_and_file_hash_stability":true,"actual_resume_advances_files":true,"actual_stop_cancelled_exact_run":true,"same_client_run_wait_pending_before_stop":true,"same_native_cancelled_run_in_both_reports":true,"unselected_file_retained_only_in_source":true,"actual_stopped_file_hash_stability":true,"actual_source_and_destination_only_retained":true,"wrong_operation_refused_before_control":true,"actual_native_pause_resume_finish_events":true,"actual_consumed_cursor_not_buffered_tail":true,"actual_native_future_cursor_reset":true,"actual_native_restart_continuity_gap":true,"actual_pending_read_cancelled_without_core_stop":true,"paused_complete_files":paused_count,"stopped_complete_files":final_count,"peer_platform":peer.python_platform})
     );
     let exit = core.shutdown(Duration::from_secs(10)).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));

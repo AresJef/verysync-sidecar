@@ -670,8 +670,21 @@ impl Client {
     /// Read the current run snapshot; compare the exact run ID with its start
     /// receipt before interpreting its finish timestamp, summary or results.
     pub async fn local_sync_run(&self, id: &LocalSyncJobId) -> Result<LocalSyncRun> {
+        self.local_sync_run_in_generation(id, None).await
+    }
+
+    pub(super) async fn local_sync_run_in_generation(
+        &self,
+        id: &LocalSyncJobId,
+        expected_generation: Option<&[u8; 32]>,
+    ) -> Result<LocalSyncRun> {
         let run: LocalSyncRun = self
-            .local_sync_read("read Local Sync run", &["jobs", id.as_str(), "run"], &[])
+            .local_sync_read_in_generation(
+                "read Local Sync run",
+                &["jobs", id.as_str(), "run"],
+                &[],
+                expected_generation,
+            )
             .await?;
         if &run.job_id != id {
             return Err(invalid("native Local Sync run identity differs"));
@@ -687,14 +700,27 @@ impl Client {
         offset: u64,
         limit: u16,
     ) -> Result<Vec<LocalSyncActionResult>> {
+        self.local_sync_run_results_in_generation(id, run, offset, limit, None)
+            .await
+    }
+
+    pub(super) async fn local_sync_run_results_in_generation(
+        &self,
+        id: &LocalSyncJobId,
+        run: &LocalSyncRunId,
+        offset: u64,
+        limit: u16,
+        expected_generation: Option<&[u8; 32]>,
+    ) -> Result<Vec<LocalSyncActionResult>> {
         page_limit(limit)?;
-        self.local_sync_read(
+        self.local_sync_read_in_generation(
             "page Local Sync run results",
             &["jobs", id.as_str(), "runs", run.as_str(), "results"],
             &[
                 ("offset", &offset.to_string()),
                 ("limit", &limit.to_string()),
             ],
+            expected_generation,
         )
         .await
     }
@@ -725,7 +751,30 @@ impl Client {
         parts: &[&str],
         query: &[(&str, &str)],
     ) -> Result<T> {
-        self.local_sync_json(operation, reqwest::Method::GET, parts, query, None, false)
+        self.local_sync_read_in_generation(operation, parts, query, None)
+            .await
+    }
+
+    async fn local_sync_read_in_generation<T: DeserializeOwned>(
+        &self,
+        operation: &'static str,
+        parts: &[&str],
+        query: &[(&str, &str)],
+        expected_generation: Option<&[u8; 32]>,
+    ) -> Result<T> {
+        let status = self.system_status().await?;
+        if let Some(expected) = expected_generation {
+            let actual = status
+                .start_time
+                .as_deref()
+                .map(crate::control_operation::version_fingerprint);
+            if actual.as_ref() != Some(expected) {
+                return Err(invalid(
+                    "the Local Sync engine generation changed during run observation",
+                ));
+            }
+        }
+        self.local_sync_request(operation, reqwest::Method::GET, parts, query, None, false)
             .await
     }
     async fn local_sync_json<T: DeserializeOwned>(
@@ -738,6 +787,18 @@ impl Client {
         mutation: bool,
     ) -> Result<T> {
         self.system_status().await?;
+        self.local_sync_request(operation, method, parts, query, body, mutation)
+            .await
+    }
+    async fn local_sync_request<T: DeserializeOwned>(
+        &self,
+        operation: &'static str,
+        method: reqwest::Method,
+        parts: &[&str],
+        query: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+        mutation: bool,
+    ) -> Result<T> {
         let url = self.local_sync_url(parts, query)?;
         let (status, bytes) = self
             .connection

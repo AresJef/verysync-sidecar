@@ -353,6 +353,8 @@ pub struct LocalSyncRunReceipt {
     pub(crate) preview_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) selection: Option<ReceiptSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) generation_sha256: Option<[u8; 32]>,
 }
 
 impl LocalSyncRunReceipt {
@@ -414,7 +416,7 @@ impl LocalSyncRunReceipt {
 
     pub(crate) fn verify(&self) -> Result<()> {
         let scope = match (self.schema, &self.selection) {
-            (1, None) => true,
+            (1, None) => self.generation_sha256.is_none(),
             (2, Some(scope)) => scope.count(self.preview_count) == Some(self.selection_count),
             _ => false,
         };

@@ -35,7 +35,9 @@
   interruption and resume from a checked offset when the source still matches.
 
 - Check each selected Local Sync action against the native result and summary.
-  New receipts keep the original selection; older receipts still support readback.
+  New receipts keep the original selection. Older receipts still support readback.
+- Stop the exact active Local Sync run from a client clone while the original
+  call waits for its result. Cancelling the wait leaves native execution alone.
 
 ## 0.1.1
 

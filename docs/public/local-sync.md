@@ -20,7 +20,12 @@ proof that selected files arrived.
 
 You can read an acknowledged run later with `observe_local_sync_execution`.
 Store the encoded receipt privately and reopen the trusted device connection.
-A newer run can make the older results unavailable. If the original response
+New version-2 receipts keep the selected ranges and the engine generation
+when the engine supplied it. The decoder also accepts version-1 receipts.
+An older receipt for a subset can show the engine's original run and rows,
+but it lacks the action IDs needed to verify which subset the caller selected.
+A newer run or restarted engine can make the older results unavailable.
+If the original response
 never identified a run, inspect the job before deciding whether to run it again.
 
 Use `create_local_sync_job_and_verify` when you need a report for job
@@ -29,7 +34,9 @@ matches the requested endpoints and settings. Coordinate other job writers so
 they cannot create an indistinguishable job during that check.
 
 Use `control_local_sync_run_and_verify` with the job, operation and run IDs
-to pause, resume or stop ongoing execution. A paused status can arrive before
+to pause, resume or stop ongoing execution. A clone of the executing client
+can issue that command while the original call waits for results. Cancelling
+only the SDK wait leaves the native run alone. A paused status can arrive before
 writes already in flight finish. A verified stop includes a terminal record
 for that run with cancellation set. Check destination files to see which
 actions had already affected them. Ending the SDK wait sends no stop command.

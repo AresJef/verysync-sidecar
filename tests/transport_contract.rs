@@ -4496,13 +4496,28 @@ impl ScriptedServer {
     }
     async fn with_controls(
         replies: Vec<Reply>,
+        signal: Option<(usize, tokio::sync::oneshot::Sender<()>)>,
+        body_gate: Option<ResponseBodyGate>,
+    ) -> TestResult<Self> {
+        Self::serve(replies, signal, body_gate, None).await
+    }
+    async fn with_deferred_reply(
+        replies: Vec<Reply>,
+        deferred: ResponseBodyGate,
+    ) -> TestResult<Self> {
+        Self::serve(replies, None, None, Some(deferred)).await
+    }
+    async fn serve(
+        replies: Vec<Reply>,
         mut signal: Option<(usize, tokio::sync::oneshot::Sender<()>)>,
         mut body_gate: Option<ResponseBodyGate>,
+        mut deferred: Option<ResponseBodyGate>,
     ) -> TestResult<Self> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let base = format!("http://{}/prefix", listener.local_addr()?);
         let task = tokio::spawn(async move {
             let mut requests = Vec::new();
+            let mut deferred_tasks = tokio::task::JoinSet::new();
             for reply in replies {
                 let (mut stream, _) =
                     tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
@@ -4557,13 +4572,33 @@ impl ScriptedServer {
                     // Close the connection after reading the request without a reply.
                     continue;
                 }
+                let default_length = if reply.headers.lines().any(|line| {
+                    line.split_once(':')
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                }) {
+                    String::new()
+                } else {
+                    format!("Content-Length: {}\r\n", reply.body.len())
+                };
                 let head = format!(
-                    "HTTP/1.1 {} Test\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
-                    reply.status,
-                    reply.body.len(),
-                    reply.headers
+                    "HTTP/1.1 {} Test\r\n{default_length}Connection: close\r\n{}\r\n",
+                    reply.status, reply.headers
                 );
                 // A deliberate timeout may close the client before this write.
+                if deferred
+                    .as_ref()
+                    .is_some_and(|(index, _, _)| *index == requests.len())
+                {
+                    let (_, ready, release) = deferred.take().ok_or("deferred reply absent")?;
+                    let _ = ready.send(());
+                    deferred_tasks.spawn(async move {
+                        tokio::time::timeout(Duration::from_secs(5), release).await??;
+                        stream.write_all(head.as_bytes()).await?;
+                        stream.write_all(&reply.body).await?;
+                        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+                    });
+                    continue;
+                }
                 let _ = stream.write_all(head.as_bytes()).await;
                 if body_gate
                     .as_ref()
@@ -4590,6 +4625,9 @@ impl ScriptedServer {
                 } else {
                     let _ = stream.write_all(&reply.body).await;
                 }
+            }
+            while let Some(observed) = deferred_tasks.join_next().await {
+                observed??;
             }
             Ok(requests)
         });
@@ -7880,5 +7918,34 @@ async fn verified_download_rejects_native_nonregular_modes_before_creating_outpu
     }
     assert_eq!(std::fs::read_dir(private.path())?.count(), 0);
     println!("verified download refused each nonregular native source before opening a stream or staging directory");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "launched explicitly as a new process by the Local Sync receipt test"]
+async fn s301_private_receipt_observer_child() -> TestResult {
+    use verysync_sidecar::{
+        LocalSyncRunOutcome, LocalSyncRunReceipt, LocalSyncWorkflowOptions, OperationOptions,
+    };
+    let path = std::env::var_os("VERYSYNC_S301_CHILD_RECEIPT").ok_or("no explicit test receipt")?;
+    let address = std::env::var("VERYSYNC_S301_CHILD_LOOPBACK")?;
+    let endpoint = ManagementEndpoint::http(&address)?;
+    assert_eq!(endpoint.kind(), verysync_sidecar::EndpointKind::LoopbackTcp);
+    let receipt = LocalSyncRunReceipt::decode(&std::fs::read(path)?)?;
+    let client = Client::connect(ConnectOptions::new(endpoint, ApiKey::new(KEY)?)).await?;
+    let report = client
+        .observe_local_sync_execution(
+            &receipt,
+            LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4))),
+        )
+        .await?;
+    assert_eq!(report.outcome, LocalSyncRunOutcome::Completed);
+    assert!(report.initial.is_none() && !report.write.dispatched);
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(report.results[0].action_id, 1);
+    println!(
+        "s301 child read back the same new receipt and exact action; pid={}",
+        std::process::id()
+    );
     Ok(())
 }
