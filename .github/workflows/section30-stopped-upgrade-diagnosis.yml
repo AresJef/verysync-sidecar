@@ -1,0 +1,77 @@
+name: Section 30.1 stopped native upgrade diagnosis
+on:
+  push:
+    branches: [ci/section-30-1-introduction-diagnosis]
+    paths: ['.github/workflows/section30-stopped-upgrade-diagnosis.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  native:
+    name: Exact ARM64 macOS stopped upgrade, isolate ${{ matrix.isolate }}
+    runs-on: macos-15
+    timeout-minutes: 24
+    strategy:
+      fail-fast: false
+      matrix:
+        isolate: [1, 2]
+    env:
+      TEST_TOOLCHAIN: 1.85.0-aarch64-apple-darwin
+      VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 3ea36a8ad2f4df92d32ea2ff9dd1151370745f6e
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: sdk-completion-package
+          path: ${{ runner.temp }}/candidate
+          run-id: '46201022329'
+          github-token: ${{ github.token }}
+      - name: Verify the fixed two engines and exact RC18 crate
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/stopped-upgrade-diagnosis"
+          mkdir "$output"
+          uname -m | tee "$output/machine.txt"
+          sw_vers | tee "$output/macos.txt"
+          rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
+          python -c 'import hashlib,pathlib,sys; digest=hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(); print(digest); sys.exit(digest != "96a5c19622ca3d333a369316c6d0e5489843cffc9f338fac330167e5c23c41bf")' "$RUNNER_TEMP/candidate/candidate.crate"
+          cp "$RUNNER_TEMP/candidate/package.json" "$output/candidate.json"
+          cargo +"$TEST_TOOLCHAIN" fetch --locked
+          python scripts/prepare-test-engine.py prepare --package macos-arm64-standard \
+            --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" | tee "$output/target.json"
+          python scripts/prepare-test-engine.py prepare --upgrade-source --package macos-arm64-standard \
+            --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" | tee "$output/previous.json"
+          python scripts/prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" \
+            --work "$RUNNER_TEMP/stopped-upgrade-consumer" --identity "$RUNNER_TEMP/candidate/package.json" \
+            --crate "$RUNNER_TEMP/candidate/candidate.crate" --sdk-completion | tee "$output/consumer.json"
+      - name: Run the original stopped-engine CLI case and save the connection observation
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/stopped-upgrade-diagnosis"
+          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" \
+            --test-target upgrade_engine --exact-case stopped_owner_cli_detailed_records_check_provider_and_url_exits \
+            --sdk-completion-consumer "$RUNNER_TEMP/stopped-upgrade-consumer/consumer" \
+            --allow-upgrade-metadata --serve-pinned-upgrade-archive \
+            --evidence-dir "$output/case"
+      - name: Verify exact process cleanup for both native programs
+        if: always() && env.VERYSYNC_TEST_BINARY != '' && env.VERYSYNC_TEST_UPGRADE_SOURCE_BINARY != ''
+        run: |
+          set -o pipefail
+          python scripts/prepare-test-engine.py check-cleanup \
+            | tee "$RUNNER_TEMP/stopped-upgrade-diagnosis/target-cleanup.log"
+          python scripts/prepare-test-engine.py check-cleanup --upgrade-source \
+            | tee "$RUNNER_TEMP/stopped-upgrade-diagnosis/previous-cleanup.log"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: section30-1-stopped-arm64-isolate-${{ matrix.isolate }}
+          path: ${{ runner.temp }}/stopped-upgrade-diagnosis
+          if-no-files-found: error
