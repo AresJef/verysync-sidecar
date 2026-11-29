@@ -1079,7 +1079,7 @@ impl Client {
                     .checked_sub(excluded)
                     .filter(|_| selected_skipped.is_some());
                 let result_count = terminal.count;
-                report.terminal = Some(terminal);
+                let terminal = report.terminal.insert(terminal);
                 if (accounted != Some(receipt.selection_count) && !cancelled && !has_native_error)
                     || accounted.is_some_and(|count| result_count > count)
                 {
@@ -1091,6 +1091,9 @@ impl Client {
                 let mut read_ids = HashSet::new();
                 let mut disagreement = None;
                 let mut observed = LocalSyncSummary { completed: 0, failed: 0, skipped: 0 };
+                if result_count == 0 {
+                    self.verify_local_sync_result_snapshot(receipt, terminal).await?;
+                }
                 while offset < result_count {
                     let limit = u64::from(page_size).min(result_count - offset) as u16;
                     let results = self
@@ -1098,6 +1101,9 @@ impl Client {
                             &receipt.job, &receipt.run, offset, limit, receipt.generation_sha256.as_ref(),
                         )
                         .await?;
+                    // The precheck and the result request are separate reads. The page
+                    // can come from a replacement engine or run after the precheck.
+                    self.verify_local_sync_result_snapshot(receipt, terminal).await?;
                     if results.is_empty() || results.len() > usize::from(limit) {
                         return Err(invalid(
                             "a Local Sync result page is missing actions or exceeds the requested size",
@@ -1125,19 +1131,6 @@ impl Client {
                     if receipt.selection_known() {
                         report.verified_completed = observed.completed;
                     }
-                }
-                let final_check = self.local_sync_run_in_generation(
-                        &receipt.job, receipt.generation_sha256.as_ref()
-                    ).await?;
-                check_run_identity(&final_check, receipt)?;
-                let original = report
-                    .terminal
-                    .as_ref()
-                    .expect("terminal snapshot was set before paging");
-                if !same_terminal_run(original, &final_check) {
-                    return Err(invalid(
-                        "the Local Sync terminal snapshot changed while reading results",
-                    ));
                 }
                 if let Some(reason) = disagreement {
                     return Err(invalid(reason));
@@ -1188,6 +1181,23 @@ impl Client {
                 report.observation_error = Some(source);
             }
         }
+    }
+
+    async fn verify_local_sync_result_snapshot(
+        &self,
+        receipt: &LocalSyncRunReceipt,
+        terminal: &LocalSyncRun,
+    ) -> Result<()> {
+        let current = self
+            .local_sync_run_in_generation(&receipt.job, receipt.generation_sha256.as_ref())
+            .await?;
+        check_run_identity(&current, receipt)?;
+        if !same_terminal_run(terminal, &current) {
+            return Err(invalid(
+                "the Local Sync terminal snapshot changed while reading results",
+            ));
+        }
+        Ok(())
     }
 
     /// Generate and read one Local Sync preview without executing the planned

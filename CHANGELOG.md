@@ -36,6 +36,8 @@
 
 - Check each selected Local Sync action against the native result and summary.
   New receipts keep the original selection. Older receipts still support readback.
+  If a result page cannot be tied to the original run after reading it, the
+  report keeps only results from earlier verified pages and stops paging.
 - Stop the exact active Local Sync run from a client clone while the original
   call waits for its result. Cancelling the wait leaves native execution alone.
 

@@ -463,8 +463,10 @@ pub struct LocalSyncRunReport {
     /// Counts for the selected work when the native summary covers the
     /// exclusions. The native summary can count unselected actions as skipped.
     pub selected_summary: Option<LocalSyncSummary>,
-    /// Action rows already checked for the acknowledged run. A legacy subset
-    /// receipt can show native rows without proving original selection membership.
+    /// Action rows checked for the acknowledged run after each page was read.
+    /// If a page's origin cannot be confirmed, this keeps only rows from
+    /// earlier verified pages. A legacy subset receipt can show native rows
+    /// without proving original selection membership.
     pub results: Vec<LocalSyncActionResult>,
     pub(crate) verified_completed: u64,
     /// The observation error, including an expired deadline or replaced run.
@@ -507,11 +509,18 @@ impl fmt::Display for LocalSyncRunReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self.outcome {
             LocalSyncRunOutcome::Completed => "VerySync completed the selected run and its action results were verified.",
+            LocalSyncRunOutcome::PartiallyCompleted if self.observation_error.is_some() => {
+                let noun = if self.verified_completed == 1 { "action" } else { "actions" };
+                write!(f, "Verified {} successful selected {noun}. ", self.verified_completed)?;
+                "The remaining actions could not be fully verified. Check this run's results before submitting it again."
+            }
             LocalSyncRunOutcome::PartiallyCompleted => "Some selected actions succeeded. Check the results for any failed or unverified actions.",
             LocalSyncRunOutcome::Failed => "The selected run ended with unsuccessful actions. Review the action results.",
             LocalSyncRunOutcome::Cancelled => "VerySync reports that the selected run was cancelled. Review the actions it already performed.",
             LocalSyncRunOutcome::NotSubmitted => "The call ended before submitting the Local Sync run.",
             LocalSyncRunOutcome::Rejected => "VerySync declined the run. Check the selected job's permissions and license.",
+            LocalSyncRunOutcome::Unconfirmed if self.terminal.is_some() && self.observation_error.is_some() =>
+                "No successful selected actions were verified. Check this run's results before submitting it again.",
             LocalSyncRunOutcome::Unconfirmed => "The selected run could not be fully verified. Check the action results for this run before submitting another execution.",
         };
         f.write_str(text)?;
@@ -524,7 +533,7 @@ impl fmt::Display for LocalSyncRunReport {
         } else if let Some(run) = &self.terminal {
             write!(
                 f,
-                " The full preview summary reports {} completed, {} failed and {} skipped.",
+                " VerySync's summary for the full preview reports {} completed, {} failed and {} skipped.",
                 run.summary.completed, run.summary.failed, run.summary.skipped
             )?;
         }

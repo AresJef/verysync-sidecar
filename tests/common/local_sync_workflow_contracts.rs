@@ -169,9 +169,10 @@ async fn local_sync_business_reports_exact_pages_and_preserves_partial_failures(
                     Reply::json(json!([{"actionId":action,"path":"fixture","kind":"copy","bytes":7,
                         "error":if failed != 0 && action == 1 {Some("controlled failure")} else {None}
                     }])),
+                    identity(),
+                    run("run-a", 2 - failed, failed, true),
                 ]);
             }
-            replies.extend([identity(), run("run-a", 2 - failed, failed, true)]);
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
@@ -496,14 +497,12 @@ async fn s301_selected_action_identity_and_native_summary_must_agree() -> TestRe
             terminal,
         ]);
         let reads = pages.len();
-        let complete_read = pages.iter().all(Option::is_some);
         for page in pages {
+            let missing = page.is_none();
             replies.extend([
                 identity(),
                 Reply::json(json!(page.into_iter().collect::<Vec<_>>())),
             ]);
-        }
-        if complete_read {
             let final_state = if std::ptr::eq(selection, &all) {
                 if name == "mixed action results" {
                     s301_terminal("run-a", 2, 1, 1, 0)
@@ -514,6 +513,9 @@ async fn s301_selected_action_identity_and_native_summary_must_agree() -> TestRe
                 single()
             };
             replies.extend([identity(), final_state]);
+            if missing {
+                break;
+            }
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
@@ -968,6 +970,201 @@ async fn s301_changed_generation_cannot_supply_result_pages_for_original_receipt
     assert!(seen.iter().all(|r| !r.contains("/results?")));
     assert_eq!(seen.iter().filter(|r| r.starts_with("POST ")).count(), 1);
     println!("s301 no result read from replaced generation, Run POST=1 Stop POST=0, {report}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn s311_result_pages_only_credit_the_acknowledged_generation_and_run() -> TestResult {
+    use std::error::Error as _;
+    use verysync_sidecar::{LocalSyncActionRange, OperationCompletion};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Boundary {
+        Same,
+        ChangedGeneration,
+        MissingGeneration,
+        ChangedRun,
+        IdentityChanged,
+        ReadFailed,
+        Deadline,
+    }
+    use Boundary::*;
+    let generation = || s301_generation("generation-one");
+    let terminal = || s301_terminal("run-a", 3, 3, 0, 1);
+    let selection = LocalSyncSelection::including(vec![
+        LocalSyncActionRange::single(0),
+        LocalSyncActionRange::new(2, 3)?,
+    ])?;
+    let action_ids = [0, 2, 3];
+
+    for (name, boundary, disputed) in [
+        ("A1 first page changes generation", ChangedGeneration, 0),
+        ("A2 second page changes generation", ChangedGeneration, 1),
+        ("A3 three verified pages", Same, 3),
+        ("second page cannot read generation", MissingGeneration, 1),
+        ("second page changes run", ChangedRun, 1),
+        ("first page changes device", IdentityChanged, 0),
+        ("second page post-read HTTP 503", ReadFailed, 1),
+        ("first page post-read hits original deadline", Deadline, 0),
+    ] {
+        let mut replies = connection();
+        replies.extend([
+            identity(),
+            Reply::json(json!({
+                "id":"preview-a","jobId":"job-a","operationId":"preview-producer","count":4,
+                "expiresAt":"2090-01-01T00:00:00Z","scanIssueCount":0
+            })),
+            generation(),
+            run("run-a", 0, 0, false),
+            generation(),
+            terminal(),
+        ]);
+        let mut page_offsets = Vec::new();
+        for (offset, id) in action_ids.iter().enumerate() {
+            page_offsets.push(offset);
+            replies.extend([generation(), Reply::json(json!([s301_action(*id, None)]))]);
+            if offset == disputed {
+                match boundary {
+                    ChangedGeneration => replies.push(s301_generation("generation-two")),
+                    MissingGeneration => replies.push(identity()),
+                    ChangedRun => {
+                        replies.extend([generation(), s301_terminal("run-b", 3, 3, 0, 1)]);
+                    }
+                    IdentityChanged => replies.push(Reply::json(json!({
+                        "myID": "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB",
+                        "startTime": "generation-one",
+                    }))),
+                    ReadFailed => replies.extend([
+                        generation(),
+                        Reply {
+                            status: 503,
+                            ..Reply::json(json!({}))
+                        },
+                    ]),
+                    Deadline => replies.extend([
+                        generation(),
+                        Reply {
+                            delay: Duration::from_secs(3),
+                            ..terminal()
+                        },
+                    ]),
+                    Same => unreachable!(),
+                }
+                break;
+            }
+            replies.extend([generation(), terminal()]);
+        }
+        let server = ScriptedServer::start(replies).await?;
+        let client = Client::connect(server.options()?).await?;
+        let time_limit = if boundary == Deadline { 2 } else { 8 };
+        let report = client
+            .execute_local_sync_preview(
+                &LocalSyncJobId::parse("job-a")?,
+                &LocalSyncPreviewId::parse("preview-a")?,
+                &selection,
+                LocalSyncWorkflowOptions::new(
+                    4,
+                    OperationOptions::new(Duration::from_secs(time_limit)),
+                )
+                .page_size(1),
+            )
+            .await?;
+        let seen = server.finish().await?;
+        let requests: Vec<_> = seen.iter().map(|r| r.lines().next().unwrap()).collect();
+        let pages: Vec<_> = requests
+            .iter()
+            .filter(|r| r.contains("/results?"))
+            .collect();
+        let writes: Vec<_> = requests
+            .iter()
+            .copied()
+            .filter(|r| !r.starts_with("GET "))
+            .collect();
+        let retained: Vec<_> = report.results.iter().map(|row| row.action_id).collect();
+        let debug = format!("{report:?}");
+        println!(
+            "s311 {name}: retained={retained:?} outcome={:?} completion={:?} original={:?} write={:?} selected_summary={:?} observation={:?} cause={:?} display={report} debug={debug}",
+            report.outcome, report.completion(), report.initial, report.write,
+            report.selected_summary, report.observation_error,
+            report.observation_error.as_ref().and_then(|error| error.source()),
+        );
+        for (i, request) in requests.iter().enumerate() {
+            println!("s311 {name} request {} {request}", i + 1);
+        }
+        assert_eq!(retained, action_ids[..disputed], "{name}");
+        assert!(
+            debug.contains(&format!("verified_completed: {disputed},")),
+            "{name}: {debug}"
+        );
+        assert_eq!(
+            writes,
+            ["POST /prefix/rest/localsync/jobs/job-a/run HTTP/1.1"]
+        );
+        assert!(report.write.dispatched && report.write.response_complete);
+        assert_eq!(
+            report
+                .initial
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .id
+                .as_str(),
+            "run-a"
+        );
+        assert_eq!(report.terminal.as_ref().unwrap().id.as_str(), "run-a");
+        assert_eq!(report.terminal.as_ref().unwrap().summary.completed, 3);
+        assert_eq!(pages.len(), page_offsets.len(), "{name}");
+        for (request, offset) in pages.iter().zip(page_offsets) {
+            assert_eq!(
+                **request,
+                format!("GET /prefix/rest/localsync/jobs/job-a/runs/run-a/results?offset={offset}&limit=1 HTTP/1.1"),
+                "{name}",
+            );
+        }
+        let display = report.to_string();
+        match boundary {
+            Same => {
+                assert_eq!(report.outcome, LocalSyncRunOutcome::Completed);
+                assert_eq!(report.completion(), OperationCompletion::Completed);
+                let summary = report.selected_summary.as_ref().unwrap();
+                assert_eq!(
+                    (summary.completed, summary.failed, summary.skipped),
+                    (3, 0, 0)
+                );
+                assert!(report.observation_error.is_none());
+                assert!(display.contains("its action results were verified"));
+            }
+            _ => {
+                assert!(report.selected_summary.is_none());
+                if disputed == 0 {
+                    assert_eq!(report.outcome, LocalSyncRunOutcome::Unconfirmed);
+                    assert_eq!(report.completion(), OperationCompletion::Unconfirmed);
+                    assert!(display.starts_with("No successful selected actions were verified."));
+                } else {
+                    assert_eq!(report.outcome, LocalSyncRunOutcome::PartiallyCompleted);
+                    assert_eq!(report.completion(), OperationCompletion::PartiallyCompleted);
+                    assert!(display.starts_with("Verified 1 successful selected action."));
+                }
+                assert!(
+                    display.contains("VerySync's summary for the full preview reports 3 completed")
+                );
+                let error = report.observation_error.as_ref().unwrap();
+                match boundary {
+                    ChangedGeneration | MissingGeneration => {
+                        assert!(error.to_string().contains("engine generation changed"));
+                    }
+                    ChangedRun => {
+                        assert!(error.to_string().contains("not from the acknowledged run"));
+                    }
+                    IdentityChanged => assert!(matches!(error, Error::IdentityMismatch { .. })),
+                    ReadFailed => assert!(error.to_string().contains("503")),
+                    Deadline => assert!(matches!(error, Error::Timeout { .. })),
+                    Same => unreachable!(),
+                }
+            }
+        }
+    }
     Ok(())
 }
 
