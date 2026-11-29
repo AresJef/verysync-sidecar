@@ -7931,7 +7931,10 @@ async fn s301_private_receipt_observer_child() -> TestResult {
     let address = std::env::var("VERYSYNC_S301_CHILD_LOOPBACK")?;
     let endpoint = ManagementEndpoint::http(&address)?;
     assert_eq!(endpoint.kind(), verysync_sidecar::EndpointKind::LoopbackTcp);
-    let receipt = LocalSyncRunReceipt::decode(&std::fs::read(path)?)?;
+    let encoded = std::fs::read(path)?;
+    let wire: serde_json::Value = serde_json::from_slice(&encoded)?;
+    let receipt = LocalSyncRunReceipt::decode(&encoded)?;
+    assert_eq!(receipt.encode()?, encoded);
     let client = Client::connect(ConnectOptions::new(endpoint, ApiKey::new(KEY)?)).await?;
     let report = client
         .observe_local_sync_execution(
@@ -7939,12 +7942,18 @@ async fn s301_private_receipt_observer_child() -> TestResult {
             LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4))),
         )
         .await?;
-    assert_eq!(report.outcome, LocalSyncRunOutcome::Completed);
+    if wire["schema"] == 1 {
+        assert_eq!(report.outcome, LocalSyncRunOutcome::Unconfirmed);
+        assert!(report.selected_summary.is_none());
+        assert!(report.to_string().contains("older receipt"));
+    } else {
+        assert_eq!(report.outcome, LocalSyncRunOutcome::Completed);
+    }
     assert!(report.initial.is_none() && !report.write.dispatched);
     assert_eq!(report.results.len(), 1);
     assert_eq!(report.results[0].action_id, 1);
     println!(
-        "s301 child read back the same new receipt and exact action; pid={}",
+        "s301 child read back the same receipt and exact action; pid={}",
         std::process::id()
     );
     Ok(())

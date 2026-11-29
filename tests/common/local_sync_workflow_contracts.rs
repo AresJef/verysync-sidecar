@@ -964,7 +964,7 @@ async fn s301_changed_generation_cannot_supply_result_pages_for_original_receipt
         )
         .await?;
     assert_eq!(report.outcome, LocalSyncRunOutcome::Unconfirmed);
-    assert!(report.results.is_empty() && report.terminal.is_some());
+    assert!(report.results.is_empty() && report.terminal.is_none());
     assert!(report.to_string().contains("generation changed"));
     let seen = server.finish().await?;
     assert!(seen.iter().all(|r| !r.contains("/results?")));
@@ -1112,8 +1112,14 @@ async fn s311_result_pages_only_credit_the_acknowledged_generation_and_run() -> 
                 .as_str(),
             "run-a"
         );
-        assert_eq!(report.terminal.as_ref().unwrap().id.as_str(), "run-a");
-        assert_eq!(report.terminal.as_ref().unwrap().summary.completed, 3);
+        assert_eq!(
+            report
+                .terminal
+                .as_ref()
+                .map(|run| (run.id.as_str(), run.summary.completed)),
+            (disputed > 0).then_some(("run-a", 3)),
+            "{name}",
+        );
         assert_eq!(pages.len(), page_offsets.len(), "{name}");
         for (request, offset) in pages.iter().zip(page_offsets) {
             assert_eq!(
@@ -1148,6 +1154,7 @@ async fn s311_result_pages_only_credit_the_acknowledged_generation_and_run() -> 
                 }
                 assert!(
                     display.contains("VerySync's summary for the full preview reports 3 completed")
+                        == (disputed > 0)
                 );
                 let error = report.observation_error.as_ref().unwrap();
                 match boundary {
@@ -1163,6 +1170,156 @@ async fn s311_result_pages_only_credit_the_acknowledged_generation_and_run() -> 
                     Same => unreachable!(),
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn s312_zero_page_cancellation_requires_a_verified_terminal() -> TestResult {
+    use std::error::Error as _;
+    use verysync_sidecar::OperationCompletion;
+
+    const STATUS: &str = "GET /prefix/rest/system/status HTTP/1.1";
+    const RUN: &str = "GET /prefix/rest/localsync/jobs/job-a/run HTTP/1.1";
+    const POST: &str = "POST /prefix/rest/localsync/jobs/job-a/run HTTP/1.1";
+    let original = || s301_generation("original-generation");
+    for (case, status, read, cause) in [
+        (
+            "C1 same generation",
+            original(),
+            Some(s301_cancelled()),
+            None,
+        ),
+        (
+            "C2 changed generation",
+            s301_generation("replacement-generation"),
+            None,
+            Some("engine generation changed"),
+        ),
+        (
+            "C3 HTTP 503",
+            original(),
+            Some(Reply {
+                status: 503,
+                ..Reply::json(json!({}))
+            }),
+            Some("HTTP 503"),
+        ),
+        (
+            "C3 deadline",
+            original(),
+            Some(Reply {
+                delay: Duration::from_secs(3),
+                ..s301_cancelled()
+            }),
+            Some("time limit expired"),
+        ),
+        (
+            "C3 missing generation",
+            identity(),
+            None,
+            Some("engine generation changed"),
+        ),
+        (
+            "C3 different run",
+            original(),
+            Some(s301_terminal("run-b", 0, 0, 0, 2)),
+            Some("not from the acknowledged run"),
+        ),
+        (
+            "C3 different snapshot",
+            original(),
+            Some(s301_terminal("run-a", 0, 0, 0, 2)),
+            Some("terminal snapshot changed"),
+        ),
+    ] {
+        let mut replies = connection();
+        replies.extend([
+            identity(),
+            plan("preview-a", "2090-01-01T00:00:00Z"),
+            original(),
+            run("run-a", 0, 0, false),
+            original(),
+            s301_cancelled(),
+            status,
+        ]);
+        let mut expected = vec![
+            "GET /prefix/rest/system/version HTTP/1.1",
+            STATUS,
+            STATUS,
+            "GET /prefix/rest/localsync/jobs/job-a/preview HTTP/1.1",
+            STATUS,
+            POST,
+            STATUS,
+            RUN,
+            STATUS,
+        ];
+        if let Some(read) = read {
+            replies.push(read);
+            expected.push(RUN);
+        }
+        let server = ScriptedServer::start(replies).await?;
+        let client = Client::connect(server.options()?).await?;
+        let timeout = if case == "C3 deadline" { 2 } else { 8 };
+        let report = client
+            .execute_local_sync_preview(
+                &LocalSyncJobId::parse("job-a")?,
+                &LocalSyncPreviewId::parse("preview-a")?,
+                &LocalSyncSelection::all(),
+                LocalSyncWorkflowOptions::new(
+                    2,
+                    OperationOptions::new(Duration::from_secs(timeout)),
+                ),
+            )
+            .await?;
+        let seen = server.finish().await?;
+        let requests: Vec<_> = seen
+            .iter()
+            .map(|entry| entry.lines().next().unwrap())
+            .collect();
+        let debug = format!("{report:?}");
+        let display = report.to_string();
+        println!(
+            "s312 {case}: run_posts={} result_gets={} other_writes={} terminal={} outcome={:?} completion={:?} original={:?} write={:?} selected_summary={:?} observation={:?} cause={:?} display={display} debug={debug}",
+            requests.iter().filter(|&&request| request == POST).count(),
+            requests.iter().filter(|request| request.contains("/results?")).count(),
+            requests.iter().filter(|&&request| request != POST && !request.starts_with("GET ")).count(),
+            report.terminal.is_some(), report.outcome, report.completion(), report.initial, report.write,
+            report.selected_summary, report.observation_error,
+            report.observation_error.as_ref().and_then(|error| error.source()),
+        );
+        for (index, request) in requests.iter().enumerate() {
+            println!("s312 {case} request {} {request}", index + 1);
+        }
+        assert_eq!(requests, expected, "{case}");
+        assert!(report.write.dispatched && report.write.response_complete);
+        assert_eq!(report.write.status, Some(200));
+        let original_reply = report.initial.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(original_reply.id.as_str(), "run-a");
+        assert!(report.receipt.is_some());
+        assert!(report.results.is_empty());
+        assert!(debug.contains("verified_completed: 0,"));
+        if let Some(cause) = cause {
+            assert!(report
+                .observation_error
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains(cause));
+            assert!(report.terminal.is_none() && report.selected_summary.is_none());
+            assert_eq!(report.outcome, LocalSyncRunOutcome::Unconfirmed);
+            assert_eq!(report.completion(), OperationCompletion::Unconfirmed);
+            assert!(display.starts_with("No successful selected actions were verified."));
+            assert!(!display.contains("was cancelled") && !display.contains("reports 0 completed"));
+        } else {
+            let terminal = report.terminal.as_ref().unwrap();
+            assert_eq!(terminal.id, original_reply.id);
+            assert_eq!(terminal.cancelled, Some(true));
+            assert_eq!(report.selected_summary.as_ref().unwrap().skipped, 2);
+            assert_eq!(report.outcome, LocalSyncRunOutcome::Cancelled);
+            assert_eq!(report.completion(), OperationCompletion::GoalNotMet);
+            assert!(report.observation_error.is_none() && display.contains("run was cancelled"));
         }
     }
     Ok(())
@@ -1208,49 +1365,51 @@ async fn s301_new_receipt_is_reopened_by_a_separate_process_with_zero_writes() -
         1
     );
     let root = tempfile::tempdir()?;
-    let path = root.path().join("local-sync-run-receipt.json");
-    std::fs::write(&path, bytes)?;
+    for (kind, receipt) in [("new", bytes.as_slice()), ("legacy", RC14_SUBSET_RECEIPT)] {
+        let path = root.path().join("local-sync-run-receipt.json");
+        std::fs::write(&path, receipt)?;
 
-    let mut replies = connection();
-    replies.extend(connection());
-    replies.extend(observed_replies());
-    let reader = ScriptedServer::start(replies).await?;
-    let test_binary = std::env::current_exe()?;
-    let address = reader.base.clone();
-    let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(test_binary)
-            .args([
-                "--ignored",
-                "--exact",
-                "s301_private_receipt_observer_child",
-                "--nocapture",
-            ])
-            .env("VERYSYNC_S301_CHILD_RECEIPT", path)
-            .env("VERYSYNC_S301_CHILD_LOOPBACK", address)
-            .output()
-    })
-    .await??;
-    assert!(
-        output.status.success(),
-        "private receipt observer exited {:?}",
-        output.status.code()
-    );
-    let stdout = std::str::from_utf8(&output.stdout)?;
-    let child = stdout
-        .lines()
-        .find_map(|line| line.split_once("exact action; pid="))
-        .ok_or("private child proof absent")?;
-    assert_ne!(child.1.parse::<u32>()?, std::process::id());
-    let reads = reader.finish().await?;
-    assert!(reads.iter().all(|r| r.starts_with("GET ")));
-    assert_eq!(
-        reads
-            .iter()
-            .filter(|r| r.contains("/runs/run-a/results?"))
-            .count(),
-        1
-    );
-    println!("s301 new consumer child PID {} reopened same receipt, one exact results GET and zero writes", child.1);
+        let mut replies = connection();
+        replies.extend(connection());
+        replies.extend(observed_replies());
+        let reader = ScriptedServer::start(replies).await?;
+        let test_binary = std::env::current_exe()?;
+        let address = reader.base.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(test_binary)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "s301_private_receipt_observer_child",
+                    "--nocapture",
+                ])
+                .env("VERYSYNC_S301_CHILD_RECEIPT", path)
+                .env("VERYSYNC_S301_CHILD_LOOPBACK", address)
+                .output()
+        })
+        .await??;
+        assert!(
+            output.status.success(),
+            "private receipt observer exited {:?}",
+            output.status.code()
+        );
+        let stdout = std::str::from_utf8(&output.stdout)?;
+        let child = stdout
+            .lines()
+            .find_map(|line| line.split_once("exact action; pid="))
+            .ok_or("private child proof absent")?;
+        assert_ne!(child.1.parse::<u32>()?, std::process::id());
+        let reads = reader.finish().await?;
+        assert!(reads.iter().all(|r| r.starts_with("GET ")));
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|r| r.contains("/runs/run-a/results?"))
+                .count(),
+            1
+        );
+        println!("s301 {kind} consumer child PID {} reopened same receipt, one exact results GET and zero writes", child.1);
+    }
     root.close()?;
     Ok(())
 }

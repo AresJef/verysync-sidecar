@@ -38,6 +38,8 @@
   New receipts keep the original selection. Older receipts still support readback.
   If a result page cannot be tied to the original run after reading it, the
   report keeps only results from earlier verified pages and stops paging.
+  A cancelled run is reported only after its terminal state is verified,
+  including when the run has no result pages.
 - Stop the exact active Local Sync run from a client clone while the original
   call waits for its result. Cancelling the wait leaves native execution alone.
 

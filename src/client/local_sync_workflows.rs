@@ -1053,9 +1053,24 @@ impl Client {
                     }
                     tokio::time::sleep(POLL_INTERVAL).await;
                 };
+                let result_count = terminal.count;
+                // A terminal response can cross an engine or run change even
+                // when there are no result pages to verify its origin.
+                if result_count == 0 {
+                    self.verify_local_sync_result_snapshot(receipt, &terminal).await?;
+                }
                 let completed = terminal.summary.completed;
                 let failed = terminal.summary.failed;
                 let native_skipped = terminal.summary.skipped;
+                let has_native_error = terminal
+                    .error
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty());
+                let cancelled = terminal.cancelled == Some(true);
+                let mut pending_terminal = Some(terminal);
+                if result_count == 0 {
+                    report.terminal = pending_terminal.take();
+                }
                 let action_total = completed
                     .checked_add(failed)
                     .filter(|count| *count <= receipt.selection_count)
@@ -1068,18 +1083,11 @@ impl Client {
                     .ok_or_else(|| {
                         invalid("the Local Sync terminal counts exceed the reviewed preview")
                     })?;
-                let has_native_error = terminal
-                    .error
-                    .as_deref()
-                    .is_some_and(|text| !text.is_empty());
-                let cancelled = terminal.cancelled == Some(true);
                 let excluded = receipt.preview_count - receipt.selection_count;
                 let selected_skipped = native_skipped.checked_sub(excluded);
                 let accounted = native_total
                     .checked_sub(excluded)
                     .filter(|_| selected_skipped.is_some());
-                let result_count = terminal.count;
-                let terminal = report.terminal.insert(terminal);
                 if (accounted != Some(receipt.selection_count) && !cancelled && !has_native_error)
                     || accounted.is_some_and(|count| result_count > count)
                 {
@@ -1091,9 +1099,6 @@ impl Client {
                 let mut read_ids = HashSet::new();
                 let mut disagreement = None;
                 let mut observed = LocalSyncSummary { completed: 0, failed: 0, skipped: 0 };
-                if result_count == 0 {
-                    self.verify_local_sync_result_snapshot(receipt, terminal).await?;
-                }
                 while offset < result_count {
                     let limit = u64::from(page_size).min(result_count - offset) as u16;
                     let results = self
@@ -1103,7 +1108,14 @@ impl Client {
                         .await?;
                     // The precheck and the result request are separate reads. The page
                     // can come from a replacement engine or run after the precheck.
+                    let terminal = pending_terminal
+                        .as_ref()
+                        .or(report.terminal.as_ref())
+                        .ok_or_else(|| invalid("the Local Sync terminal snapshot is missing"))?;
                     self.verify_local_sync_result_snapshot(receipt, terminal).await?;
+                    if let Some(verified_terminal) = pending_terminal.take() {
+                        report.terminal = Some(verified_terminal);
+                    }
                     if results.is_empty() || results.len() > usize::from(limit) {
                         return Err(invalid(
                             "a Local Sync result page is missing actions or exceeds the requested size",
@@ -1169,15 +1181,17 @@ impl Client {
         match result {
             Ok(outcome) => report.outcome = outcome,
             Err(source) => {
-                if let Some(terminal) = &report.terminal {
-                    report.outcome = if terminal.cancelled == Some(true) {
-                        LocalSyncRunOutcome::Cancelled
-                    } else if report.verified_completed > 0 {
-                        LocalSyncRunOutcome::PartiallyCompleted
-                    } else {
-                        LocalSyncRunOutcome::Unconfirmed
-                    };
-                }
+                report.outcome = if report
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|run| run.cancelled == Some(true))
+                {
+                    LocalSyncRunOutcome::Cancelled
+                } else if report.verified_completed > 0 {
+                    LocalSyncRunOutcome::PartiallyCompleted
+                } else {
+                    LocalSyncRunOutcome::Unconfirmed
+                };
                 report.observation_error = Some(source);
             }
         }

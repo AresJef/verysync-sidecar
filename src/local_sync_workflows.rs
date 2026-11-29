@@ -458,7 +458,7 @@ pub struct LocalSyncRunReport {
     pub initial: Option<Result<LocalSyncRun>>,
     /// Reference to the one identified run, when available.
     pub receipt: Option<LocalSyncRunReceipt>,
-    /// Exact terminal snapshot if it could be established.
+    /// Terminal snapshot only after its match to the acknowledged run is verified.
     pub terminal: Option<LocalSyncRun>,
     /// Counts for the selected work when the native summary covers the
     /// exclusions. The native summary can count unselected actions as skipped.
@@ -519,7 +519,7 @@ impl fmt::Display for LocalSyncRunReport {
             LocalSyncRunOutcome::Cancelled => "VerySync reports that the selected run was cancelled. Review the actions it already performed.",
             LocalSyncRunOutcome::NotSubmitted => "The call ended before submitting the Local Sync run.",
             LocalSyncRunOutcome::Rejected => "VerySync declined the run. Check the selected job's permissions and license.",
-            LocalSyncRunOutcome::Unconfirmed if self.terminal.is_some() && self.observation_error.is_some() =>
+            LocalSyncRunOutcome::Unconfirmed if self.receipt.is_some() && self.observation_error.is_some() =>
                 "No successful selected actions were verified. Check this run's results before submitting it again.",
             LocalSyncRunOutcome::Unconfirmed => "The selected run could not be fully verified. Check the action results for this run before submitting another execution.",
         };
