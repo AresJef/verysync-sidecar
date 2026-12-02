@@ -168,6 +168,25 @@ pub struct FolderConfigurationReport {
 }
 
 impl FolderConfigurationReport {
+    /// Read the original folder request and the current configuration separately.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, FolderConfigurationOutcome> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(self.observed.is_some()),
+            self.outcome,
+            self.original
+                .as_ref()
+                .and_then(|reply| reply.as_ref().err()),
+            self.observation_error.as_ref().or_else(|| {
+                self.runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime.source.as_ref())
+            }),
+        )
+    }
+
     /// Summarize both the configured fields and an optional activity goal.
     pub fn completion(&self) -> OperationCompletion {
         match self.outcome {
@@ -279,6 +298,26 @@ pub struct FolderUnregistrationReport {
 }
 
 impl FolderUnregistrationReport {
+    /// Read the deletion evidence and the current registration. Confirm files separately.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, FolderUnregistrationOutcome> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(matches!(
+                self.outcome,
+                FolderUnregistrationOutcome::AlreadyAbsent
+                    | FolderUnregistrationOutcome::Absent
+                    | FolderUnregistrationOutcome::RegistrationPresent
+            )),
+            self.outcome,
+            self.original
+                .as_ref()
+                .and_then(|reply| reply.as_ref().err()),
+            self.observation_error.as_ref(),
+        )
+    }
+
     /// Summarize the configuration operation.
     pub fn completion(&self) -> OperationCompletion {
         match self.outcome {

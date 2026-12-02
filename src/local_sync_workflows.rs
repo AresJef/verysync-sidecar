@@ -4,9 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 use crate::{
-    DeviceId, Error, LocalSyncAction, LocalSyncActionResult, LocalSyncJob, LocalSyncJobId,
-    LocalSyncOperation, LocalSyncPreview, LocalSyncPreviewId, LocalSyncRun, LocalSyncRunId,
-    LocalSyncSummary, ManagementWriteEvidence, OperationCompletion, OperationOptions, Result,
+    operation_summary::access_refused, DeviceId, Error, LocalSyncAction, LocalSyncActionResult,
+    LocalSyncJob, LocalSyncJobId, LocalSyncOperation, LocalSyncPreview, LocalSyncPreviewId,
+    LocalSyncRun, LocalSyncRunId, LocalSyncSummary, ManagementWriteEvidence, OperationCompletion,
+    OperationDispatch, OperationNextStep, OperationObservation, OperationOptions, OperationReply,
+    OperationSummary, Result,
 };
 
 /// Apply one change to a reviewed exact Local Sync registration.
@@ -43,6 +45,19 @@ pub struct LocalSyncRegistrationChangeReport {
 }
 
 impl LocalSyncRegistrationChangeReport {
+    /// Read current registration presence and the original write. Inspect file effects separately.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, Option<bool>> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(self.registration_present.is_some()),
+            self.registration_present,
+            self.original.as_ref().err(),
+            self.observation_error.as_ref(),
+        )
+    }
+
     /// Classify the selected registration change without inferring file effects.
     pub fn completion(&self) -> OperationCompletion {
         let matches = if self.remove {
@@ -180,6 +195,23 @@ pub struct LocalSyncRunControlReport {
 }
 
 impl LocalSyncRunControlReport {
+    /// Read the command acknowledgement and the latest status of the original run.
+    pub fn operation_summary(&self) -> OperationSummary<'_, LocalSyncRunControlOutcome> {
+        use crate::operation_summary::summarize_management;
+        summarize_management(
+            self.write,
+            self.completion(),
+            if self.observed.is_some() {
+                OperationObservation::OriginalOperation
+            } else {
+                OperationObservation::Unverified
+            },
+            self.outcome,
+            self.original.as_ref().err(),
+            self.observation_error.as_ref(),
+        )
+    }
+
     /// Classify the selected operation state. Inspect destination files separately
     /// to check effects that were in flight.
     pub fn completion(&self) -> OperationCompletion {
@@ -471,6 +503,24 @@ pub struct LocalSyncRunReport {
     pub(crate) verified_completed: u64,
     /// The observation error, including an expired deadline or replaced run.
     pub observation_error: Option<Error>,
+    /// Failure saving the acknowledged run to caller-owned storage.
+    /// The receipt and verified effects remain available to the caller.
+    pub persistence_error: Option<Error>,
+}
+
+/// Verified work and the remaining verification boundary for a Local Sync run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct LocalSyncRunEffect {
+    /// The available outcome for the identified run.
+    pub outcome: LocalSyncRunOutcome,
+    /// Successful actions verified as members of the original selection.
+    pub verified_completed: u64,
+    /// Number of rows checked for the original run. Older receipts may not
+    /// establish selection membership for these rows.
+    pub observed_rows: usize,
+    /// Whether the observed terminal snapshot was verified for the original run.
+    pub terminal_verified: bool,
 }
 
 impl Default for LocalSyncRunReport {
@@ -485,6 +535,7 @@ impl Default for LocalSyncRunReport {
             results: Vec::new(),
             verified_completed: 0,
             observation_error: None,
+            persistence_error: None,
         }
     }
 }
@@ -501,6 +552,62 @@ impl LocalSyncRunReport {
             }
             LocalSyncRunOutcome::Unconfirmed => OperationCompletion::Unconfirmed,
             _ => OperationCompletion::GoalNotMet,
+        }
+    }
+
+    /// Read the original request and exact-run evidence without making any calls.
+    /// To recover details, use the existing receipt and read-only observer.
+    pub fn operation_summary(&self) -> OperationSummary<'_, LocalSyncRunEffect> {
+        let original_error = self
+            .initial
+            .as_ref()
+            .and_then(|result| result.as_ref().err());
+        let observation_error = self.observation_error.as_ref();
+        let observation = if self.terminal.is_some() || !self.results.is_empty() {
+            OperationObservation::OriginalOperation
+        } else {
+            OperationObservation::Unverified
+        };
+        let next_step = match self.outcome {
+            LocalSyncRunOutcome::Completed => OperationNextStep::Done,
+            _ if observation_error.is_some_and(access_refused) => {
+                OperationNextStep::CheckReadAccess
+            }
+            LocalSyncRunOutcome::Rejected => OperationNextStep::CheckWriteAccess,
+            _ if matches!(observation_error, Some(Error::IdentityMismatch { .. })) => {
+                OperationNextStep::VerifyTarget
+            }
+            LocalSyncRunOutcome::Unconfirmed | LocalSyncRunOutcome::PartiallyCompleted
+                if self.receipt.is_some() && observation_error.is_some() =>
+            {
+                OperationNextStep::ObserveOriginal
+            }
+            LocalSyncRunOutcome::Unconfirmed => OperationNextStep::ReadCurrentState,
+            _ => OperationNextStep::ReviewBeforeNewOperation,
+        };
+        let (dispatch, reply) = if self.initial.is_none() && self.receipt.is_some() {
+            (
+                OperationDispatch::NotApplicable,
+                OperationReply::NotApplicable,
+            )
+        } else {
+            (self.write.into(), self.write.into())
+        };
+        OperationSummary {
+            dispatch,
+            reply,
+            completion: self.completion(),
+            observation,
+            effect: LocalSyncRunEffect {
+                outcome: self.outcome,
+                verified_completed: self.verified_completed,
+                observed_rows: self.results.len(),
+                terminal_verified: self.terminal.is_some(),
+            },
+            original_error,
+            observation_error,
+            persistence_error: self.persistence_error.as_ref(),
+            next_step,
         }
     }
 }
@@ -544,6 +651,9 @@ impl fmt::Display for LocalSyncRunReport {
             if let Some(Err(source)) = &self.initial {
                 write!(f, " {source}")?;
             }
+        }
+        if self.persistence_error.is_some() {
+            f.write_str(" The application could not save the original run receipt. Keep the receipt from this report for a later read.")?;
         }
         Ok(())
     }
@@ -618,6 +728,19 @@ pub struct LocalSyncRegistrationReport {
 }
 
 impl LocalSyncRegistrationReport {
+    /// Read whether the selected registration was found. Scheduling and file effects are separate.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, LocalSyncRegistrationOutcome> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(self.observed.is_some()),
+            self.outcome,
+            self.original.as_ref().err(),
+            self.observation_error.as_ref(),
+        )
+    }
+
     /// Summarize registration only. Runtime automation and file effects have
     /// their own evidence.
     pub fn completion(&self) -> OperationCompletion {

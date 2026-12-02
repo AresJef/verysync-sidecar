@@ -87,6 +87,24 @@ pub struct ResourceRelocationReport {
 }
 
 impl ResourceRelocationReport {
+    /// Read the original request and the later source and destination classification.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, ResourceRelocationOutcome> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(matches!(
+                self.outcome,
+                ResourceRelocationOutcome::ExpectedStateObserved
+                    | ResourceRelocationOutcome::PartiallyObserved
+                    | ResourceRelocationOutcome::CurrentStateDiffers
+            )),
+            self.outcome,
+            self.original.as_ref().err(),
+            self.observation_error.as_ref(),
+        )
+    }
+
     /// Classify current file effects. Inspect `original` to check acknowledgment.
     pub fn completion(&self) -> OperationCompletion {
         match self.outcome {
@@ -141,6 +159,27 @@ pub struct ResourceRemovalReport {
 }
 
 impl ResourceRemovalReport {
+    /// Read the original DELETE evidence and the last verified path observation.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, ResourceRemovalOutcome> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(matches!(
+                self.outcome,
+                ResourceRemovalOutcome::AlreadyAbsent
+                    | ResourceRemovalOutcome::ObservedAbsent
+                    | ResourceRemovalOutcome::PartialDirectoryChange
+                    | ResourceRemovalOutcome::StillPresent
+            )),
+            self.outcome,
+            self.original
+                .as_ref()
+                .and_then(|reply| reply.as_ref().err()),
+            self.observation_error.as_ref(),
+        )
+    }
+
     /// Classify the path-state goal. The original reply remains separate.
     pub fn completion(&self) -> OperationCompletion {
         match self.outcome {

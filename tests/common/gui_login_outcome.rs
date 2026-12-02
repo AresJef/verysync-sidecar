@@ -59,7 +59,10 @@ fn options(server: &ScriptedServer) -> TestResult<GuiLoginOptions> {
 
 #[tokio::test]
 async fn gui_logout_workflow_preserves_request_and_fresh_cookie_evidence() -> TestResult {
-    use verysync_sidecar::{GuiLogoutOutcome as Outcome, OperationOptions};
+    use verysync_sidecar::{
+        GuiLogoutOutcome as Outcome, OperationNextStep, OperationObservation, OperationOptions,
+        OperationReply,
+    };
     let identity = || Reply::json(json!({"myID":ID}));
     for (before, original, after, expected) in [
         (401, None, None, Outcome::AlreadyRejected),
@@ -103,6 +106,23 @@ async fn gui_logout_workflow_preserves_request_and_fresh_cookie_evidence() -> Te
             original.is_some_and(|code| code != 0)
         );
         assert!(!format!("{report} {report:?}").contains(SESSION));
+        let summary = report.operation_summary();
+        assert_eq!(summary.effect, expected);
+        if expected == Outcome::CookieRejected {
+            assert_eq!(summary.observation, OperationObservation::CurrentState);
+            assert_eq!(summary.next_step, OperationNextStep::Done);
+        }
+        if expected == Outcome::Unconfirmed {
+            assert_eq!(
+                summary.reply,
+                OperationReply::HttpComplete { status: Some(200) }
+            );
+            assert_eq!(summary.observation, OperationObservation::Unverified);
+        }
+        println!(
+            "sdk31 11 before={before} original={original:?} after={after:?}: {report} {}",
+            summary.next_step
+        );
         if original == Some(0) {
             assert!(matches!(
                 report.original,
@@ -432,19 +452,26 @@ async fn reports_a_verified_session_under_the_explicit_version_policy() -> TestR
 
 #[tokio::test]
 async fn gui_credential_workflow_reauthenticates_only_an_eligible_read() -> TestResult {
-    use verysync_sidecar::{OperationCompletion, OperationOptions, ReadRetryDecision};
+    use verysync_sidecar::{
+        OperationCompletion, OperationDiagnosticCause, OperationDiagnosticEventKind,
+        OperationDiagnosticWrite, OperationDiagnostics, OperationOptions, ReadRetryDecision,
+    };
     let identity = || Reply::json(json!({"myID":ID,"startTime":"generation-one"}));
     let gui = || {
         Reply::json(json!({"enabled":true,"authMode":"static","user":USER,
         "password":"synthetic-native-hash","apiKey":KEY}))
     };
     let normal = || engine_version("v2.33.2");
-    for (client_retry, operation_retry, first_status, decision) in [
+    let cases = [
         (false, true, 0, ReadRetryDecision::Disabled),
         (true, false, 0, ReadRetryDecision::Disabled),
         (true, true, 403, ReadRetryDecision::CauseNotEligible),
         (true, true, 0, ReadRetryDecision::Permitted),
-    ] {
+    ];
+    for (trace_enabled, (client_retry, operation_retry, first_status, decision)) in [false, true]
+        .into_iter()
+        .flat_map(|enabled| cases.map(|case| (enabled, case)))
+    {
         let recover = decision == ReadRetryDecision::Permitted;
         let mut replies = vec![
             normal(),
@@ -476,7 +503,13 @@ async fn gui_credential_workflow_reauthenticates_only_an_eligible_read() -> Test
         if client_retry {
             client = client.with_transient_read_retries();
         }
+        let trace = OperationDiagnostics::new();
         let options = OperationOptions::new(Duration::from_secs(3));
+        let options = if trace_enabled {
+            options.with_diagnostics(trace.clone())
+        } else {
+            options
+        };
         let options = if operation_retry {
             options
         } else {
@@ -501,9 +534,40 @@ async fn gui_credential_workflow_reauthenticates_only_an_eligible_read() -> Test
             }
         );
         assert!(report.write.dispatched && report.write.response_complete);
+        let summary = report.operation_summary();
+        assert_eq!(
+            summary.reply,
+            verysync_sidecar::OperationReply::HttpComplete { status: Some(200) }
+        );
+        assert_eq!(summary.effect, recover.then_some(true));
+        println!("sdk31 12 recovered={recover}: {}", summary.next_step);
         let debug = format!("{report:?}");
-        for secret in [USER, PASSWORD, SESSION, CSRF] {
-            assert!(!debug.contains(secret));
+        let trace = trace.snapshot();
+        let encoded = String::from_utf8(trace.encode()?)?;
+        for secret in [USER, PASSWORD, SESSION, CSRF, KEY] {
+            assert!(!debug.contains(secret) && !encoded.contains(secret));
+        }
+        if trace_enabled {
+            assert_eq!(trace.writes[&OperationDiagnosticWrite::Management], 1);
+            assert_eq!(
+                trace
+                    .writes
+                    .get(&OperationDiagnosticWrite::GuiLogin)
+                    .copied()
+                    .unwrap_or(0),
+                u64::from(recover)
+            );
+            assert!(trace.first_failure.is_some());
+            assert_eq!(trace.last_verified_read.is_some(), recover);
+            assert_eq!(trace.completion, Some(report.completion()));
+            if first_status == 403 {
+                assert!(trace.events.iter().any(|event| event.kind
+                    == OperationDiagnosticEventKind::Failure(OperationDiagnosticCause::Http {
+                        status: 403
+                    })));
+            }
+        } else {
+            assert!(trace.events.is_empty());
         }
         let requests = server.finish().await?;
         assert_eq!(
@@ -526,6 +590,10 @@ async fn gui_credential_workflow_reauthenticates_only_an_eligible_read() -> Test
                 .filter(|r| r.starts_with("GET /prefix/rest/system/version "))
                 .count(),
             if recover { 5 } else { 3 }
+        );
+        println!(
+            "section31 GUI paired trace_enabled={trace_enabled} client_retry={client_retry} operation_retry={operation_retry} first_status={first_status} decision={decision:?} total_requests={} patch_count=1",
+            requests.len()
         );
     }
     Ok(())

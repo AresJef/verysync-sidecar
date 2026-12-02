@@ -410,7 +410,7 @@ pub(super) fn prepare_bound(
     })
 }
 
-fn read_persisted_identity(path: &Path) -> Result<DeviceId> {
+pub(super) fn read_persisted_identity(path: &Path) -> Result<DeviceId> {
     let mut text = String::new();
     native::open_private(path, true)
         .map_err(|error| io_error("read persisted identity", error))?

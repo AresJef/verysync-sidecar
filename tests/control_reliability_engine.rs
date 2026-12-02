@@ -1032,7 +1032,8 @@ async fn native_old_owner_generation_cannot_shutdown_restarted_same_device() -> 
 async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> TestResult {
     use control_native_request_log::LogWindow;
     use verysync_sidecar::{
-        CreateDeviceOptions, DevicePatch, RawMethod, RawRequest, RequestEffect,
+        CreateDeviceOptions, DevicePatch, OperationDiagnosticCause, RawMethod, RawRequest,
+        RequestEffect,
     };
 
     let executable = app_executable()?;
@@ -1050,6 +1051,7 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
     let peer = peer_owner.client().instance().device_id.clone();
     confirmed_exit(&mut peer_owner).await?;
 
+    let stage = std::cell::Cell::new("read_original_configuration");
     let report: TestResult<Value> = async {
         let id = owner.client().instance().device_id.clone();
         let before_generation = owner.control_generation();
@@ -1064,7 +1066,9 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
         let folder = FolderId::parse("device-recovery-fixture")?;
         let registration =
             CreateDeviceOptions::new(peer.clone()).settings(DevicePatch::default().paused(true));
+        stage.set("register_fixture_peer");
         owner.client().create_device(&registration).await?;
+        stage.set("create_fixture_folder");
         let created = owner
             .client()
             .create_folder(
@@ -1082,6 +1086,7 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
             RequestEffect::MayModify,
         )?
         .json_body(&json!({"devices":devices}))?;
+        stage.set("attach_fixture_peer");
         let result = owner.client().raw_request(&attach).await?;
         assert!((200..300).contains(&result.status()));
 
@@ -1098,6 +1103,7 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
             },
         )
         .await?;
+        stage.set("submit_original_delete");
         let removed = launch_app(
             &executable,
             "remove-device",
@@ -1110,6 +1116,7 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
         .await?;
         assert_eq!(removed.code, 2);
         assert_eq!(removed.output["submission"], "possibly_submitted");
+        stage.set("observe_registration_absence");
         assert!(!owner
             .client()
             .devices()
@@ -1118,6 +1125,7 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
             .any(|item| item.device_id == peer));
         assert_eq!(std::fs::read(&sample)?, RETAINED_FILE);
 
+        stage.set("restart_original_owner");
         owner.restart(PROGRAM_WAIT).await?;
         assert_eq!(owner.client().instance().device_id, id);
         assert_ne!(owner.control_generation(), before_generation);
@@ -1130,6 +1138,7 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
         let checkpoint = std::fs::read(journal.join("receipt.json"))?;
         let window = LogWindow::new(owner.state_directory(), owner_address, key)?;
         window.open().await?;
+        stage.set("read_back_after_restart");
         let absent = launch_app(&executable, "observe-device", &journal, &observe_input).await?;
         let first_reads = window.close().await?;
         assert_eq!(absent.code, 0);
@@ -1140,9 +1149,11 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
 
         // An independent owner action registers the same ID again outside both
         // observation windows. An old receipt must report the new live state.
+        stage.set("reregister_fixture_peer");
         owner.client().create_device(&registration).await?;
         let window = LogWindow::new(owner.state_directory(), owner_address, key)?;
         window.open().await?;
+        stage.set("read_back_reregistered_peer");
         let returned = launch_app(&executable, "observe-device", &journal, &observe_input).await?;
         let second_reads = window.close().await?;
         assert_eq!(returned.code, 0);
@@ -1164,6 +1175,7 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
             );
             assert_eq!(observation["modifications_received"], 0);
         }
+        stage.set("check_request_and_file_witnesses");
         let rows = witness.rows()?;
         let changes = rows
             .iter()
@@ -1189,6 +1201,16 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
     }
     .await;
     let exit = confirmed_exit(&mut owner).await;
+    if let Err(error) = &report {
+        let cause = error
+            .downcast_ref::<verysync_sidecar::Error>()
+            .map(OperationDiagnosticCause::from_error);
+        println!(
+            "section31 native device first failure stage={} cause={cause:?} owned_cleanup={}",
+            stage.get(),
+            exit.is_ok()
+        );
+    }
     let mut report = report?;
     exit?;
     report["owned_cleanup_verified"] = true.into();

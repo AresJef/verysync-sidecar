@@ -169,7 +169,7 @@ impl Client {
             None,
         );
         let (status, body) = self
-            .send_upgrade(operation, request, false, progress)
+            .send_upgrade(operation, request, false, progress, None)
             .await
             .map_err(classify_release_unavailable)?;
         let value: KernelUpgradeCheck =
@@ -225,7 +225,7 @@ impl Client {
             None,
         );
         let (status, body) = self
-            .send_upgrade(operation, request, true, progress.as_ref())
+            .send_upgrade(operation, request, true, progress.as_ref(), None)
             .await
             .map_err(classify_release_unavailable)?;
         acknowledge(operation, status, body)
@@ -348,9 +348,10 @@ impl Client {
             .multipart(reqwest::multipart::Form::new().part("file", part));
         if let Some(context) = context {
             context.phase(OperationPhase::Submitting);
+            context.note_diagnostic_write(crate::OperationDiagnosticWrite::ProgramUpload);
         }
         let (status, body) = self
-            .send_upgrade(operation, request, true, progress)
+            .send_upgrade(operation, request, true, progress, context)
             .await?;
         acknowledge(operation, status, body)
     }
@@ -361,6 +362,7 @@ impl Client {
         request: reqwest::RequestBuilder,
         mutation: bool,
         progress: Option<&UpgradeProgress>,
+        context: Option<&OperationContext>,
     ) -> Result<(u16, Vec<u8>)> {
         let Some(progress) = progress else {
             return self
@@ -378,6 +380,9 @@ impl Client {
             mutation,
             self.connection.response_limit,
             |status| {
+                if let Some(context) = context {
+                    context.note_diagnostic_response(status, false);
+                }
                 progress.dispatch(UpgradeDispatch::Http {
                     status: Some(status),
                     complete: false,
@@ -385,6 +390,9 @@ impl Client {
             },
         )
         .await?;
+        if let Some(context) = context {
+            context.note_diagnostic_response(response.status, true);
+        }
         progress.dispatch(UpgradeDispatch::Http {
             status: Some(response.status),
             complete: true,

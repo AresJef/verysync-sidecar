@@ -503,6 +503,25 @@ pub struct VerifiedRestoreReport {
 }
 
 impl VerifiedRestoreReport {
+    /// Read the original restore evidence and the verified selected file bytes.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, &[RestoreFileObservation]> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(
+                self.files.iter().any(|file| file.current_matches.is_some()),
+            ),
+            &self.files,
+            self.original.as_ref().err(),
+            self.observation_error.as_ref().or_else(|| {
+                self.files
+                    .iter()
+                    .find_map(|file| file.observation_error.as_ref())
+            }),
+        )
+    }
+
     /// Classify only the selected file bytes on this instance.
     pub fn completion(&self) -> crate::OperationCompletion {
         use crate::OperationCompletion as Completion;

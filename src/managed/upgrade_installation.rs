@@ -10,10 +10,12 @@ use super::{
 use crate::{
     client::{classify_control_read_trust, retry_delay},
     operation_options::OperationContext,
+    operation_summary::access_refused,
     upgrade_receipt::UpgradeAttempt,
-    Client, Error, LocalProgram, OfficialProgram, OperationCompletion, OperationOptions,
-    OperationPhase, ReadRetryDecision, Result, UpgradeAction, UpgradeCheckpoint, UpgradeDispatch,
-    UpgradeOperationResult, UpgradeOutcome,
+    Client, Error, LocalProgram, OfficialProgram, OperationCompletion, OperationNextStep,
+    OperationObservation, OperationOptions, OperationPhase, OperationSummary, ReadRetryDecision,
+    Result, UpgradeAction, UpgradeCheckpoint, UpgradeDispatch, UpgradeOperationResult,
+    UpgradeOutcome,
 };
 
 const CHECK: &str = "check the running VerySync program before installation";
@@ -74,6 +76,18 @@ pub struct KernelInstallationReport {
     pub persistence_error: Option<Error>,
 }
 
+/// Independent observations of an upgrade's executable and readiness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct KernelInstallationEffect {
+    /// The executable comparison, including any reason it was unverified.
+    pub program: Option<UpgradeProgramMatch>,
+    /// Whether the original owned process had exited before the disk check.
+    pub original_exit_observed: bool,
+    /// Management readiness, if requested by the original entry point.
+    pub readiness: Option<KernelReadinessOutcome>,
+}
+
 impl KernelInstallationReport {
     /// Summarize whether the target executable was verified on disk.
     pub fn completion(&self) -> OperationCompletion {
@@ -83,6 +97,63 @@ impl KernelInstallationReport {
             }
             KernelInstallationOutcome::Unconfirmed => OperationCompletion::Unconfirmed,
             _ => OperationCompletion::GoalNotMet,
+        }
+    }
+
+    /// Read the recorded upload and the executable comparison separately.
+    /// A verified file leaves a lost upload reply unknown.
+    pub fn operation_summary(&self) -> OperationSummary<'_, KernelInstallationEffect> {
+        let (dispatch, reply) = self.installation.receipt.dispatch().operation_evidence();
+        let original_error = self.installation.result.as_ref().err();
+        let program = if self.outcome == KernelInstallationOutcome::AlreadyInstalled {
+            Some(UpgradeProgramMatch::Target)
+        } else {
+            self.disk.as_ref().map(|disk| disk.comparison)
+        };
+        let observation_error = self
+            .verification_error
+            .as_ref()
+            .or_else(|| self.disk.as_ref().and_then(|disk| disk.source.as_ref()));
+        let next_step = match self.completion() {
+            OperationCompletion::Completed => OperationNextStep::Done,
+            _ if original_error.is_some_and(access_refused)
+                && self.installation.receipt.outcome() != UpgradeOutcome::Unknown =>
+            {
+                OperationNextStep::CheckWriteAccess
+            }
+            OperationCompletion::Unconfirmed if self.original_exit.is_none() => {
+                OperationNextStep::ObserveOriginal
+            }
+            OperationCompletion::Unconfirmed => OperationNextStep::ReadCurrentState,
+            _ => OperationNextStep::ReviewBeforeNewOperation,
+        };
+        OperationSummary {
+            dispatch,
+            reply,
+            completion: self.completion(),
+            observation: if matches!(
+                program,
+                Some(
+                    UpgradeProgramMatch::Target
+                        | UpgradeProgramMatch::Previous
+                        | UpgradeProgramMatch::Other
+                )
+            ) {
+                OperationObservation::CurrentState
+            } else if self.original_exit.is_some() {
+                OperationObservation::OriginalOperation
+            } else {
+                OperationObservation::Unverified
+            },
+            effect: KernelInstallationEffect {
+                program,
+                original_exit_observed: self.original_exit.is_some(),
+                readiness: None,
+            },
+            original_error,
+            observation_error,
+            persistence_error: self.persistence_error.as_ref(),
+            next_step,
         }
     }
 }
@@ -193,6 +264,18 @@ impl KernelReadinessReport {
             KernelReadinessOutcome::InstallationUnconfirmed => self.installation.completion(),
         }
     }
+
+    /// Read the original upload, verified executable, and readiness independently.
+    pub fn operation_summary(&self) -> OperationSummary<'_, KernelInstallationEffect> {
+        let mut summary = self.installation.operation_summary();
+        summary.completion = self.completion();
+        summary.effect.readiness = Some(self.outcome);
+        if self.outcome == KernelReadinessOutcome::InstalledReadinessUnconfirmed {
+            summary.observation_error = self.readiness_error.as_ref();
+            summary.next_step = OperationNextStep::ReadCurrentState;
+        }
+        summary
+    }
 }
 
 impl fmt::Display for KernelReadinessReport {
@@ -231,6 +314,9 @@ impl ManagedInstance {
         let result = self
             .install_fixed_kernel(archive.into(), target, &context, context.deadline)
             .await;
+        if let Ok(report) = &result {
+            context.finish_diagnostics(report.completion());
+        }
         context.phase(OperationPhase::Finished);
         result
     }
@@ -254,6 +340,9 @@ impl ManagedInstance {
         let result = self
             .upgrade_fixed_kernel_ready(archive.into(), target, &context)
             .await;
+        if let Ok(report) = &result {
+            context.finish_diagnostics(report.completion());
+        }
         context.phase(OperationPhase::Finished);
         result
     }
@@ -508,6 +597,7 @@ impl ManagedInstance {
     ) {
         if already_installed {
             report.outcome = KernelInstallationOutcome::AlreadyInstalled;
+            context.note_verified_read();
             return;
         }
         if !matches!(
@@ -531,6 +621,9 @@ impl ManagedInstance {
             .await;
         match verified {
             Ok(final_disk) => {
+                if final_disk.current_sha256.is_some() {
+                    context.note_verified_read();
+                }
                 report.outcome = match final_disk.comparison {
                     UpgradeProgramMatch::Target => KernelInstallationOutcome::Installed,
                     UpgradeProgramMatch::Previous => {

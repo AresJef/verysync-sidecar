@@ -3,10 +3,12 @@
 use std::{fmt, time::Duration};
 
 use super::{
-    bootstrap::RestartOrigin, shutdown, ManagedExit, ManagedInstance, ManagedShutdownReport,
+    bootstrap::RestartOrigin, shutdown, ManagedExit, ManagedInstance, ManagedLifecycleEffect,
+    ManagedShutdownReport,
 };
 use crate::{
-    Error, LocalProgram, OperationCompletion, OperationOptions, OperationPhase, ProgramInfo, Result,
+    Error, LocalProgram, OperationCompletion, OperationNextStep, OperationOptions, OperationPhase,
+    OperationSummary, ProgramInfo, Result,
 };
 
 const START: &str = "start the selected owned program";
@@ -49,6 +51,26 @@ impl ManagedRestartReport {
             None if !self.shutdown.request.dispatched => OperationCompletion::GoalNotMet,
             None => OperationCompletion::Unconfirmed,
         }
+    }
+
+    /// Read the original shutdown, its exit evidence and whether the new owner is ready.
+    pub fn operation_summary(&self) -> OperationSummary<'_, ManagedLifecycleEffect<'_>> {
+        let mut summary = self.shutdown.operation_summary();
+        summary.completion = self.completion();
+        summary.effect.startup_attempted = self.startup_attempted;
+        summary.effect.transition = self.transition.as_ref();
+        if self.transition.is_some() {
+            summary.next_step = OperationNextStep::Done;
+        } else if summary.completion == OperationCompletion::PartiallyCompleted {
+            summary.observation_error = self.startup_error.as_ref();
+            summary.next_step =
+                if matches!(self.startup_error, Some(Error::IdentityMismatch { .. })) {
+                    OperationNextStep::VerifyTarget
+                } else {
+                    OperationNextStep::ReadCurrentState
+                };
+        }
+        summary
     }
 }
 
@@ -130,6 +152,7 @@ impl ManagedInstance {
                 Err(source) => report.startup_error = Some(source),
             }
         }
+        context.finish_diagnostics(report.completion());
         context.phase(OperationPhase::Finished);
         Ok(report)
     }
@@ -223,7 +246,7 @@ impl ManagedInstance {
     }
 }
 
-fn normal_stop(exit: &ManagedExit) -> bool {
+pub(super) fn normal_stop(exit: &ManagedExit) -> bool {
     exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0)
 }
 

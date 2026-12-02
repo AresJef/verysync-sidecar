@@ -12,10 +12,15 @@ use std::{
 use tokio::sync::{mpsc, watch, Mutex, OwnedMutexGuard};
 
 use super::{
-    ManagedControlGeneration, ManagedExit, ManagedExitObservation, ManagedExitObservationOutcome,
-    ManagedInstance,
+    restart::normal_stop, ManagedControlGeneration, ManagedExit, ManagedExitObservation,
+    ManagedExitObservationOutcome, ManagedInstance, ProgramTransition,
 };
-use crate::{operation_options::OperationContext, Error, OperationOptions, OperationPhase, Result};
+use crate::{
+    operation_diagnostics::DiagnosticRun, operation_options::OperationContext,
+    operation_summary::access_refused, Error, OperationCompletion, OperationDiagnosticEventKind,
+    OperationDiagnosticWrite, OperationNextStep, OperationObservation, OperationOptions,
+    OperationPhase, OperationSummary, Result,
+};
 
 const SHUTDOWN: &str = crate::error::GRACEFUL_SHUTDOWN_OPERATION;
 
@@ -38,6 +43,20 @@ pub struct ManagedShutdownReport {
     pub later: Option<Result<ManagedExitObservation>>,
 }
 
+/// What an owned stop or restart established about the process and state.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct ManagedLifecycleEffect<'a> {
+    /// Verified exit facts for the original process tree, when available.
+    pub exit: Option<&'a ManagedExit>,
+    /// A separate read-only exit observation after the initial wait.
+    pub exit_observation: Option<&'a ManagedExitObservation>,
+    /// Whether a restart reached the new startup phase.
+    pub startup_attempted: bool,
+    /// Both program identities and verified new readiness after a restart.
+    pub transition: Option<&'a ProgramTransition>,
+}
+
 impl ManagedShutdownReport {
     /// Return the first or later confirmed exit, including actual exit code,
     /// state release and whether a force operation was observed.
@@ -53,12 +72,68 @@ impl ManagedShutdownReport {
             _ => None,
         }
     }
+
+    /// Read the original shutdown request and the available exact exit evidence.
+    pub fn operation_summary(&self) -> OperationSummary<'_, ManagedLifecycleEffect<'_>> {
+        let exit = self.confirmed_exit();
+        let original_error = self.original.as_ref().err();
+        let (completion, next_step) = match exit {
+            Some(exit) if normal_stop(exit) => {
+                (OperationCompletion::Completed, OperationNextStep::Done)
+            }
+            Some(exit) if exit.tree_stopped => (
+                OperationCompletion::PartiallyCompleted,
+                OperationNextStep::ReviewBeforeNewOperation,
+            ),
+            _ if self.request.response_complete && original_error.is_some_and(access_refused) => (
+                OperationCompletion::GoalNotMet,
+                OperationNextStep::CheckWriteAccess,
+            ),
+            None if !self.request.dispatched => (
+                OperationCompletion::GoalNotMet,
+                OperationNextStep::ObserveOriginal,
+            ),
+            _ => (
+                OperationCompletion::Unconfirmed,
+                OperationNextStep::ObserveOriginal,
+            ),
+        };
+        let later = self.later.as_ref().map(Result::as_ref);
+        OperationSummary {
+            dispatch: self.request.into(),
+            reply: self.request.into(),
+            completion,
+            observation: if exit.is_some() {
+                OperationObservation::OriginalOperation
+            } else {
+                OperationObservation::Unverified
+            },
+            effect: ManagedLifecycleEffect {
+                exit,
+                exit_observation: later.and_then(std::result::Result::ok),
+                startup_attempted: false,
+                transition: None,
+            },
+            original_error,
+            observation_error: later.and_then(std::result::Result::err),
+            persistence_error: None,
+            next_step,
+        }
+    }
 }
 
 impl fmt::Display for ManagedShutdownReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.confirmed_exit().is_some() {
-            return f.write_str("The original VerySync instance stopped and released its state.");
+        if let Some(exit) = self.confirmed_exit() {
+            return f.write_str(if normal_stop(exit) {
+                "The original VerySync instance stopped and released its state."
+            } else if exit.tree_stopped && exit.state_released {
+                "The original VerySync process tree exited without a normal shutdown. Check the saved state before starting it again."
+            } else if exit.tree_stopped {
+                "The original process tree stopped. State release is still unconfirmed. Check that state before reusing it."
+            } else {
+                "The original process exited. Check whether any of its processes are still running before reusing its state."
+            });
         }
         if !self.request.dispatched {
             return f.write_str("The wait ended before submitting a shutdown request. Check the original instance before taking further action.");
@@ -80,6 +155,7 @@ pub(crate) struct ShutdownRequestTracking {
     wire: Arc<EvidenceMutex<ShutdownRequestEvidence>>,
     cancel: Option<watch::Receiver<bool>>,
     progress: Option<mpsc::Sender<OperationPhase>>,
+    diagnostics: Option<DiagnosticRun>,
 }
 
 impl ShutdownRequestTracking {
@@ -88,6 +164,7 @@ impl ShutdownRequestTracking {
             wire: Arc::default(),
             cancel: context.cancelled_on(),
             progress: context.progress_sender(),
+            diagnostics: context.diagnostic_run(),
         }
     }
 
@@ -102,6 +179,14 @@ impl ShutdownRequestTracking {
 
     pub(crate) fn dispatched(&self) {
         self.update(|evidence| evidence.dispatched = true);
+        if let Some(trace) = &self.diagnostics {
+            trace.record(OperationDiagnosticEventKind::Phase(
+                OperationPhase::Submitting,
+            ));
+            trace.record(OperationDiagnosticEventKind::Write(
+                OperationDiagnosticWrite::NormalShutdown,
+            ));
+        }
         if let Some(progress) = &self.progress {
             let _ = progress.try_send(OperationPhase::Submitting);
         }
@@ -112,6 +197,9 @@ impl ShutdownRequestTracking {
             evidence.status = Some(status);
             evidence.response_complete = complete;
         });
+        if let Some(trace) = &self.diagnostics {
+            trace.record(OperationDiagnosticEventKind::Response { status, complete });
+        }
     }
 
     fn evidence(&self) -> ShutdownRequestEvidence {
@@ -217,6 +305,7 @@ impl ManagedInstance {
     ) -> Result<ManagedShutdownReport> {
         let context = options.start()?;
         let report = self.shutdown_before(&context, context.deadline).await;
+        context.finish_diagnostics(report.operation_summary().completion);
         context.phase(OperationPhase::Finished);
         Ok(report)
     }
@@ -261,13 +350,17 @@ impl ManagedInstance {
         } else {
             None
         };
-        ManagedShutdownReport {
+        let report = ManagedShutdownReport {
             generation,
             initial_limit,
             request: tracking.evidence(),
             original,
             later,
+        };
+        if report.confirmed_exit().is_some() {
+            context.note_verified_read();
         }
+        report
     }
 
     /// Explicitly terminate only this owner's native process group/Job and wait.

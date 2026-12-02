@@ -394,6 +394,10 @@ impl StoppedProgramObservation {
         let record = read_generation(&self.path)?;
         Ok(record.generation == generation && record.stopped_program == Some(old_program))
     }
+
+    pub(super) fn device_id(&self) -> Result<crate::DeviceId> {
+        super::bootstrap::read_persisted_identity(&self.path.join(".verysync-sidecar-identity"))
+    }
 }
 
 fn lock_for_observation(file: &File, lock: crate::ManagedStateLock) -> Result<()> {

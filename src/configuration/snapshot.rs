@@ -320,6 +320,21 @@ pub struct ConfigurationSaveReport {
 }
 
 impl ConfigurationSaveReport {
+    /// Read whether the current scope matches. Inspect application status separately.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, Option<bool>> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(self.configuration.is_some()),
+            self.scope_matches,
+            self.original.as_ref().err(),
+            self.observation_error
+                .as_ref()
+                .or(self.application_error.as_ref()),
+        )
+    }
+
     /// Classify the configuration values. Inspect application state separately.
     pub fn completion(&self) -> crate::OperationCompletion {
         use crate::OperationCompletion as Completion;

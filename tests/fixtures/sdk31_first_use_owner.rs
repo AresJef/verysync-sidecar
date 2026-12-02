@@ -1,0 +1,50 @@
+//! Hold the exact synthetic engine while a separate application borrows it.
+
+use std::{fs, path::PathBuf, time::Duration};
+use verysync_sidecar::{LocalProgram, ManagedInstance, ManagedOptions, ManagementEndpoint};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let program = args.next().ok_or("missing private program")?;
+    let state = PathBuf::from(args.next().ok_or("missing private state")?);
+    let url = args.next().ok_or("missing private listener")?;
+    let ready = PathBuf::from(args.next().ok_or("missing private rendezvous file")?);
+    let options = ManagedOptions::new(
+        LocalProgram::new(program)?,
+        &state,
+        ManagementEndpoint::http(url.to_str().ok_or("invalid loopback URL")?)?,
+    )?;
+    let mut core = ManagedInstance::start(options).await?;
+    let owned: Result<(), Box<dyn std::error::Error>> = async {
+        let settings = rmpv::decode::read_value(&mut fs::File::open(state.join("setting.dat"))?)?;
+        let key = settings["4"]["6"].as_str().ok_or("fixture key missing")?;
+        let pending = ready.with_extension("pending");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        serde_json::to_writer(
+            options.open(&pending)?,
+            &serde_json::json!({
+                "pid": core.process_id(),
+                "device_id": core.client().instance().device_id.as_str(),
+                "version": core.client().instance().version.version,
+                "key": key,
+            }),
+        )?;
+        fs::rename(pending, &ready)?;
+        tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new())).await??;
+        Ok(())
+    }
+    .await;
+    let exit = core.shutdown(Duration::from_secs(20)).await?;
+    if exit.forced || exit.code != Some(0) || !exit.tree_stopped || !exit.state_released {
+        return Err("The synthetic engine did not confirm a normal exit.".into());
+    }
+    println!("The exact fixture engine exited normally and released its state.");
+    owned
+}

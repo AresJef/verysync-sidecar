@@ -2,6 +2,16 @@
 
 ## 0.1.2 (unreleased)
 
+- Follow three [first-use guides](docs/public/first-success.md) for connecting
+  to an existing instance, managing an owned instance, and delivering one file.
+- Read typed operation summaries to distinguish the first reply, a verified
+  effect, and what remains unknown. Detailed startup errors distinguish core
+  creation from authenticated readiness.
+- Open saved Local Sync and upgrade receipts with a new application process.
+  An upgrade receipt can check the current program on trusted stopped state.
+- Request a bounded diagnostic sample to keep the first failure and the actual
+  write counts without recording request bodies or credentials.
+
 - Save and reopen private receipts for listener changes and device removal.
   Observe the current state on a trusted endpoint after a reply is lost.
   Late storage checkpoints cannot replace a newer saved result. The examples

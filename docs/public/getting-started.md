@@ -26,6 +26,9 @@ requires an explicit `VersionPolicy::AllowUnverified` choice.
 
 ## Choose a dedicated instance
 
+If you are using the unreleased 0.1.2 package, follow [the first-use tasks](first-success.md)
+to connect, manage a process, or deliver one file from an empty Rust project.
+
 For learning and integration tests, prepare an independent official v2.33.2
 instance with its own state directory, device identity, management credentials,
 explicit communication address and synthetic files. Do not point experiments at

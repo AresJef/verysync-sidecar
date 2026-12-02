@@ -263,6 +263,14 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
         OperationCompletion::PartiallyCompleted,
         "{first_only:#?}"
     );
+    {
+        use verysync_sidecar::{OperationDispatch, OperationNextStep, OperationObservation};
+        let summary = first_only.operation_summary();
+        assert_eq!(summary.dispatch, OperationDispatch::NotApplicable);
+        assert_eq!(summary.observation, OperationObservation::CurrentState);
+        assert_eq!(summary.next_step, OperationNextStep::ObserveOriginal);
+        println!("sdk31 31 partial: {}", summary.next_step);
+    }
     assert!(first_only.recipients[&b_id]
         .files
         .iter()
@@ -372,6 +380,14 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
         .await?;
     assert!(!matched.write.dispatched && matches!(matched.original, Ok(None)));
     assert_eq!(matched.completion(), OperationCompletion::Completed);
+    assert_eq!(
+        matched.operation_summary().next_step,
+        verysync_sidecar::OperationNextStep::Done
+    );
+    println!(
+        "sdk31 66 all named receivers: {}",
+        matched.operation_summary().next_step
+    );
     assert!(complete
         .recipients
         .values()

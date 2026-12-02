@@ -1048,7 +1048,7 @@ async fn native_ldap_bind_and_authentication_failure_preserve_api_management() -
 
 #[tokio::test]
 async fn gui_password_sessions_logout_and_api_key_management_are_independent() -> TestResult {
-    use verysync_sidecar::{GuiLogoutOutcome, OperationOptions};
+    use verysync_sidecar::{GuiLogoutOutcome, OperationDiagnostics, OperationOptions};
     let root = tempfile::Builder::new().prefix("vs-gui-auth-").tempdir()?;
     let mut core = ManagedInstance::start(options(&root.path().join("core"))?).await?;
     let endpoint = core.client().endpoint().clone();
@@ -1057,15 +1057,23 @@ async fn gui_password_sessions_logout_and_api_key_management_are_independent() -
     getrandom::fill(&mut entropy)?;
     let password: String = entropy.iter().map(|b| format!("{b:02x}")).collect();
     let credentials = GuiCredentials::new("synthetic-gui-user", password.clone())?;
+    let trace = OperationDiagnostics::new();
     let changed = core
         .client()
         .clone()
         .with_transient_read_retries()
         .set_local_gui_credentials_and_verify(
             &credentials,
-            OperationOptions::new(Duration::from_secs(15)),
+            OperationOptions::new(Duration::from_secs(15)).with_diagnostics(trace.clone()),
         )
         .await?;
+    let diagnostic = String::from_utf8(trace.snapshot().encode()?)?;
+    assert!(!diagnostic.contains(&password) && !diagnostic.contains("synthetic-gui-user"));
+    println!(
+        "section31 native GUI evidence dispatch={} response_status={:?} response_complete={} configuration_match={:?} reconnect_reads={} trace={diagnostic}",
+        changed.write.dispatched, changed.write.status, changed.write.response_complete,
+        changed.configuration_matches, changed.reconnect_attempts,
+    );
     assert_eq!(
         changed.completion(),
         OperationCompletion::Completed,

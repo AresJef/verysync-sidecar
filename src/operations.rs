@@ -72,6 +72,27 @@ pub struct ScanWorkflowReport {
 }
 
 impl ScanWorkflowReport {
+    /// Read the scan reply separately from observed folder activity. A scan cycle
+    /// cannot by itself prove that this request caused it or that files arrived.
+    pub fn operation_summary(
+        &self,
+    ) -> crate::OperationSummary<'_, &BTreeMap<FolderId, ScanFolderObservation>> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(self.folders.values().any(|folder| {
+                matches!(
+                    folder,
+                    ScanFolderObservation::CycleObserved(_) | ScanFolderObservation::Paused
+                )
+            })),
+            &self.folders,
+            self.original.as_ref().err(),
+            self.observation_error.as_ref(),
+        )
+    }
+
     /// Summarize the original request and scan evidence. A successful scan
     /// phase still provides no delivery or request-specific attribution.
     pub fn completion(&self) -> OperationCompletion {

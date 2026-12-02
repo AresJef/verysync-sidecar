@@ -112,6 +112,39 @@ pub struct ControlOperationResult<T> {
     pub result: Result<T>,
 }
 
+impl<T> ControlOperationResult<T> {
+    pub(crate) fn request_evidence(
+        &self,
+        original_error: Option<&Error>,
+    ) -> (crate::OperationDispatch, crate::OperationReply) {
+        use crate::{operation_summary::operation_cause, OperationDispatch, OperationReply};
+        let submission = self.receipt.submission();
+        let status = self.receipt.response_status();
+        let complete = matches!(submission, ControlSubmission::Acknowledged { .. })
+            || original_error.is_some_and(|source| {
+                let received = match operation_cause(source) {
+                    Error::Authentication { status } => Some(*status),
+                    Error::AccessDenied { response }
+                    | Error::LicenseRequired { response, .. }
+                    | Error::Http { response }
+                    | Error::Api { response, .. } => Some(response.status()),
+                    _ => None,
+                };
+                received.is_some() && received == status
+            });
+        let dispatch = match submission {
+            ControlSubmission::Prepared | ControlSubmission::NotSubmitted => {
+                OperationDispatch::NotDispatched
+            }
+            ControlSubmission::PossiblySubmitted if status.is_none() => {
+                OperationDispatch::PossiblyDispatched
+            }
+            _ => OperationDispatch::Dispatched,
+        };
+        (dispatch, OperationReply::http(status, complete))
+    }
+}
+
 /// A bounded, versioned private receipt for an explicitly initiated mutation.
 ///
 /// It contains the selected settings and device identity needed for a later
@@ -231,14 +264,19 @@ impl ControlOperationReceipt {
         }
     }
 
+    /// Identify the recorded action without decoding text or making any calls.
+    pub fn kind(&self) -> ControlOperationKind {
+        match self.0.intent {
+            ControlIntent::GuiListenerChange { .. } => ControlOperationKind::GuiListenerChange,
+            ControlIntent::DeviceRemoval { .. } => ControlOperationKind::DeviceRemoval,
+        }
+    }
+
     /// Prepare a redacted log record without taking over the caller's logging.
     pub fn log_event(&self) -> ControlOperationEvent {
         ControlOperationEvent {
             operation_id: self.id().to_owned(),
-            kind: match self.0.intent {
-                ControlIntent::GuiListenerChange { .. } => ControlOperationKind::GuiListenerChange,
-                ControlIntent::DeviceRemoval { .. } => ControlOperationKind::DeviceRemoval,
-            },
+            kind: self.kind(),
             submission: self.submission(),
             started_at_unix_millis: self.0.started_at_unix_millis,
             elapsed_millis: self.0.elapsed_millis,

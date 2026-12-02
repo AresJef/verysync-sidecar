@@ -167,6 +167,7 @@ impl Client {
             }
             match observed {
                 Ok((fresh, configuration)) => {
+                    context.note_verified_read();
                     let matches = configuration.enabled
                         && configuration.username == credentials.username
                         && configuration.mode == crate::GuiAuthMode::Static
@@ -177,11 +178,17 @@ impl Client {
                     if matches {
                         match context
                             .wait(context.deadline, LOGIN, async {
-                                Ok(GuiSession::login_with_outcome(login_options).await)
+                                Ok(
+                                    GuiSession::login_recording(login_options, Some(&context))
+                                        .await,
+                                )
                             })
                             .await
                         {
                             Ok(result) => {
+                                if let Err(error) = &result {
+                                    context.note_diagnostic_failure(error.cause());
+                                }
                                 report.login = Some(result);
                                 report.login_wait_error = context
                                     .wait(context.deadline, LOGIN, async {
@@ -198,6 +205,7 @@ impl Client {
             }
         }
         drop(guard);
+        context.finish_diagnostics(report.completion());
         context.phase(OperationPhase::Finished);
         Ok(report)
     }

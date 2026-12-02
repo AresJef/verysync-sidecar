@@ -311,6 +311,7 @@ fn limits(resume: bool) -> VerifiedDownloadOptions {
 
 #[tokio::test]
 async fn verified_download_native_resumes_only_matching_versions() -> TestResult {
+    use verysync_sidecar::{OperationDispatch, OperationNextStep, OperationObservation};
     let root = tempfile::Builder::new().prefix("vsdl-").tempdir()?;
     let mut core = ManagedInstance::start(options(&root.path().join("c"))?).await?;
     let result: TestResult = async {
@@ -374,6 +375,12 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
                     report.completed.as_ref().map(|r| (r.bytes, r.sha256)),
                     Some((TOTAL, expected))
                 );
+                let summary = report.operation_summary();
+                assert_eq!(summary.dispatch, OperationDispatch::NotApplicable);
+                assert_eq!(summary.observation, OperationObservation::OriginalOperation);
+                assert_eq!(summary.effect.map(|file| (file.bytes, file.sha256)), Some((TOTAL, expected)));
+                assert_eq!(summary.next_step, OperationNextStep::Done);
+                println!("sdk31 40 {label}: {report} {}", summary.next_step);
                 let destination_file = resource_faults::verify_pattern(&destination, &pattern, TOTAL)?;
                 let source_file = resource_faults::verify_pattern(&source, &pattern, TOTAL)?;
                 assert_eq!(destination_file, source_file);
@@ -403,6 +410,11 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
                     FirstFault::Close | FirstFault::HoldUntilDeadline => unreachable!(),
                 };
                 assert!(text.contains(expected_reason), "{label}: {text}");
+                let summary = first.operation_summary();
+                assert!(summary.effect.is_none());
+                assert_eq!(summary.observation, OperationObservation::Unverified);
+                assert_eq!(summary.next_step, OperationNextStep::CheckLocalDestination);
+                println!("sdk31 40 {label}: {first} {}", summary.next_step);
                 if matches!(fault, FirstFault::Replace | FirstFault::WrongSuffix) {
                     assert_retained_prefix(&first, &pattern)?;
                 }

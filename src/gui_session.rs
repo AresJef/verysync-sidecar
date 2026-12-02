@@ -273,6 +273,27 @@ pub struct GuiCredentialWorkflowReport {
 }
 
 impl GuiCredentialWorkflowReport {
+    /// Read whether the current configuration matches. The report retains the login result.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, Option<bool>> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(self.configuration.is_some()),
+            self.configuration_matches,
+            self.original.as_ref().err(),
+            self.observation_error
+                .as_ref()
+                .or(self.login_wait_error.as_ref())
+                .or_else(|| {
+                    self.login
+                        .as_ref()
+                        .and_then(|login| login.as_ref().err())
+                        .map(GuiLoginError::cause)
+                }),
+        )
+    }
+
     /// Classify observed configuration and whether the supplied credentials worked.
     pub fn completion(&self) -> OperationCompletion {
         match self.configuration_matches {
@@ -366,6 +387,7 @@ impl GuiWire {
     async fn post_login(
         &self,
         body: &serde_json::Value,
+        context: Option<&crate::operation_options::OperationContext>,
     ) -> std::result::Result<crate::RawResponse, GuiLoginError> {
         const OPERATION: &str = "log in to native GUI";
         let request = self
@@ -375,10 +397,18 @@ impl GuiWire {
                 Some(body),
             )
             .map_err(GuiLoginError::login_request_error)?;
+        if let Some(context) = context {
+            context.note_diagnostic_write(crate::OperationDiagnosticWrite::GuiLogin);
+        }
         let response =
             crate::client::send_bounded_with_status(OPERATION, request, true, self.limit)
                 .await
                 .map_err(|failure| {
+                    if let Some(context) = context {
+                        if let Some(status) = failure.status {
+                            context.note_diagnostic_response(status, false);
+                        }
+                    }
                     let refusal = match failure.status {
                         Some(401) => Error::Authentication { status: 401 },
                         Some(403) => Error::AccessDenied {
@@ -392,6 +422,9 @@ impl GuiWire {
                         confirmed_refusal: Some(Box::new(refusal)),
                     }
                 })?;
+        if let Some(context) = context {
+            context.note_diagnostic_response(response.status, true);
+        }
         crate::client::checked_response(OPERATION, response, true)
             .map_err(GuiLoginError::login_request_error)
     }
@@ -415,6 +448,13 @@ impl GuiSession {
     /// logs out an unverified session.
     pub async fn login_with_outcome(
         options: GuiLoginOptions,
+    ) -> std::result::Result<Self, GuiLoginError> {
+        Self::login_recording(options, None).await
+    }
+
+    pub(crate) async fn login_recording(
+        options: GuiLoginOptions,
+        context: Option<&crate::operation_options::OperationContext>,
     ) -> std::result::Result<Self, GuiLoginError> {
         use GuiLoginPhase::{
             BeforeLoginRequest, SessionCookieUnavailable, VerifyIdentity, VerifyVersion,
@@ -455,7 +495,7 @@ impl GuiSession {
             limit: options.limit,
         };
         let body = serde_json::json!({"username":options.credentials.username,"password":options.credentials.password,"stayLoggedIn":options.stay_logged_in,"forumUser":false});
-        let logged_in = wire.post_login(&body).await?;
+        let logged_in = wire.post_login(&body, context).await?;
         let (session_cookie, session_value) =
             native_cookie(&logged_in, "sessionid-", Some(&suffix), &wire.base)
                 .map_err(|error| SessionCookieUnavailable.error(gui_unknown(error)))?;
@@ -860,6 +900,26 @@ pub struct GuiLogoutReport {
 }
 
 impl GuiLogoutReport {
+    /// Read the original logout evidence and the latest result for this cookie.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, GuiLogoutOutcome> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(matches!(
+                self.outcome,
+                GuiLogoutOutcome::AlreadyRejected
+                    | GuiLogoutOutcome::CookieRejected
+                    | GuiLogoutOutcome::CookieStillAccepted
+            )),
+            self.outcome,
+            self.original
+                .as_ref()
+                .and_then(|reply| reply.as_ref().err()),
+            self.observation_error.as_ref(),
+        )
+    }
+
     /// Summarize access for the selected cookie and endpoint.
     pub fn completion(&self) -> OperationCompletion {
         match self.outcome {

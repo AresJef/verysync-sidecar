@@ -74,6 +74,8 @@ mod narrow_configuration_contracts;
 mod native_helper_contracts;
 #[path = "common/network_limits_contracts.rs"]
 mod network_limits_contracts;
+#[path = "common/sdk31_control_process_contracts.rs"]
+mod sdk31_control_process_contracts;
 #[path = "common/system_actions_contracts.rs"]
 mod system_actions_contracts;
 #[path = "common/target_directory_contracts.rs"]
@@ -516,8 +518,8 @@ async fn verified_upload_observes_destination_after_lost_reply_without_replaying
     use serde_json::json;
     use sha2::{Digest, Sha256};
     use verysync_sidecar::{
-        OperationOptions, PathStyle, ResourcePath, ResourceUploadConflict, ResourceVolumeId,
-        VerifiedUploadOutcome,
+        OperationNextStep, OperationObservation, OperationOptions, OperationReply, PathStyle,
+        ResourcePath, ResourceUploadConflict, ResourceVolumeId, VerifiedUploadOutcome,
     };
     let root = tempfile::tempdir()?;
     let source = root.path().join("sample.bin");
@@ -580,6 +582,15 @@ async fn verified_upload_observes_destination_after_lost_reply_without_replaying
         assert_eq!(report.outcome, expected, "{report:?}");
         assert!(report.write.dispatched);
         assert_eq!(report.write.response_complete, response != 0);
+        let summary = report.operation_summary();
+        assert_eq!(summary.effect, expected);
+        if response == 0 {
+            assert_eq!(summary.reply, OperationReply::Unobserved);
+            assert_eq!(summary.observation, OperationObservation::CurrentState);
+        } else {
+            assert_eq!(summary.next_step, OperationNextStep::CheckWriteAccess);
+        }
+        println!("sdk31 42 {expected:?}: {report} {}", summary.next_step);
         if response == 0 {
             assert!(matches!(
                 report.original,
@@ -690,7 +701,8 @@ async fn official_account_business_reports_keep_the_first_reply_and_check_the_se
 ) -> TestResult {
     use serde_json::json;
     use verysync_sidecar::{
-        OfficialAccountCredentials, OfficialAccountWorkflowOutcome as Outcome, OperationOptions,
+        OfficialAccountCredentials, OfficialAccountWorkflowOutcome as Outcome, OperationNextStep,
+        OperationObservation, OperationOptions, OperationReply,
     };
     let options = || OperationOptions::new(Duration::from_secs(3));
     let status = |account| Reply::json(json!({"myID":ID,"account":account}));
@@ -789,6 +801,18 @@ async fn official_account_business_reports_keep_the_first_reply_and_check_the_se
                 .await?
         };
         assert_eq!(report.outcome, expected_outcome, "{case}: {report:?}");
+        let summary = report.operation_summary();
+        assert_eq!(summary.effect, expected_outcome);
+        if case == "logout with lost reply" {
+            assert_eq!(summary.reply, OperationReply::Unobserved);
+            assert_eq!(summary.observation, OperationObservation::CurrentState);
+            assert_eq!(summary.next_step, OperationNextStep::Done);
+        }
+        let text = report.to_string();
+        assert!(
+            !text.contains("synthetic-only") && !format!("{report:?}").contains("synthetic-only")
+        );
+        println!("sdk31 18 {case}: {text} {}", summary.next_step);
         assert_eq!(report.write.dispatched, expected_count == 1);
         assert_eq!(
             report.write.response_complete,
@@ -1905,7 +1929,8 @@ fn complete_configuration_fixture() -> serde_json::Value {
 async fn verified_configuration_keeps_the_original_write_separate_from_the_current_values(
 ) -> TestResult {
     use verysync_sidecar::{
-        ConfigurationScope, GeneralOptionsPatch, OperationCompletion, OperationOptions,
+        ConfigurationScope, GeneralOptionsPatch, OperationCompletion, OperationNextStep,
+        OperationObservation, OperationOptions, OperationReply,
     };
     let version =
         || Reply::json(serde_json::json!({"version":"v2.33.2","os":"windows","arch":"amd64"}));
@@ -1974,6 +1999,16 @@ async fn verified_configuration_keeps_the_original_write_separate_from_the_curre
                 OperationOptions::new(Duration::from_secs(5)),
             )
             .await?;
+        let summary = report.operation_summary();
+        assert_eq!(summary.effect, report.scope_matches);
+        if case == "lost-matched" {
+            assert_eq!(summary.reply, OperationReply::Unobserved);
+            assert_eq!(summary.observation, OperationObservation::CurrentState);
+        }
+        if case == "known-refusal" {
+            assert_eq!(summary.next_step, OperationNextStep::CheckWriteAccess);
+        }
+        println!("sdk31 15 {case}: {}", summary.next_step);
         match case {
             "lost-matched" => {
                 assert!(
@@ -4499,19 +4534,26 @@ impl ScriptedServer {
         signal: Option<(usize, tokio::sync::oneshot::Sender<()>)>,
         body_gate: Option<ResponseBodyGate>,
     ) -> TestResult<Self> {
-        Self::serve(replies, signal, body_gate, None).await
+        Self::serve(replies, signal, body_gate, None, None).await
     }
     async fn with_deferred_reply(
         replies: Vec<Reply>,
         deferred: ResponseBodyGate,
     ) -> TestResult<Self> {
-        Self::serve(replies, None, None, Some(deferred)).await
+        Self::serve(replies, None, None, Some(deferred), None).await
+    }
+    async fn watch_for_extra_requests(
+        replies: Vec<Reply>,
+        client_exited: tokio::sync::oneshot::Receiver<()>,
+    ) -> TestResult<Self> {
+        Self::serve(replies, None, None, None, Some(client_exited)).await
     }
     async fn serve(
         replies: Vec<Reply>,
         mut signal: Option<(usize, tokio::sync::oneshot::Sender<()>)>,
         mut body_gate: Option<ResponseBodyGate>,
         mut deferred: Option<ResponseBodyGate>,
+        client_exited: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> TestResult<Self> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let base = format!("http://{}/prefix", listener.local_addr()?);
@@ -4628,6 +4670,13 @@ impl ScriptedServer {
             }
             while let Some(observed) = deferred_tasks.join_next().await {
                 observed??;
+            }
+            if let Some(client_exited) = client_exited {
+                tokio::select! {
+                    biased;
+                    _ = listener.accept() => return Err("observer sent an unexpected extra request".into()),
+                    exited = client_exited => exited?,
+                }
             }
             Ok(requests)
         });
@@ -6510,8 +6559,8 @@ async fn verified_file_relocation_reads_both_paths_after_one_lost_response() -> 
 #[tokio::test]
 async fn verified_resource_removal_distinguishes_absence_partial_change_and_denial() -> TestResult {
     use verysync_sidecar::{
-        OperationOptions, PathStyle, ResourceDeleteScope, ResourcePath, ResourceRemovalOutcome,
-        ResourceVolumeId,
+        OperationCompletion, OperationNextStep, OperationObservation, OperationOptions, PathStyle,
+        ResourceDeleteScope, ResourcePath, ResourceRemovalOutcome, ResourceVolumeId,
     };
     let version =
         || Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}));
@@ -6528,11 +6577,18 @@ async fn verified_resource_removal_distinguishes_absence_partial_change_and_deni
             })).collect::<Vec<_>>()
         }))
     };
+    let file = |bytes: u64, digest: &str| {
+        Reply::json(serde_json::json!({
+            "path":"/directory","name":"directory","size":bytes,"mode":420,
+            "modified":"two snapshots","isDir":false,"checksums":{"sha256":digest.repeat(32)},
+        }))
+    };
     for (case, outcome) in [
         ("absent", ResourceRemovalOutcome::AlreadyAbsent),
         ("lost-delete-reply", ResourceRemovalOutcome::ObservedAbsent),
         ("partial", ResourceRemovalOutcome::PartialDirectoryChange),
         ("permission", ResourceRemovalOutcome::Unconfirmed),
+        ("same-name-file", ResourceRemovalOutcome::StillPresent),
     ] {
         let mut replies = vec![
             version(),
@@ -6541,10 +6597,10 @@ async fn verified_resource_removal_distinguishes_absence_partial_change_and_deni
             identity(),
             identity(),
             identity(),
-            if case == "absent" {
-                missing()
-            } else {
-                directory(&["one", "two"])
+            match case {
+                "absent" => missing(),
+                "same-name-file" => file(4, "11"),
+                _ => directory(&["one", "two"]),
             },
             identity(),
         ];
@@ -6559,6 +6615,7 @@ async fn verified_resource_removal_distinguishes_absence_partial_change_and_deni
                 match case {
                     "lost-delete-reply" => missing(),
                     "partial" => directory(&["two"]),
+                    "same-name-file" => file(7, "22"),
                     _ => Reply {
                         status: 403,
                         ..Reply::json(serde_json::json!({}))
@@ -6576,7 +6633,11 @@ async fn verified_resource_removal_distinguishes_absence_partial_change_and_deni
         let report = client
             .delete_resource_and_verify(
                 &path,
-                ResourceDeleteScope::RecursiveDirectory,
+                if case == "same-name-file" {
+                    ResourceDeleteScope::File
+                } else {
+                    ResourceDeleteScope::RecursiveDirectory
+                },
                 OperationOptions::new(Duration::from_secs(5)),
             )
             .await?;
@@ -6586,6 +6647,25 @@ async fn verified_resource_removal_distinguishes_absence_partial_change_and_deni
             (case == "partial").then_some(1)
         );
         assert_eq!(report.write.dispatched, case != "absent");
+        let summary = report.operation_summary();
+        assert_eq!(summary.effect, outcome);
+        if case == "partial" {
+            assert_eq!(summary.completion, OperationCompletion::PartiallyCompleted);
+            assert_eq!(summary.observation, OperationObservation::CurrentState);
+        }
+        if case == "permission" {
+            assert_eq!(summary.next_step, OperationNextStep::CheckReadAccess);
+            assert_eq!(summary.observation, OperationObservation::Unverified);
+        }
+        if case == "same-name-file" {
+            let previous = report.before.as_ref().ok_or("missing earlier file")?;
+            let remaining = report.remaining.as_ref().ok_or("missing occupied name")?;
+            assert_eq!(previous.name, remaining.name);
+            assert_ne!(previous.size, remaining.size);
+            assert_eq!(summary.completion, OperationCompletion::GoalNotMet);
+            assert_eq!(summary.observation, OperationObservation::CurrentState);
+        }
+        println!("sdk31 46 {case}: {}", summary.next_step);
         if case == "permission" {
             assert!(matches!(
                 report.observation_error,

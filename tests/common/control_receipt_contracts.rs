@@ -90,6 +90,9 @@ async fn receipt_is_versioned_bounded_and_redacted() -> TestResult {
 
 #[tokio::test]
 async fn receipt_distinguishes_acknowledgement_and_uncertain_transport() -> TestResult {
+    use verysync_sidecar::{
+        OperationDispatch, OperationNextStep, OperationObservation, OperationReply,
+    };
     for acknowledged in [true, false] {
         let mut reply = Reply::json(serde_json::json!({}));
         if !acknowledged {
@@ -110,6 +113,23 @@ async fn receipt_distinguishes_acknowledgement_and_uncertain_transport() -> Test
         let patch = GuiListenerPatch::default().address(GuiListenAddress::tcp("127.0.0.1:41234")?);
         let operation = client.prepare_gui_listener_change(&patch)?;
         let report = client.execute_gui_listener_change(operation).await;
+        let summary = report.operation_summary();
+        assert_eq!(summary.observation, OperationObservation::Unverified);
+        assert_eq!(summary.next_step, OperationNextStep::ReadCurrentState);
+        if acknowledged {
+            assert_eq!(summary.dispatch, OperationDispatch::Dispatched);
+            assert_eq!(
+                summary.reply,
+                OperationReply::HttpComplete { status: Some(200) }
+            );
+        } else {
+            assert_eq!(summary.dispatch, OperationDispatch::PossiblyDispatched);
+            assert_eq!(summary.reply, OperationReply::Unobserved);
+        }
+        println!(
+            "sdk31 14 acknowledged={acknowledged}: {}",
+            summary.next_step
+        );
         let expected = if acknowledged {
             assert!(report.result.is_ok());
             assert_eq!(report.receipt.response_status(), Some(200));

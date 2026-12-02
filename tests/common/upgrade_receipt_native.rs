@@ -19,10 +19,14 @@ use tokio::{
 use verysync_sidecar::{
     ApiKey, Client, ConnectOptions, CreateFolderOptions, Error, FolderId,
     KernelInstallationOutcome, KernelReadinessOutcome, KernelUpgradeCommand, LocalProgram,
-    ManagedInstance, ManagedOptions, ManagementEndpoint, OperationOptions, TargetPath,
+    ManagedInstance, ManagedOptions, ManagementEndpoint, OperationCompletion, OperationDispatch,
+    OperationNextStep, OperationObservation, OperationOptions, OperationReply, TargetPath,
     UpgradeCheckpointStage, UpgradeDispatch, UpgradeOutcome, UpgradeProgramMatch,
     UpgradeProgramUncertainty, UpgradeReceipt, VersionPolicy,
 };
+
+#[path = "sdk31_upgrade_process_contracts.rs"]
+mod sdk31_upgrade_process_contracts;
 
 async fn owned_old(
     root: &Path,
@@ -766,6 +770,21 @@ async fn native_business_install_reports_verified_target_after_lost_reply() -> T
         end = &mut server => { end??; return Err("native witness stopped before the report".into()); }
     };
     end_business_upgrade("s30-install-drop", &report.installation.receipt, tracing).await?;
+    let summary = report.operation_summary();
+    assert_eq!(summary.dispatch, OperationDispatch::Dispatched);
+    assert_eq!(summary.reply, OperationReply::Unobserved);
+    assert_eq!(summary.completion, OperationCompletion::Completed);
+    assert_eq!(summary.observation, OperationObservation::CurrentState);
+    assert_eq!(summary.effect.program, Some(UpgradeProgramMatch::Target));
+    assert!(summary.effect.original_exit_observed);
+    assert_eq!(summary.effect.readiness, None);
+    assert_eq!(summary.next_step, OperationNextStep::Done);
+    assert!(matches!(
+        summary.original_error,
+        Some(Error::MutationOutcomeUnknown { .. })
+    ));
+    println!("Upload reply lost, program verified: {summary:?}");
+    println!("Next step: {}", summary.next_step);
     let actual: Vec<_> = std::iter::from_fn(|| witnessed.try_recv().ok()).collect();
     verify_business_admission_routes(&actual);
     assert_eq!(report.outcome, KernelInstallationOutcome::Installed);
@@ -803,6 +822,23 @@ async fn native_business_install_reports_verified_target_after_lost_reply() -> T
     assert_eq!(
         disk.operation_id,
         report.installation.receipt.operation_id()
+    );
+    let reopened = UpgradeReceipt::decode(&report.installation.receipt.encode()?)?;
+    let current = settings
+        .observe_current_upgrade_program(&reopened, Duration::from_secs(5))
+        .await?;
+    assert_eq!(current.comparison, UpgradeProgramMatch::Target);
+    assert_eq!(current.current_sha256, Some(target));
+    assert_eq!(current.original_outcome, UpgradeOutcome::Unknown);
+    assert_eq!(current.operation_id, disk.operation_id);
+    assert!(core
+        .observe_upgrade_program(&reopened, Duration::from_secs(5))
+        .await?
+        .current_sha256
+        .is_none());
+    println!(
+        "Reopened receipt observes the current program only: {:?}",
+        current.comparison
     );
     assert_eq!(hash(&program)?, target);
     assert_eq!(hash(&sample)?, before);
@@ -1018,6 +1054,28 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
         .disk
         .as_ref()
         .ok_or("expected SDK disk observation")?;
+    let summary = report.operation_summary();
+    assert_eq!(summary.dispatch, OperationDispatch::Dispatched);
+    assert_eq!(summary.reply, OperationReply::Unobserved);
+    assert_eq!(summary.effect.program, Some(disk.comparison));
+    assert_eq!(summary.effect.readiness, None);
+    assert!(summary.effect.original_exit_observed);
+    assert!(matches!(
+        summary.original_error,
+        Some(Error::MutationOutcomeUnknown { .. })
+    ));
+    if disk_control == DiskControl::Previous {
+        assert_eq!(summary.completion, OperationCompletion::GoalNotMet);
+        assert_eq!(
+            summary.next_step,
+            OperationNextStep::ReviewBeforeNewOperation
+        );
+    } else {
+        assert_eq!(summary.completion, OperationCompletion::Unconfirmed);
+        assert_eq!(summary.next_step, OperationNextStep::ReadCurrentState);
+    }
+    println!("Upload reply lost, program comparison: {summary:?}");
+    println!("Next step: {}", summary.next_step);
     assert_eq!(
         disk.operation_id,
         report.installation.receipt.operation_id()

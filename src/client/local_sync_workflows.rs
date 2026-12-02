@@ -982,10 +982,14 @@ impl Client {
         };
         report.initial = Some(original);
         if let Some(receipt) = report.receipt.take() {
-            self.finish_local_sync_run(&receipt, page, &context, &mut report)
-                .await;
+            let (saved, ()) = tokio::join!(
+                context.save_local_sync(&receipt),
+                self.finish_local_sync_run(&receipt, page, &context, &mut report),
+            );
+            report.persistence_error = saved.err();
             report.receipt = Some(receipt);
         }
+        context.finish_diagnostics(report.completion());
         context.phase(OperationPhase::Finished);
         Ok(report)
     }
@@ -1029,6 +1033,7 @@ impl Client {
         };
         self.finish_local_sync_run(receipt, options.page_size, &context, &mut report)
             .await;
+        context.finish_diagnostics(report.completion());
         context.phase(OperationPhase::Finished);
         Ok(report)
     }
@@ -1058,6 +1063,7 @@ impl Client {
                 // when there are no result pages to verify its origin.
                 if result_count == 0 {
                     self.verify_local_sync_result_snapshot(receipt, &terminal).await?;
+                    context.note_verified_read();
                 }
                 let completed = terminal.summary.completed;
                 let failed = terminal.summary.failed;
@@ -1113,6 +1119,7 @@ impl Client {
                         .or(report.terminal.as_ref())
                         .ok_or_else(|| invalid("the Local Sync terminal snapshot is missing"))?;
                     self.verify_local_sync_result_snapshot(receipt, terminal).await?;
+                    context.note_verified_read();
                     if let Some(verified_terminal) = pending_terminal.take() {
                         report.terminal = Some(verified_terminal);
                     }

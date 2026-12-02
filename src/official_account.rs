@@ -163,6 +163,26 @@ pub struct OfficialAccountWorkflowReport {
 }
 
 impl OfficialAccountWorkflowReport {
+    /// Read the device account snapshot. This does not verify provider-wide revocation.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, OfficialAccountWorkflowOutcome> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(matches!(
+                self.outcome,
+                OfficialAccountWorkflowOutcome::AlreadyMatches
+                    | OfficialAccountWorkflowOutcome::CurrentMatches
+                    | OfficialAccountWorkflowOutcome::CurrentDiffers
+            )),
+            self.outcome,
+            self.original
+                .as_ref()
+                .and_then(|reply| reply.as_ref().err()),
+            self.observation_error.as_ref(),
+        )
+    }
+
     /// Summarize the selected device's account state without asserting a live
     /// provider session or any paid rights.
     pub fn completion(&self) -> OperationCompletion {

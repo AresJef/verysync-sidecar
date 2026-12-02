@@ -20,6 +20,10 @@
 //! ```
 
 #![doc = include_str!("../docs/public/getting-started.md")]
+#![doc = include_str!("../docs/public/first-success.md")]
+#![doc = include_str!("../docs/public/operation-results.md")]
+#![doc = include_str!("../docs/public/reopen-receipts.md")]
+#![doc = include_str!("../docs/public/operation-diagnostics.md")]
 #![doc = include_str!("../docs/public/managed-instances.md")]
 #![doc = include_str!("../docs/public/events.md")]
 #![doc = include_str!("../docs/public/long-running-operations.md")]
@@ -104,7 +108,9 @@ mod management_auth;
 mod management_transport;
 mod network;
 mod official_account;
+mod operation_diagnostics;
 mod operation_options;
+mod operation_summary;
 mod operations;
 mod path;
 mod preferences;
@@ -141,8 +147,8 @@ pub use capabilities::{
     UpgradePreflightSource, UpgradeSourceEvidence, VerificationStatus,
 };
 pub use client::{
-    Client, ConnectOptions, ControlIdentityObservation, DeviceRemovalRecovery, EngineVersion,
-    GuiListenerRecovery, InstanceInfo, LocalApiClient, LocalApiConnectOptions,
+    Client, ConnectOptions, ControlIdentityObservation, DeviceRemovalEffect, DeviceRemovalRecovery,
+    EngineVersion, GuiListenerRecovery, InstanceInfo, LocalApiClient, LocalApiConnectOptions,
     LocalApiExitAcknowledgement, LocalApiExitAction, LocalApiFolder,
     LocalApiFolderCollectionUpdate, LocalApiHardware, LocalApiHistoryFilter, LocalApiHistoryPage,
     LocalApiHistoryRecord, LocalApiPeer, LocalApiScanAcknowledgement,
@@ -264,8 +270,8 @@ pub use local_sync_workflows::{
     LocalSyncConflictReport, LocalSyncPreviewReport, LocalSyncRegistrationChange,
     LocalSyncRegistrationChangeReport, LocalSyncRegistrationOutcome, LocalSyncRegistrationReport,
     LocalSyncRepairAction, LocalSyncRepairReply, LocalSyncRepairReport, LocalSyncRunControlOutcome,
-    LocalSyncRunControlReport, LocalSyncRunOutcome, LocalSyncRunReceipt, LocalSyncRunReport,
-    LocalSyncWorkflowOptions,
+    LocalSyncRunControlReport, LocalSyncRunEffect, LocalSyncRunOutcome, LocalSyncRunReceipt,
+    LocalSyncRunReport, LocalSyncWorkflowOptions,
 };
 pub use maintenance::{
     CoreDiagnostics, CoreErrorLog, CoreLogChange, CoreLogChangeReport, CoreLogEntry, CoreLogLevel,
@@ -278,22 +284,23 @@ pub use managed::{CachePolicy, CacheStatus, CachedProgram, ProgramCache};
 pub use managed::{
     DatabaseCommand, DatabaseCommandExit, DatabaseCommandOutcome, DatabaseCountRow,
     KernelUpgradeCommand, KernelUpgradeExit, ManagedExit, ManagedInstance, ManagedLifetime,
-    ManagedOptions, ManagedUpgradeChecks, NativeBrowserExit, NativeBrowserOutcome,
-    NativeCompletionAction, NativeCompletionExit, NativeCompletionOutcome, NativeStoragePaths,
-    NativeStoragePathsExit, NativeStoragePathsOutcome, NativeWatchLimitExit,
+    ManagedOptions, ManagedStartError, ManagedUpgradeChecks, NativeBrowserExit,
+    NativeBrowserOutcome, NativeCompletionAction, NativeCompletionExit, NativeCompletionOutcome,
+    NativeStoragePaths, NativeStoragePathsExit, NativeStoragePathsOutcome, NativeWatchLimitExit,
     NativeWatchLimitObservation, NativeWatchLimitOutcome, ProgramTransition, StateBackup,
     StateBackupInfo, StateBackupOptions,
 };
 #[cfg(feature = "download")]
 pub use managed::{DownloadOptions, PreparedProgram};
 pub use managed::{
-    KernelInstallationOutcome, KernelInstallationReport, KernelReadinessOutcome,
-    KernelReadinessReport, UpgradeProgramMatch, UpgradeProgramObservation,
+    KernelInstallationEffect, KernelInstallationOutcome, KernelInstallationReport,
+    KernelReadinessOutcome, KernelReadinessReport, UpgradeProgramMatch, UpgradeProgramObservation,
     UpgradeProgramUncertainty,
 };
 pub use managed::{
     ManagedControlGeneration, ManagedExitObservation, ManagedExitObservationOutcome,
-    ManagedGenerationStatus, ManagedRestartReport, ManagedShutdownReport, ShutdownRequestEvidence,
+    ManagedGenerationStatus, ManagedLifecycleEffect, ManagedRestartReport, ManagedShutdownReport,
+    ShutdownRequestEvidence,
 };
 pub use management_auth::{ApiKeyRotation, GuiAuthMode, GuiAuthenticationConfig};
 pub use management_transport::{ManagementProxy, ManagementTransport};
@@ -305,9 +312,16 @@ pub use official_account::{
     OfficialAccountChange, OfficialAccountCredentials, OfficialAccountState, OfficialAccountStatus,
     OfficialAccountWorkflowOutcome, OfficialAccountWorkflowReport,
 };
+pub use operation_diagnostics::{
+    OperationDiagnosticCause, OperationDiagnosticEvent, OperationDiagnosticEventKind,
+    OperationDiagnosticSnapshot, OperationDiagnosticWrite, OperationDiagnostics,
+};
 pub use operation_options::{
     ManagementWriteEvidence, OperationCompletion, OperationOptions, OperationPhase,
     ReadRetryDecision,
+};
+pub use operation_summary::{
+    OperationDispatch, OperationNextStep, OperationObservation, OperationReply, OperationSummary,
 };
 pub use operations::{
     ScanCompletion, ScanFolderObservation, ScanObservation, ScanPhase, ScanProgress, ScanScope,
@@ -357,7 +371,7 @@ pub use transports::{
 };
 pub use upgrade_receipt::{
     UpgradeAction, UpgradeCheckpoint, UpgradeCheckpointStage, UpgradeDispatch,
-    UpgradeOperationResult, UpgradeOutcome, UpgradeReceipt,
+    UpgradeOperationResult, UpgradeOutcome, UpgradeReceipt, UpgradeRequestEvidence,
 };
 pub use upgrades::{FailedUpgradeRead, KernelUpgradeCheck, UpgradeQueryReport};
 

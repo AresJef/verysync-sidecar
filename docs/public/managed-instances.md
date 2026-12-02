@@ -96,7 +96,13 @@ of the explicitly selected official program.
 
 Startup returns only after authenticated management readiness and comparison
 with the persisted device identity. Spawn, HTTP acknowledgement, configuration
-readback and process-tree exit are separate observations. `wait_for_exit()` sends
+readback and process-tree exit are separate observations. Use
+`ManagedInstance::start_detailed` when your application must distinguish a
+startup failure before the launch from a core that started without reaching
+authenticated readiness. Its error preserves the ordinary startup error in
+`cause()`, and an in-progress native launch can still be uncertain. Check the
+owned state before an explicit new startup after such a failure.
+`wait_for_exit()` sends
 no shutdown request; it waits for actual exit/empty native containment and release
 of the state lease. `ManagedExit` reports `tree_stopped` and `state_released`
 separately. After containment exit, the owner observes the exact upstream state

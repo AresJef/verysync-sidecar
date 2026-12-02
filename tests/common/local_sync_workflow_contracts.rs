@@ -79,6 +79,10 @@ async fn local_sync_registration_never_adopts_old_id_or_same_label_with_other_en
             .create_local_sync_job_and_verify(&input, OperationOptions::new(Duration::from_secs(3)))
             .await?;
         assert_eq!(report.outcome, want, "{name}: {report:?}");
+        let summary = report.operation_summary();
+        assert_eq!(summary.reply, verysync_sidecar::OperationReply::Unobserved);
+        assert_eq!(summary.effect, want);
+        println!("sdk31 50 {name}: {report} {}", summary.next_step);
         assert!(matches!(
             report.original,
             Err(Error::MutationOutcomeUnknown { .. })
@@ -754,6 +758,13 @@ async fn s301_stop_reaches_original_run_while_same_client_is_awaiting_it() -> Te
             stop.observed_run.as_ref().and_then(|run| run.cancelled),
             Some(true)
         );
+        let summary = stop.operation_summary();
+        assert_eq!(
+            summary.observation,
+            verysync_sidecar::OperationObservation::OriginalOperation
+        );
+        assert_eq!(summary.next_step, verysync_sidecar::OperationNextStep::Done);
+        println!("sdk31 54 original run: {}", summary.next_step);
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
     let (waiting, stop) = tokio::join!(waiting, control);
@@ -851,6 +862,12 @@ async fn s301_wrong_run_generation_or_ended_run_never_sends_stop() -> TestResult
             "{name}: {report:?}"
         );
         assert!(!report.write.dispatched);
+        let summary = report.operation_summary();
+        assert_eq!(
+            summary.dispatch,
+            verysync_sidecar::OperationDispatch::NotDispatched
+        );
+        println!("sdk31 54 {name}: {}", summary.next_step);
         let requests = server.finish().await?;
         assert!(requests.iter().all(|request| request.starts_with("GET ")));
         println!("s301 {name}: Stop POST=0 ({:?})", report.original);
@@ -1176,9 +1193,157 @@ async fn s311_result_pages_only_credit_the_acknowledged_generation_and_run() -> 
 }
 
 #[tokio::test]
+async fn sdk31_summary_keeps_confirmed_cancel_and_only_the_first_verified_action() -> TestResult {
+    use verysync_sidecar::{
+        OperationCompletion, OperationDispatch, OperationNextStep, OperationObservation,
+        OperationReply,
+    };
+    let generation = || s301_generation("the-original-generation");
+    let cancelled = || {
+        Reply::json(json!({
+            "id":"run-a","jobId":"job-a","started":"2026-01-02T03:04:05Z",
+            "finished":"2026-01-02T03:05:00Z","count":2,
+            "summary":{"completed":1,"failed":0,"skipped":1},"cancelled":true
+        }))
+    };
+    let mut replies = connection();
+    replies.extend([
+        identity(),
+        plan("preview-a", "2090-01-01T00:00:00Z"),
+        generation(),
+        run("run-a", 0, 0, false),
+        generation(),
+        cancelled(),
+        generation(),
+        Reply::json(json!([s301_action(0, None)])),
+        generation(),
+        cancelled(),
+        generation(),
+        Reply::json(json!([s301_action(1, None)])),
+        s301_generation("another-generation"),
+    ]);
+    let server = ScriptedServer::start(replies).await?;
+    let client = Client::connect(server.options()?).await?;
+    let report = client
+        .execute_local_sync_preview(
+            &LocalSyncJobId::parse("job-a")?,
+            &LocalSyncPreviewId::parse("preview-a")?,
+            &LocalSyncSelection::all(),
+            LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(8)))
+                .page_size(1),
+        )
+        .await?;
+    let summary = report.operation_summary();
+    assert_eq!(summary.dispatch, OperationDispatch::Dispatched);
+    assert_eq!(
+        summary.reply,
+        OperationReply::HttpComplete { status: Some(200) }
+    );
+    assert_eq!(summary.completion, OperationCompletion::PartiallyCompleted);
+    assert_eq!(summary.observation, OperationObservation::OriginalOperation);
+    assert_eq!(
+        summary.next_step,
+        OperationNextStep::ReviewBeforeNewOperation
+    );
+    assert_eq!(summary.effect.outcome, LocalSyncRunOutcome::Cancelled);
+    assert_eq!(summary.effect.verified_completed, 1);
+    assert_eq!(summary.effect.observed_rows, 1);
+    assert!(summary.effect.terminal_verified);
+    assert!(summary.observation_error.is_some());
+    assert_eq!(report.results[0].action_id, 0);
+    assert!(report.selected_summary.is_none());
+    println!("Confirmed cancellation with page two unverified: {summary:?}");
+    println!("{report}");
+    println!("{}", summary.next_step);
+    let requests = server.finish().await?;
+    assert_eq!(requests.len(), 15);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|line| line.starts_with("POST "))
+            .count(),
+        1
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|line| line.contains("/results?"))
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sdk31_receipt_save_failure_keeps_the_original_run_and_its_verified_terminal() -> TestResult
+{
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let generation = || s301_generation("original-generation");
+    let mut replies = connection();
+    replies.extend([
+        identity(),
+        plan("preview-a", "2090-01-01T00:00:00Z"),
+        generation(),
+        run("run-a", 0, 0, false),
+        generation(),
+        s301_cancelled(),
+        generation(),
+        s301_cancelled(),
+    ]);
+    let server = ScriptedServer::start(replies).await?;
+    let client = Client::connect(server.options()?).await?;
+    let saved = Arc::new(AtomicUsize::new(0));
+    let count = saved.clone();
+    let options =
+        OperationOptions::new(Duration::from_secs(4)).save_local_sync_receipt(move |receipt| {
+            assert_eq!(receipt.run().as_str(), "run-a");
+            count.fetch_add(1, Ordering::SeqCst);
+            async { Err(std::io::Error::other("synthetic caller disk refusal")) }
+        });
+    let report = client
+        .execute_local_sync_preview(
+            &LocalSyncJobId::parse("job-a")?,
+            &LocalSyncPreviewId::parse("preview-a")?,
+            &LocalSyncSelection::all(),
+            LocalSyncWorkflowOptions::new(2, options),
+        )
+        .await?;
+    assert_eq!(saved.load(Ordering::SeqCst), 1);
+    assert!(report.receipt.is_some() && report.terminal.is_some());
+    assert!(report.initial.as_ref().is_some_and(Result::is_ok));
+    assert_eq!(report.outcome, LocalSyncRunOutcome::Cancelled);
+    assert!(report.observation_error.is_none());
+    assert!(matches!(
+        report.persistence_error,
+        Some(Error::LocalIo { .. })
+    ));
+    assert!(report.operation_summary().persistence_error.is_some());
+    assert!(report
+        .to_string()
+        .contains("could not save the original run receipt"));
+    let requests = server.finish().await?;
+    assert_eq!(requests.len(), 10);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.starts_with("POST "))
+            .count(),
+        1
+    );
+    println!("Local Sync receipt persistence failure: {report}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn s312_zero_page_cancellation_requires_a_verified_terminal() -> TestResult {
     use std::error::Error as _;
-    use verysync_sidecar::OperationCompletion;
+    use verysync_sidecar::{
+        OperationCompletion, OperationDispatch, OperationNextStep, OperationObservation,
+        OperationReply,
+    };
 
     const STATUS: &str = "GET /prefix/rest/system/status HTTP/1.1";
     const RUN: &str = "GET /prefix/rest/localsync/jobs/job-a/run HTTP/1.1";
@@ -1300,7 +1465,23 @@ async fn s312_zero_page_cancellation_requires_a_verified_terminal() -> TestResul
         assert!(report.receipt.is_some());
         assert!(report.results.is_empty());
         assert!(debug.contains("verified_completed: 0,"));
+        let summary = report.operation_summary();
+        assert_eq!(summary.dispatch, OperationDispatch::Dispatched);
+        assert_eq!(
+            summary.reply,
+            OperationReply::HttpComplete { status: Some(200) }
+        );
+        assert_eq!(summary.completion, report.completion());
+        assert_eq!(summary.effect.verified_completed, 0);
+        assert_eq!(summary.effect.observed_rows, 0);
+        assert_eq!(summary.effect.terminal_verified, cause.is_none());
         if let Some(cause) = cause {
+            assert_eq!(summary.observation, OperationObservation::Unverified);
+            assert_eq!(summary.next_step, OperationNextStep::ObserveOriginal);
+            assert!(std::ptr::eq(
+                summary.observation_error.unwrap(),
+                report.observation_error.as_ref().unwrap()
+            ));
             assert!(report
                 .observation_error
                 .as_ref()
@@ -1313,6 +1494,11 @@ async fn s312_zero_page_cancellation_requires_a_verified_terminal() -> TestResul
             assert!(display.starts_with("No successful selected actions were verified."));
             assert!(!display.contains("was cancelled") && !display.contains("reports 0 completed"));
         } else {
+            assert_eq!(summary.observation, OperationObservation::OriginalOperation);
+            assert_eq!(
+                summary.next_step,
+                OperationNextStep::ReviewBeforeNewOperation
+            );
             let terminal = report.terminal.as_ref().unwrap();
             assert_eq!(terminal.id, original_reply.id);
             assert_eq!(terminal.cancelled, Some(true));

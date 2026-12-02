@@ -487,6 +487,7 @@ BUSINESS_UPGRADE_TRACES = {
     "native_business_install_reports_previous_after_unanswered_upload": "s30-install-previous",
     "native_business_install_preserves_unknown_when_program_file_is_unavailable": "s30-install-missing",
 }
+REOPEN_UPGRADE_TRACE = "sdk31_native_upgrade_reopen_after_three_real_initiator_exits"
 
 
 def main():
@@ -504,7 +505,7 @@ def main():
     parser.add_argument("--release", action="store_true", help="explicit optimized test build")
     suite.add_argument("--test-target", choices=["browser_engine", "managed_lifetime", "managed_instance", "engine_control", "example_control", "events", "operations", "sharing", "download_engine", "cache_engine", "p2p_isolation", "devices", "invitations", "network", "sync_observation", "p2p_three_nodes", "upgrade_engine", "files_engine", "file_transfer_engine", "disk_full_engine", "resource_usage_engine", "file_history_engine", "maintenance_engine", "file_mutation_engine", "local_sync_engine", "local_sync_protocol_engine", "local_sync_advanced_engine", "local_sync_runtime_engine", "local_sync_automation_engine", "local_sync_repair_engine", "local_sync_protocol_advanced_engine", "local_sync_configuration_engine", "configuration_engine", "authentication_engine", "ldap_trusted_ca_engine", "wallpaper_engine", "host_control_engine", "control_reliability_engine",
                                           "control_observation_engine", "control_preview_engine",
-                                          "control_preflight_engine"])
+                                          "control_preflight_engine", "transport_contract"])
     suite.add_argument("--managed-repair-regressions", action="store_true",
                        help="run the isolated managed lifecycle regressions")
     suite.add_argument("--mechanism", choices=["macos", "linux", "windows"])
@@ -546,13 +547,16 @@ def main():
         raise ValueError("the blocked CLI check requires its dedicated selector and blocked metadata")
     if args.test_filter == "stopped_cli_blocked_check" and not args.blocked_upgrade_check:
         raise ValueError("use --blocked-upgrade-check to select the provider-blocked CLI case")
+    trace_controls = (args.test_target == "transport_contract" and args.test_filter == "sdk31_"
+                      and args.sdk_completion_consumer)
+    trace_upgrade = (
+        args.test_target == "upgrade_engine" and args.upgrade_consumer
+        and args.test_filter in {"native_same_attempt_observes", *BUSINESS_UPGRADE_TRACES, REOPEN_UPGRADE_TRACE}
+    )
     if args.upgrade_process_trace and (
-        args.test_target != "upgrade_engine"
-        or args.test_filter not in {"native_same_attempt_observes", *BUSINESS_UPGRADE_TRACES}
-        or not args.upgrade_consumer
-        or os.environ.get("GITHUB_ACTIONS") != "true"
+        not (trace_controls or trace_upgrade) or os.environ.get("GITHUB_ACTIONS") != "true"
     ):
-        raise ValueError("process tracing is scoped to the two packaged native upgrade recovery cases on GitHub")
+        raise ValueError("process tracing requires a named packaged recovery test on GitHub")
     if args.upgrade_consumer and args.test_target != "upgrade_engine":
         raise ValueError("the independent upgrade consumer requires the upgrade suite")
     if args.sdk_completion_consumer:
@@ -634,6 +638,10 @@ def main():
             env["VERYSYNC_S29_TRACE_DIR"] = str(args.upgrade_process_trace)
             if args.test_filter in BUSINESS_UPGRADE_TRACES:
                 env["VERYSYNC_S30_TRACE"] = BUSINESS_UPGRADE_TRACES[args.test_filter]
+            if args.test_filter == REOPEN_UPGRADE_TRACE:
+                env["VERYSYNC_S31_TRACE_REOPEN"] = "upgrade"
+            elif trace_controls:
+                env["VERYSYNC_S31_TRACE_REOPEN"] = "control"
         opener = None
         for name in ("VERYSYNC_TEST_OPENER_CAPTURE_DIR", "VERYSYNC_TEST_OPENER_EXECUTABLE", "VERYSYNC_TEST_OPENER_SYSTEM_ROOT", "VERYSYNC_TEST_OPENER_OWNED_CHILD", "VERYSYNC_TEST_OPENER_RUNTIME_PROBE", "VERYSYNC_TEST_BROWSER_HOLD", "VERYSYNC_TEST_BROWSER_ACTOR", "VERYSYNC_TEST_BROWSER_ISOLATION"):
             env.pop(name, None)

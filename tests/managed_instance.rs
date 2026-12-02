@@ -577,6 +577,7 @@ async fn restart_preserves_identity_folders_settings_and_samples() -> TestResult
 #[tokio::test]
 async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_identity(
 ) -> TestResult {
+    use verysync_sidecar::OperationNextStep;
     let root = tempfile::Builder::new().prefix("vss-r30-").tempdir()?;
     let private = root.path().join("owned");
     let program = source()?;
@@ -595,6 +596,12 @@ async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_i
         partial.completion(),
         OperationCompletion::PartiallyCompleted
     );
+    let summary = partial.operation_summary();
+    assert_eq!(summary.completion, OperationCompletion::PartiallyCompleted);
+    assert_eq!(summary.next_step, OperationNextStep::ReadCurrentState);
+    assert!(summary.effect.exit.is_some() && summary.effect.transition.is_none());
+    assert!(summary.effect.startup_attempted);
+    println!("Original exit with new readiness unconfirmed: {summary:?}");
     assert!(partial.startup_attempted);
     assert!(matches!(
         partial.startup_error,
@@ -623,6 +630,10 @@ async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_i
         refused.completion(),
         OperationCompletion::PartiallyCompleted
     );
+    assert_eq!(
+        refused.operation_summary().next_step,
+        OperationNextStep::VerifyTarget
+    );
     assert!(!refused.shutdown.request.dispatched);
     assert!(
         matches!(refused.startup_error, Some(Error::IdentityMismatch { expected, actual })
@@ -634,6 +645,10 @@ async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_i
     std::fs::write(&identity_file, original_recorded_id)?;
     let ready = core.restart_and_verify(plan()).await?;
     assert_eq!(ready.completion(), OperationCompletion::Completed);
+    let summary = ready.operation_summary();
+    assert_eq!(summary.next_step, OperationNextStep::Done);
+    assert!(summary.effect.exit.is_some() && summary.effect.transition.is_some());
+    println!("Original exit and new readiness verified: {summary:?}");
     assert!(!ready.shutdown.request.dispatched);
     assert!(ready.startup_attempted);
     assert_eq!(core.client().instance().device_id, original_device);

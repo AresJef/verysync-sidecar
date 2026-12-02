@@ -76,8 +76,12 @@ when verified, the program on disk.
 
 `UpgradeReceipt::decode` reopens the stored facts for inspection. The bytes
 carry neither an executable location nor an original process owner. A new
-application can check the current program through its trusted instance setup.
-Keep that independent observation separate from the earlier upgrade.
+application can call `ManagedOptions::observe_current_upgrade_program` with
+its separately trusted private state and dedicated executable. The state
+must be stopped and match the receipt's device. The return value compares the
+current file against the recorded digests and preserves an unknown original
+reply. It neither reclaims ownership nor establishes readiness.
+[Reopen a receipt](reopen-receipts.md)
 
 ## Stop, snapshot and select a program
 

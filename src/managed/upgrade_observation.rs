@@ -1,6 +1,6 @@
 //! Read-only observations of an explicitly selected owner's program.
 
-use super::{bootstrap, io_error, native, state, ManagedInstance};
+use super::{bootstrap, io_error, native, state, ManagedInstance, ManagedOptions};
 use crate::{Error, OfficialProgram, Result, UpgradeOutcome, UpgradeReceipt};
 use sha2::{Digest, Sha256};
 use std::{
@@ -45,7 +45,7 @@ pub enum UpgradeProgramUncertainty {
     TimedOut,
 }
 
-/// A later observation of the same program position. These findings say what
+/// A later observation of the selected program position. These findings say what
 /// was observed on disk. They do not identify who wrote the file or confirm
 /// another startup, a database migration, or the original response.
 #[derive(Debug)]
@@ -53,7 +53,8 @@ pub enum UpgradeProgramUncertainty {
 pub struct UpgradeProgramObservation {
     /// The initiating receipt's correlation ID.
     pub operation_id: [u8; 16],
-    /// The original outcome. Later observations never replace it.
+    /// The outcome recorded in the supplied receipt. A before-upload checkpoint
+    /// does not establish the final outcome. See [UpgradeReceipt::request_evidence].
     pub original_outcome: UpgradeOutcome,
     /// Time when this observation completed.
     pub observed_at: SystemTime,
@@ -71,6 +72,84 @@ pub(crate) struct UpgradeObservationScope {
     parent_identity: native::FileIdentity,
     pub(crate) previous: [u8; 32],
     pub(crate) target: [u8; 32],
+}
+
+impl ManagedOptions {
+    /// Compare the currently selected executable with a reopened fixed-upgrade receipt.
+    ///
+    /// Choose the trusted private state and dedicated executable independently
+    /// of the receipt. The state must be stopped and belong to the device
+    /// recorded in the receipt. This only checks the current file. It cannot
+    /// recover the original response, attribute the file to the earlier upload,
+    /// or establish engine readiness. No program starts and no requests are sent.
+    pub async fn observe_current_upgrade_program(
+        &self,
+        receipt: &UpgradeReceipt,
+        timeout: Duration,
+    ) -> Result<UpgradeProgramObservation> {
+        use UpgradeProgramMatch::Unconfirmed;
+        use UpgradeProgramUncertainty::*;
+
+        let deadline = read_deadline(timeout)?;
+        let mut report = UpgradeProgramObservation {
+            operation_id: receipt.operation_id(),
+            original_outcome: receipt.outcome(),
+            observed_at: SystemTime::now(),
+            current_sha256: None,
+            comparison: Unconfirmed(NoTrustedTarget),
+            source: None,
+        };
+        let (Some(previous), Some(target)) = (
+            receipt.previous_program_sha256(),
+            receipt.target_program_sha256(),
+        ) else {
+            return Ok(report);
+        };
+        if previous == target || receipt.action().is_query() {
+            return Ok(report);
+        }
+        let selected = self.program().path().to_owned();
+        let state = self.state_directory().to_owned();
+        let expected = receipt.device_id().clone();
+        let current = run_read_worker(deadline, move |cancelled| {
+            let guard = state::StoppedProgramObservation::acquire(&state)?;
+            let verify_device = || {
+                let actual = guard.device_id()?;
+                if actual == expected {
+                    Ok(())
+                } else {
+                    Err(Error::IdentityMismatch {
+                        expected: expected.clone(),
+                        actual,
+                    })
+                }
+            };
+            verify_device()?;
+            let scope = UpgradeObservationScope::at_position(&selected, previous, target)?;
+            let current = scope.read_program(&cancelled, deadline)?;
+            verify_device()?;
+            bootstrap::check_active(&cancelled, deadline)?;
+            Ok((current, scope.compare(current)))
+        })
+        .await;
+        match current {
+            Ok((digest, comparison)) => {
+                report.current_sha256 = Some(digest);
+                report.comparison = comparison;
+            }
+            Err(source) => {
+                report.comparison = Unconfirmed(match source {
+                    Error::IdentityMismatch { .. } => OwnerChanged,
+                    Error::ManagedStateInUse { .. } => WriterNotFinished,
+                    Error::Timeout { .. } => TimedOut,
+                    _ => FileUnverified,
+                });
+                report.source = Some(source);
+            }
+        }
+        report.observed_at = SystemTime::now();
+        Ok(report)
+    }
 }
 
 impl ManagedInstance {
@@ -97,21 +176,7 @@ impl ManagedInstance {
         }
         let selected = self.selected_program().path().to_owned();
         run_read_worker(deadline, move |cancelled| {
-            let parent = selected.parent().ok_or(Error::InvalidConfiguration {
-                reason: "the dedicated executable must have a parent directory",
-            })?;
-            let parent = canonical_position(parent)?;
-            let name = selected.file_name().ok_or(Error::InvalidConfiguration {
-                reason: "the dedicated executable must have a filename",
-            })?;
-            let position = parent.join(name);
-            let directory = open_resource(&parent, true)?;
-            let scope = UpgradeObservationScope {
-                position,
-                parent_identity: stamp(&directory)?.identity,
-                previous,
-                target,
-            };
+            let scope = UpgradeObservationScope::at_position(&selected, previous, target)?;
             if scope.read_program(&cancelled, deadline)? != previous {
                 return Err(Error::ProgramRejected {
                     reason:
@@ -199,16 +264,7 @@ impl ManagedInstance {
             if !guard.matches_generation(generation, scope.previous)? {
                 return Ok((Unconfirmed(OwnerChanged), None));
             }
-            Ok((
-                if current == scope.target {
-                    Target
-                } else if current == scope.previous {
-                    Previous
-                } else {
-                    Other
-                },
-                Some(current),
-            ))
+            Ok((scope.compare(current), Some(current)))
         })
         .await;
         match result {
@@ -279,6 +335,33 @@ fn stamp(file: &fs::File) -> Result<native::FileStamp> {
 }
 
 impl UpgradeObservationScope {
+    fn at_position(selected: &Path, previous: [u8; 32], target: [u8; 32]) -> Result<Self> {
+        let parent = selected.parent().ok_or(Error::InvalidConfiguration {
+            reason: "the dedicated executable must have a parent directory",
+        })?;
+        let parent = canonical_position(parent)?;
+        let name = selected.file_name().ok_or(Error::InvalidConfiguration {
+            reason: "the dedicated executable must have a filename",
+        })?;
+        let directory = open_resource(&parent, true)?;
+        Ok(Self {
+            position: parent.join(name),
+            parent_identity: stamp(&directory)?.identity,
+            previous,
+            target,
+        })
+    }
+
+    fn compare(&self, digest: [u8; 32]) -> UpgradeProgramMatch {
+        if digest == self.target {
+            UpgradeProgramMatch::Target
+        } else if digest == self.previous {
+            UpgradeProgramMatch::Previous
+        } else {
+            UpgradeProgramMatch::Other
+        }
+    }
+
     pub(super) async fn verify_before_upload(&self, deadline: Instant) -> Result<()> {
         let scope = self.clone();
         run_read_worker(deadline, move |cancelled| {

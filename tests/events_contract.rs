@@ -411,12 +411,14 @@ async fn a_newest_tail_gap_and_reported_restart_require_reconciliation() -> Test
     };
     assert_eq!(gap.reason, EventGapReason::MissingEvents);
     assert_eq!(gap.resume_from.last_id, 4);
+    println!("sdk31 37 missing: {}", gap.reason);
     assert!(matches!(next(&mut stream).await?,EventStreamItem::Event(e) if e.cursor.last_id==5));
     *server.state.generation.lock().unwrap() = "generation-two".to_owned();
     let EventStreamItem::Gap(gap) = next(&mut stream).await? else {
         return Err("restart gap missing".into());
     };
     assert_eq!(gap.reason, EventGapReason::EngineStartTimeChanged);
+    println!("sdk31 37 generation: {}", gap.reason);
     stream.close().await?;
     server.finish().await
 }
@@ -445,9 +447,11 @@ async fn resume_checks_identity_before_io_and_reports_uncertain_continuity() -> 
     let mut stream = client
         .subscribe_events(fast()?.resume_from(cursor)?)
         .await?;
-    assert!(
-        matches!(next(&mut stream).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified)
-    );
+    let EventStreamItem::Gap(gap) = next(&mut stream).await? else {
+        return Err("an independent subscription adopted continuity without proof".into());
+    };
+    assert_eq!(gap.reason, EventGapReason::ResumedContinuityUnverified);
+    println!("sdk31 37 resumed: {}", gap.reason);
     stream.close().await?;
     server.finish().await
 }
@@ -605,7 +609,10 @@ fn scan_event(id: u64, from: &str, to: &str) -> Value {
 
 #[tokio::test]
 async fn scan_workflow_keeps_scope_original_reply_and_event_gap_separate() -> TestResult {
-    use verysync_sidecar::{FolderId, OperationOptions, ScanFolderObservation, ScanScope};
+    use verysync_sidecar::{
+        FolderId, OperationObservation, OperationOptions, OperationReply, ScanFolderObservation,
+        ScanScope,
+    };
     for mode in [1, 2, 3, 4] {
         let server = Server::start().await?;
         let client = server.client().await?;
@@ -623,6 +630,19 @@ async fn scan_workflow_keeps_scope_original_reply_and_event_gap_separate() -> Te
         assert_eq!(report.write.response_complete, mode != 3);
         assert_eq!(report.original.is_ok(), mode != 3);
         assert_eq!(server.state.scan_requests.load(Ordering::SeqCst), 1);
+        let summary = report.operation_summary();
+        assert_eq!(
+            summary.observation,
+            if mode == 2 {
+                OperationObservation::Unverified
+            } else {
+                OperationObservation::CurrentState
+            }
+        );
+        if mode == 3 {
+            assert_eq!(summary.reply, OperationReply::Unobserved);
+        }
+        println!("sdk31 30 mode={mode}: {}", summary.next_step);
         if mode == 2 {
             let gap = report.event_gap.ok_or("stream gap was not reported")?;
             assert_eq!(gap.reason, EventGapReason::MissingEvents);

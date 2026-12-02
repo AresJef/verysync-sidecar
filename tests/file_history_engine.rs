@@ -967,6 +967,16 @@ async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() 
         OperationCompletion::Completed,
         "{report:?}"
     );
+    {
+        let summary = report.operation_summary();
+        assert_eq!(
+            summary.observation,
+            verysync_sidecar::OperationObservation::CurrentState
+        );
+        assert_eq!(summary.effect.len(), 1);
+        assert_eq!(summary.effect[0].current_matches, Some(true));
+        println!("sdk31 48 selected file bytes: {}", summary.next_step);
+    }
     assert_eq!(
         report
             .original?

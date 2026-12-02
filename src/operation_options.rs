@@ -13,14 +13,22 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{DeviceId, Error, Result, UpgradeCheckpoint};
+use crate::{
+    operation_diagnostics::DiagnosticRun, DeviceId, Error, LocalSyncRunReceipt,
+    OperationDiagnosticCause, OperationDiagnosticEventKind, OperationDiagnosticWrite,
+    OperationDiagnostics, Result, UpgradeCheckpoint,
+};
 
 type SaveUpgrade =
     dyn Fn(UpgradeCheckpoint) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync;
+type SaveLocalSync = dyn Fn(LocalSyncRunReceipt) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>>
+    + Send
+    + Sync;
 
 /// A reported phase of a high-level operation. A full progress queue may miss
 /// updates. Inspect the returned report for final evidence.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum OperationPhase {
     /// Read current state and check preconditions.
@@ -38,7 +46,8 @@ pub enum OperationPhase {
 }
 
 /// How far an operation met the caller's selected goal.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum OperationCompletion {
     /// All of the selected conditions were verified.
@@ -130,6 +139,8 @@ pub struct OperationOptions {
     cancel: Option<watch::Receiver<bool>>,
     progress: Option<mpsc::Sender<OperationPhase>>,
     save_upgrade: Option<Arc<SaveUpgrade>>,
+    save_local_sync: Option<Arc<SaveLocalSync>>,
+    diagnostics: Option<OperationDiagnostics>,
 }
 
 impl OperationOptions {
@@ -141,6 +152,8 @@ impl OperationOptions {
             cancel: None,
             progress: None,
             save_upgrade: None,
+            save_local_sync: None,
+            diagnostics: None,
         }
     }
 
@@ -183,6 +196,29 @@ impl OperationOptions {
         self
     }
 
+    /// Save the exact Local Sync run receipt as soon as its reply is validated.
+    ///
+    /// The callback is invoked at most once. A request with a missing reply
+    /// has no exact run receipt to save. Receipt storage and result reads share
+    /// the original deadline and can proceed together. If saving fails, the
+    /// report still contains the original receipt and any verified results.
+    /// Reopening this receipt provides evidence for read-only observation.
+    pub fn save_local_sync_receipt<Save, Saved>(mut self, save: Save) -> Self
+    where
+        Save: Fn(LocalSyncRunReceipt) -> Saved + Send + Sync + 'static,
+        Saved: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        self.save_local_sync = Some(Arc::new(move |receipt| Box::pin(save(receipt))));
+        self
+    }
+
+    /// Capture bounded, redacted diagnostics for one operation.
+    /// The capture stays in memory and leaves application logging to the caller.
+    pub fn with_diagnostics(mut self, diagnostics: OperationDiagnostics) -> Self {
+        self.diagnostics = Some(diagnostics);
+        self
+    }
+
     pub(crate) fn start(self) -> Result<OperationContext> {
         tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
             reason: "business operations require a Tokio runtime with I/O and timers",
@@ -194,10 +230,15 @@ impl OperationOptions {
             .ok_or(Error::InvalidConfiguration {
                 reason: "the operation deadline must be positive and representable",
             })?;
+        let diagnostics = self
+            .diagnostics
+            .as_ref()
+            .and_then(|trace| trace.begin(started, deadline));
         Ok(OperationContext {
             started,
             deadline,
             options: self,
+            diagnostics,
         })
     }
 }
@@ -210,6 +251,11 @@ impl fmt::Debug for OperationOptions {
             .field("cancellation_configured", &self.cancel.is_some())
             .field("progress_configured", &self.progress.is_some())
             .field("upgrade_storage_configured", &self.save_upgrade.is_some())
+            .field(
+                "local_sync_storage_configured",
+                &self.save_local_sync.is_some(),
+            )
+            .field("diagnostics_configured", &self.diagnostics.is_some())
             .finish()
     }
 }
@@ -218,6 +264,7 @@ pub(crate) struct OperationContext {
     pub(crate) started: Instant,
     pub(crate) deadline: Instant,
     options: OperationOptions,
+    diagnostics: Option<DiagnosticRun>,
 }
 
 impl OperationContext {
@@ -241,10 +288,45 @@ impl OperationContext {
         self.options.progress.clone()
     }
 
+    pub(crate) fn diagnostic_run(&self) -> Option<DiagnosticRun> {
+        self.diagnostics.clone()
+    }
+
     pub(crate) fn phase(&self, phase: OperationPhase) {
+        self.note_diagnostic_event(OperationDiagnosticEventKind::Phase(phase));
         if let Some(progress) = &self.options.progress {
             let _ = progress.try_send(phase);
         }
+    }
+
+    fn note_diagnostic_event(&self, event: OperationDiagnosticEventKind) {
+        if let Some(trace) = &self.diagnostics {
+            trace.record(event);
+        }
+    }
+
+    pub(crate) fn note_diagnostic_write(&self, stage: OperationDiagnosticWrite) {
+        self.note_diagnostic_event(OperationDiagnosticEventKind::Write(stage));
+    }
+
+    pub(crate) fn note_diagnostic_response(&self, status: u16, complete: bool) {
+        self.note_diagnostic_event(OperationDiagnosticEventKind::Response { status, complete });
+    }
+
+    pub(crate) fn note_diagnostic_failure(&self, error: &Error) {
+        if let Some(trace) = &self.diagnostics {
+            trace.record(OperationDiagnosticEventKind::Failure(
+                OperationDiagnosticCause::from_error(error),
+            ));
+        }
+    }
+
+    pub(crate) fn note_verified_read(&self) {
+        self.note_diagnostic_event(OperationDiagnosticEventKind::VerifiedRead);
+    }
+
+    pub(crate) fn finish_diagnostics(&self, completion: OperationCompletion) {
+        self.note_diagnostic_event(OperationDiagnosticEventKind::Finished(completion));
     }
 
     pub(crate) async fn save_upgrade(
@@ -256,6 +338,22 @@ impl OperationContext {
         if let Some(save) = &self.options.save_upgrade {
             self.wait(deadline, SAVE, async {
                 save(make_checkpoint())
+                    .await
+                    .map_err(|source| Error::LocalIo {
+                        operation: SAVE,
+                        source,
+                    })
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn save_local_sync(&self, receipt: &LocalSyncRunReceipt) -> Result<()> {
+        const SAVE: &str = "save the private Local Sync run receipt";
+        if let Some(save) = &self.options.save_local_sync {
+            self.wait(self.deadline, SAVE, async {
+                save(receipt.clone())
                     .await
                     .map_err(|source| Error::LocalIo {
                         operation: SAVE,
@@ -283,7 +381,7 @@ impl OperationContext {
             }
             std::future::pending::<()>().await;
         };
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = cancelled => Err(Error::OperationWaitCancelled { operation }),
             _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout { operation }),
@@ -293,6 +391,84 @@ impl OperationContext {
                 }
                 work.await
             } => result,
+        };
+        if let Err(error) = &result {
+            self.note_diagnostic_failure(error);
         }
+        result
+    }
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+    use crate::{
+        OperationDiagnosticCause, OperationDiagnosticEventKind, OperationDiagnosticWrite,
+        OperationDiagnostics, ResponseDiagnostic,
+    };
+
+    #[tokio::test]
+    async fn retains_first_failure_and_last_verified_read_when_trace_overflows() -> Result<()> {
+        let trace = OperationDiagnostics::new();
+        let secrets = [
+            "synthetic-api-key",
+            "synthetic-password",
+            "synthetic-cookie",
+            "synthetic-share-code",
+            "/private/synthetic-absolute-path",
+            "synthetic-file-contents",
+        ];
+        let context = OperationOptions::new(Duration::from_secs(5))
+            .with_diagnostics(trace.clone())
+            .start()?;
+        context.phase(OperationPhase::Checking);
+        let failure: Result<()> = context
+            .wait(context.deadline, "diagnostic unit", async {
+                Err(Error::LicenseRequired {
+                    code: 3000,
+                    response: ResponseDiagnostic::new(200, secrets.join(" ").into_bytes()),
+                })
+            })
+            .await;
+        assert!(failure.is_err());
+        context.note_verified_read();
+        for _ in 0..300 {
+            context.note_diagnostic_write(OperationDiagnosticWrite::Management);
+        }
+        context.finish_diagnostics(OperationCompletion::Unconfirmed);
+        let snapshot = trace.snapshot();
+        let first = snapshot.first_failure.expect("first failure missing");
+        let last_read = snapshot.last_verified_read.expect("verified read missing");
+        assert!(snapshot.events.iter().any(|event| event.sequence == first
+            && event.kind
+                == OperationDiagnosticEventKind::Failure(OperationDiagnosticCause::License {
+                    code: 3000
+                })));
+        assert!(snapshot
+            .events
+            .iter()
+            .any(|event| event.sequence == last_read
+                && event.kind == OperationDiagnosticEventKind::VerifiedRead));
+        assert_eq!(snapshot.writes[&OperationDiagnosticWrite::Management], 300);
+        assert_eq!(snapshot.completion, Some(OperationCompletion::Unconfirmed));
+        assert_eq!(snapshot.events.len(), 32);
+        assert!(snapshot.omitted_events > 0);
+        let encoded = snapshot.encode()?;
+        assert!(encoded.len() <= 16 * 1024);
+        let json: serde_json::Value =
+            serde_json::from_slice(&encoded).expect("valid bounded report");
+        assert_eq!(json["schema"], 1);
+        let event = snapshot.events.last().expect("final diagnostic event");
+        assert!(serde_json::to_vec(&vec![event; 300]).unwrap().len() > 16 * 1024);
+        for secret in secrets {
+            assert!(!String::from_utf8_lossy(&encoded).contains(secret));
+            assert!(!format!("{trace:?} {snapshot:?}").contains(secret));
+        }
+        println!(
+            "section31 diagnostic overflow events={} omitted={} writes={} export_bytes={} first_failure={first} final_read={last_read}",
+            snapshot.events.len(), snapshot.omitted_events,
+            snapshot.writes[&OperationDiagnosticWrite::Management], encoded.len()
+        );
+        Ok(())
     }
 }

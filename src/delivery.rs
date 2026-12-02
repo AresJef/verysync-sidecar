@@ -344,6 +344,24 @@ pub struct DeliveryScanReport {
 }
 
 impl DeliveryScanReport {
+    /// Read the scan reply and the separately observed receiving-end effects.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, Option<&DeliveryReport>> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        let observed = self.observed.as_ref().or_else(|| {
+            (!self.write.dispatched && matches!(self.original, Ok(None))).then_some(&self.before)
+        });
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(
+                observed.is_some_and(DeliveryReport::has_verified_file_state),
+            ),
+            observed,
+            self.original.as_ref().err(),
+            self.observation_error.as_ref(),
+        )
+    }
+
     /// Classify actual recipient evidence independently of the scan reply.
     pub fn completion(&self) -> OperationCompletion {
         if let Some(observed) = &self.observed {
@@ -366,6 +384,50 @@ impl DeliveryScanReport {
 }
 
 impl DeliveryReport {
+    fn has_verified_file_state(&self) -> bool {
+        self.recipients.values().any(|recipient| {
+            recipient.files.iter().any(|file| {
+                matches!(
+                    file.outcome,
+                    DeliveryFileOutcome::Matched | DeliveryFileOutcome::Differs
+                )
+            })
+        })
+    }
+
+    /// Read evidence for the selected batch. The query makes no modifying request.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, &[u8; 32]> {
+        use crate::{OperationDispatch, OperationNextStep, OperationObservation, OperationReply};
+        let completion = self.completion();
+        let error = self.observation_error.as_ref().or_else(|| {
+            self.recipients.values().find_map(|recipient| {
+                recipient.read_error.as_ref().or_else(|| {
+                    recipient
+                        .files
+                        .iter()
+                        .find_map(|file| file.read_error.as_ref())
+                })
+            })
+        });
+        crate::OperationSummary {
+            dispatch: OperationDispatch::NotApplicable,
+            reply: OperationReply::NotApplicable,
+            completion,
+            observation: OperationObservation::current_if(self.has_verified_file_state()),
+            effect: &self.batch_fingerprint,
+            original_error: None,
+            observation_error: error,
+            persistence_error: None,
+            next_step: if completion == OperationCompletion::Completed {
+                OperationNextStep::Done
+            } else if error.is_some_and(crate::operation_summary::access_refused) {
+                OperationNextStep::CheckReadAccess
+            } else {
+                OperationNextStep::ObserveOriginal
+            },
+        }
+    }
+
     /// Report completion only when every file matches at every selected receiver.
     pub fn completion(&self) -> OperationCompletion {
         let mut outcomes = self.recipients.values().flat_map(|peer| &peer.files);

@@ -17,6 +17,12 @@ BUSINESS_CASES = {
     "s30-install-previous": "Previous",
     "s30-install-missing": "Unconfirmed(FileUnverified)",
 }
+REOPEN_BOUNDARIES = ("before", "partial-reply", "after-reply")
+REOPEN_CASES = {
+    "upgrade": tuple("s31-upgrade-" + name for name in REOPEN_BOUNDARIES),
+    "control": tuple(f"s31-{family}-{name}" for family in ("listener", "device", "local-sync")
+                     for name in REOPEN_BOUNDARIES),
+}
 
 
 def record_linux(command, root):
@@ -124,32 +130,42 @@ class WindowsJobObserver:
         self.kernel.CloseHandle(self.job)
 
 
-def record_bracketed(command, root, cases=CASES):
+def record_bracketed(command, root, cases=CASES, *, child_observers=False):
     observer_class = {"darwin": DarwinForkObserver, "win32": WindowsJobObserver}[sys.platform]
     env = dict(os.environ, VERYSYNC_S29_PHASE_DIR=str(root))
     process = subprocess.Popen(command, env=env)
     frames = []
     failure = None
-    observer = None
+    observers = {}
     try:
-        observer = observer_class(process.pid)
+        if not child_observers:
+            observers[process.pid] = observer_class(process.pid)
         (root / "attached").touch()
         expected = {(name, phase) for name in cases for phase in PHASES}
         while process.poll() is None and expected:
             for name, phase in sorted(expected):
                 stem = root / f"{name}-{phase}"
                 if stem.with_suffix(".request").is_file():
-                    frame = {"case": name, "phase": phase, "pid": process.pid,
-                             "observed": observer.snapshot(), "unix_ns": time.time_ns()}
+                    observed_pid = process.pid
+                    if child_observers:
+                        observed_pid = int(stem.with_suffix(".request").read_text(encoding="ascii"))
+                        if observed_pid <= 0 or observed_pid == process.pid:
+                            raise ValueError("the recovery test did not identify a separate caller")
+                    if observed_pid not in observers:
+                        observers[observed_pid] = observer_class(observed_pid)
+                    frame = {"case": name, "phase": phase, "pid": observed_pid,
+                             "observed": observers[observed_pid].snapshot(), "unix_ns": time.time_ns()}
                     frames.append(frame)
+                    if child_observers and phase == "after-control":
+                        observers.pop(observed_pid).close()
                     stem.with_suffix(".response").touch()
                     expected.remove((name, phase))
             time.sleep(0.01)
-    except OSError as error:
+    except (OSError, ValueError) as error:
         failure = f"kernel process observation failed: {error}"
         (root / "unavailable").touch()
     finally:
-        if observer:
+        for observer in observers.values():
             observer.close()
     return process.wait(), frames, failure
 
@@ -160,6 +176,9 @@ def start(command):
     root = Path(os.environ["VERYSYNC_S29_TRACE_DIR"])
     root.mkdir(mode=0o700)
     business = os.environ.get("VERYSYNC_S30_TRACE")
+    reopen = os.environ.get("VERYSYNC_S31_TRACE_REOPEN")
+    if reopen is not None and reopen not in REOPEN_CASES:
+        raise ValueError("unknown section 31 process witness group")
     if business and business not in BUSINESS_CASES:
         raise ValueError("unknown named business upgrade witness")
     if sys.platform == "linux":
@@ -169,7 +188,8 @@ def start(command):
     else:
         method = {"darwin": "darwin_kqueue", "win32": "windows_job_total"}[sys.platform]
         status, brackets, diagnostic = record_bracketed(
-            command, root, (business,) if business else CASES
+            command, root, REOPEN_CASES[reopen] if reopen else (business,) if business else CASES,
+            child_observers=bool(reopen),
         )
         events = []
     (root / "intermediate.json").write_text(json.dumps({
@@ -180,13 +200,14 @@ def start(command):
         "brackets": brackets,
         "business": bool(business),
         "business_case": business,
+        "reopen": reopen,
     }), encoding="utf-8")
     return status
 
 
-def read_test_rows(path, business=False):
+def read_test_rows(path, business=False, reopen=False):
     rows = []
-    marker = "s30-upgrade " if business else "s29-upgrade "
+    marker = "s31-recovery " if reopen else "s30-upgrade " if business else "s29-upgrade "
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         if marker + "{" in line:
             rows.append(json.loads(line.split(marker, 1)[1]))
@@ -288,6 +309,99 @@ def verify_bracket(name, method, brackets, begin, end, *, original_program_runni
         raise ValueError(f"{name}: kernel accounting did not prove short-child controls and zero creation: {frames}")
 
 
+def verify_reopen(name, rows, events, method, brackets):
+    case = [row for row in rows if row["case"] == name]
+    stages = ["calibration-child", "begin-recovery", "end-recovery", "calibration-after"]
+    if [row["stage"] for row in case] != stages or len({row["pid"] for row in case}) != 1:
+        raise ValueError(f"{name}: missing calibration or independent recovering process")
+    before, begin, end, after = case
+    if not before["unix_ns"] < begin["unix_ns"] < end["unix_ns"] < after["unix_ns"]:
+        raise ValueError(f"{name}: invalid recovery time range")
+    if name.startswith("s31-upgrade-"):
+        expected = {"comparison": "Target" if name.endswith("after-reply") else "Previous",
+                    "original_outcome": None}
+    elif name.startswith("s31-local-sync-"):
+        expected = {"scope": "original_operation" if name.endswith("after-reply") else "unverified"}
+    else:
+        expected = {"scope": "current_state", "expected_fields": not name.endswith("before")}
+    if end["detail"] != expected:
+        raise ValueError(f"{name}: recovery evidence disagrees with the selected scenario")
+    if method == "strace":
+        child_ids = [before["detail"]["pid"], after["detail"]["pid"]]
+        for child, earlier, later in [(child_ids[0], 0, begin["unix_ns"]),
+                                      (child_ids[1], end["unix_ns"], after["unix_ns"])]:
+            if not any(
+                item["pid"] == child and item["parent"] == begin["pid"]
+                and earlier < item["time"] < later for item in events
+            ):
+                raise ValueError(f"{name}: strace missed calibration child {child}")
+        if any(begin["unix_ns"] <= item["time"] <= end["unix_ns"]
+               and (item["pid"] == begin["pid"] or item["parent"] == begin["pid"])
+               for item in events):
+            raise ValueError(f"{name}: the recovering process started or executed a child")
+    else:
+        verify_bracket(name, method, brackets, begin, end)
+    return {"case": name, "recovering_pid": begin["pid"], "additional_started_processes": 0,
+            "effect": expected, "rows": case}
+
+
+def verify_reopen_wire(proof, lines):
+    name = proof["case"]
+    family, boundary = name.removeprefix("s31-").split("-", 1)
+    if name.startswith("s31-local-sync-"):
+        family, boundary = "local-sync", name.removeprefix("s31-local-sync-")
+    prefix = (
+        f"section31 upgrade processes boundary={boundary}"
+        if family == "upgrade"
+        else f"section31 control processes: family={family} boundary={boundary}"
+    )
+    matching = [line for line in lines if prefix + " " in line]
+    if len(matching) != 1:
+        raise ValueError(f"{name}: missing unique application and wire accounting")
+    identities = re.search(r" A=(\d+) B=(\d+) ", matching[0])
+    if not identities or int(identities[2]) != proof["recovering_pid"] or identities[1] == identities[2]:
+        raise ValueError(f"{name}: wire accounting is for a different recovering process")
+    if family == "upgrade":
+        a_prefix = f"section31 upgrade {boundary} A request "
+        b_prefix = f"section31 upgrade {boundary} B request "
+        expected_write = ("POST", "/rest/system/upgrade/upload")
+        expected_reads = 0
+        if " B_requests=0 " not in matching[0]:
+            raise ValueError(f"{name}: the independent listener did not confirm zero requests")
+    else:
+        a_prefix = f"{family} {boundary} A request "
+        b_prefix = f"{family} {boundary} B request "
+        expected_write = {
+            "listener": ("PATCH", "/prefix/rest/config/gui"),
+            "device": ("DELETE", "/prefix/rest/config/devices/"),
+            "local-sync": ("POST", "/prefix/rest/localsync/jobs/job-a/run"),
+        }[family]
+        expected_reads = 6 if family != "local-sync" else 10 if boundary == "after-reply" else 0
+
+    def requests(start):
+        result = []
+        for line in lines:
+            if not line.startswith(start):
+                continue
+            sequence, method, route, version = line.removeprefix(start).split(" ", 3)
+            if int(sequence) != len(result) + 1 or not version.startswith("HTTP/"):
+                raise ValueError(f"{name}: wrong request sequence or protocol")
+            result.append((method, route))
+        return result
+
+    a_requests, b_requests = requests(a_prefix), requests(b_prefix)
+    writes = [(method, route) for method, route in a_requests if method != "GET"]
+    if len(writes) != int(boundary != "before") or any(
+        method != expected_write[0] or not route.startswith(expected_write[1])
+        for method, route in writes
+    ):
+        raise ValueError(f"{name}: initiating request accounting disagrees with the chosen boundary")
+    if len(b_requests) != expected_reads or any(method != "GET" for method, _ in b_requests):
+        raise ValueError(f"{name}: recovering wire requests differed from the read-only contract")
+    proof.update(initiating_pid=int(identities[1]), initiating_writes=len(writes),
+                 recovering_reads=len(b_requests), recovering_writes=0)
+
+
 def verify_business_case(name, rows, events, method, brackets):
     if name not in BUSINESS_CASES:
         raise ValueError(f"unknown business upgrade case {name}")
@@ -380,7 +494,8 @@ def verify(args):
     evidence = json.loads(args.trace.read_text(encoding="utf-8"))
     reason = evidence["diagnostic"]
     business = evidence.get("business", False)
-    rows = read_test_rows(args.log, business)
+    reopen = evidence.get("reopen")
+    rows = read_test_rows(args.log, business, reopen)
     events = scoped_events(rows, evidence["events"])
     if args.scoped_trace:
         args.scoped_trace.write_text(json.dumps({
@@ -392,10 +507,18 @@ def verify(args):
                   "test_exit": evidence["test_exit"]}
     else:
         try:
-            cases = [verify_business_case(evidence["business_case"], rows, events, evidence["observer"], evidence.get("brackets", []))] if business else [
-                check_case(name, rows, events, evidence["observer"], evidence.get("brackets", []))
-                for name in CASES
-            ]
+            method = evidence["observer"]
+            brackets = evidence.get("brackets", [])
+            if reopen:
+                cases = [verify_reopen(name, rows, events, method, brackets)
+                         for name in REOPEN_CASES[reopen]]
+                lines = args.log.read_text(encoding="utf-8", errors="replace").splitlines()
+                for case in cases:
+                    verify_reopen_wire(case, lines)
+            elif business:
+                cases = [verify_business_case(evidence["business_case"], rows, events, method, brackets)]
+            else:
+                cases = [check_case(name, rows, events, method, brackets) for name in CASES]
             report = {"coverage": "passed", "observer": evidence["observer"], "cases": cases}
         except ValueError as error:
             report = {"coverage": "blocked", "observer": evidence["observer"], "reason": str(error)}

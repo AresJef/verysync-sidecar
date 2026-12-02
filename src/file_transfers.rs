@@ -191,6 +191,32 @@ pub struct VerifiedDownloadReport {
 }
 
 impl VerifiedDownloadReport {
+    /// Read the outcome of this verified download. The local file is written
+    /// only after verification. The engine receives no modifying request.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, Option<&ResourceDownload>> {
+        use crate::{OperationDispatch, OperationNextStep, OperationObservation, OperationReply};
+        let completion = self.completion();
+        crate::OperationSummary {
+            dispatch: OperationDispatch::NotApplicable,
+            reply: OperationReply::NotApplicable,
+            completion,
+            observation: if self.completed.is_some() {
+                OperationObservation::OriginalOperation
+            } else {
+                OperationObservation::Unverified
+            },
+            effect: self.completed.as_ref(),
+            original_error: self.initial_error.as_ref(),
+            observation_error: self.error.as_ref(),
+            persistence_error: None,
+            next_step: if self.completed.is_some() && self.cleanup_error.is_none() {
+                OperationNextStep::Done
+            } else {
+                OperationNextStep::CheckLocalDestination
+            },
+        }
+    }
+
     /// See the private path of retained data. Inspect it explicitly before use.
     /// The SDK cannot confirm it as a complete download.
     pub fn retained_staging_path(&self) -> Option<&Path> {
@@ -309,6 +335,27 @@ pub struct VerifiedUploadReport {
 }
 
 impl VerifiedUploadReport {
+    /// Read the upload receipt and the separate observation of the selected destination.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, VerifiedUploadOutcome> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(matches!(
+                self.outcome,
+                VerifiedUploadOutcome::AlreadyMatches
+                    | VerifiedUploadOutcome::CurrentMatches
+                    | VerifiedUploadOutcome::CurrentDiffers
+                    | VerifiedUploadOutcome::CurrentAbsent
+            )),
+            self.outcome,
+            self.original
+                .as_ref()
+                .and_then(|reply| reply.as_ref().err()),
+            self.observation_error.as_ref(),
+        )
+    }
+
     /// Summarize the current destination goal without claiming peer delivery.
     pub fn completion(&self) -> OperationCompletion {
         match self.outcome {

@@ -72,7 +72,7 @@ pub use control_preview::{
     SettingsValue,
 };
 pub use control_recovery::GuiListenerRecovery;
-pub use device_recovery::DeviceRemovalRecovery;
+pub use device_recovery::{DeviceRemovalEffect, DeviceRemovalRecovery};
 pub use local_api::{
     LocalApiClient, LocalApiConnectOptions, LocalApiExitAcknowledgement, LocalApiExitAction,
     LocalApiFolder, LocalApiFolderCollectionUpdate, LocalApiHardware, LocalApiHistoryFilter,
@@ -1196,15 +1196,20 @@ impl<Authorization: RequestAuthorization> Connection<Authorization> {
     ) -> Result<RawResponse> {
         evidence.dispatched = true;
         context.phase(crate::OperationPhase::Submitting);
+        context.note_diagnostic_write(crate::OperationDiagnosticWrite::Management);
         let response = send_bounded_observing_headers(
             operation,
             request,
             true,
             self.response_limit,
-            |status| evidence.status = Some(status),
+            |status| {
+                evidence.status = Some(status);
+                context.note_diagnostic_response(status, false);
+            },
         )
         .await?;
         evidence.response_complete = true;
+        context.note_diagnostic_response(response.status, true);
         checked_response(operation, response, true)
     }
 

@@ -20,6 +20,128 @@ fn record(id: &DeviceId, paused: bool) -> Reply {
 }
 
 #[tokio::test]
+async fn summary_keeps_acknowledged_delete_distinct_from_denied_readback() -> TestResult {
+    use verysync_sidecar::{
+        OperationCompletion, OperationDispatch, OperationNextStep, OperationObservation,
+        OperationReply,
+    };
+
+    let peer = peer()?;
+    let denied = Reply {
+        status: 403,
+        ..Reply::json(serde_json::json!({"error":"read permission required"}))
+    };
+    let server = ScriptedServer::start(vec![
+        version(),
+        identity(),
+        version(),
+        identity(),
+        record(&peer, false),
+        version(),
+        identity(),
+        Reply::json(serde_json::json!({})),
+        denied,
+    ])
+    .await?;
+    let client = Client::connect(server.options()?).await?;
+    let report = client
+        .execute_device_removal(client.prepare_device_removal(&peer)?)
+        .await;
+    let summary = report.operation_summary();
+    assert_eq!(summary.dispatch, OperationDispatch::Dispatched);
+    assert_eq!(
+        summary.reply,
+        OperationReply::HttpComplete { status: Some(200) }
+    );
+    assert_eq!(summary.completion, OperationCompletion::Unconfirmed);
+    assert_eq!(summary.observation, OperationObservation::Unverified);
+    assert_eq!(summary.effect.registration_present, None);
+    assert_eq!(summary.next_step, OperationNextStep::CheckReadAccess);
+    assert!(matches!(
+        summary.observation_error,
+        Some(Error::MutationOutcomeUnknown { source, .. })
+            if matches!(source.as_ref(), Error::AccessDenied { .. })
+    ));
+    println!("Device removal summary: {summary:?}");
+    println!("Next step: {}", summary.next_step);
+    let seen = server.finish().await?;
+    assert_eq!(
+        seen.iter()
+            .filter(|request| request.starts_with("DELETE "))
+            .count(),
+        1
+    );
+    assert_eq!(seen.len(), 9);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sdk31_device_diagnostic_distinguishes_native_license_code_from_http_denial() -> TestResult
+{
+    use verysync_sidecar::{
+        OperationCompletion, OperationDiagnosticCause, OperationNextStep, OperationReply,
+    };
+    let peer = peer()?;
+    for (status, body, cause) in [
+        (
+            200,
+            serde_json::json!({"error":"synthetic permission failure","code":3000}),
+            OperationDiagnosticCause::License { code: 3000 },
+        ),
+        (
+            403,
+            serde_json::json!({"error":"synthetic permission failure"}),
+            OperationDiagnosticCause::Http { status: 403 },
+        ),
+    ] {
+        let server = ScriptedServer::start(vec![
+            version(),
+            identity(),
+            version(),
+            identity(),
+            record(&peer, false),
+            version(),
+            identity(),
+            Reply {
+                status,
+                ..Reply::json(body)
+            },
+        ])
+        .await?;
+        let client = Client::connect(server.options()?).await?;
+        let report = client
+            .execute_device_removal(client.prepare_device_removal(&peer)?)
+            .await;
+        let summary = report.operation_summary();
+        assert_eq!(
+            summary.reply,
+            OperationReply::HttpComplete {
+                status: Some(status)
+            }
+        );
+        assert_eq!(summary.completion, OperationCompletion::GoalNotMet);
+        assert_eq!(summary.next_step, OperationNextStep::CheckWriteAccess);
+        assert!(summary.observation_error.is_none());
+        assert_eq!(
+            OperationDiagnosticCause::from_error(summary.original_error.unwrap()),
+            cause
+        );
+        assert_eq!(summary.effect.registration_present, None);
+        let requests = server.finish().await?;
+        assert_eq!(requests.len(), 8);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("DELETE "))
+                .count(),
+            1
+        );
+        println!("section31 controlled device failure stage=original_delete http={status} cause={cause:?} complete=true delete_requests=1 readback_requests=0");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_lost_delete_reply_survives_reopen_and_does_not_send_another_delete() -> TestResult {
     let peer = peer()?;
     let mut lost = Reply::json(serde_json::json!({}));

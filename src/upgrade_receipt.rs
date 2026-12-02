@@ -1,6 +1,6 @@
 //! Evidence from one explicitly requested kernel query or upgrade.
 
-use crate::{DeviceId, Error, Result};
+use crate::{DeviceId, Error, OperationDispatch, OperationReply, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -60,6 +60,27 @@ pub enum UpgradeDispatch {
         /// Whether the helper and its contained descendants were confirmed out.
         tree_stopped: bool,
     },
+}
+
+impl UpgradeDispatch {
+    pub(crate) fn operation_evidence(self) -> (OperationDispatch, OperationReply) {
+        match self {
+            Self::Preparing => (OperationDispatch::NotDispatched, OperationReply::Unobserved),
+            Self::Http { status, complete } => (
+                OperationDispatch::Dispatched,
+                OperationReply::http(status, complete),
+            ),
+            Self::CliSpawnUnconfirmed => (
+                OperationDispatch::PossiblyDispatched,
+                OperationReply::Unobserved,
+            ),
+            Self::CliStarted => (OperationDispatch::Dispatched, OperationReply::Unobserved),
+            Self::CliExited { code, tree_stopped } => (
+                OperationDispatch::Dispatched,
+                OperationReply::ProcessExit { code, tree_stopped },
+            ),
+        }
+    }
 }
 
 /// What the initiating invocation can establish about its own result.
@@ -263,6 +284,44 @@ pub enum UpgradeCheckpointStage {
     BeforeUpload,
     /// The initiating request reached the recorded boundary and returned.
     RequestFinished,
+}
+
+/// What a saved upgrade checkpoint can establish about the original request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct UpgradeRequestEvidence {
+    /// Dispatch facts supported by this saved stage.
+    pub dispatch: OperationDispatch,
+    /// The original reply if it is available from a finished record.
+    pub reply: OperationReply,
+    /// The initiating call's final classification. A before-upload record cannot supply it.
+    pub final_outcome: Option<UpgradeOutcome>,
+}
+
+impl UpgradeReceipt {
+    /// Interpret a saved stage independently of a later disk comparison.
+    ///
+    /// Use the stage of the file the application actually saved. A
+    /// before-upload checkpoint cannot establish whether the previous
+    /// process submitted the request after saving it.
+    pub fn request_evidence(&self, stage: UpgradeCheckpointStage) -> UpgradeRequestEvidence {
+        let (dispatch, reply, final_outcome) = match stage {
+            UpgradeCheckpointStage::BeforeUpload => (
+                OperationDispatch::PossiblyDispatched,
+                OperationReply::Unobserved,
+                None,
+            ),
+            UpgradeCheckpointStage::RequestFinished => {
+                let (dispatch, reply) = self.dispatch().operation_evidence();
+                (dispatch, reply, Some(self.outcome()))
+            }
+        };
+        UpgradeRequestEvidence {
+            dispatch,
+            reply,
+            final_outcome,
+        }
+    }
 }
 
 /// Private storage evidence for one fixed upgrade workflow.

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -16,8 +16,77 @@ use tokio::sync::{oneshot, watch};
 
 use super::{bootstrap, io_error, process::OwnedProcess, ManagedOptions};
 use crate::{
-    ApiKey, Client, ConnectOptions, DeviceId, Error, ProcessDiagnostic, ProgramInfo, Result,
+    ApiKey, Client, ConnectOptions, DeviceId, Error, OperationDispatch, ProcessDiagnostic,
+    ProgramInfo, Result,
 };
+
+/// Startup failed before authenticated readiness. Inspect the legacy SDK error
+/// and the separate evidence about creation of the owned core.
+#[derive(Debug)]
+pub struct ManagedStartError {
+    dispatch: OperationDispatch,
+    source: Error,
+}
+
+impl ManagedStartError {
+    /// What the SDK established about creating the owned core. A possible
+    /// dispatch includes a native start attempt whose outcome was not observed.
+    pub fn dispatch(&self) -> OperationDispatch {
+        self.dispatch
+    }
+
+    /// The same error returned by [ManagedInstance::start].
+    pub fn cause(&self) -> &Error {
+        &self.source
+    }
+}
+
+impl fmt::Display for ManagedStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.dispatch {
+            OperationDispatch::Dispatched => f.write_str(
+                "The owned core started, but authenticated readiness failed. Check the private instance before starting it again. ",
+            )?,
+            OperationDispatch::PossiblyDispatched => f.write_str(
+                "The owned core may have started. Check the private instance before starting it again. ",
+            )?,
+            _ => {}
+        }
+        fmt::Display::fmt(&self.source, f)
+    }
+}
+
+impl std::error::Error for ManagedStartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[derive(Default)]
+struct StartupTracking {
+    committed: AtomicBool,
+    process: AtomicU8,
+}
+
+impl StartupTracking {
+    const PREPARING: u8 = 0;
+    const STARTING: u8 = 1;
+    const STARTED: u8 = 2;
+    const CLOSED: u8 = 3;
+
+    fn take_dispatch_on_error(&self) -> OperationDispatch {
+        match self.process.compare_exchange(
+            Self::PREPARING,
+            Self::CLOSED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(Self::CLOSED) => OperationDispatch::NotDispatched,
+            Err(Self::STARTED) => OperationDispatch::Dispatched,
+            Err(_) => OperationDispatch::PossiblyDispatched,
+        }
+    }
+}
 
 /// Observed exit of this managed program and its native containment.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,10 +164,35 @@ impl ManagedInstance {
         Self::start_bound(options, None, None).await
     }
 
+    /// Start the same owned program, with typed creation evidence if readiness fails.
+    ///
+    /// On failure, normal ownership cleanup still applies. The error does not
+    /// establish that the old process has exited or its state lease was released.
+    pub async fn start_detailed(
+        options: ManagedOptions,
+    ) -> std::result::Result<Self, ManagedStartError> {
+        let tracking = Arc::new(StartupTracking::default());
+        Self::start_tracked(options, None, None, tracking.clone())
+            .await
+            .map_err(|source| ManagedStartError {
+                dispatch: tracking.take_dispatch_on_error(),
+                source,
+            })
+    }
+
     pub(super) async fn start_bound(
         options: ManagedOptions,
         origin: Option<bootstrap::RestartOrigin>,
         workflow_deadline: Option<Instant>,
+    ) -> Result<Self> {
+        Self::start_tracked(options, origin, workflow_deadline, Arc::default()).await
+    }
+
+    async fn start_tracked(
+        options: ManagedOptions,
+        origin: Option<bootstrap::RestartOrigin>,
+        workflow_deadline: Option<Instant>,
+        tracking: Arc<StartupTracking>,
     ) -> Result<Self> {
         tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
             reason: "managed startup requires a Tokio runtime with I/O and timers",
@@ -114,8 +208,7 @@ impl ManagedInstance {
         let (ready_sender, ready) = oneshot::channel();
         let (exit_sender, exit) = watch::channel(None);
         let worker_options = options.clone();
-        let committed = Arc::new(AtomicBool::new(false));
-        let worker_committed = committed.clone();
+        let worker_tracking = tracking.clone();
         let shutdown_admission = Arc::new(super::ShutdownAdmission::default());
         let worker_admission = Arc::clone(&shutdown_admission);
         std::thread::Builder::new()
@@ -127,7 +220,7 @@ impl ManagedInstance {
                     ready_sender,
                     exit_sender,
                     deadline,
-                    worker_committed,
+                    worker_tracking,
                     worker_admission,
                 )
             })
@@ -174,7 +267,7 @@ impl ManagedInstance {
             } else {
                 client
             };
-            committed.store(true, Ordering::Release);
+            tracking.committed.store(true, Ordering::Release);
             Ok(Self {
                 options,
                 client,
@@ -386,7 +479,7 @@ fn owner_thread(
     ready: oneshot::Sender<Result<ReadyContext>>,
     exit: watch::Sender<Option<ManagedExit>>,
     deadline: Instant,
-    committed: Arc<AtomicBool>,
+    tracking: Arc<StartupTracking>,
     shutdown_admission: Arc<super::ShutdownAdmission>,
 ) {
     let (options, origin) = startup;
@@ -401,6 +494,18 @@ fn owner_thread(
     let state = prepared.lease.path().to_owned();
     if let Err(error) = bootstrap::check_active(&cancel, deadline) {
         let _ = ready.send(Err(error));
+        return;
+    }
+    if tracking
+        .process
+        .compare_exchange(
+            StartupTracking::PREPARING,
+            StartupTracking::STARTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
         return;
     }
     let spawned = spawn_core(
@@ -419,6 +524,9 @@ fn owner_thread(
             return;
         }
     };
+    tracking
+        .process
+        .store(StartupTracking::STARTED, Ordering::Release);
     let generation = prepared.generation;
     let program_digest = prepared.info.sha256;
     let context = ReadyContext {
@@ -459,7 +567,7 @@ fn owner_thread(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected)
                 if options.lifetime == super::ManagedLifetime::Persistent
-                    && committed.load(Ordering::Acquire) =>
+                    && tracking.committed.load(Ordering::Acquire) =>
             {
                 // Keep the exact child/lease on this existing owner thread.
                 // Abrupt caller exit releases OS handles without a service.
@@ -494,7 +602,7 @@ fn owner_thread(
     };
     drop(process);
     shutdown_admission.wait_for_dispatch();
-    if state_released && committed.load(Ordering::Acquire) {
+    if state_released && tracking.committed.load(Ordering::Acquire) {
         // A failed write leaves the prior pending record or an invalid body.
         // Readers cannot certify either as a stopped generation.
         let _ = lease.record_stop(

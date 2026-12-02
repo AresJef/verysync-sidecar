@@ -11,8 +11,10 @@ use super::{
     ControlIdentityObservation,
 };
 use crate::{
+    operation_summary::{access_refused, operation_cause},
     ControlOperationReceipt, ControlOperationResult, ControlSubmission, DeviceId, DeviceRemoval,
-    Error, FolderId, PreparedControlOperation, Result,
+    Error, FolderId, OperationCompletion, OperationDispatch, OperationNextStep,
+    OperationObservation, OperationReply, OperationSummary, PreparedControlOperation, Result,
 };
 
 const EXPLICIT_REMOVAL: &str = "disconnect and remove device";
@@ -31,6 +33,18 @@ pub struct DeviceRemovalRecovery {
     pub configuration_absent: bool,
     /// Folder IDs still referring to the peer in that snapshot.
     pub remaining_folder_associations: Vec<FolderId>,
+}
+
+/// Observed registration facts, separate from the DELETE reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct DeviceRemovalEffect {
+    /// Whether the selected peer was registered at readback.
+    pub registration_present: Option<bool>,
+    /// Number of folder references observed at the same readback.
+    pub remaining_folder_associations: Option<usize>,
+    /// Whether an earlier phase verified that the peer was disconnected.
+    pub disconnection_observed: bool,
 }
 
 impl fmt::Debug for DeviceRemovalRecovery {
@@ -65,6 +79,78 @@ impl ControlOperationReceipt {
             configuration_absent: registration.configuration_absent,
             remaining_folder_associations: registration.remaining_folder_associations,
         })
+    }
+}
+
+impl ControlOperationResult<DeviceRemoval> {
+    /// Read the original DELETE evidence and any available registration check.
+    /// A later inspection can find that the same peer has registered again.
+    pub fn operation_summary(&self) -> OperationSummary<'_, DeviceRemovalEffect> {
+        let submission = self.receipt.submission();
+        let acknowledged = matches!(submission, ControlSubmission::Acknowledged { .. });
+        let readback = self.result.as_ref().ok();
+        let error = self.result.as_ref().err();
+        let disconnection_observed = self
+            .receipt
+            .device_removal_progress()
+            .is_some_and(|progress| progress.disconnection_observed);
+        let original_error = error.filter(|_| !acknowledged);
+        let observation_error = error.filter(|_| acknowledged);
+        let (dispatch, reply) = self.request_evidence(original_error);
+        let denied = matches!(reply, OperationReply::HttpComplete { .. })
+            && original_error.is_some_and(access_refused);
+        let completion = match readback {
+            Some(result)
+                if result.configuration_absent
+                    && result.remaining_folder_associations.is_empty() =>
+            {
+                OperationCompletion::Completed
+            }
+            Some(result) if result.configuration_absent || disconnection_observed => {
+                OperationCompletion::PartiallyCompleted
+            }
+            Some(_) => OperationCompletion::GoalNotMet,
+            None if disconnection_observed => OperationCompletion::PartiallyCompleted,
+            None if dispatch == OperationDispatch::NotDispatched || denied => {
+                OperationCompletion::GoalNotMet
+            }
+            None => OperationCompletion::Unconfirmed,
+        };
+        let next_step = if completion == OperationCompletion::Completed {
+            OperationNextStep::Done
+        } else if observation_error.is_some_and(access_refused) {
+            OperationNextStep::CheckReadAccess
+        } else if original_error.is_some_and(access_refused) {
+            OperationNextStep::CheckWriteAccess
+        } else if error
+            .is_some_and(|cause| matches!(operation_cause(cause), Error::IdentityMismatch { .. }))
+        {
+            OperationNextStep::VerifyTarget
+        } else if readback.is_none() && dispatch != OperationDispatch::NotDispatched {
+            OperationNextStep::ReadCurrentState
+        } else {
+            OperationNextStep::ReviewBeforeNewOperation
+        };
+        OperationSummary {
+            dispatch,
+            reply,
+            completion,
+            observation: if readback.is_some() || disconnection_observed {
+                OperationObservation::CurrentState
+            } else {
+                OperationObservation::Unverified
+            },
+            effect: DeviceRemovalEffect {
+                registration_present: readback.map(|result| !result.configuration_absent),
+                remaining_folder_associations: readback
+                    .map(|result| result.remaining_folder_associations.len()),
+                disconnection_observed,
+            },
+            original_error,
+            observation_error,
+            persistence_error: None,
+            next_step,
+        }
     }
 }
 

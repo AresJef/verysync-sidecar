@@ -12,6 +12,49 @@ use crate::{
 
 const CHANGE_LISTENER: &str = "change native GUI listener";
 
+impl ControlOperationResult<GuiListenerUpdate> {
+    /// Read the original PATCH separately from subsequent listener verification.
+    /// Supply an explicit trusted endpoint to `receipt.observe_gui_listener`
+    /// to check the stored fields. Reachability requires its own observation.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, ()> {
+        use crate::{
+            operation_summary::{access_refused, operation_cause},
+            OperationCompletion, OperationDispatch, OperationNextStep, OperationObservation,
+            OperationReply,
+        };
+        let original_error = self.result.as_ref().err();
+        let (dispatch, reply) = self.request_evidence(original_error);
+        let denied = matches!(reply, OperationReply::HttpComplete { .. })
+            && original_error.is_some_and(access_refused);
+        let next_step = if denied {
+            OperationNextStep::CheckWriteAccess
+        } else if original_error
+            .is_some_and(|source| matches!(operation_cause(source), Error::IdentityMismatch { .. }))
+        {
+            OperationNextStep::VerifyTarget
+        } else if dispatch == OperationDispatch::NotDispatched {
+            OperationNextStep::ReviewBeforeNewOperation
+        } else {
+            OperationNextStep::ReadCurrentState
+        };
+        crate::OperationSummary {
+            dispatch,
+            reply,
+            completion: if denied || dispatch == OperationDispatch::NotDispatched {
+                OperationCompletion::GoalNotMet
+            } else {
+                OperationCompletion::Unconfirmed
+            },
+            observation: OperationObservation::Unverified,
+            effect: (),
+            original_error,
+            observation_error: None,
+            persistence_error: None,
+            next_step,
+        }
+    }
+}
+
 impl Client {
     /// Read stored GUI listener settings after checking this connection's identity.
     /// This is configuration evidence, not a certificate, bind or reachability test.

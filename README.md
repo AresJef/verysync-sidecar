@@ -5,10 +5,10 @@ running instance with its management address and API key, read its status and
 confirm the device identity before making changes. Start an isolated instance
 with its own files only when your application should manage its lifetime.
 
-All development and maintenance now use `main` at version 0.1.2.
-This version is unreleased. The latest release on crates.io is 0.1.1.
+This is the unreleased 0.1.2 development version. The latest release on
+crates.io is 0.1.1.
 
-Start with the [connection example](docs/public/getting-started.md) or find
+Start with [three tasks you can run from an empty Rust project](docs/public/first-success.md) or find
 an entry in the [SDK operation guide](docs/public/sdk-operations.md). The
 [stable 0.1.1 guide](https://github.com/AresJef/verysync-sidecar/blob/v0.1.1/docs/public/getting-started.md)
 is also available directly from the package page. A setting read back from the
@@ -27,6 +27,10 @@ settings without sending the change again. You can also
 [continue a folder or exit observation](docs/public/control-observation.md),
 [review changes before applying them](docs/public/control-preview.md), and
 [check what an operation requires](docs/public/control-preflight.md).
+The [operation result guide](docs/public/operation-results.md) explains how
+to read dispatch, replies, confirmed effects and safe next steps from a report.
+The [receipt guide](docs/public/reopen-receipts.md) shows what a new process
+can read after an interruption.
 
 The [management transport policy](docs/public/management-transport.md)
 accepts per-connection trusted certificates and explicit authenticated HTTP(S)

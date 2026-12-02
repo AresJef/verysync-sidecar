@@ -297,6 +297,21 @@ pub struct SelectivePathReport {
 }
 
 impl SelectivePathReport {
+    /// Read the selection and index evidence. Confirm actual file bytes separately.
+    pub fn operation_summary(&self) -> crate::OperationSummary<'_, SelectivePathOutcome> {
+        use crate::operation_summary::{summarize_management, OperationObservation};
+        summarize_management(
+            self.write,
+            self.completion(),
+            OperationObservation::current_if(self.observed.is_some()),
+            self.outcome,
+            self.original
+                .as_ref()
+                .and_then(|reply| reply.as_ref().err()),
+            self.observation_error.as_ref(),
+        )
+    }
+
     /// Summarize the reported selection flag and optional index presence goal.
     /// Confirm actual file bytes or other nodes separately.
     pub fn completion(&self) -> crate::OperationCompletion {

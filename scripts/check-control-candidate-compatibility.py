@@ -52,6 +52,11 @@ def check(args):
             "5d2e04f8ed8ce0e0ed5978613ffab10cb26c02ab",
             "c58684b657e51db3052ac309740e7b84f32f7dce7dfc4ae058cde61590b9759d",
         ),
+        "sdk-completion-rc20": (
+            "0.1.2-rc.20",
+            "53949e7d84957c40304d717bb3cc2d28c4e1ec46",
+            "48c26401b49507dc04569774486d0759f78c4f0936aa41c6f87a075251ff7835",
+        ),
     }[args.baseline_identity]
     candidate = json.loads(args.identity.read_text(encoding="utf8"))
     baseline_hash = sha256(args.baseline)
@@ -102,5 +107,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("identity", "baseline", "candidate", "checker", "cargo", "parent", "evidence"):
         parser.add_argument("--" + name, required=True, type=Path)
-    parser.add_argument("--baseline-identity", choices=["0.1.1", "0.1.2-development", "sdk-completion-rc10"], default="0.1.1")
+    parser.add_argument("--baseline-identity",
+                        choices=["0.1.1", "0.1.2-development", "sdk-completion-rc10", "sdk-completion-rc20"],
+                        default="0.1.1")
     check(parser.parse_args())

@@ -136,6 +136,26 @@ async fn exercise_shutdown(late: bool) -> TestResult {
         result = result => result?,
         ended = &mut server => { ended??; return Err("private shutdown witness stopped early".into()); },
     };
+    use verysync_sidecar::{
+        OperationCompletion, OperationDispatch, OperationNextStep, OperationReply,
+    };
+    let summary = report.operation_summary();
+    assert_eq!(summary.dispatch, OperationDispatch::Dispatched);
+    assert_eq!(summary.reply, OperationReply::Unobserved);
+    assert!(matches!(
+        summary.original_error,
+        Some(Error::Timeout { .. })
+    ));
+    if late {
+        assert_eq!(summary.completion, OperationCompletion::Completed);
+        assert_eq!(summary.next_step, OperationNextStep::Done);
+        assert!(summary.effect.exit.is_some());
+    } else {
+        assert_eq!(summary.completion, OperationCompletion::Unconfirmed);
+        assert_eq!(summary.next_step, OperationNextStep::ObserveOriginal);
+        assert!(summary.effect.exit.is_none());
+    }
+    println!("Owned shutdown summary: {summary:?}");
     assert_eq!(
         report.initial_limit,
         if late {

@@ -29,7 +29,7 @@ pub use cache::{CachePolicy, CacheStatus, CachedProgram, ProgramCache};
 #[cfg(feature = "download")]
 pub use download::{DownloadOptions, PreparedProgram};
 mod instance;
-pub use instance::{ManagedExit, ManagedInstance};
+pub use instance::{ManagedExit, ManagedInstance, ManagedStartError};
 mod browser;
 mod launcher;
 mod native;
@@ -38,6 +38,7 @@ pub use browser::{NativeBrowserExit, NativeBrowserOutcome};
 mod restart;
 pub use restart::{ManagedRestartReport, ProgramTransition};
 mod shutdown;
+pub use shutdown::ManagedLifecycleEffect;
 pub use shutdown::{ManagedShutdownReport, ShutdownRequestEvidence};
 pub(crate) use shutdown::{ShutdownAdmission, ShutdownRequestTracking};
 mod state;
@@ -48,8 +49,8 @@ mod upgrade_installation;
 mod upgrade_observation;
 pub use upgrade::{KernelUpgradeCommand, KernelUpgradeExit};
 pub use upgrade_installation::{
-    KernelInstallationOutcome, KernelInstallationReport, KernelReadinessOutcome,
-    KernelReadinessReport,
+    KernelInstallationEffect, KernelInstallationOutcome, KernelInstallationReport,
+    KernelReadinessOutcome, KernelReadinessReport,
 };
 pub(crate) use upgrade_observation::UpgradeObservationScope;
 pub use upgrade_observation::{

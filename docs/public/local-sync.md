@@ -118,6 +118,11 @@ transferred byte counters.
 
 ## Analysis, execution and observation
 
+To try the complete workflow with two synthetic source files, see
+[Deliver one file](first-success.md#deliver-one-file).
+To keep the exact run across application exit, see
+[Reopen a receipt](reopen-receipts.md).
+
 Start analysis explicitly with `start_local_sync_preview()`. Its operation ID
 acknowledges analysis; it is not a preview ID or a completed-data receipt.
 `local_sync_status()` exposes the actual state and optional operation identity.

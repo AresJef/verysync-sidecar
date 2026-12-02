@@ -50,6 +50,9 @@ def prepare(args):
     crate_name, version = package["name"], package["version"]
     if crate_name != "verysync-sidecar":
         raise ValueError("unexpected candidate crate")
+    examples = EXAMPLES.copy()
+    if args.reopen_receipt:
+        examples["reopen_receipt"] = "VERYSYNC_TEST_REOPEN_RECEIPT_EXAMPLE"
     cargo_path = args.cargo or shutil.which("cargo")
     if not cargo_path:
         raise ValueError("Cargo was not located")
@@ -63,7 +66,7 @@ def prepare(args):
         "locked_source_dependencies_sha256": checksum(source / "Cargo.lock"),
         "example_source_sha256": checksum(source / "examples/gui_listener_recovery.rs"),
         "example_sources_sha256": {
-            name: checksum(source / "examples" / f"{name}.rs") for name in EXAMPLES
+            name: checksum(source / "examples" / f"{name}.rs") for name in examples
         },
     }
     if args.candidate is None:
@@ -136,7 +139,7 @@ tokio = {{ version = "1.54.1", features = ["macros", "rt-multi-thread"] }}
              "--examples"], fixture, proof / "consumer-build.log")
     suffix = ".exe" if os.name == "nt" else ""
     executables = {
-        name: consumer_target / "debug" / "examples" / (name + suffix) for name in EXAMPLES
+        name: consumer_target / "debug" / "examples" / (name + suffix) for name in examples
     }
     result = {
         **package_record,
@@ -155,7 +158,7 @@ tokio = {{ version = "1.54.1", features = ["macros", "rt-multi-thread"] }}
             env_path = executable.absolute().as_posix()
             if "\n" in env_path or "\r" in env_path:
                 raise ValueError("external example path contains an environment separator")
-            output.write(f"{EXAMPLES[name]}={env_path}\n")
+            output.write(f"{examples[name]}={env_path}\n")
     print(json.dumps(result))
 
 
@@ -169,6 +172,8 @@ if __name__ == "__main__":
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--candidate-identity", type=Path)
     parser.add_argument("--profile", choices=["default", "minimal", "all"], default="default")
+    parser.add_argument("--reopen-receipt", action="store_true",
+                        help="include the section 31 receipt example in the frozen identity and consumer")
     parser.add_argument("--cargo")
     parser.add_argument("--toolchain", default="1.85.0")
     args = parser.parse_args()

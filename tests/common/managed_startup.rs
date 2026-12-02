@@ -159,6 +159,47 @@ async fn cancelled_start_after_actual_core_creation_cleans_and_retries_same_iden
 }
 
 #[tokio::test]
+async fn sdk31_managed_start_separates_created_from_ready_and_keeps_legacy_cause() -> TestResult {
+    use verysync_sidecar::{Error, OperationDispatch};
+    let mut case = StartupCase::blocked()?;
+    let mut pending = Box::pin(ManagedInstance::start_detailed(
+        case.settings
+            .clone()
+            .startup_timeout(Duration::from_secs(18))?,
+    ));
+    tokio::select! {
+        result = &mut pending => return Err(format!("startup ended before independent creation was observed: {result:?}").into()),
+        pids = core_created(&case.binary, &case.state) => assert!(!pids?.is_empty()),
+    }
+    let identity = private_identity(&case.state)?;
+    let error = pending
+        .await
+        .expect_err("the held address cannot verify readiness");
+    assert_eq!(error.dispatch(), OperationDispatch::Dispatched);
+    assert!(matches!(
+        error.cause(),
+        Error::Timeout { .. } | Error::ManagedProcessExited { .. }
+    ));
+    let english = error.to_string();
+    assert!(english.contains("The owned core started, but authenticated readiness failed."));
+    println!("sdk31 03 already created: {english}");
+    wait_no_processes(&case.binary).await?;
+    wait_state_available(&case.state).await?;
+    assert_eq!(private_identity(&case.state)?, identity);
+    case.unblock();
+    let mut core = ManagedInstance::start_detailed(case.settings.clone()).await?;
+    assert!(inventory(&case.binary).await?.contains(&core.process_id()));
+    assert_eq!(
+        core.client().instance().device_id.as_str().as_bytes(),
+        identity.0
+    );
+    println!("sdk31 03 ready: The owned core authenticated on its selected endpoint.");
+    core.shutdown(Duration::from_secs(10)).await?;
+    case.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelled_persistent_start_before_authenticated_commit_still_cleans_exact_core(
 ) -> TestResult {
     cancelled_start_case(true).await
