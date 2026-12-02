@@ -5,7 +5,8 @@ linked guides for prerequisites, Rust examples, native limits, and recovery
 steps. The managed instance and its official VerySync program continue to own
 process, scan, synchronization and storage activity.
 
-For a method that returns an operation report, check its completion and
+For a method that returns an operation report, use the
+[typed result fields](operation-results.md) to check completion and the
 original request separately. A reply may be lost even when a later read
 confirms the requested state. If the effect is unconfirmed, inspect the same
 instance and selected files before submitting another change. Use
@@ -17,8 +18,8 @@ to check which request was sent.
 | --- | --- | --- |
 | 01 | [Upgrade the owned program](program-upgrades.md) using `install_kernel_upgrade` or `upgrade_kernel_and_wait_ready`. | Check the installed artifact and running readiness separately. A lost reply may allow a read-only disk check on the original instance. |
 | 02 | [Prepare a selected program](program-preparation.md) with `prepare` or `resolve` from the program source or cache. | Check the program source, target architecture, version, and available integrity evidence. A trusted cache entry can be used offline. |
-| 03 | [Start a dedicated instance](managed-instances.md) with `ManagedInstance::start`. | Check that the selected program became ready with the expected identity and private state. |
-| 04 | [Connect or reconnect](getting-started.md) with `Client::connect`, `ManagedInstance::connect_existing`, or `reconnect_management`. | Check the chosen management endpoint, engine version, and device. An external connection may have limited process evidence. |
+| 03 | [Start a dedicated instance](managed-instances.md) with `ManagedInstance::start` or `ManagedInstance::start_detailed`. | Check that the selected program became ready with the expected identity and private state. The detailed result separates creating the process from verifying readiness. |
+| 04 | [Connect or reconnect](getting-started.md) with `Client::connect`, `ManagedOptions::connect_existing`, or `ManagedInstance::reconnect_management`. | Check the chosen management endpoint, engine version, and device. To read an instance using its saved state, `ManagedOptions::connect_existing` returns a client and leaves process ownership with its existing owner. |
 | 05 | [Stop an owned instance](managed-instances.md) with `shutdown_and_verify`. | Check exit of the original process tree and state release. On a borrowed connection, `request_shutdown` reports the request and its available reply. |
 | 06 | [Force an owned instance to stop](managed-instances.md) with `force_stop`. | Check the exact owned tree and the resulting exit. Choose force explicitly when appropriate. |
 | 07 | [Restart or select another program](managed-instances.md) with `restart_and_verify` or `restart_with_program_and_verify`. | Check the old exit, selected program, and new generation's identity and readiness. Reacquire the active management handle. |
@@ -67,7 +68,7 @@ to check which request was sent.
 | 50 | [Register, edit, or remove a Local Sync job](local-sync.md) with `create_local_sync_job_and_verify` or `change_local_sync_registration_and_verify`. | Check the exact job and endpoint settings. Automatic triggers and file effects need direct evidence on the engine holding the applicable entitlement. |
 | 51 | [Check or browse a storage endpoint](local-sync.md) with `probe_storage_endpoint` or `browse_storage_endpoint`. | Check the selected backend's native flags or exact listing. Verify the data operation you need separately. |
 | 52 | [Build and read a Local Sync preview](local-sync.md) with `preview_local_sync_and_verify`. | Check the exact preview, its operation, and selected action pages. A preview does not transfer files. |
-| 53 | [Execute reviewed Local Sync actions](local-sync.md) with `execute_local_sync_preview` or `observe_local_sync_execution`. | Check that the exact run finished and every selected action has a verified result. Verify target bytes when delivery is required. |
+| 53 | [Execute reviewed Local Sync actions](local-sync.md) with `execute_local_sync_preview` or `observe_local_sync_execution`. | Check that the exact run finished and every selected action has a verified result. To resume observing after an application restart, [save the original run receipt](reopen-receipts.md). Verify target bytes when delivery is required. |
 | 54 | [Pause, resume, or stop a Local Sync run](local-sync.md) with `control_local_sync_run_and_verify`. | Check the specific job and run state. A stopped run can leave already written files. |
 | 55 | [Resolve a Local Sync conflict](local-sync.md) with `resolve_local_sync_conflict_and_verify`. | Check the replacement preview, selected scope and remaining conflicts. Execute the reviewed replacement separately. |
 | 56 | [Rebuild Local Sync markers or baseline](local-sync.md) with `repair_local_sync_and_verify`. | Check the reviewed job, original reply and status or replacement preview. Review that preview before deciding whether to run it. |
