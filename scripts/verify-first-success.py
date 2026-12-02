@@ -287,11 +287,15 @@ def main():
         assert hashlib.file_digest(program, "sha256").hexdigest() == args.program_sha256
     args.work.mkdir(mode=0o700)
     args.evidence.mkdir(mode=0o700)
+    # Keep the runner's compiler environment for Cargo. On Windows Rust needs
+    # it to locate the MSVC linker instead of Git Bash's unrelated link.exe.
+    # The launched example and its native engine use the smaller runtime env.
+    build_env = dict(os.environ, CARGO_NET_OFFLINE="true",
+                     CARGO_TARGET_DIR=str(args.work / "target"))
+    apps = build_consumers(args, build_env)
     env = {key: value for key, value in os.environ.items()
            if key in {"PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "SystemRoot", "USER", "LOGNAME",
                       "TEMP", "TMP", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "LANG", "LC_ALL"}}
-    env["CARGO_TARGET_DIR"] = str(args.work / "target")
-    apps = build_consumers(args, env)
     checked = os.environ.get("VERYSYNC_TEST_BINARY")
     if checked and Path(checked).resolve() != args.program:
         raise RuntimeError("the expected cleanup image differs from the tested program")

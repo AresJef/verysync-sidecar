@@ -25,7 +25,7 @@ REOPEN_CASES = {
 }
 
 
-def record_linux(command, root):
+def record_linux(command, root, *, include_threads=False):
     strace = shutil.which("strace")
     if not strace:
         return subprocess.call(command), [], "strace missing"
@@ -36,16 +36,34 @@ def record_linux(command, root):
     events = []
     for path in sorted(root.glob("calls.*")):
         pid = int(path.suffix[1:])
+        pending = None
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             fields = re.match(r"^(\d+\.\d+) (.+?)\s+=\s+(\d+)\s*$", line)
-            if not fields:
+            if fields and fields[2].startswith("<... "):
+                resumed = re.fullmatch(r"<\.\.\. (\w+) resumed>(.*)", fields[2])
+                recorded, pending = pending, None
+                if not resumed or not recorded or not recorded[1].startswith(resumed[1] + "("):
+                    continue
+                clock, started = recorded
+                returned = fields[3]
+                call = started + resumed[2]
+                pending = None
+            elif fields:
+                clock, call, returned = fields.groups()
+                pending = None
+            elif start := re.match(r"^(\d+\.\d+) (.+?)\s*<unfinished \.\.\.>$", line):
+                pending = start.groups()
                 continue
-            clock, call, returned = fields.groups()
+            else:
+                continue
             stamp = int(Decimal(clock) * 1_000_000_000)
             if call.startswith(("execve(", "execveat(")) and returned == "0":
                 events.append({"time": stamp, "pid": pid, "parent": None, "event": "exec"})
-            elif call.startswith(("clone(", "clone3(", "fork(", "vfork(")) and "CLONE_THREAD" not in call:
-                events.append({"time": stamp, "pid": int(returned), "parent": pid, "event": "create"})
+            elif call.startswith(("clone(", "clone3(", "fork(", "vfork(")) and int(returned) > 0:
+                thread = "CLONE_THREAD" in call
+                if include_threads or not thread:
+                    events.append({"time": stamp, "pid": int(returned), "parent": pid,
+                                   "event": "thread" if thread else "create"})
         path.unlink()
     return completed, events, None if events else "no strace process events"
 
@@ -183,7 +201,7 @@ def start(command):
         raise ValueError("unknown named business upgrade witness")
     if sys.platform == "linux":
         method = "strace"
-        status, events, diagnostic = record_linux(command, root)
+        status, events, diagnostic = record_linux(command, root, include_threads=bool(reopen))
         brackets = []
     else:
         method = {"darwin": "darwin_kqueue", "win32": "windows_job_total"}[sys.platform]
@@ -327,17 +345,27 @@ def verify_reopen(name, rows, events, method, brackets):
     if end["detail"] != expected:
         raise ValueError(f"{name}: recovery evidence disagrees with the selected scenario")
     if method == "strace":
+        # libtest and Tokio can call the OS from a task thread whose Linux
+        # ID differs from the child application's process ID.
+        task_threads = {begin["pid"]}
+        for item in sorted(events, key=lambda row: row["time"]):
+            if (item["event"] == "thread" and item["time"] <= end["unix_ns"]
+                    and item["parent"] in task_threads):
+                task_threads.add(item["pid"])
         child_ids = [before["detail"]["pid"], after["detail"]["pid"]]
         for child, earlier, later in [(child_ids[0], 0, begin["unix_ns"]),
                                       (child_ids[1], end["unix_ns"], after["unix_ns"])]:
             if not any(
-                item["pid"] == child and item["parent"] == begin["pid"]
+                item["event"] == "create" and item["pid"] == child and item["parent"] in task_threads
                 and earlier < item["time"] < later for item in events
             ):
                 raise ValueError(f"{name}: strace missed calibration child {child}")
-        if any(begin["unix_ns"] <= item["time"] <= end["unix_ns"]
-               and (item["pid"] == begin["pid"] or item["parent"] == begin["pid"])
-               for item in events):
+        if any(
+            begin["unix_ns"] <= item["time"] <= end["unix_ns"] and (
+                (item["event"] == "create" and item["parent"] in task_threads)
+                or (item["event"] == "exec" and item["pid"] in task_threads)
+            ) for item in events
+        ):
             raise ValueError(f"{name}: the recovering process started or executed a child")
     else:
         verify_bracket(name, method, brackets, begin, end)

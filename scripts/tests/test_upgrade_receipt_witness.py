@@ -1,6 +1,8 @@
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
     "upgrade_witness", Path(__file__).resolve().parents[1] / "trace-upgrade-recovery.py"
@@ -120,6 +122,32 @@ class UpgradeProcessWitnessTests(unittest.TestCase):
         rows[0]["pid"] = 500
         with self.assertRaisesRegex(ValueError, f"{name}: missing calibration"):
             witness.verify_reopen(name, rows, events, "strace", [])
+
+    def test_linux_recovery_tracks_os_task_threads_without_counting_them_as_programs(self):
+        name = "s31-device-before"
+        _, rows, _ = inputs()
+        rows = [{**row, "case": name} for row in rows[2:]]
+        rows[2]["detail"] = {"scope": "current_state", "expected_fields": False}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "calls.50").write_text(
+                "0.000010000 clone(flags=CLONE_VM|CLONE_THREAD) = 70\n"
+                "0.000023000 clone3({flags=CLONE_VM|CLONE_THREAD}) = 72\n"
+            )
+            (root / "calls.70").write_text(
+                "0.000013000 clone(flags=CLONE_VM|CLONE_VFORK <unfinished ...>\n"
+                "0.000015000 <... clone resumed>) = 51\n"
+                "0.000032000 clone(flags=CLONE_VM|CLONE_VFORK) = 52\n"
+            )
+            with patch.object(witness.shutil, "which", return_value="strace"), \
+                 patch.object(witness.subprocess, "call", return_value=0):
+                outcome, events, diagnostic = witness.record_linux(["fixture"], root, include_threads=True)
+        self.assertEqual((outcome, diagnostic), (0, None))
+        tied = witness.scoped_events(rows, events)
+        self.assertEqual(witness.verify_reopen(name, rows, tied, "strace", [])["additional_started_processes"], 0)
+        tied.append({"event": "create", "time": 25_000, "parent": 72, "pid": 88})
+        with self.assertRaisesRegex(ValueError, "recovering process started"):
+            witness.verify_reopen(name, rows, tied, "strace", [])
 
     def test_request_witness_rejects_a_recovering_write_and_a_different_actor(self):
         proof = {"case": "s31-upgrade-partial-reply", "recovering_pid": 50}
