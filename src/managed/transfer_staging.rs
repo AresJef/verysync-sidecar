@@ -118,6 +118,70 @@ pub(crate) struct DownloadStaging {
 
 pub(crate) struct StagedFileStamp(native::FileStamp);
 
+struct UnsealedStaging {
+    directory: File,
+    marker: Option<native::FileIdentity>,
+    payload: Option<native::FileIdentity>,
+    anchor: bool,
+}
+
+impl UnsealedStaging {
+    fn discard(self, path: &Path) -> io::Result<()> {
+        let reopened = check_staging_directory(path, &self.directory)?;
+        let links = if self.anchor { 2 } else { 1 };
+        let expected = [
+            (REGISTRATION, self.marker, 1),
+            (PART, self.payload, links),
+            (FILE_ANCHOR, self.payload.filter(|_| self.anchor), links),
+        ];
+        let mut owned = Vec::new();
+        for (name, identity, links) in expected {
+            if let Some(identity) = identity {
+                let leaf = path.join(name);
+                let file = native::open_download_removal(&leaf)?;
+                if name == REGISTRATION {
+                    FileExt::try_lock_exclusive(&file)?;
+                }
+                let seen = native::observed_file_stamp(&file)?;
+                if seen.identity != identity || seen.links != links {
+                    return Err(io::Error::other("the unsealed download entry changed"));
+                }
+                owned.push((leaf, file));
+            }
+        }
+        // Establish ownership of every current leaf before removing any. No
+        // recursive removal is needed and there has been no body request.
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if !owned.iter().any(|(leaf, _)| *leaf == entry.path()) {
+                return Err(io::Error::other(
+                    "the unsealed download has an unknown entry",
+                ));
+            }
+        }
+        // The registration lock is acquired first and dropped last.
+        for (leaf, file) in owned.into_iter().rev() {
+            native::remove_download_entry(&self.directory, &leaf, file)?;
+        }
+        drop(check_staging_directory(path, &self.directory)?);
+        drop(reopened);
+        drop(self.directory);
+        fs::remove_dir(path)
+    }
+}
+
+fn check_staging_directory(path: &Path, expected: &File) -> io::Result<File> {
+    let reopened = native::retain_private_directory(path)?;
+    if native::observed_file_stamp(&reopened)?.identity
+        != native::observed_file_stamp(expected)?.identity
+    {
+        return Err(io::Error::other(
+            "download staging directory changed before removal",
+        ));
+    }
+    Ok(reopened)
+}
+
 impl DownloadStaging {
     pub(crate) fn allocate(destination: &Path) -> Result<(Self, File)> {
         let parent = destination.parent().ok_or(Error::InvalidPath {
@@ -139,8 +203,7 @@ impl DownloadStaging {
         let directory = id.directory(parent);
         native::create_directory(&directory)
             .map_err(|source| local("create the private download directory", source))?;
-        // If registration fails, nothing has read or written any part of the body.
-        // Preserve the directory for inspection if startup was only partly committed.
+        // A failed registration precedes the body request.
         Self::register(directory, id, output).map_err(|source| {
             local(
                 "register the private download before receiving data",
@@ -154,6 +217,39 @@ impl DownloadStaging {
         id: DownloadStagingId,
         output: &OsStr,
     ) -> io::Result<(Self, File)> {
+        let mut owned = UnsealedStaging {
+            directory: native::retain_private_directory(&directory)?,
+            marker: None,
+            payload: None,
+            anchor: false,
+        };
+        let (lease, file, registration) = match Self::seal(&directory, id, output, &mut owned) {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                // Report the original failure even if safe rollback cannot
+                // establish ownership of a changed or inaccessible entry.
+                let _ = owned.discard(&directory);
+                return Err(error);
+            }
+        };
+        Ok((
+            Self {
+                path: directory.join(PART),
+                directory,
+                directory_handle: owned.directory,
+                lease: Arc::new(lease),
+                registration,
+            },
+            file,
+        ))
+    }
+
+    fn seal(
+        directory: &Path,
+        id: DownloadStagingId,
+        output: &OsStr,
+        owned: &mut UnsealedStaging,
+    ) -> io::Result<(File, File, Registration)> {
         let parent = directory
             .parent()
             .ok_or_else(|| io::Error::other("missing parent"))?;
@@ -161,20 +257,23 @@ impl DownloadStaging {
         let parent_handle = File::open(parent)?;
         #[cfg(windows)]
         let parent_handle = native::open_observed_resource(&dunce::canonicalize(parent)?, true)?;
-        let directory_handle = native::retain_private_directory(&directory)?;
         let path = directory.join(PART);
         let mut lease = native::create_private(&directory.join(REGISTRATION))?;
+        owned.marker = Some(native::observed_file_stamp(&lease)?.identity);
         lease.try_lock_exclusive()?;
         let file = native::create_private(&path)?;
+        let payload = native::observed_file_stamp(&file)?.identity;
+        owned.payload = Some(payload);
         // The second link keeps the identity allocated across restarts, even if
         // the normal partial-file name is removed and replaced.
         fs::hard_link(&path, directory.join(FILE_ANCHOR))?;
+        owned.anchor = true;
         let registration = Registration {
             version: 1,
             id: id.0,
             parent: native::observed_file_stamp(&parent_handle)?.identity,
-            directory: native::observed_file_stamp(&directory_handle)?.identity,
-            payload: native::observed_file_stamp(&file)?.identity,
+            directory: native::observed_file_stamp(&owned.directory)?.identity,
+            payload,
             output_name: encode_filename(output),
         };
         file.sync_all()?;
@@ -183,19 +282,10 @@ impl DownloadStaging {
         lease.sync_all()?;
         #[cfg(unix)]
         {
-            directory_handle.sync_all()?;
+            owned.directory.sync_all()?;
             parent_handle.sync_all()?;
         }
-        Ok((
-            Self {
-                path,
-                directory,
-                directory_handle,
-                lease: Arc::new(lease),
-                registration,
-            },
-            file,
-        ))
+        Ok((lease, file, registration))
     }
 
     pub(crate) fn write_lease(&self) -> Arc<File> {
@@ -359,14 +449,7 @@ impl OwnedStaging {
         if let Some(anchor) = self.anchor {
             native::remove_download_entry(&self.directory, &path.join(FILE_ANCHOR), anchor)?;
         }
-        let reopened = native::retain_private_directory(path)?;
-        if native::observed_file_stamp(&reopened)?.identity
-            != native::observed_file_stamp(&self.directory)?.identity
-        {
-            return Err(io::Error::other(
-                "download staging directory changed before removal",
-            ));
-        }
+        let reopened = check_staging_directory(path, &self.directory)?;
         native::remove_download_entry(&self.directory, &path.join(REGISTRATION), self.lease)?;
         drop(reopened);
         drop(self.directory);
@@ -538,6 +621,53 @@ fn local(operation: &'static str, source: io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_registration_removes_only_its_original_private_entries() -> Result<()> {
+        for change in ["owned", "replaced", "unexpected"] {
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("pending");
+            native::create_directory(&directory).unwrap();
+            let marker = native::create_private(&directory.join(REGISTRATION)).unwrap();
+            let part = native::create_private(&directory.join(PART)).unwrap();
+            fs::hard_link(directory.join(PART), directory.join(FILE_ANCHOR)).unwrap();
+            let failed = UnsealedStaging {
+                directory: native::retain_private_directory(&directory).unwrap(),
+                marker: Some(native::observed_file_stamp(&marker).unwrap().identity),
+                payload: Some(native::observed_file_stamp(&part).unwrap().identity),
+                anchor: true,
+            };
+            drop((marker, part));
+            if change == "replaced" {
+                fs::rename(directory.join(PART), root.path().join("previous")).unwrap();
+                fs::write(directory.join(PART), b"replacement must remain").unwrap();
+            }
+            if change == "unexpected" {
+                fs::write(directory.join("sentinel"), b"sentinel must remain").unwrap();
+            }
+            let result = failed.discard(&directory);
+            if change == "owned" {
+                result.unwrap();
+                assert!(!directory.exists());
+            } else {
+                result.unwrap_err();
+                assert!(directory.join(REGISTRATION).exists());
+                assert!(directory.join(FILE_ANCHOR).exists());
+                if change == "replaced" {
+                    assert_eq!(
+                        fs::read(directory.join(PART)).unwrap(),
+                        b"replacement must remain"
+                    );
+                } else {
+                    assert_eq!(
+                        fs::read(directory.join("sentinel")).unwrap(),
+                        b"sentinel must remain"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn reclaim_preserves_a_file_published_before_the_writer_ended() -> Result<()> {

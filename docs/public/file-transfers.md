@@ -115,6 +115,11 @@ For an abandoned operation, pass its identifier and the same parent to
 any published destination. Review entries with unverified ownership manually.
 Older downloads without a registration remain unverified.
 
+If registration fails during setup, the SDK reports the original local error
+before requesting the file body. It removes the temporary entries it can
+verify as its own. An interrupted setup or a changed directory can leave an
+unverified entry for your application to inspect.
+
 A returned staging path belongs to your application. Take any copy you need
 and coordinate cleanup when no one is using it. The private staging directory
 contains the payload and its registration, so removing only the partial file
