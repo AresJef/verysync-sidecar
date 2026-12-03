@@ -316,7 +316,7 @@ impl DownloadStaging {
         Ok(StagedFileStamp(stamp))
     }
 
-    pub(crate) fn verify_file_handle(&self, file: &File, expected: StagedFileStamp) -> Result<()> {
+    pub(crate) fn verify_file_handle(&self, file: &File, expected: &StagedFileStamp) -> Result<()> {
         let opened = native::open_private(&self.path, true)
             .map_err(|source| local("reopen the private staged download", source))?;
         let original = native::observed_file_stamp(file)

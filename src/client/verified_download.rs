@@ -137,21 +137,38 @@ impl Client {
             output.sync_all().await.map_err(|source| local("sync the verified local file", source))?;
             let file = output.into_std().await;
             drop(before_read);
-            staging.verify_file_handle(&file, stamp)
+            staging.verify_file_handle(&file, &stamp)
                 .inspect_err(|_| report.destination_check_failed = true)?;
             staging.prepare_to_publish()?;
-            if tokio::time::Instant::now() >= context.deadline {
-                return Err(Error::Timeout { operation: PUBLISH });
-            }
-            if context.cancelled_on().is_some_and(|cancel| *cancel.borrow()) {
-                return Err(Error::OperationWaitCancelled { operation: PUBLISH });
-            }
-            report.publication_entered = true;
-            if let Err(source) = staging.publish(destination) {
+            let mut retries = 0;
+            loop {
+                if tokio::time::Instant::now() >= context.deadline {
+                    return Err(Error::Timeout { operation: PUBLISH });
+                }
+                if context.cancelled_on().is_some_and(|cancel| *cancel.borrow()) {
+                    return Err(Error::OperationWaitCancelled { operation: PUBLISH });
+                }
+                report.publication_entered = true;
+                let Err(source) = staging.publish(destination) else {
+                    break;
+                };
                 if matches!(&source, Error::LocalIo { source, .. } if source.kind() == io::ErrorKind::AlreadyExists) {
                     report.publication_entered = false;
                 }
-                return Err(source);
+                let Some(delay) = publication_retry_delay(&source, retries) else {
+                    return Err(source);
+                };
+                if tokio::time::Instant::now() + delay >= context.deadline {
+                    return Err(source);
+                }
+                // Windows rejected this local link attempt. Keep the lease
+                // and verified file open. Recheck the staged pathname
+                // and identity before trying the same no-replacement link.
+                report.publication_entered = false;
+                retries += 1;
+                tokio::time::sleep(delay).await;
+                staging.verify_file_handle(&file, &stamp)
+                    .inspect_err(|_| report.destination_check_failed = true)?;
             }
             drop(file);
             drop(writer);
@@ -283,6 +300,23 @@ impl Client {
     }
 }
 
+fn publication_retry_delay(error: &Error, retries: usize) -> Option<Duration> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+        const DELAYS_MS: [u64; 8] = [10, 20, 40, 80, 160, 320, 640, 1000];
+        if matches!(error, Error::LocalIo { source, .. }
+            if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
+        {
+            return DELAYS_MS.get(retries).copied().map(Duration::from_millis);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (error, retries);
+    None
+}
+
 async fn read_refused_download(response: &mut Response, limit: usize) -> Result<Error> {
     let status = response.status().as_u16();
     let mut bytes = Vec::new();
@@ -397,4 +431,28 @@ fn rejected(reason: &'static str) -> Error {
 
 fn local(operation: &'static str, source: io::Error) -> Error {
     Error::LocalIo { operation, source }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn download_publication_retries_only_bounded_windows_sharing_conflicts() {
+        let sharing = local(PUBLISH, io::Error::from_raw_os_error(32));
+        let denied = local(PUBLISH, io::Error::from(io::ErrorKind::PermissionDenied));
+        let exists = local(PUBLISH, io::Error::from(io::ErrorKind::AlreadyExists));
+        assert_eq!(publication_retry_delay(&denied, 0), None);
+        assert_eq!(publication_retry_delay(&exists, 0), None);
+        assert_eq!(publication_retry_delay(&sharing, 8), None);
+        #[cfg(windows)]
+        assert_eq!(
+            (0..8)
+                .map(|attempt| publication_retry_delay(&sharing, attempt).unwrap())
+                .sum::<Duration>(),
+            Duration::from_millis(2270)
+        );
+        #[cfg(not(windows))]
+        assert_eq!(publication_retry_delay(&sharing, 0), None);
+    }
 }

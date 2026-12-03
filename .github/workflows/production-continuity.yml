@@ -103,6 +103,10 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           set -e -o pipefail
+          cargo +"$TEST_TOOLCHAIN" test --locked --offline --release --features engine-tests,download \
+            --manifest-path "$RUNNER_TEMP/pr-build/unpacked/verysync-sidecar-0.1.2/Cargo.toml" \
+            --target-dir "$RUNNER_TEMP/pr-build/target" --lib \
+            download_publication_retries_only_bounded_windows_sharing_conflicts
           python scripts/run-production-reliability.py --scope smoke --root "$RUNNER_TEMP/pr-windows-repeat" \
             --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
           python scripts/check-production-continuity.py "$RUNNER_TEMP/pr-windows-repeat" \

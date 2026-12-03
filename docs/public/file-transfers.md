@@ -100,11 +100,13 @@ if let Some(file) = &report.completed {
 
 Choose a new absolute destination in an existing directory you control. The
 local filesystem needs to support hard links so the SDK can publish without
-overwriting another file. If a transfer ends with retained staging, the report
-provides the private path for inspection or removal. A cancellation stops the
-SDK's wait, and previously submitted filesystem work may still settle. Inspect
-the returned report and the destination before deciding how to proceed. Archives
-and caller-selected byte ranges use their separate entry points.
+overwriting another file. On Windows, the SDK briefly retries a local sharing
+conflict during publication within your operation deadline. It checks the staged
+file again and reuses the downloaded bytes. If a transfer ends with retained
+staging, the report provides the private path for inspection or removal. A
+cancellation stops the SDK's wait, and previously submitted filesystem work may
+still settle. Inspect the returned report and the destination before deciding how
+to proceed. Archives and caller-selected byte ranges use separate entry points.
 
 If the waiting task was aborted or its process exited before returning a
 report, call `inspect_download_staging` with the absolute destination parent.
