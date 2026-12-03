@@ -451,13 +451,42 @@ async fn cancelled_preparation_releases_lock_after_native_cleanup_and_waiter_can
     assert_eq!(ready.status(), CacheStatus::Downloaded);
     assert_eq!(generation_count(&cache_root), 1);
     assert_eq!(mirror.requests.load(Ordering::SeqCst), 2);
+    let executable = ready.program().path();
+    let generation = executable.parent().ok_or("missing cache generation")?;
+    let provenance = generation.join("generation.json");
+    let mut paths = std::fs::read_dir(generation)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort();
+    let mut expected = vec![executable.to_owned(), provenance.clone()];
+    expected.sort();
     assert_eq!(
-        std::fs::read_dir(ready.program().path().parent().unwrap())?.count(),
-        1
+        paths, expected,
+        "complete generation contains unexpected files"
+    );
+    assert!(std::fs::symlink_metadata(executable)?.is_file());
+    assert!(std::fs::symlink_metadata(&provenance)?.is_file());
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&provenance)?)?;
+    assert_eq!(record["schema"], 1);
+    assert_eq!(
+        record["generation"],
+        generation.file_name().unwrap().to_str().unwrap()
+    );
+    assert_eq!(record["version"], ready.asset().version().as_str());
+    assert_eq!(record["target"], ready.asset().target().id());
+    assert_eq!(
+        record["archive_sha256"],
+        serde_json::to_value(ready.asset().archive_sha256())?
+    );
+    let bytes = std::fs::read(executable)?;
+    assert_eq!(record["executable_bytes"], bytes.len());
+    assert_eq!(
+        record["executable_sha256"],
+        serde_json::to_value(<[u8; 32]>::from(Sha256::digest(bytes)))?
     );
     println!(
         "public Rust cache cancellation evidence: {}",
-        serde_json::json!({"actual_partial_archive_observed":true,"bounded_lock_wait_timed_out":true,"lock_timeout_did_not_cancel_original_owner":true,"caller_future_cancelled":true,"waiting_preparation_completed":true,"exactly_one_complete_generation":true,"cancelled_partial_generation_removed":true,"only_exact_core_materialized":true})
+        serde_json::json!({"actual_partial_archive_observed":true,"bounded_lock_wait_timed_out":true,"lock_timeout_did_not_cancel_original_owner":true,"caller_future_cancelled":true,"waiting_preparation_completed":true,"exactly_one_complete_generation":true,"cancelled_partial_generation_removed":true,"only_exact_core_materialized":true,"exact_provenance_record_verified":true})
     );
     std::fs::remove_dir_all(root)?;
     Ok(())
@@ -666,9 +695,15 @@ async fn verify_cache_after_owner_exit(
             }
         }
     }
+    // Preserve the child transcript without mixing its test summary into the
+    // externally verified summary of the parent test binary.
+    let transcript = root.join("persistent-cache-child.log");
+    let log = std::fs::File::create_new(&transcript)?;
     let mut child = Owner(
         std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "persistent_cache_test_child", "--nocapture"])
+            .stdout(log.try_clone()?)
+            .stderr(log)
             .env(PERSISTENT_ROOT, root)
             .env(PERSISTENT_EXE, executable)
             .env(PERSISTENT_DIGEST, serde_json::to_string(&pin)?)
@@ -682,8 +717,12 @@ async fn verify_cache_after_owner_exit(
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await??;
-    assert!(status.success());
+    .await;
+    drop(child);
+    for line in std::fs::read_to_string(transcript)?.lines() {
+        println!("persistent SDK child: {line}");
+    }
+    assert!(status??.success());
     let note: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("persistent-test.json"))?)?;
     let actual_pin: [u8; 32] = serde_json::from_value(note["sha256"].clone())?;

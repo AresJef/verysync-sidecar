@@ -553,6 +553,7 @@ jobs:
           done <<'CASES'
           upgrade_engine actual_state_copy_inventory_cleanup_preserves_independent_recovery
           cache_engine shared_preparation_offline_hit_and_corrupt_index_repair_preserve_a_running_program
+          cache_engine cancelled_preparation_releases_lock_after_native_cleanup_and_waiter_can_complete
           managed_instance supervisor_records_real_capture_reset_and_keeps_management_responsive
           file_transfer_engine verified_download_native_resumes_only_matching_versions
           CASES

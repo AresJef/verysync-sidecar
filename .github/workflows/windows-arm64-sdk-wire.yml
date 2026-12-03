@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - 'ci/formal-candidate/**'
+      - '!ci/formal-candidate/production-32-4ac0c188'  # Section 32 uses its same-crate native matrix.
       - 'verify/r24/windows-arm64-verysync-wire'
 
 permissions:
