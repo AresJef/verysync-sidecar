@@ -170,9 +170,11 @@ destination contains the same private state and credentials as a regular restore
 Inspect the proposed removals and retained space. Call
 `apply_state_copy_cleanup` only after selecting that preview. It checks the
 replacement and each selected copy again. A copy that changed, is in use, or
-has unclear ownership stays protected. If the result reports a cleanup error,
-inspect the directory before trying again. Old copies without ownership
-records stay available for manual review.
+has unclear ownership stays protected. If cleanup stops after reserving a copy,
+the inventory may show it as unverified and restores from it may be refused.
+Inspect the cleanup result and keep the independently verified replacement
+available. Old copies without ownership records stay available for manual
+review.
 
 ### Inspect cached programs
 

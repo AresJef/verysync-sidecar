@@ -21,6 +21,7 @@ pub use cleanup::{
 };
 
 const COPY_OWNER: &str = ".verysync-sidecar-copy-owner";
+const COPY_CLEANUP: &str = ".verysync-sidecar-copy-cleanup";
 const SNAPSHOT: &[u8] = b"verysync-sidecar private snapshot\n";
 const RESTORE: &[u8] = b"verysync-sidecar private restore\n";
 
@@ -49,13 +50,18 @@ pub(super) fn register(directory: &Path, role: CopyRole) -> Result<File> {
 }
 
 pub(super) fn borrow_snapshot(directory: &Path) -> Result<Option<File>> {
+    require_unreserved(directory)?;
     let lease = match native::open_private(&directory.join(COPY_OWNER), true) {
         Ok(lease) => lease,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            require_unreserved(directory)?;
+            return Ok(None);
+        }
         Err(error) => return Err(io_error("open the private snapshot registration", error)),
     };
     FileExt::try_lock_shared(&lease)
         .map_err(|error| io_error("borrow the private snapshot", error))?;
+    require_unreserved(directory)?;
     if read_role(&lease)
         .map_err(|error| io_error("read the private snapshot registration", error))?
         != Some(CopyRole::Snapshot)
@@ -65,6 +71,17 @@ pub(super) fn borrow_snapshot(directory: &Path) -> Result<Option<File>> {
         ));
     }
     Ok(Some(lease))
+}
+
+fn require_unreserved(directory: &Path) -> Result<()> {
+    match fs::symlink_metadata(directory.join(COPY_CLEANUP)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(
+            "check the private state-copy cleanup reservation",
+            error,
+        )),
+        Ok(_) => Err(rejected("the state copy is reserved for cleanup")),
+    }
 }
 
 fn read_role(file: &File) -> io::Result<Option<CopyRole>> {
@@ -326,6 +343,10 @@ fn observe_entry(directory: PathBuf, control: &Control) -> StateCopyEntry {
     let Ok(_directory) = native::retain_private_directory(&entry.directory) else {
         return entry;
     };
+    if require_unreserved(&entry.directory).is_err() {
+        entry.logical_bytes = tree_bytes(&entry.directory, control).ok();
+        return entry;
+    }
     let lease = match open_registration(&entry.directory) {
         Ok(lease) => lease,
         Err(_) => return entry,
@@ -344,7 +365,7 @@ fn observe_entry(directory: PathBuf, control: &Control) -> StateCopyEntry {
         .as_ref()
         .and_then(|file| read_role(file).ok().flatten());
     entry.logical_bytes = tree_bytes(&entry.directory, control).ok();
-    if entry.logical_bytes.is_none() {
+    if entry.logical_bytes.is_none() || require_unreserved(&entry.directory).is_err() {
         return entry;
     }
     let partial_snapshot = private_tag(
@@ -464,9 +485,24 @@ mod tests {
                 .await?;
         assert_eq!(ready.removals().len(), 1);
         let done = apply_state_copy_cleanup(ready, Duration::from_secs(5)).await?;
+        assert!(done.error.is_none(), "{:?}", done.error);
         assert_eq!((done.removed, done.preserved), (1, 0));
-        assert!(done.error.is_none());
         assert!(!incomplete.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_reservation_blocks_new_snapshot_borrows() -> Result<()> {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("copy");
+        native::create_directory(&directory).unwrap();
+        drop(register(&directory, CopyRole::Snapshot)?);
+        assert!(borrow_snapshot(&directory)?.is_some());
+        let marker = directory.join(COPY_CLEANUP);
+        super::super::write_private(&marker, b"test reservation\n")?;
+        assert!(borrow_snapshot(&directory).is_err());
+        fs::remove_file(directory.join(COPY_OWNER)).unwrap();
+        assert!(borrow_snapshot(&directory).is_err());
         Ok(())
     }
 }

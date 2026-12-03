@@ -16,6 +16,10 @@ import time
 import psutil
 
 
+class DiskScanChanged(OSError):
+    """A file disappeared or changed length during an otherwise readable scan."""
+
+
 def allocated_bytes(path, metadata):
     if os.name != "nt":
         return metadata.st_blocks * 512
@@ -48,16 +52,32 @@ def allocated_bytes(path, metadata):
         record = FileStandardInfo()
         if not read_info(handle, 1, ctypes.byref(record), ctypes.sizeof(record)):
             raise ctypes.WinError(ctypes.get_last_error())
-        if record.directory or record.end_of_file != metadata.st_size:
-            raise OSError("file changed during the allocation read")
+        if record.directory:
+            raise OSError("a file became a directory during the allocation read")
+        if record.end_of_file != metadata.st_size:
+            raise DiskScanChanged("file changed during the allocation read")
         return record.allocation_size
     finally:
         close(handle)
 
 
 def disk_sample(directory):
+    retries = []
+    for _ in range(3):
+        result, stable = scan_disk_once(directory)
+        if stable:
+            break
+        if len(retries) < 2:
+            retries.append(result["errors"])
+    result["discarded_scans"] = retries
+    return result
+
+
+def scan_disk_once(directory):
     files = logical = allocated = skipped = 0
     errors = {}
+    changed = False
+    unreadable = False
     inodes = set()
     pending = [directory]
     while pending:
@@ -86,11 +106,15 @@ def disk_sample(directory):
         except OSError as error:
             code = error.errno if error.errno is not None else type(error).__name__
             errors[str(code)] = errors.get(str(code), 0) + 1
+            if path != directory and isinstance(error, (FileNotFoundError, DiskScanChanged)):
+                changed = True
+            else:
+                unreadable = True
     return {
         "files": files, "logical_bytes": logical,
         "allocated_bytes": allocated if not errors else None,
         "skipped_special": skipped, "errors": errors,
-    }
+    }, not changed or unreadable
 
 
 def process_sample(process, expected_creation_time):

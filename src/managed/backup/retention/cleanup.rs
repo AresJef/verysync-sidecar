@@ -270,10 +270,9 @@ fn lease_name(kind: StateCopyKind) -> &'static str {
 
 fn admit(path: &Path, kind: StateCopyKind, replacement_device: Option<&DeviceId>) -> Result<File> {
     let _id = dir_id(path)?;
-    let lease = native::open_movable_copy_lock(&path.join(lease_name(kind)))
-        .map_err(|error| io_error("open the private state-copy cleanup lease", error))?;
-    FileExt::try_lock_exclusive(&lease)
-        .map_err(|error| io_error("reserve the private state copy for cleanup", error))?;
+    super::require_unreserved(path)?;
+    let lease = removal_lease(path, kind)?;
+    super::require_unreserved(path)?;
     let role =
         read_role(&lease).map_err(|error| io_error("read the private state-copy lease", error))?;
     let known = match kind {
@@ -302,6 +301,14 @@ fn admit(path: &Path, kind: StateCopyKind, replacement_device: Option<&DeviceId>
     }
     // The directory may contain private state files. Ignore any unrelated
     // sibling in the repository and never use a recursive path from the user.
+    Ok(lease)
+}
+
+fn removal_lease(path: &Path, kind: StateCopyKind) -> Result<File> {
+    let lease = native::open_movable_copy_lock(&path.join(lease_name(kind)))
+        .map_err(|error| io_error("open the private state-copy cleanup lease", error))?;
+    FileExt::try_lock_exclusive(&lease)
+        .map_err(|error| io_error("reserve the private state copy for cleanup", error))?;
     Ok(lease)
 }
 
@@ -363,6 +370,9 @@ fn tree_stamp(root: &Path, lease_name: &str, lease: &File, control: &Control) ->
             }
             children.sort_unstable_by_key(|entry| entry.file_name());
             for entry in children {
+                if path == root && entry.file_name() == super::COPY_CLEANUP {
+                    continue;
+                }
                 visit(
                     root,
                     &entry.path(),
@@ -472,11 +482,32 @@ fn remove_copy(
     let moved = quarantine.join("copy");
     native::create_directory(&quarantine)
         .map_err(|error| io_error("create the private state-copy cleanup workspace", error))?;
+
+    // NTFS can refuse a directory move while any of its files are open.
+    // Publish the reservation while the original lease is exclusive. New
+    // readers and cleaners check it after acquiring their own copy lease.
+    let reservation = match reserve_move(path) {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            let _ = fs::remove_dir(&quarantine);
+            return Err(error);
+        }
+    };
+    drop(lease);
     if let Err(error) = fs::rename(path, &moved) {
         let _ = fs::remove_dir(&quarantine);
+        if let Ok(_lease) = removal_lease(path, copy.kind) {
+            if dir_id(path).is_ok_and(|identity| identity == copy.identity)
+                && move_reservation(path).is_ok_and(|stamp| stamp == reservation)
+            {
+                let _ = fs::remove_file(path.join(super::COPY_CLEANUP));
+            }
+        }
         return Err(io_error("move the state copy into private cleanup", error));
     }
+    let lease = removal_lease(&moved, copy.kind)?;
     if dir_id(&moved)? != copy.identity
+        || move_reservation(&moved)? != reservation
         || tree_stamp(&moved, lease_name(copy.kind), &lease, control)? != copy.contents
     {
         return Err(rejected("the isolated state copy changed during cleanup"));
@@ -485,4 +516,28 @@ fn remove_copy(
     fs::remove_dir_all(&moved)
         .and_then(|()| fs::remove_dir(&quarantine))
         .map_err(|error| io_error("remove the verified private state copy", error))
+}
+
+fn reserve_move(path: &Path) -> Result<native::FileIdentity> {
+    let marker = path.join(super::COPY_CLEANUP);
+    let file = native::create_private(&marker)
+        .map_err(|error| io_error("reserve the private state copy for its move", error))?;
+    file.sync_all()
+        .map_err(|error| io_error("flush the state-copy move reservation", error))?;
+    native::observed_file_stamp(&file)
+        .map(|stamp| stamp.identity)
+        .map_err(|error| io_error("identify the state-copy move reservation", error))
+}
+
+fn move_reservation(path: &Path) -> Result<native::FileIdentity> {
+    let marker = path.join(super::COPY_CLEANUP);
+    native::open_private(&marker, true)
+        .and_then(|file| native::observed_file_stamp(&file))
+        .and_then(|stamp| {
+            if stamp.links != 1 || stamp.bytes != 0 {
+                return Err(io::Error::other("the state-copy move reservation changed"));
+            }
+            Ok(stamp.identity)
+        })
+        .map_err(|error| io_error("verify the state-copy move reservation", error))
 }

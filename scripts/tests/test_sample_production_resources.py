@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "sample-production-resources.py"
 SPEC = importlib.util.spec_from_file_location("sample_production_resources", SCRIPT)
@@ -85,6 +86,42 @@ class ResourceControls(unittest.TestCase):
             self.assertEqual(result["files"], 0)
             self.assertEqual(result["skipped_special"], 1)
             self.assertEqual(sentinel.read_bytes(), b"leave this alone")
+
+    def test_disappearing_file_restarts_the_count_but_unreadable_data_stays_unknown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bucket = Path(directory)
+            moving = bucket / "transient"
+            steady = bucket / "stable"
+            moving.write_bytes(b"transient")
+            steady.write_bytes(b"stable contents")
+            real_lstat = Path.lstat
+            removed = []
+
+            def disappearing(path):
+                if path == moving and not removed:
+                    moving.unlink()
+                    removed.append(True)
+                return real_lstat(path)
+
+            with patch.object(Path, "lstat", disappearing):
+                observed = SAMPLER.disk_sample(bucket)
+            self.assertEqual(observed["files"], 1)
+            self.assertEqual(observed["logical_bytes"], len(b"stable contents"))
+            self.assertIsNotNone(observed["allocated_bytes"])
+            self.assertEqual(observed["errors"], {})
+            self.assertEqual(observed["discarded_scans"], [{"2": 1}])
+
+            with patch.object(SAMPLER, "allocated_bytes", side_effect=PermissionError(13, "fixture")):
+                observed = SAMPLER.disk_sample(bucket)
+            self.assertIsNone(observed["allocated_bytes"])
+            self.assertEqual(observed["errors"], {"13": 1})
+            self.assertEqual(observed["discarded_scans"], [])
+
+            with patch.object(SAMPLER, "allocated_bytes", side_effect=SAMPLER.DiskScanChanged):
+                observed = SAMPLER.disk_sample(bucket)
+            self.assertIsNone(observed["allocated_bytes"])
+            self.assertEqual(observed["errors"], {"DiskScanChanged": 1})
+            self.assertEqual(observed["discarded_scans"], [{"DiskScanChanged": 1}] * 2)
 
 
 if __name__ == "__main__":

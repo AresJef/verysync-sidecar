@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
 };
 use std::time::{Duration, UNIX_EPOCH};
@@ -115,7 +115,7 @@ impl Events {
 struct Journal {
     directory: PathBuf,
     prepared: AtomicBool,
-    next_sequence: AtomicU64,
+    next_sequence: Mutex<u64>,
     committed_sequence: Mutex<u64>,
     events: Option<Mutex<Events>>,
 }
@@ -125,7 +125,7 @@ impl Journal {
         Self {
             directory,
             prepared: AtomicBool::new(false),
-            next_sequence: AtomicU64::new(1),
+            next_sequence: Mutex::new(1),
             committed_sequence: Mutex::new(0),
             events: log_events.then(|| Mutex::new(Events::default())),
         }
@@ -137,7 +137,17 @@ impl Journal {
         initial: bool,
     ) -> io::Result<()> {
         // A cancelled async wait can leave its blocking storage worker running.
-        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
+        let sequence = {
+            let mut next = self
+                .next_sequence
+                .lock()
+                .map_err(|_| io::Error::other("the receipt sequence lock is unavailable"))?;
+            let sequence = *next;
+            *next = sequence
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("the receipt sequence is exhausted"))?;
+            sequence
+        };
         tokio::task::spawn_blocking(move || {
             let bytes = receipt.encode().map_err(io::Error::other)?;
             let temporary = stage_file(&self.directory, &bytes)?;
