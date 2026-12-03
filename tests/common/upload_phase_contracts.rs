@@ -117,6 +117,118 @@ async fn upload_guidance_tracks_refused_requests() -> TestResult {
 }
 
 #[tokio::test]
+async fn upload_guidance_tracks_refused_requests_when_the_engine_requires_a_license() -> TestResult
+{
+    use verysync_sidecar::{
+        OperationNextStep, OperationOptions, PathStyle, ResourcePath, ResourceUploadConflict,
+        ResourceVolumeId, VerifiedUploadOutcome,
+    };
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("test-file.txt");
+    std::fs::write(&source, b"synthetic source")?;
+    let identity = || Reply::json(serde_json::json!({"myID": ID}));
+    let license =
+        || Reply::json(serde_json::json!({"code":3000,"error":"synthetic entitlement required"}));
+    let absent = || Reply {
+        status: 404,
+        ..Reply::json(serde_json::json!({}))
+    };
+    let accepted = || Reply {
+        body: b"200 OK\n".to_vec(),
+        ..Reply::json(serde_json::json!({}))
+    };
+    for (phase, outcome, observed, expected_text) in [
+        (
+            "pre",
+            VerifiedUploadOutcome::NotSubmitted,
+            "original",
+            "could not read the destination before uploading because the read requires a license",
+        ),
+        (
+            "write",
+            VerifiedUploadOutcome::CurrentAbsent,
+            "original",
+            "refused the upload because the action requires a license",
+        ),
+        (
+            "post",
+            VerifiedUploadOutcome::Unconfirmed,
+            "readback",
+            "acknowledged the upload. Verifying the destination requires a license",
+        ),
+    ] {
+        let mut responses = vec![
+            Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+            identity(),
+            identity(),
+            if phase == "pre" { license() } else { absent() },
+        ];
+        if phase != "pre" {
+            responses.extend([
+                identity(),
+                if phase == "write" {
+                    license()
+                } else {
+                    accepted()
+                },
+                identity(),
+                if phase == "post" { license() } else { absent() },
+            ]);
+        }
+        let fixture = ScriptedServer::start(responses).await?;
+        let client = Client::connect(fixture.options()?).await?;
+        let remote = ResourcePath::root(ResourceVolumeId::parse("test-volume")?, PathStyle::Unix)
+            .child("sample.txt")?;
+        let report = client
+            .upload_file_and_verify(
+                &remote,
+                &source,
+                ResourceUploadConflict::RejectExisting,
+                1024,
+                OperationOptions::new(Duration::from_secs(5)),
+            )
+            .await?;
+        let summary = report.operation_summary();
+        let error = if observed == "original" {
+            summary.original_error
+        } else {
+            assert!(report.original.as_ref().unwrap().is_ok());
+            summary.observation_error
+        };
+        assert!(matches!(
+            error,
+            Some(Error::LicenseRequired { code: 3000, response }) if response.status() == 200
+        ));
+        assert_eq!(
+            summary.next_step,
+            OperationNextStep::ReviewBeforeNewOperation
+        );
+        assert_eq!(report.outcome, outcome);
+        assert_eq!(report.write.dispatched, phase != "pre");
+        let english = report.to_string();
+        assert!(english.contains(expected_text), "{english}");
+        assert!(english.contains("Check the required license on the original device"));
+        let traffic = fixture.finish().await?;
+        let writes = traffic
+            .iter()
+            .filter(|line| line.starts_with("POST "))
+            .count();
+        let reads = traffic
+            .iter()
+            .filter(|line| line.starts_with("GET "))
+            .count();
+        assert_eq!(
+            (reads, writes),
+            if phase == "pre" { (4, 0) } else { (7, 1) }
+        );
+        assert_eq!(std::fs::read(&source)?, b"synthetic source");
+        println!("UPLOAD license phase={phase} GET={reads} POST={writes} code=3000 wire_status=200 reason={observed}");
+        println!("English: {english}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn upload_preparation_and_device_changes_preserve_distinct_causes() -> TestResult {
     use verysync_sidecar::{
         OperationNextStep, OperationOptions, PathStyle, ResourcePath, ResourceUploadConflict,

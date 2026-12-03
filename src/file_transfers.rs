@@ -378,6 +378,14 @@ impl VerifiedUploadReport {
         );
         if !self.write.dispatched && summary.original_error.is_some_and(upload_permission_denied) {
             summary.next_step = OperationNextStep::CheckReadAccess;
+        } else if (summary.next_step == OperationNextStep::CheckReadAccess
+            && summary
+                .observation_error
+                .is_some_and(upload_license_required))
+            || (summary.next_step == OperationNextStep::CheckWriteAccess
+                && summary.original_error.is_some_and(upload_license_required))
+        {
+            summary.next_step = OperationNextStep::ReviewBeforeNewOperation;
         }
         summary
     }
@@ -402,9 +410,37 @@ fn upload_permission_denied(error: &crate::Error) -> bool {
     }
 }
 
+fn upload_license_required(error: &crate::Error) -> bool {
+    matches!(
+        crate::operation_summary::operation_cause(error),
+        crate::Error::LicenseRequired { .. }
+    )
+}
+
 impl fmt::Display for VerifiedUploadReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let summary = self.operation_summary();
+        let license_refusal = summary.original_error.is_some_and(upload_license_required);
+        if !self.write.dispatched && license_refusal {
+            return f.write_str("VerySync could not read the destination before uploading because the read requires a license. Check the required license on the original device.");
+        }
+        if summary
+            .observation_error
+            .is_some_and(upload_license_required)
+        {
+            let message = if license_refusal {
+                "VerySync refused the upload because it requires a license. Reading the current destination also requires a license."
+            } else if self
+                .original
+                .as_ref()
+                .is_some_and(core::result::Result::is_ok)
+            {
+                "VerySync acknowledged the upload. Verifying the destination requires a license."
+            } else {
+                "The upload result is uncertain. Verifying the destination requires a license."
+            };
+            return write!(f, "{message} Check the required license on the original device before sending another request.");
+        }
         if !self.write.dispatched && summary.original_error.is_some_and(upload_permission_denied) {
             return write!(
                 f,
@@ -421,7 +457,9 @@ impl fmt::Display for VerifiedUploadReport {
             .observation_error
             .is_some_and(upload_permission_denied)
         {
-            let message = if self
+            let message = if license_refusal {
+                "VerySync refused the upload because it requires a license. The SDK could not read the current destination."
+            } else if self
                 .original
                 .as_ref()
                 .is_some_and(core::result::Result::is_ok)
@@ -431,6 +469,9 @@ impl fmt::Display for VerifiedUploadReport {
                 "The upload result is uncertain, and the SDK could not read the destination."
             };
             return write!(f, "{message} {}", summary.next_step);
+        }
+        if license_refusal {
+            f.write_str("VerySync refused the upload because the action requires a license. ")?;
         }
         f.write_str(match self.outcome {
             VerifiedUploadOutcome::AlreadyMatches => "The destination already matched the selected local file.",
@@ -445,6 +486,11 @@ impl fmt::Display for VerifiedUploadReport {
             if let Some(Err(source)) = &self.original {
                 write!(f, " {source}")?;
             }
+        }
+        if license_refusal {
+            f.write_str(
+                " Check the required license on the original device before uploading again.",
+            )?;
         }
         Ok(())
     }

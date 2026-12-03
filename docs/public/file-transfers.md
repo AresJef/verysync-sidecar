@@ -132,6 +132,9 @@ the overwrite policy explicitly. A matching destination with `Replace`
 needs no new upload. If the original reply is lost, the report can still
 describe the current destination. Keep the source unchanged until the call
 returns and inspect a differing destination before sending another upload.
+When VerySync reports that an upload or its verification requires a license,
+the report keeps the license error and advises checking the license on
+the original device before you send another request.
 
 `download_resource_archive` asks the engine to archive a directory.
 `download_selected_resources` accepts explicit relative target paths within one
