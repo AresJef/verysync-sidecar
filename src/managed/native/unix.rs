@@ -298,7 +298,6 @@ fn check_directory_metadata(metadata: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(feature = "download", target_os = "macos"))]
 fn open_directory(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
