@@ -283,10 +283,21 @@ async fn active_work(
                 .await?;
             assert!(report.cleanup_error.is_none());
             assert_eq!(report.data_requests, 1);
-            assert_eq!(
-                report.completed.map(|file| (file.bytes, file.sha256)),
-                Some((size, expected))
-            );
+            if report.completed.as_ref().map(|file| (file.bytes, file.sha256))
+                != Some((size, expected))
+            {
+                let error = report.error.as_ref().map(|error| {
+                    if let verysync_sidecar::Error::LocalIo { operation, source } = error {
+                        format!("{operation} ({:?}, code {:?})", source.kind(), source.raw_os_error())
+                    } else {
+                        error.to_string()
+                    }
+                });
+                return Err(format!(
+                    "{name}: verified download outcome {:?}; {} staged bytes; {} data requests; error {error:?}",
+                    report.completion(), report.staged_bytes, report.data_requests
+                ).into());
+            }
             assert_eq!(
                 resource_faults::verify_pattern(&output, &pattern, size)?,
                 (size, expected)

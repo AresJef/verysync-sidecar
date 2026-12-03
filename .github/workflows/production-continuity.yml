@@ -99,6 +99,14 @@ jobs:
             --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
           python scripts/check-production-continuity.py "$RUNNER_TEMP/pr-smoke" \
             --output "$RUNNER_TEMP/production-evidence/smoke.json"
+      - name: Repeat the concurrent downloads in a fresh Windows instance
+        if: runner.os == 'Windows'
+        run: |
+          set -e -o pipefail
+          python scripts/run-production-reliability.py --scope smoke --root "$RUNNER_TEMP/pr-windows-repeat" \
+            --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
+          python scripts/check-production-continuity.py "$RUNNER_TEMP/pr-windows-repeat" \
+            --output "$RUNNER_TEMP/production-evidence/windows-repeat.json"
       - name: Establish three comparable idle windows before formal collection
         run: |
           set -e -o pipefail
@@ -121,6 +129,7 @@ jobs:
             | tee "$RUNNER_TEMP/production-evidence/program-cleanup.log"
           python scripts/collect-production-run-evidence.py \
             --input "$RUNNER_TEMP/pr-smoke" --input "$RUNNER_TEMP/pr-calibration" \
+            --input "$RUNNER_TEMP/pr-windows-repeat" \
             --input "$RUNNER_TEMP/pr-hosted" \
             --output "$RUNNER_TEMP/production-evidence"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
