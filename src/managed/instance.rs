@@ -8,13 +8,15 @@ use std::process::ExitStatus;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, watch};
 
-use super::{bootstrap, io_error, process::OwnedProcess, ManagedOptions};
+use super::{
+    bootstrap, io_error, log_health, process::OwnedProcess, ManagedLogHealth, ManagedOptions,
+};
 use crate::{
     ApiKey, Client, ConnectOptions, DeviceId, Error, OperationDispatch, ProcessDiagnostic,
     ProgramInfo, Result,
@@ -123,12 +125,14 @@ pub struct ManagedInstance {
     pid: u32,
     _owner: Sender<()>,
     exit: watch::Receiver<Option<ManagedExit>>,
+    log_health: Option<Arc<Mutex<ManagedLogHealth>>>,
     pub(super) shutdown_admission: Arc<super::ShutdownAdmission>,
     pub(super) state_ready_for_backup: bool,
     pub(super) generation: super::state::Generation,
 }
 
 struct ReadyContext {
+    log_health: Option<Arc<Mutex<ManagedLogHealth>>>,
     generation: super::state::Generation,
     info: ProgramInfo,
     key: ApiKey,
@@ -277,6 +281,7 @@ impl ManagedInstance {
                 _owner: owner,
                 exit,
                 shutdown_admission,
+                log_health: context.log_health,
                 state_ready_for_backup: true,
                 generation: context.generation,
             })
@@ -416,6 +421,16 @@ impl ManagedInstance {
         Ok(())
     }
 
+    /// Read the latest bounded log health for this caller-owned generation.
+    /// Persistent instances return `None`. The capture text and native path remain private.
+    pub fn log_health(&self) -> Option<ManagedLogHealth> {
+        self.log_health.as_ref().map(|health| {
+            *health
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        })
+    }
+
     /// Inspect the executable identity checked at startup.
     pub fn program_info(&self) -> &ProgramInfo {
         &self.info
@@ -529,7 +544,10 @@ fn owner_thread(
         .store(StartupTracking::STARTED, Ordering::Release);
     let generation = prepared.generation;
     let program_digest = prepared.info.sha256;
+    let log_health = (options.lifetime != super::ManagedLifetime::Persistent)
+        .then(|| Arc::new(Mutex::new(ManagedLogHealth::default())));
     let context = ReadyContext {
+        log_health: log_health.clone(),
         generation,
         info: prepared.info,
         key: prepared.key,
@@ -545,15 +563,7 @@ fn owner_thread(
     }
     let mut forced = false;
     let status = loop {
-        // Periodically reset the private capture; bounded reads never expose
-        // more than 64 KiB. Output is never forwarded to a global logger.
-        if capture
-            .metadata()
-            .is_ok_and(|metadata| metadata.len() > 65536)
-        {
-            let _ = capture.set_len(0);
-            let _ = capture.seek(SeekFrom::Start(0));
-        }
+        log_health::check_capture(&mut capture, log_health.as_deref());
         match process.try_wait() {
             Ok(Some(status)) => break Some(status),
             Err(_) => {

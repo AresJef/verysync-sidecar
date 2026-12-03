@@ -357,8 +357,10 @@ pub struct VerifiedUploadReport {
 impl VerifiedUploadReport {
     /// Read the upload receipt and the separate observation of the selected destination.
     pub fn operation_summary(&self) -> crate::OperationSummary<'_, VerifiedUploadOutcome> {
-        use crate::operation_summary::{summarize_management, OperationObservation};
-        summarize_management(
+        use crate::operation_summary::{
+            summarize_management, OperationNextStep, OperationObservation,
+        };
+        let mut summary = summarize_management(
             self.write,
             self.completion(),
             OperationObservation::current_if(matches!(
@@ -373,7 +375,11 @@ impl VerifiedUploadReport {
                 .as_ref()
                 .and_then(|reply| reply.as_ref().err()),
             self.observation_error.as_ref(),
-        )
+        );
+        if !self.write.dispatched && summary.original_error.is_some_and(upload_permission_denied) {
+            summary.next_step = OperationNextStep::CheckReadAccess;
+        }
+        summary
     }
 
     /// Summarize the current destination goal without claiming peer delivery.
@@ -388,8 +394,44 @@ impl VerifiedUploadReport {
     }
 }
 
+fn upload_permission_denied(error: &crate::Error) -> bool {
+    match crate::operation_summary::operation_cause(error) {
+        crate::Error::Authentication { status } => matches!(status, 401 | 403),
+        crate::Error::AccessDenied { response } => matches!(response.status(), 401 | 403),
+        _ => false,
+    }
+}
+
 impl fmt::Display for VerifiedUploadReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let summary = self.operation_summary();
+        if !self.write.dispatched && summary.original_error.is_some_and(upload_permission_denied) {
+            return write!(
+                f,
+                "VerySync could not read the destination before uploading. {}",
+                summary.next_step
+            );
+        }
+        if self.outcome == VerifiedUploadOutcome::Rejected
+            && summary.original_error.is_some_and(upload_permission_denied)
+        {
+            return write!(f, "VerySync refused the upload. {}", summary.next_step);
+        }
+        if summary
+            .observation_error
+            .is_some_and(upload_permission_denied)
+        {
+            let message = if self
+                .original
+                .as_ref()
+                .is_some_and(core::result::Result::is_ok)
+            {
+                "VerySync acknowledged the upload, but the SDK could not read the destination."
+            } else {
+                "The upload result is uncertain, and the SDK could not read the destination."
+            };
+            return write!(f, "{message} {}", summary.next_step);
+        }
         f.write_str(match self.outcome {
             VerifiedUploadOutcome::AlreadyMatches => "The destination already matched the selected local file.",
             VerifiedUploadOutcome::CurrentMatches => "The currently observed destination matches the selected local file.",

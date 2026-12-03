@@ -9,13 +9,13 @@ mod windows;
 #[cfg(windows)]
 pub(super) use windows::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(in crate::managed) struct FileIdentity {
     volume: u64,
     file: [u8; 16],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub(in crate::managed) struct FileStamp {
     pub(in crate::managed) identity: FileIdentity,
     pub(in crate::managed) bytes: u64,

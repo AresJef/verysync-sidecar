@@ -1,0 +1,182 @@
+use super::{Reply, ScriptedServer, TestResult, ID};
+use std::time::Duration;
+use verysync_sidecar::{Client, Error};
+
+#[tokio::test]
+async fn upload_guidance_tracks_refused_requests() -> TestResult {
+    use verysync_sidecar::{
+        OperationNextStep, OperationOptions, PathStyle, ResourcePath, ResourceUploadConflict,
+        ResourceVolumeId,
+    };
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("sample.bin");
+    std::fs::write(&file, b"synthetic")?;
+    let id = || Reply::json(serde_json::json!({"myID":ID}));
+    let reply = |status| Reply {
+        status,
+        ..Reply::json(serde_json::json!({}))
+    };
+    for (phase, code) in [
+        ("pre", 401),
+        ("pre", 403),
+        ("write", 401),
+        ("write", 403),
+        ("post", 401),
+        ("post", 403),
+    ] {
+        let mut wire = vec![
+            Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+            id(),
+            id(),
+            reply(if phase == "pre" { code } else { 404 }),
+        ];
+        if phase != "pre" {
+            wire.extend([
+                id(),
+                if phase == "write" {
+                    reply(code)
+                } else {
+                    Reply {
+                        body: b"200 OK\n".to_vec(),
+                        ..reply(200)
+                    }
+                },
+            ]);
+        }
+        if phase == "post" {
+            wire.extend([id(), reply(code)]);
+        }
+        let s = ScriptedServer::start(wire).await?;
+        let c = Client::connect(s.options()?).await?;
+        let path = ResourcePath::root(ResourceVolumeId::parse("test-volume")?, PathStyle::Unix)
+            .child("sample.bin")?;
+        let r = c
+            .upload_file_and_verify(
+                &path,
+                &file,
+                ResourceUploadConflict::RejectExisting,
+                1024,
+                OperationOptions::new(Duration::from_secs(4)),
+            )
+            .await?;
+        let v = r.operation_summary();
+        let req = s.finish().await?;
+        let writes = req.iter().filter(|q| q.starts_with("POST ")).count();
+        assert_eq!(
+            v.next_step,
+            if phase == "write" {
+                OperationNextStep::CheckWriteAccess
+            } else {
+                OperationNextStep::CheckReadAccess
+            }
+        );
+        let english = r.to_string();
+        let message = match phase {
+            "pre" => "could not read the destination before uploading",
+            "write" => "refused the upload",
+            _ => "acknowledged the upload, but the SDK could not read the destination",
+        };
+        assert!(english.contains(message), "{english}");
+        let advice = if phase == "write" {
+            "permission for the selected action"
+        } else {
+            "read access"
+        };
+        assert!(english.contains(advice), "{english}");
+        assert_eq!(writes, usize::from(phase != "pre"));
+        assert_eq!(r.write.dispatched, phase != "pre");
+        assert_eq!(r.write.response_complete, phase != "pre");
+        let err = if phase == "post" {
+            assert!(r.original.as_ref().unwrap().is_ok());
+            v.observation_error
+        } else {
+            v.original_error
+        };
+        match (code, err) {
+            (401, Some(Error::Authentication { status: 401 })) => (),
+            (403, Some(Error::AccessDenied { response })) if response.status() == 403 => (),
+            _ => panic!("wrong typed cause"),
+        };
+        assert_eq!(
+            req.len(),
+            match phase {
+                "pre" => 4,
+                "write" => 6,
+                _ => 8,
+            }
+        );
+        println!(
+            "UPLOAD phase={phase} status={code} GET={} POST={writes} reply={:?} next={:?}",
+            req.len() - writes,
+            v.reply,
+            v.next_step
+        );
+        println!("English: {english}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_preparation_and_device_changes_preserve_distinct_causes() -> TestResult {
+    use verysync_sidecar::{
+        OperationNextStep, OperationOptions, PathStyle, ResourcePath, ResourceUploadConflict,
+        ResourceVolumeId,
+    };
+
+    let folder = tempfile::tempdir()?;
+    let actual_source = folder.path().join("sample.bin");
+    std::fs::write(&actual_source, b"private upload fixture")?;
+    let missing = folder.path().join("missing.bin");
+    for identity_changed in [false, true] {
+        let mut replies = vec![
+            Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+            Reply::json(serde_json::json!({"myID":ID})),
+        ];
+        if identity_changed {
+            replies.push(Reply::json(
+                serde_json::json!({"myID":ID.replacen('A',"B",1)}),
+            ));
+        }
+        let fixture = ScriptedServer::start(replies).await?;
+        let client = Client::connect(fixture.options()?).await?;
+        let selected = if identity_changed {
+            &actual_source
+        } else {
+            &missing
+        };
+        let path = ResourcePath::root(ResourceVolumeId::parse("test-volume")?, PathStyle::Unix)
+            .child("only-test-destination")?;
+        let report = client
+            .upload_file_and_verify(
+                &path,
+                selected,
+                ResourceUploadConflict::RejectExisting,
+                1024,
+                OperationOptions::new(Duration::from_secs(4)),
+            )
+            .await?;
+        let summary = report.operation_summary();
+        if identity_changed {
+            assert!(matches!(
+                summary.original_error,
+                Some(Error::IdentityMismatch { .. })
+            ));
+            assert_eq!(summary.next_step, OperationNextStep::VerifyTarget);
+        } else {
+            assert!(matches!(
+                summary.original_error,
+                Some(Error::LocalIo { .. })
+            ));
+            assert_eq!(
+                summary.next_step,
+                OperationNextStep::ReviewBeforeNewOperation
+            );
+        }
+        assert!(!report.write.dispatched);
+        assert!(!report.to_string().contains("Check your read access"));
+        let traffic = fixture.finish().await?;
+        assert_eq!(traffic.len(), if identity_changed { 3 } else { 2 });
+        assert!(traffic.iter().all(|request| request.starts_with("GET ")));
+    }
+    Ok(())
+}

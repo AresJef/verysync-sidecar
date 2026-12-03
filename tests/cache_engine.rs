@@ -14,9 +14,9 @@ use tokio::{
     task::JoinHandle,
 };
 use verysync_sidecar::{
-    official_programs, BuildVariant, CachePolicy, CacheStatus, Error, ManagedInstance,
-    ManagedOptions, ManagementEndpoint, OfficialProgram, ProgramArchitecture, ProgramCache,
-    ProgramOs,
+    official_programs, BuildVariant, CacheGenerationRole, CachePolicy, CacheProgramReference,
+    CacheStatus, Error, ManagedInstance, ManagedOptions, ManagementEndpoint, OfficialProgram,
+    ProgramArchitecture, ProgramCache, ProgramOs,
 };
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -280,6 +280,81 @@ async fn shared_preparation_offline_hit_and_corrupt_index_repair_preserve_a_runn
     assert_ne!(first.program().path(), repaired.program().path());
     assert_eq!(mirror.requests.load(Ordering::SeqCst), 2);
     assert_eq!(generation_count(&cache_root), 2);
+    let unknown = cache_root
+        .join(".verysync-sidecar-cache-v1")
+        .join("external-placeholder");
+    std::fs::create_dir(&unknown)?;
+    let sentinel = unknown.join("private-data");
+    std::fs::write(&sentinel, b"preserve the unknown caller file")?;
+    let prior_index = std::fs::read(&index_path)?;
+    let prior_old = std::fs::read(first.program().path())?;
+    let prior_current = std::fs::read(repaired.program().path())?;
+    let prior_names = std::fs::read_dir(cache_root.join(".verysync-sidecar-cache-v1"))?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .len();
+    let reference = CacheProgramReference::running(&instance).expect("live owned reference");
+    let inventory = cache
+        .inventory(vec![reference, CacheProgramReference::rollback(&first)], 64)
+        .await?;
+    assert!(inventory.complete);
+    assert_eq!(inventory.generations.len(), 3);
+    let current = inventory
+        .generations
+        .iter()
+        .find(|g| g.role == CacheGenerationRole::Current)
+        .expect("current index and bytes matched");
+    assert_eq!(
+        current.directory(),
+        repaired.program().path().parent().unwrap()
+    );
+    assert_eq!(current.version.as_deref(), Some("v2.33.2"));
+    assert_eq!(
+        current.executable_sha256,
+        Some(Sha256::digest(&prior_current).into())
+    );
+    assert!(current.logical_bytes.unwrap() > prior_current.len() as u64);
+    let retained = inventory
+        .generations
+        .iter()
+        .find(|g| g.role == CacheGenerationRole::Retained)
+        .expect("retained generation provenance");
+    assert_eq!(
+        retained.directory(),
+        first.program().path().parent().unwrap()
+    );
+    assert_eq!(
+        retained.executable_sha256,
+        Some(Sha256::digest(&prior_old).into())
+    );
+    assert!(retained.observed_running && retained.rollback_retained);
+    assert_eq!(retained.version.as_deref(), Some("v2.33.2"));
+    let external = inventory
+        .generations
+        .iter()
+        .find(|g| g.role == CacheGenerationRole::Unknown)
+        .expect("unknown caller directory was retained");
+    assert_eq!(external.directory(), unknown);
+    assert_eq!(external.logical_bytes, None);
+    let unobserved = cache.inventory(Vec::new(), 64).await?;
+    assert!(unobserved
+        .generations
+        .iter()
+        .all(|g| !g.observed_running && !g.rollback_retained));
+    assert_eq!(std::fs::read(&index_path)?, prior_index);
+    assert_eq!(std::fs::read(first.program().path())?, prior_old);
+    assert_eq!(std::fs::read(repaired.program().path())?, prior_current);
+    assert_eq!(
+        std::fs::read(sentinel)?,
+        b"preserve the unknown caller file"
+    );
+    assert_eq!(
+        std::fs::read_dir(cache_root.join(".verysync-sidecar-cache-v1"))?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .len(),
+        prior_names
+    );
+    println!("cache read-only current=1 retained=1 running=1 rollback=1 unknown=1 known_bytes={} cache_writes=0",
+             inventory.known_generation_bytes);
     let old_program = first.program().path().to_owned();
     let runtime_thread = std::thread::current().id();
     let (observed_digest, hashing_thread) =
@@ -330,6 +405,7 @@ async fn shared_preparation_offline_hit_and_corrupt_index_repair_preserve_a_runn
     }
     let exit = instance.shutdown(Duration::from_secs(10)).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
+    verify_cache_after_owner_exit(&root, &cache, first.program().path(), old_digest).await?;
     println!(
         "public Rust cache effects evidence: {}",
         serde_json::json!({"one_transfer_for_concurrent_preparations":true,"same_complete_generation_returned":true,"actual_offline_hit":true,"offline_did_not_contact_source":true,"corrupt_index_detected":true,"corrupt_offline_did_not_contact_source":true,"exact_fixed_asset_refetched":true,"new_immutable_path_committed":true,"previous_generation_retained":true,"actual_running_program_sha_unchanged":true,"actual_management_remained_authenticated":true,"actual_normal_tree_exit":true})
@@ -525,5 +601,177 @@ fn runtime_shutdown_cleans_cache_files_and_releases_its_native_lease() -> TestRe
     );
     drop(mirror);
     std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+const PERSISTENT_ROOT: &str = "VERYSYNC_CACHE_PERSISTENT_TEST_ROOT";
+const PERSISTENT_EXE: &str = "VERYSYNC_CACHE_PERSISTENT_TEST_EXE";
+const PERSISTENT_DIGEST: &str = "VERYSYNC_CACHE_PERSISTENT_TEST_SHA256";
+
+#[tokio::test]
+async fn persistent_cache_test_child() -> TestResult {
+    use verysync_sidecar::{LocalProgram, ManagedLifetime};
+    let Some(root) = std::env::var_os(PERSISTENT_ROOT) else {
+        return Ok(());
+    };
+    let root = PathBuf::from(root);
+    let program =
+        PathBuf::from(std::env::var_os(PERSISTENT_EXE).ok_or("private engine image missing")?);
+    let pin: [u8; 32] = serde_json::from_str(&std::env::var(PERSISTENT_DIGEST)?)?;
+    let state = root.join("persisted");
+    #[cfg(unix)]
+    let endpoint = ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
+    #[cfg(windows)]
+    let endpoint = {
+        let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        ManagementEndpoint::http(&format!("http://{}/", probe.local_addr()?))?
+    };
+    let instance = ManagedInstance::start(
+        ManagedOptions::new(
+            LocalProgram::new(program)?.expected_sha256(pin),
+            state,
+            endpoint,
+        )?
+        .lifetime(ManagedLifetime::Persistent),
+    )
+    .await?;
+    let note = serde_json::json!({
+        "pid":instance.process_id(),
+        "http":instance.client().endpoint().http_url().map(|url| url.as_str()),
+        "device":instance.client().instance().device_id,
+        "sha256":instance.program_info().sha256,
+    });
+    std::fs::write(
+        root.join("persistent-test.json"),
+        serde_json::to_vec(&note)?,
+    )?;
+    assert!(instance.log_health().is_none());
+    Ok(())
+}
+
+async fn verify_cache_after_owner_exit(
+    root: &Path,
+    cache: &ProgramCache,
+    executable: &Path,
+    pin: [u8; 32],
+) -> TestResult {
+    use verysync_sidecar::{ApiKey, Client, ConnectOptions, DeviceId};
+
+    struct Owner(std::process::Child);
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+    let mut child = Owner(
+        std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "persistent_cache_test_child", "--nocapture"])
+            .env(PERSISTENT_ROOT, root)
+            .env(PERSISTENT_EXE, executable)
+            .env(PERSISTENT_DIGEST, serde_json::to_string(&pin)?)
+            .spawn()?,
+    );
+    let status = tokio::time::timeout(Duration::from_secs(35), async {
+        loop {
+            if let Some(status) = child.0.try_wait()? {
+                return Ok::<_, std::io::Error>(status);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert!(status.success());
+    let note: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("persistent-test.json"))?)?;
+    let actual_pin: [u8; 32] = serde_json::from_value(note["sha256"].clone())?;
+    assert_eq!(actual_pin, pin);
+    let pid = u32::try_from(
+        note["pid"]
+            .as_u64()
+            .ok_or("missing original persistent PID")?,
+    )?;
+    let state = root.join("persisted");
+    #[cfg(unix)]
+    let endpoint = ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
+    #[cfg(windows)]
+    let endpoint =
+        ManagementEndpoint::http(note["http"].as_str().ok_or("missing private endpoint")?)?;
+    let settings = rmpv::decode::read_value(&mut std::fs::File::open(state.join("setting.dat"))?)?;
+    let key = ApiKey::new(
+        settings["4"]["6"]
+            .as_str()
+            .ok_or("missing private test key")?,
+    )?;
+    let id: DeviceId = serde_json::from_value(note["device"].clone())?;
+    let client =
+        Client::connect(ConnectOptions::new(endpoint, key).expected_device_id(id.clone())).await?;
+    #[cfg(windows)]
+    let process = {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        // The checked PID was returned by the exact owned helper and is still live.
+        #[allow(unsafe_code)]
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: OpenProcess returned one live handle for the exact fixture.
+        #[allow(unsafe_code)]
+        unsafe {
+            OwnedHandle::from_raw_handle(handle)
+        }
+    };
+    let evidence: TestResult = async {
+        assert_eq!(client.system_status().await?.device_id, id);
+        let inventory = cache.inventory(Vec::new(), 64).await?;
+        let retained = inventory
+            .generations
+            .iter()
+            .find(|entry| {
+                entry.directory()
+                    == executable
+                        .parent()
+                        .expect("cached program is inside its generation")
+            })
+            .ok_or("original persistent program missing")?;
+        assert!(!retained.observed_running && !retained.rollback_retained);
+        assert_eq!(retained.executable_sha256, Some(pin));
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(std::fs::read(executable)?)),
+            pin
+        );
+        Ok(())
+    }
+    .await;
+    client.request_shutdown().await?;
+    #[cfg(unix)]
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            // SAFETY: Signal zero observes precisely this test-owned PID and sends no signal.
+            #[allow(unsafe_code)]
+            let present = unsafe { libc::kill(pid.try_into()?, 0) };
+            if present != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return TestResult::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await??;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+        };
+        // SAFETY: The retained handle remains live until this synchronous wait returns.
+        #[allow(unsafe_code)]
+        let observed = unsafe { WaitForSingleObject(process.as_raw_handle(), 15_000) };
+        assert_eq!(observed, WAIT_OBJECT_0);
+    }
+    evidence?;
+    println!("cache persistent fixture owner_exited=true same_device_alive=true use_unknown=true sha_unchanged=true exact_core_exit=true");
     Ok(())
 }

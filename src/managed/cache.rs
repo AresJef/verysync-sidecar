@@ -18,6 +18,10 @@ use std::{
 use tokio::sync::oneshot;
 use url::Url;
 
+mod inventory;
+pub use inventory::{CacheGeneration, CacheGenerationRole, CacheInventory, CacheProgramReference};
+
+const GENERATION_RECORD: &str = "generation.json";
 const MAX_PROGRAM: u64 = 256 * 1024 * 1024;
 
 /// Whether a cache miss may explicitly fetch the selected fixed official asset.
@@ -378,6 +382,16 @@ fn commit(
     };
     let data =
         serde_json::to_vec(&index).map_err(|_| corrupt("cannot serialize fixed cache index"))?;
+    let details = prepared.program().path().with_file_name(GENERATION_RECORD);
+    // Keep provenance when the current index moves to a later generation.
+    // The prepared generation remains disposable if either write fails.
+    let mut detail_file =
+        native::create_private(&details).map_err(|e| io("create immutable cache provenance", e))?;
+    detail_file
+        .write_all(&data)
+        .and_then(|()| detail_file.sync_all())
+        .map_err(|e| io("persist immutable cache provenance", e))?;
+    drop(detail_file);
     let temporary = lease.directory.join(format!("index-{}.part", random_id()?));
     let result = (|| {
         let mut file =

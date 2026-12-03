@@ -55,5 +55,23 @@ An ordinary read such as `version()` already returns a typed snapshot.
 Check when and where you read it and handle its actual error. The
 [operation index](sdk-operations.md) links to the right read or report for each task.
 
+## Retain and reopen application receipts
+
+Keep saved receipts in private application storage. Mark a receipt terminal
+only when your application has established that it needs no more recovery.
+Keep receipts with an unknown outcome, active recovery, current references,
+or a date within your retention window. Choose the cutoff for your application.
+
+The `receipt_retention` example shows a local store for encoded control
+receipts. Use `--help` to see its commands. `preview` lists only expired terminal
+receipts with zero references. `reopen` decodes a saved receipt without contacting
+an engine. An explicit `apply` rechecks the record while holding the store
+lock. If recovery holds the shared lock, cleanup leaves the receipt in place.
+
+All writers and readers of the sample store must use its lock. Place the
+store beneath a private directory, including when you use it on Windows.
+For a trusted read of the native device, use the existing recovery command
+with the reopened receipt, trusted address, and expected device identity.
+
 For a failure that is difficult to reproduce, see
 [Keep the first failure](operation-diagnostics.md).

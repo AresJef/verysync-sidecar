@@ -1,10 +1,16 @@
 //! One verified single-file response and an optional exact suffix.
 
-use std::{io, path::Path, time::Duration};
+use std::{
+    fs::File,
+    io::{self, Write},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use reqwest::Response;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::{transport_error, Client};
 use crate::{
@@ -73,6 +79,7 @@ impl Client {
             destination_check_failed: false,
         };
         let mut staged = StagedBytes::default();
+        let mut registration = None;
         let result = context.wait(context.deadline, DOWNLOAD, async {
             context.phase(OperationPhase::Checking);
             match tokio::fs::symlink_metadata(destination).await {
@@ -91,13 +98,18 @@ impl Client {
             if options.expected_sha256.is_some_and(|expected| expected != version.sha256) {
                 return Err(rejected("the source SHA-256 differs from the expected version"));
             }
-            let (staging, file) = DownloadStaging::allocate(destination)?;
-            report.partial = Some(staging.path.clone());
-            let mut output = tokio::fs::File::from_std(file);
+            let output_path = destination.to_path_buf();
+            let (staging, file) = tokio::task::spawn_blocking(move || DownloadStaging::allocate(&output_path))
+                .await.map_err(|source| local("join the private staging setup", io::Error::other(source)))??;
+            let staging = registration.insert(staging);
+            let writer = Arc::new(file);
+            let read_handle = writer.try_clone()
+                .map_err(|source| local("duplicate the staged download handle", source))?;
+            let mut output = tokio::fs::File::from_std(read_handle);
             let mut response = self.open_verified_stream(path, version, None, &mut report, &context).await?;
             let media_type = response.headers().get("content-type")
                 .and_then(|value| value.to_str().ok()).map(str::to_owned);
-            let first = stream_into_file(&mut response, &mut output, &mut staged, version.bytes).await;
+            let first = stream_into_file(&mut response, &writer, staging, &mut staged, version.bytes).await;
             if let Err(source) = first {
                 if !options.resume || !matches!(source, Error::Transport { .. } | Error::Timeout { .. })
                     || staged.bytes == 0 || staged.bytes >= version.bytes
@@ -106,14 +118,12 @@ impl Client {
                 }
                 report.initial_error = Some(source);
                 self.require_same_file_version(path, version).await?;
-                output.flush().await.map_err(|source| local("settle the staged prefix", source))?;
                 verify_staged_bytes(&mut output, staged.bytes, staged.hash.clone().finalize().into())
                     .await.inspect_err(|_| report.destination_check_failed = true)?;
                 let range = ResourceByteRange::new(staged.bytes, version.bytes - 1)?;
                 let mut suffix = self.open_verified_stream(path, version, Some(range), &mut report, &context).await?;
-                stream_into_file(&mut suffix, &mut output, &mut staged, version.bytes).await?;
+                stream_into_file(&mut suffix, &writer, staging, &mut staged, version.bytes).await?;
             }
-            output.flush().await.map_err(|source| local("flush the verified download", source))?;
             context.phase(OperationPhase::Verifying);
             if staged.bytes != version.bytes || <[u8; 32]>::from(staged.hash.clone().finalize()) != version.sha256 {
                 return Err(rejected("the received file does not match the selected source SHA-256"));
@@ -129,6 +139,7 @@ impl Client {
             drop(before_read);
             staging.verify_file_handle(&file, stamp)
                 .inspect_err(|_| report.destination_check_failed = true)?;
+            staging.prepare_to_publish()?;
             if tokio::time::Instant::now() >= context.deadline {
                 return Err(Error::Timeout { operation: PUBLISH });
             }
@@ -143,15 +154,25 @@ impl Client {
                 return Err(source);
             }
             drop(file);
+            drop(writer);
             report.completed = Some(ResourceDownload {
                 bytes: version.bytes, sha256: version.sha256, media_type, content_range: None,
             });
-            report.cleanup_error = staging.remove_file().and_then(|()| {
-                report.partial = None;
-                staging.remove_directory()
-            }).err();
             Ok(())
         }).await;
+        if let Some(staging) = registration {
+            if report.completed.is_some() {
+                report.cleanup_error = staging
+                    .remove_file()
+                    .and_then(|()| staging.remove_directory())
+                    .err();
+            } else {
+                match staging.handoff() {
+                    Ok(()) => report.partial = Some(staging.path.clone()),
+                    Err(source) => report.cleanup_error = Some(source),
+                }
+            }
+        }
         report.staged_bytes = staged.bytes;
         report.error = result.err();
         context.phase(OperationPhase::Finished);
@@ -285,7 +306,8 @@ async fn read_refused_download(response: &mut Response, limit: usize) -> Result<
 
 async fn stream_into_file(
     response: &mut Response,
-    output: &mut tokio::fs::File,
+    output: &Arc<File>,
+    staging: &DownloadStaging,
     staged: &mut StagedBytes,
     total: u64,
 ) -> Result<()> {
@@ -299,13 +321,21 @@ async fn stream_into_file(
                 "the source sent more bytes than the verified file interval",
             ));
         }
-        for block in chunk.chunks(65536) {
-            output
-                .write_all(block)
-                .await
-                .map_err(|source| local("write the staged file", source))?;
-            staged.bytes += block.len() as u64;
-            staged.hash.update(block);
+        for start in (0..chunk.len()).step_by(65536) {
+            let end = chunk.len().min(start + 65536);
+            let block = chunk.slice(start..end);
+            let file = output.clone();
+            let lease = staging.write_lease();
+            tokio::task::spawn_blocking(move || {
+                // Dropping the waiting future doesn't cancel queued filesystem I/O.
+                let _lease = lease;
+                (&*file).write_all(&block)
+            })
+            .await
+            .map_err(|source| local("join the staged file write", io::Error::other(source)))?
+            .map_err(|source| local("write the staged file", source))?;
+            staged.bytes += (end - start) as u64;
+            staged.hash.update(&chunk[start..end]);
         }
     }
     if staged.bytes != total {

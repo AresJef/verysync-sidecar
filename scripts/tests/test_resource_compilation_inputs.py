@@ -18,7 +18,8 @@ class CompilationInputIdentity(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         documents = re.findall(r'^#!\[doc = include_str!\("\.\./([^"\n]+)"\)\]',
                                (root / 'src/lib.rs').read_text(), re.MULTILINE)
-        self.assertEqual(len(documents), 35)
+        self.assertEqual(len(documents), 42)
+        self.assertEqual(len(documents), len(set(documents)))
         native_reader = ['scripts/darwin-owned-sample.c', 'scripts/darwin_owned_reader.py']
         for name in documents + ['releases/verysync-v2.33.2.json'] + native_reader:
             blob = subprocess.check_output(['git', 'show', 'HEAD:' + name], cwd=root)

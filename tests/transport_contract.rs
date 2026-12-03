@@ -56,6 +56,8 @@ mod control_device_receipt_contracts;
 mod control_receipt_contracts;
 #[path = "common/download_progress_contracts.rs"]
 mod download_progress_contracts;
+#[path = "common/download_staging_contracts.rs"]
+mod download_staging_contracts;
 #[path = "common/gui_listener_contracts.rs"]
 mod gui_listener_contracts;
 #[path = "common/gui_resource_contracts.rs"]
@@ -80,6 +82,8 @@ mod sdk31_control_process_contracts;
 mod system_actions_contracts;
 #[path = "common/target_directory_contracts.rs"]
 mod target_directory_contracts;
+#[path = "common/upload_phase_contracts.rs"]
+mod upload_phase_contracts;
 #[path = "common/whole_section_configuration_contracts.rs"]
 mod whole_section_configuration_contracts;
 
@@ -2900,6 +2904,58 @@ async fn directory_version_restore_requires_explicit_root_and_native_items_body(
         bodies[1],
         serde_json::json!({"items":[{"path":"nested/二 %","action":"latest"}]})
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_retention_reads_config_and_leaves_native_history_untouched() -> TestResult {
+    use verysync_sidecar::AuditHistoryRetention as Retention;
+    for (settings, expected) in [
+        (Some((false, 100)), Ok(Retention::Disabled)),
+        (Some((true, 100)), Ok(Retention::Limited(100))),
+        (Some((true, 0)), Ok(Retention::Unlimited)),
+        (Some((true, u32::MAX)), Ok(Retention::Unrecognized)),
+        (None, Err(403)),
+    ] {
+        let identity = || Reply::json(serde_json::json!({"myID":ID}));
+        let response = if let Some((enabled, limit)) = settings {
+            Reply::json(serde_json::json!({
+                "folderHistoryEnabled":enabled, "folderHistoryMaxRecords":limit,
+            }))
+        } else {
+            Reply {
+                status: 403,
+                ..Reply::json(serde_json::json!({}))
+            }
+        };
+        let fixture = ScriptedServer::start(vec![
+            Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+            identity(),
+            identity(),
+            response,
+        ])
+        .await?;
+        let client = Client::connect(fixture.options()?).await?;
+        match (client.audit_history_settings().await, expected) {
+            (Ok(settings), Ok(expected)) => {
+                assert_eq!(settings.retention(), expected);
+                println!("configured retention: {}", settings.retention());
+            }
+            (Err(Error::AccessDenied { response }), Err(status)) => {
+                assert_eq!(response.status(), status);
+                println!("retention unknown: read refused by HTTP {status}");
+            }
+            (actual, expected) => {
+                panic!("retention result mismatch: {actual:?}, expected {expected:?}")
+            }
+        }
+        let requests = fixture.finish().await?;
+        assert_eq!(requests.len(), 4);
+        assert!(requests
+            .iter()
+            .all(|request| request.starts_with("GET ") && !request.contains("/reset")));
+        assert!(requests[3].starts_with("GET /prefix/rest/config/options "));
+    }
     Ok(())
 }
 

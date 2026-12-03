@@ -3,6 +3,8 @@
 mod full_index_upgrade_cases;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/state_copy_retention_native.rs"]
+mod state_copy_retention_native;
 #[path = "common/upgrade_receipt_native.rs"]
 mod upgrade_receipt_native;
 #[cfg(windows)]

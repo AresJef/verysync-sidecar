@@ -1,7 +1,6 @@
 //! Bounded offline state copies; partial destinations are retained, not erased.
 use super::{io_error, native, state, ManagedInstance};
 use crate::{DeviceId, Error, ProgramInfo, Result};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,6 +13,13 @@ use std::{
         Arc,
     },
     time::{Duration, Instant, SystemTime},
+};
+
+mod retention;
+pub use retention::{
+    apply_state_copy_cleanup, inspect_state_copies, preview_state_copy_cleanup,
+    StateCopyCleanupPlan, StateCopyCleanupResult, StateCopyEntry, StateCopyInventory,
+    StateCopyKind, StateCopyPolicy, StateCopyRecoveryWitness,
 };
 
 const MANIFEST: &str = "manifest.json";
@@ -604,6 +610,7 @@ fn capture(
         return Err(rejected("source state identity differs"));
     }
     let root = new_root(&options.destination, &source)?;
+    let _copy_lease = retention::register(&root, retention::CopyRole::Snapshot)?;
     write_private(&root.join(INCOMPLETE), b"incomplete private snapshot\n")?;
     let data = root.join("data");
     native::create_directory(&data)
@@ -760,14 +767,11 @@ fn restore(
     control: &Control,
 ) -> Result<PathBuf> {
     control.check()?;
+    let _source_lease = retention::borrow_snapshot(source)?;
     let (source, manifest, _) = read_manifest(source, Some(expected))?;
     let content = private_root(&source.join("data"))?;
     let destination = new_root(destination, &source)?;
-    let lease = native::open_private(&destination.join(state::LEASE), false)
-        .map_err(|e| io_error("reserve restored state", e))?;
-    lease
-        .try_lock_exclusive()
-        .map_err(|e| io_error("lock restored state", e))?;
+    let lease = retention::register(&destination, retention::CopyRole::Restore)?;
     write_private(
         &destination.join(state::RESTORE_INCOMPLETE),
         b"incomplete private restore\n",

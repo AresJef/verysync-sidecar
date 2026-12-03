@@ -26,13 +26,11 @@ impl DeliveryFile {
     /// Slash separates components. Dot segments, backslashes and empty
     /// components are rejected; individual targets can have stricter rules.
     pub fn new(path: &str, bytes: u64, sha256: [u8; 32]) -> Result<Self> {
-        let components: Vec<_> = path.split('/').map(str::to_owned).collect();
+        let components = path.split('/');
         if path.len() > 4096
-            || components.len() > 128
-            || components.iter().any(|part| {
-                part.is_empty()
-                    || matches!(part.as_str(), "." | "..")
-                    || part.contains(['\\', '\0'])
+            || components.clone().take(129).count() > 128
+            || components.clone().any(|part| {
+                part.is_empty() || matches!(part, "." | "..") || part.contains(['\\', '\0'])
             })
         {
             return Err(Error::InvalidPath {
@@ -40,7 +38,7 @@ impl DeliveryFile {
             });
         }
         Ok(Self {
-            components,
+            components: components.map(str::to_owned).collect(),
             bytes,
             sha256,
         })
@@ -91,8 +89,14 @@ impl DeliveryBatch {
         files: Vec<DeliveryFile>,
         recipients: impl IntoIterator<Item = (DeviceId, FolderId)>,
     ) -> Result<Self> {
-        let distinct: BTreeSet<_> = files.iter().map(|file| &file.components).collect();
-        if !(1..=1024).contains(&files.len()) || distinct.len() != files.len() {
+        if !(1..=1024).contains(&files.len())
+            || files
+                .iter()
+                .map(|file| &file.components)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != files.len()
+        {
             return Err(invalid("delivery requires 1 through 1024 distinct files"));
         }
         let mut targets = BTreeMap::new();

@@ -1,0 +1,124 @@
+name: Production reliability continuity
+
+on:
+  push:
+    branches: ['ci/formal-candidate/production-32-4ac0c188']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-continuity-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.repository == 'AresJef/verysync-sidecar' && github.ref == 'refs/heads/ci/formal-candidate/production-32-4ac0c188' && !github.event.deleted
+    name: Seal the production reliability package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Package the exact source twice
+        run: |
+          set -e -o pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 fetch --locked
+          cargo +1.85.0 package --no-verify --locked --offline --target-dir "$RUNNER_TEMP/pr-package-a"
+          cargo +1.85.0 package --no-verify --locked --offline --target-dir "$RUNNER_TEMP/pr-package-b"
+          cmp "$RUNNER_TEMP/pr-package-a/package/verysync-sidecar-0.1.2.crate" \
+            "$RUNNER_TEMP/pr-package-b/package/verysync-sidecar-0.1.2.crate"
+          cd "$RUNNER_TEMP/pr-package-a/package"
+          sha256sum verysync-sidecar-0.1.2.crate > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: production-continuity-package
+          path: |
+            ${{ runner.temp }}/pr-package-a/package/verysync-sidecar-0.1.2.crate
+            ${{ runner.temp }}/pr-package-a/package/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+
+  hosted:
+    needs: package
+    name: Four-hour owned workload (${{ matrix.package }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: linux-amd64-standard, runner: ubuntu-24.04, rust: x86_64-unknown-linux-gnu }
+          - { package: linux-arm64-standard, runner: ubuntu-24.04-arm, rust: aarch64-unknown-linux-gnu }
+          - { package: macos-amd64-standard, runner: macos-15-intel, rust: x86_64-apple-darwin }
+          - { package: macos-arm64-standard, runner: macos-15, rust: aarch64-apple-darwin }
+          - { package: windows-amd64-standard, runner: windows-2022, rust: x86_64-pc-windows-msvc }
+          - { package: windows-arm64-standard, runner: windows-11-arm, rust: aarch64-pc-windows-msvc }
+    defaults:
+      run:
+        shell: bash
+    env:
+      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: production-continuity-package
+          path: ${{ runner.temp }}/pr-package
+      - name: Create the exact private official test program and build the packaged workload
+        run: |
+          set -e -o pipefail
+          mkdir "$RUNNER_TEMP/production-evidence"
+          python -m pip install -r scripts/resource-test-requirements.txt
+          python -m unittest discover -s scripts/tests -p 'test_sample_production_resources.py'
+          rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
+          rustc +"$TEST_TOOLCHAIN" -vV | tee "$RUNNER_TEMP/production-evidence/rust-version.txt"
+          cargo +"$TEST_TOOLCHAIN" fetch --locked
+          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}" \
+            --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" \
+            | tee "$RUNNER_TEMP/production-evidence/engine.json"
+          python -c 'import hashlib,pathlib,sys; root=pathlib.Path(sys.argv[1]); expected=(root/"SHA256SUMS").read_text().split()[0]; assert hashlib.sha256((root/"verysync-sidecar-0.1.2.crate").read_bytes()).hexdigest()==expected' "$RUNNER_TEMP/pr-package"
+          python scripts/prepare-production-run.py --commit "$GITHUB_SHA" --toolchain "$TEST_TOOLCHAIN" \
+            --package "$RUNNER_TEMP/pr-package/verysync-sidecar-0.1.2.crate" \
+            --work "$RUNNER_TEMP/pr-build" | tee "$RUNNER_TEMP/production-evidence/candidate.json"
+      - name: Establish three comparable idle windows before formal collection
+        run: |
+          set -e -o pipefail
+          python scripts/run-production-reliability.py --scope calibration --root "$RUNNER_TEMP/pr-calibration" \
+            --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
+          python scripts/check-production-continuity.py "$RUNNER_TEMP/pr-calibration" \
+            --output "$RUNNER_TEMP/production-evidence/calibration.json"
+      - name: Run the same SDK host and main official engine through eight complete rounds
+        run: |
+          set -e -o pipefail
+          python scripts/run-production-reliability.py --scope hosted --root "$RUNNER_TEMP/pr-hosted" \
+            --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
+          python scripts/check-production-continuity.py "$RUNNER_TEMP/pr-hosted" \
+            --baseline "$RUNNER_TEMP/pr-calibration" --output "$RUNNER_TEMP/production-evidence/hosted.json"
+      - name: Confirm exact program exit and collect bounded original receipts
+        if: always() && env.VERYSYNC_TEST_BINARY != ''
+        run: |
+          set -e -o pipefail
+          python scripts/prepare-test-engine.py check-cleanup \
+            | tee "$RUNNER_TEMP/production-evidence/program-cleanup.log"
+          python scripts/collect-production-run-evidence.py \
+            --input "$RUNNER_TEMP/pr-calibration" --input "$RUNNER_TEMP/pr-hosted" \
+            --output "$RUNNER_TEMP/production-evidence"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: production-continuity-${{ matrix.package }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production-evidence/
+          if-no-files-found: error
+          retention-days: 1

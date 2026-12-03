@@ -270,7 +270,13 @@ isolated instance did not retain an attempted enable. Positive licensed history
 recording, pagination and reset are pending and are not implied by file-version
 restoration.
 
-`audit_history_settings` observes global audit configuration.
+`audit_history_settings` observes global audit configuration. Call
+`AuditHistorySettings::retention()` to distinguish recording turned off,
+a positive record limit, a zero limit meaning unlimited, and an unrecognized
+native value. A disabled flag takes precedence over the stored limit.
+If the read returns an authorization error, report that you could not read
+the policy and check read access before trying again. These settings describe
+the configuration. Verify actual recording and expiry separately.
 `set_audit_history_settings` submits only the enabled flag and retention ceiling,
 then reports actual readback. Zero retention explicitly requests unlimited native
 history. An attempted enable can remain false on a free instance; a successful

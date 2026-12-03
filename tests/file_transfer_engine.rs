@@ -3,6 +3,10 @@
 mod file_only_download;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/production_reliability.rs"]
+mod production_reliability;
+#[path = "common/production_upload_fault.rs"]
+mod production_upload_fault;
 #[path = "common/resource_faults.rs"]
 mod resource_faults;
 #[path = "common/resource_fixture.rs"]

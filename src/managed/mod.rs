@@ -15,7 +15,11 @@ mod completions;
 pub use completions::{NativeCompletionAction, NativeCompletionExit, NativeCompletionOutcome};
 mod database;
 mod paths;
-pub use backup::{StateBackup, StateBackupInfo, StateBackupOptions};
+pub use backup::{
+    apply_state_copy_cleanup, inspect_state_copies, preview_state_copy_cleanup, StateBackup,
+    StateBackupInfo, StateBackupOptions, StateCopyCleanupPlan, StateCopyCleanupResult,
+    StateCopyEntry, StateCopyInventory, StateCopyKind, StateCopyPolicy, StateCopyRecoveryWitness,
+};
 pub use database::{
     DatabaseCommand, DatabaseCommandExit, DatabaseCommandOutcome, DatabaseCountRow,
 };
@@ -25,11 +29,16 @@ mod cache;
 #[cfg(feature = "download")]
 mod download;
 #[cfg(feature = "download")]
-pub use cache::{CachePolicy, CacheStatus, CachedProgram, ProgramCache};
+pub use cache::{
+    CacheGeneration, CacheGenerationRole, CacheInventory, CachePolicy, CacheProgramReference,
+    CacheStatus, CachedProgram, ProgramCache,
+};
 #[cfg(feature = "download")]
 pub use download::{DownloadOptions, PreparedProgram};
 mod instance;
 pub use instance::{ManagedExit, ManagedInstance, ManagedStartError};
+mod log_health;
+pub use log_health::{ManagedLogError, ManagedLogHealth};
 mod browser;
 mod launcher;
 mod native;
@@ -44,6 +53,10 @@ pub(crate) use shutdown::{ShutdownAdmission, ShutdownRequestTracking};
 mod state;
 mod transfer_staging;
 pub(crate) use transfer_staging::DownloadStaging;
+pub use transfer_staging::{
+    inspect_download_staging, reclaim_download_staging, DownloadStagingEntry, DownloadStagingId,
+    DownloadStagingReclaim, DownloadStagingState,
+};
 mod upgrade;
 mod upgrade_installation;
 mod upgrade_observation;

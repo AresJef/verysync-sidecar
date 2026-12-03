@@ -578,3 +578,147 @@ async fn verified_download_native_empty_zip_and_preflight() -> TestResult {
     println!("Verified single-file basic fixture owned exit and removal: true");
     result
 }
+
+/// One native file response that is held at a verified partial body, plus a lost body reply.
+pub(super) async fn continuous_download_faults(
+    core: &ManagedInstance,
+    profile: &std::path::Path,
+    volume: &verysync_sidecar::ResourcePath,
+    root: &std::path::Path,
+) -> TestResult<serde_json::Value> {
+    use verysync_sidecar::{
+        inspect_download_staging, reclaim_download_staging, DownloadStagingReclaim,
+        DownloadStagingState,
+    };
+
+    let source = profile.join(SOURCE);
+    let (pattern, expected) = resource_faults::write_pattern(&source, TOTAL)?;
+    let remote = volume.clone().child(SOURCE)?;
+    let mut evidence = Vec::new();
+    for (name, abort) in [("cancel", false), ("abort", true)] {
+        let isolated = root.join(name);
+        fs::create_dir(&isolated)?;
+        let output = isolated.join("not-committed.bin");
+        let witness = TransferWitness::start(
+            core,
+            source.clone(),
+            isolated.clone(),
+            FirstFault::HoldUntilDeadline,
+        )
+        .await?;
+        let client = witness.client.clone();
+        let destination = output.clone();
+        let resource = remote.clone();
+        let (cancel, signal) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            client
+                .download_file_and_verify(
+                    &resource,
+                    &destination,
+                    VerifiedDownloadOptions::new(
+                        TOTAL,
+                        OperationOptions::new(Duration::from_secs(12)).cancel_wait_on(signal),
+                    ),
+                )
+                .await
+        });
+        let staged_path = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                for candidate in fs::read_dir(&isolated)? {
+                    let partial = candidate?.path().join("download.part");
+                    if fs::metadata(&partial).is_ok_and(|file| file.len() == CUT) {
+                        return TestResult::Ok(partial);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await??;
+        let data = resource_faults::verify_pattern(&staged_path, &pattern, CUT)?;
+        assert_eq!(data.0, CUT);
+        if abort {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        } else {
+            cancel.send(true)?;
+            let report = task.await??;
+            assert!(matches!(
+                report.error,
+                Some(verysync_sidecar::Error::OperationWaitCancelled { .. })
+            ));
+            assert_eq!(report.retained_staging_path(), Some(staged_path.as_path()));
+        }
+        let traffic = witness.finish().await?;
+        assert_eq!(traffic.len(), 1);
+        assert_eq!(
+            (traffic[0].native_status, traffic[0].forwarded_bytes),
+            (200, CUT)
+        );
+        assert!(!output.exists());
+        let mut inventory = inspect_download_staging(&isolated)?;
+        assert_eq!(inventory.len(), 1);
+        let entry = inventory.remove(0);
+        if abort {
+            assert_eq!(entry.state, DownloadStagingState::Abandoned);
+            assert_eq!(entry.bytes, Some(CUT));
+            assert_eq!(
+                reclaim_download_staging(&isolated, &entry.id)?,
+                DownloadStagingReclaim::Reclaimed
+            );
+        } else {
+            assert_eq!(entry.state, DownloadStagingState::RetainedByCaller);
+            assert_eq!(
+                reclaim_download_staging(&isolated, &entry.id)?,
+                DownloadStagingReclaim::Preserved(DownloadStagingState::RetainedByCaller)
+            );
+            fs::remove_dir_all(
+                staged_path
+                    .parent()
+                    .ok_or("missing private staging parent")?,
+            )?;
+        }
+        assert!(inspect_download_staging(&isolated)?.is_empty());
+        fs::remove_dir(&isolated)?;
+        evidence.push(serde_json::json!({
+            "fault": name,
+            "native_status": traffic[0].native_status,
+            "data_requests": traffic.len(),
+            "verified_prefix": CUT,
+            "verified_prefix_sha256": data.1,
+            "final_exists": false,
+            "record_state": format!("{:?}", entry.state),
+        }));
+    }
+    let output = root.join("recovered.bin");
+    let witness =
+        TransferWitness::start(core, source.clone(), root.to_owned(), FirstFault::Close).await?;
+    let report = witness
+        .client
+        .download_file_and_verify(&remote, &output, limits(true))
+        .await?;
+    let traffic = witness.finish().await?;
+    assert_eq!(traffic.len(), 2);
+    assert_eq!(traffic[0].forwarded_bytes, CUT);
+    assert_eq!(traffic[1].native_status, 206);
+    assert!(report.initial_error.is_some());
+    assert!(report.cleanup_error.is_none());
+    assert_eq!(
+        report.completed.map(|file| (file.bytes, file.sha256)),
+        Some((TOTAL, expected))
+    );
+    assert_eq!(
+        resource_faults::verify_pattern(&output, &pattern, TOTAL)?,
+        (TOTAL, expected)
+    );
+    fs::remove_file(output)?;
+    fs::remove_file(source)?;
+    evidence.push(serde_json::json!({
+        "fault": "body_reply_interrupted",
+        "data_requests": traffic.len(),
+        "suffix_status": traffic[1].native_status,
+        "sha256": expected,
+        "bytes": TOTAL,
+        "modifying_requests": 0,
+    }));
+    Ok(evidence.into())
+}

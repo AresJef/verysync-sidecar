@@ -808,3 +808,41 @@ async fn restart_stop_timeout_retains_the_old_owner_without_a_second_start() -> 
     println!("public managed restart stop-timeout evidence: {{\"actual_root_paused\":true,\"deadline_not_success\":true,\"old_owner_and_pid_retained\":true,\"state_still_exclusive\":true,\"no_implicit_force_or_second_start\":true,\"explicit_retry_authenticated\":true}}");
     Ok(())
 }
+
+#[tokio::test]
+async fn supervisor_records_real_capture_reset_and_keeps_management_responsive() -> TestResult {
+    use std::io::Write;
+    use verysync_sidecar::ManagedLogHealth;
+
+    let root = tempfile::Builder::new().prefix("vlh-").tempdir()?;
+    let mut instance = start_checked(options(source()?, &root.path().join("c"))?).await?;
+    let state = instance.state_directory().to_owned();
+    let identity = instance.client().instance().device_id.clone();
+    let capture = state.join(".verysync-sidecar-core.log");
+    let outcome = async {
+        let counters = instance.log_health().ok_or("missing caller-owned log summary")?;
+        let before = counters.successful_truncations;
+        let fixture = vec![b'X'; ManagedLogHealth::CHECK_THRESHOLD_BYTES as usize + 4096];
+        std::fs::OpenOptions::new().append(true).open(&capture)?.write_all(&fixture)?;
+        let recovered = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(status) = instance.log_health() {
+                    if status.successful_truncations > before {
+                        return status;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+        assert_eq!(recovered.last_attempt_succeeded, Some(true));
+        assert!(std::fs::metadata(&capture)?.len() < ManagedLogHealth::CHECK_THRESHOLD_BYTES);
+        assert_eq!(instance.client().system_status().await?.device_id, identity);
+        assert!(!format!("{recovered:?}").contains("XXXXXXXX"));
+        println!("native log supervisor reset the actual private capture and retained management identity");
+        TestResult::Ok(())
+    }.await;
+    let exit = instance.shutdown(Duration::from_secs(15)).await?;
+    assert!(exit.tree_stopped && exit.state_released && !exit.forced);
+    root.close()?;
+    outcome
+}

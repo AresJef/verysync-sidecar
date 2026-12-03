@@ -1,0 +1,400 @@
+//! Fixed-workload driver used by the external production resource observer.
+
+use super::{managed_fixture::options, resource_faults, resource_fixture, verified_file_download};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::time::Instant;
+use verysync_sidecar::{
+    apply_state_copy_cleanup, preview_state_copy_cleanup, ApiKey, DeviceId, EventOptions,
+    ManagedInstance, OperationOptions, RawMethod, RawRequest, RequestEffect, ResourcePath,
+    StateBackup, StateBackupOptions, StateCopyPolicy, VerifiedDownloadOptions,
+};
+
+type TestResult<T = ()> = super::TestResult<T>;
+const NAMES: [&str; 4] = ["empty", "small", "medium", "large"];
+const SIZES: [u64; 4] = [0, 8 * 1024, 1024 * 1024, 16 * 1024 * 1024];
+
+#[derive(Clone, Copy)]
+struct RunMode {
+    rounds: u8,
+    warmup: Duration,
+    active: Duration,
+    faults: Duration,
+    idle: Duration,
+    backup_every: u8,
+    cooldown: Duration,
+}
+
+impl RunMode {
+    fn parse(scope: &str) -> TestResult<Self> {
+        let value = match scope {
+            "smoke" => (1, 2, 20, 25, 35, 1, 2),
+            "calibration" => (3, 1200, 35, 45, 300, 4, 300),
+            "hosted" => (8, 1200, 600, 600, 600, 4, 300),
+            "local" => (48, 1200, 600, 600, 600, 4, 300),
+            _ => return Err("unknown continuous-run scope".into()),
+        };
+        Ok(Self {
+            rounds: value.0,
+            warmup: Duration::from_secs(value.1),
+            active: Duration::from_secs(value.2),
+            faults: Duration::from_secs(value.3),
+            idle: Duration::from_secs(value.4),
+            backup_every: value.5,
+            cooldown: Duration::from_secs(value.6),
+        })
+    }
+}
+
+struct Journal(File);
+
+impl Journal {
+    fn log(&mut self, mut record: Value) -> TestResult {
+        let unix_time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        record["unix_ns"] = json!(unix_time.as_nanos() as u64);
+        serde_json::to_writer(&mut self.0, &record)?;
+        self.0.write_all(b"\n")?;
+        self.0.sync_all()?;
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs only through the explicitly selected and independently monitored continuous scope"]
+async fn production_reliability_continuous() -> TestResult {
+    let root = PathBuf::from(
+        std::env::var_os("VERYSYNC_CONTINUOUS_ROOT")
+            .ok_or("explicit private continuous-run root required")?,
+    );
+    let scope = std::env::var("VERYSYNC_CONTINUOUS_SCOPE")?;
+    let mode = RunMode::parse(&scope)?;
+    assert!(root.is_absolute() && fs::symlink_metadata(&root)?.is_dir());
+    for directory in [
+        "staging",
+        "coredata",
+        "backups",
+        "witnesses",
+        "receipts",
+        "cache",
+        "instruments",
+    ] {
+        fs::create_dir(root.join(directory))?;
+    }
+    let evidence = root.join("instruments");
+    let mut journal = Journal(
+        File::options()
+            .create_new(true)
+            .write(true)
+            .open(evidence.join("events.jsonl"))?,
+    );
+    let mut core = ManagedInstance::start(options(&root.join("coredata").join("c"))?).await?;
+    let checkout = core.client().instance().device_id.clone();
+    let pid = core.process_id();
+    let result = exercise(&core, &root, &scope, mode, &mut journal).await;
+    if let Err(error) = &result {
+        journal.log(json!({"event":"first_failure", "description":error.to_string()}))?;
+    }
+    let exit = core.shutdown(Duration::from_secs(20)).await?;
+    assert_eq!(core.process_id(), pid);
+    assert_eq!(core.client().instance().device_id, checkout);
+    journal.log(json!({
+        "event": "exit", "complete":result.as_ref().ok().copied(),
+        "same_main_pid":core.process_id() == pid,
+        "clean":exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0)
+    }))?;
+    assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
+    result.map(|_| ())
+}
+
+async fn exercise(
+    core: &ManagedInstance,
+    root: &Path,
+    scope: &str,
+    mode: RunMode,
+    journal: &mut Journal,
+) -> TestResult<bool> {
+    let volumes = core.client().resource_volumes().await?;
+    let (profile, remote, _) = resource_fixture::owned_base(core, &volumes)?;
+    let mut fixtures = Vec::new();
+    for (&name, bytes) in NAMES.iter().zip(SIZES) {
+        let file = profile.join(format!("stability-{name}.bin"));
+        let (pattern, sha256) = resource_faults::write_pattern(&file, bytes)?;
+        fixtures.push((pattern, sha256));
+    }
+    let secret = owned_key(core).await?;
+    let engine_sha256 = std::env::var("VERYSYNC_TEST_BINARY_SHA256")?;
+    let sdk_image = std::env::current_exe()?;
+    let sdk_sha256 = hash_file(&sdk_image)?;
+    let hashes = fixtures.iter().map(|(_, hash)| hash).collect::<Vec<_>>();
+    journal.log(json!({"event": "ready", "scope":scope,
+        "sdk_pid":std::process::id(), "engine_pid":core.process_id(),
+        "sdk_image_sha256":sdk_sha256, "engine_sha256":engine_sha256,
+        "files":NAMES, "sizes":SIZES, "sha256":hashes, "rounds":mode.rounds,
+        "warmup_s":mode.warmup.as_secs(), "active_s":mode.active.as_secs(),
+        "faults_s":mode.faults.as_secs(), "idle_s":mode.idle.as_secs(), "cooldown_s":mode.cooldown.as_secs(),
+    }))?;
+    let start_wait = Instant::now() + Duration::from_secs(30);
+    while !root.join("go").is_file() {
+        if root.join("stop").is_file() {
+            return Ok(false);
+        }
+        if Instant::now() >= start_wait {
+            return Err("external sampler did not authorize the test start".into());
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let clock = Instant::now();
+    journal.log(json!({"event":"warmup", "elapsed_ms":0}))?;
+    let mut standby = None;
+    if scope != "smoke" {
+        // Establish the two-copy retention footprint before any measured round.
+        // Both the calibration and the formal run get independent same-shape warm-up.
+        for seed in [0, 50] {
+            let result = tokio::time::timeout_at(
+                clock + mode.warmup,
+                backup_round(root, seed, &mut standby),
+            )
+            .await??;
+            journal.log(json!({"event":"warmup_backup","round":seed,
+                "elapsed_ms":elapsed(clock),"result":result}))?;
+        }
+    }
+    if !hold_until(root, clock + mode.warmup, clock, journal).await? {
+        return Ok(false);
+    }
+    for round in 1..=mode.rounds {
+        let phase =
+            clock + mode.warmup + (mode.active + mode.faults + mode.idle) * u32::from(round - 1);
+        let stop = phase + mode.active;
+        let sentinel = core.client().instance().device_id.clone();
+        journal.log(json!({"event":"active","round":round,"elapsed_ms":elapsed(clock)}))?;
+        let normal = tokio::time::timeout_at(
+            stop,
+            active_work(core, &remote, root, &secret, &sentinel, &fixtures),
+        )
+        .await??;
+        journal.log(json!({"event":"active_effects","round":round,"result":normal,"elapsed_ms":elapsed(clock)}))?;
+        if !hold_until(root, stop, clock, journal).await? {
+            return Ok(false);
+        }
+        journal.log(json!({"event":"faults","round":round,"elapsed_ms":elapsed(clock)}))?;
+        let faults_stop = stop + mode.faults;
+        let faults = tokio::time::timeout_at(faults_stop, async {
+            let mut outcomes = verified_file_download::continuous_download_faults(
+                core,
+                &profile,
+                &remote,
+                &root.join("staging"),
+            )
+            .await?;
+            let mutation =
+                super::production_upload_fault::run(core, &profile, &remote, &root.join("staging"))
+                    .await?;
+            outcomes
+                .as_array_mut()
+                .ok_or("expected download fault evidence")?
+                .push(mutation);
+            TestResult::Ok(outcomes)
+        })
+        .await??;
+        journal.log(json!({"event":"fault_effects","round":round,"result":faults,"elapsed_ms":elapsed(clock)}))?;
+        if !hold_until(root, faults_stop, clock, journal).await? {
+            return Ok(false);
+        }
+        journal.log(json!({"event":"idle","round":round,"elapsed_ms":elapsed(clock)}))?;
+        if round % mode.backup_every == 0 {
+            let backup = tokio::time::timeout_at(
+                faults_stop + mode.idle,
+                backup_round(root, round, &mut standby),
+            )
+            .await??;
+            journal.log(
+                json!({"event":"backup","round":round,"result":backup,"elapsed_ms":elapsed(clock)}),
+            )?;
+        }
+        if !hold_until(root, faults_stop + mode.idle, clock, journal).await? {
+            return Ok(false);
+        }
+        assert_eq!(fs::read_dir(root.join("staging"))?.count(), 0);
+        assert_eq!(core.client().instance().device_id, sentinel);
+        journal.log(json!({"event":"round_complete","round":round,"elapsed_ms":elapsed(clock),
+            "staging_empty":true, "primary_identity_unchanged":true,
+            "log_health":core.log_health().map(|state| json!({"failed":state.failed_truncations,
+                "successful":state.successful_truncations,"last_attempt_succeeded":state.last_attempt_succeeded})),
+        }))?;
+    }
+    let formal_end =
+        clock + mode.warmup + (mode.active + mode.faults + mode.idle) * u32::from(mode.rounds);
+    journal.log(json!({"event":"cooldown","elapsed_ms":elapsed(clock)}))?;
+    hold_until(root, formal_end + mode.cooldown, clock, journal).await
+}
+
+async fn active_work(
+    core: &ManagedInstance,
+    remote: &ResourcePath,
+    root: &Path,
+    secret: &ApiKey,
+    identity: &DeviceId,
+    fixtures: &[(Vec<u8>, [u8; 32])],
+) -> TestResult<Value> {
+    for _ in 0..80 {
+        assert_eq!(&core.client().system_status().await?.device_id, identity);
+    }
+    for _ in 0..4 {
+        let borrowed = core.client().reconnect_with_api_key(secret.clone()).await?;
+        assert_eq!(&borrowed.instance().device_id, identity);
+    }
+    for _ in 0..2 {
+        let (first, second) = tokio::try_join!(
+            core.client().subscribe_events(EventOptions::default()),
+            core.client().subscribe_events(EventOptions::default()),
+        )?;
+        first.close().await?;
+        second.close().await?;
+    }
+    let mut downloads = tokio::task::JoinSet::new();
+    for ((&name, size), (pattern, hash)) in NAMES.iter().zip(SIZES).zip(fixtures) {
+        let client = core.client().clone();
+        let remote = remote.clone().child(format!("stability-{name}.bin"))?;
+        let output = root.join("staging").join(name);
+        let pattern = pattern.clone();
+        let expected = *hash;
+        downloads.spawn(async move {
+            let report = client
+                .download_file_and_verify(
+                    &remote,
+                    &output,
+                    VerifiedDownloadOptions::new(
+                        size.max(1),
+                        OperationOptions::new(Duration::from_secs(25)),
+                    )
+                    .expected_sha256(expected),
+                )
+                .await?;
+            assert!(report.cleanup_error.is_none());
+            assert_eq!(report.data_requests, 1);
+            assert_eq!(
+                report.completed.map(|file| (file.bytes, file.sha256)),
+                Some((size, expected))
+            );
+            assert_eq!(
+                resource_faults::verify_pattern(&output, &pattern, size)?,
+                (size, expected)
+            );
+            fs::remove_file(output)?;
+            TestResult::Ok(json!({"file":name, "bytes":size, "sha256":expected, "data_requests":1}))
+        });
+    }
+    let mut files = Vec::new();
+    while let Some(result) = downloads.join_next().await {
+        files.push(result??);
+    }
+    files.sort_by(|lhs, rhs| lhs["file"].as_str().cmp(&rhs["file"].as_str()));
+    Ok(json!({"status_reads":80,"borrowed_reconnects":4,"subscription_closes":4,"files":files}))
+}
+
+async fn owned_key(core: &ManagedInstance) -> TestResult<ApiKey> {
+    let response = core
+        .client()
+        .raw_request(&RawRequest::new(
+            RawMethod::Get,
+            ["rest", "config", "gui"],
+            RequestEffect::ReadOnly,
+        )?)
+        .await?;
+    assert_eq!(response.status(), 200);
+    let config: Value = serde_json::from_slice(response.body_bytes())?;
+    Ok(ApiKey::new(
+        config["apiKey"]
+            .as_str()
+            .ok_or("private fixture key missing")?,
+    )?)
+}
+
+async fn backup_round(
+    root: &Path,
+    round: u8,
+    previous: &mut Option<DeviceId>,
+) -> TestResult<Value> {
+    let timeout = Duration::from_secs(20);
+    let state = root.join("coredata").join("secondary");
+    let mut second = ManagedInstance::start(options(&state)?).await?;
+    let id = second.client().instance().device_id.clone();
+    let pid = second.process_id();
+    if let Some(previous) = previous {
+        assert_eq!(&id, previous);
+    }
+    *previous = Some(id.clone());
+    let sentinel = state.join("isolated-backup-sentinel");
+    fs::write(&sentinel, b"fixed production resource fixture")?;
+    let exit = second.shutdown(timeout).await?;
+    assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
+    let backups = root.join("backups");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&backups, fs::Permissions::from_mode(0o700))?;
+    }
+    let newest = backups.join(format!("round-{round:02}"));
+    let saved = second
+        .backup_state(StateBackupOptions::new(&newest)?)
+        .await?;
+    let pin = saved.info().manifest_sha256;
+    let reopened = StateBackup::open(newest, pin, timeout).await?;
+    let restore_path = root.join("witnesses").join(format!("round-{round:02}"));
+    let verified = reopened.verify_recovery(&restore_path, timeout).await?;
+    assert_eq!(verified.device_id(), &id);
+    assert_eq!(
+        fs::read(verified.restored().join("isolated-backup-sentinel"))?,
+        fs::read(sentinel)?
+    );
+    let mut policy = StateCopyPolicy::new();
+    policy.max_copies = Some(2);
+    let preview =
+        preview_state_copy_cleanup(&backups, policy, Some(&verified), 32, timeout).await?;
+    let cleaned = apply_state_copy_cleanup(preview, timeout).await?;
+    assert!(cleaned.error.is_none() && cleaned.preserved == 0);
+    let readback = verified.verified_files();
+    fs::remove_dir_all(restore_path)?;
+    Ok(
+        json!({"normal_secondary_exit":true,"secondary_pid":pid,"pin":pin,"verified_files":readback.0,
+        "verified_bytes":readback.1,"backup_removals":cleaned.removed,"sentinel_equal":true}),
+    )
+}
+
+fn hash_file(path: &Path) -> TestResult<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hasher.finalize().into())
+}
+
+fn elapsed(clock: Instant) -> u64 {
+    clock.elapsed().as_millis() as u64
+}
+
+async fn hold_until(
+    root: &Path,
+    end: Instant,
+    clock: Instant,
+    journal: &mut Journal,
+) -> TestResult<bool> {
+    loop {
+        if root.join("stop").is_file() {
+            journal.log(json!({"event":"stop_requested", "elapsed_ms":elapsed(clock)}))?;
+            return Ok(false);
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(true);
+        }
+        journal.log(json!({"event":"heartbeat", "elapsed_ms":elapsed(clock)}))?;
+        tokio::time::sleep(left.min(Duration::from_secs(10))).await;
+    }
+}

@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - 'ci/sdk-completion-full-20261128*'
+      - 'ci/formal-candidate/production-32-4ac0c188'
   workflow_dispatch:
 
 permissions:
@@ -524,6 +525,38 @@ jobs:
             --test-filter privileged_native_watch_limit_is_raised_then_independently_restored \
             --sdk-completion-consumer "$RUNNER_TEMP/sdk-upgrade-consumer/consumer" \
             --evidence-dir "$RUNNER_TEMP/sdk-upgrade-evidence/linux-host-case"
+      - name: Verify production recovery from the same unpacked release candidate
+        if: always() && github.ref == 'refs/heads/ci/formal-candidate/production-32-4ac0c188' && steps.external_consumer.outcome == 'success'
+        run: |
+          set -o pipefail
+          source_dir="$RUNNER_TEMP/sdk-upgrade-consumer/verysync-sidecar-0.1.2"
+          consumer="$RUNNER_TEMP/sdk-upgrade-consumer/consumer"
+          output="$RUNNER_TEMP/sdk-upgrade-evidence"
+          result=0
+          for filter in download_staging_contracts:: upload_guidance_tracks_refused_requests audit_retention_reads_config; do
+            name="${filter%::}"
+            cargo +"$TEST_TOOLCHAIN" test --locked --offline --manifest-path "$consumer/Cargo.toml" \
+              --test transport_contract "$filter" -- --nocapture --test-threads=1 \
+              | tee "$output/production-$name.log" || result=1
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$output/production-$name.log" || result=1
+          done
+          cargo +"$TEST_TOOLCHAIN" test --locked --offline --manifest-path "$source_dir/Cargo.toml" \
+              --test delivery_constructor_allocations -- --nocapture \
+              | tee "$output/production-delivery-allocation.log" || result=1
+          cargo +"$TEST_TOOLCHAIN" test --locked --offline --manifest-path "$source_dir/Cargo.toml" \
+              --example receipt_retention -- --nocapture \
+              | tee "$output/production-receipt-retention.log" || result=1
+          while read -r target selector; do
+            python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" \
+              --test-target "$target" --test-filter "$selector" --sdk-completion-consumer "$consumer" \
+              --evidence-dir "$output/production-$selector" || result=1
+          done <<'CASES'
+          upgrade_engine actual_state_copy_inventory_cleanup_preserves_independent_recovery
+          cache_engine shared_preparation_offline_hit_and_corrupt_index_repair_preserve_a_running_program
+          managed_instance supervisor_records_real_capture_reset_and_keeps_management_responsive
+          file_transfer_engine verified_download_native_resumes_only_matching_versions
+          CASES
+          exit "$result"
       - name: Confirm final owned process cleanup
         if: always() && env.VERYSYNC_TEST_BINARY != ''
         run: |

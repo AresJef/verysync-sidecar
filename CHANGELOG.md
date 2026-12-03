@@ -2,6 +2,18 @@
 
 ## 0.1.2 (unreleased)
 
+- List verified-download staging after a process ends and explicitly reclaim an
+  abandoned download. Active writes, caller-retained staging, and published
+  files are protected.
+- Inspect private backup directories and preview count, size, or age limits.
+  Verify a replacement by restoring and reading it before removing older
+  snapshots through the explicit cleanup call.
+- Inventory immutable cached programs and read bounded managed output health.
+  Interpret the native audit retention settings and keep application-owned
+  operation receipts until recovery is complete.
+- Distinguish permission refusals before, during, and after a verified upload.
+  Reject oversized delivery selections before copying or deduplicating them.
+
 - Follow three [first-use guides](docs/public/first-success.md) for connecting
   to an existing instance, managing an owned instance, and delivering one file.
 - Read typed operation summaries to distinguish the first reply, a verified

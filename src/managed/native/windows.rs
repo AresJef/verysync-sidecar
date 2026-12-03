@@ -431,6 +431,60 @@ fn validate_control_file(file: File) -> io::Result<File> {
     Ok(file)
 }
 
+pub(in crate::managed) fn open_existing_private_writable(path: &Path) -> io::Result<File> {
+    validate_control_file(options().read(true).write(true).open(path)?)
+}
+
+pub(in crate::managed) fn open_movable_copy_lock(path: &Path) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+    validate_control_file(
+        options()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)?,
+    )
+}
+
+pub(in crate::managed) fn open_download_removal(path: &Path) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_SHARE_DELETE};
+    // Deny concurrent writers. An existing reader that excluded deletion
+    // causes this open to fail, so its file is preserved.
+    let file = options()
+        .access_mode(FILE_GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(path)?;
+    validate_control_file(file)
+}
+
+pub(in crate::managed) fn remove_download_entry(
+    _directory: &File,
+    _path: &Path,
+    expected: File,
+) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfoEx, SetFileInformationByHandle, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
+    };
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    // SAFETY: The verified removal handle and buffer remain live. Windows
+    // removes the opened link on close, leaving any published link in place.
+    if unsafe {
+        SetFileInformationByHandle(
+            expected.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&disposition as *const FILE_DISPOSITION_INFO_EX).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(in crate::managed) fn create_private(path: &Path) -> io::Result<File> {
     let file = options()
         .read(true)

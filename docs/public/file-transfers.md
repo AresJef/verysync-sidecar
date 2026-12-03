@@ -106,6 +106,21 @@ SDK's wait, and previously submitted filesystem work may still settle. Inspect
 the returned report and the destination before deciding how to proceed. Archives
 and caller-selected byte ranges use their separate entry points.
 
+If the waiting task was aborted or its process exited before returning a
+report, call `inspect_download_staging` with the absolute destination parent.
+It lists staging owned by an active download, returned to a caller, abandoned,
+or of unverified ownership. Read the current state before deciding what to do.
+For an abandoned operation, pass its identifier and the same parent to
+`reclaim_download_staging`. Reclamation checks ownership again and preserves
+any published destination. Review entries with unverified ownership manually.
+Older downloads without a registration remain unverified.
+
+A returned staging path belongs to your application. Take any copy you need
+and coordinate cleanup when no one is using it. The private staging directory
+contains the payload and its registration, so removing only the partial file
+can leave disk space in use. The SDK will not reclaim staging it has handed
+to your application.
+
 `upload_file_and_verify` hashes the complete local file before making one
 upload request, then reads the destination's size and SHA-256. Choose
 the overwrite policy explicitly. A matching destination with `Replace`

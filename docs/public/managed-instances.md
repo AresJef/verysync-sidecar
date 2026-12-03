@@ -130,6 +130,14 @@ while the remaining lifecycle and platform gates are under development.
 
 Management requests default to a separate 10-second deadline, configurable with
 `management_request_timeout`; the total startup deadline remains independent.
+For a caller-owned instance, `ManagedInstance::log_health()` shows the
+number of successful and failed capture resets, the most recent system error,
+and whether the latest reset succeeded. Read this summary if capture may be
+growing despite resets. The summary contains no capture text or file paths.
+The 64 KiB threshold determines when the supervisor attempts a reset. You can
+apply a separate storage limit if you need a hard quota. Persistent instances
+keep their existing output handling.
+
 Private program diagnostics are read with a 64 KiB bound. The owner periodically
 resets its private core capture; output is never forwarded to a caller-global
 logger. Diagnostic bytes require explicit inspection/redaction.

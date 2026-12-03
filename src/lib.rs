@@ -191,8 +191,8 @@ pub use events::{
 };
 pub use file_history::{
     ArchivedFileVersion, AuditHistoryPage, AuditHistoryResetOutcome, AuditHistoryResetReport,
-    AuditHistorySettings, AuditHistoryUpdate, DirectoryVersionOrder, ExternalVersioningCommand,
-    FileVersionRestore, FileVersionRestoreReport, FolderVersionHistory,
+    AuditHistoryRetention, AuditHistorySettings, AuditHistoryUpdate, DirectoryVersionOrder,
+    ExternalVersioningCommand, FileVersionRestore, FileVersionRestoreReport, FolderVersionHistory,
     FolderVersioningConfiguration, FolderVersioningPolicy, FolderVersioningUpdate,
     RestoreFileExpectation, RestoreFileObservation, VerifiedRestoreReport,
     VerifiedRestoreSelection, VersionArchiveLocation, VersionedDirectory, VersioningChangeReport,
@@ -279,16 +279,23 @@ pub use maintenance::{
     CoreMetricsSnapshot, CoreProfile, CoreProfileRequest, CoreSupportBundle,
     IndexResetAcknowledgement, IndexResetScope,
 };
-#[cfg(feature = "download")]
-pub use managed::{CachePolicy, CacheStatus, CachedProgram, ProgramCache};
 pub use managed::{
-    DatabaseCommand, DatabaseCommandExit, DatabaseCommandOutcome, DatabaseCountRow,
-    KernelUpgradeCommand, KernelUpgradeExit, ManagedExit, ManagedInstance, ManagedLifetime,
+    apply_state_copy_cleanup, inspect_download_staging, inspect_state_copies,
+    preview_state_copy_cleanup, reclaim_download_staging, DatabaseCommand, DatabaseCommandExit,
+    DatabaseCommandOutcome, DatabaseCountRow, DownloadStagingEntry, DownloadStagingId,
+    DownloadStagingReclaim, DownloadStagingState, KernelUpgradeCommand, KernelUpgradeExit,
+    ManagedExit, ManagedInstance, ManagedLifetime, ManagedLogError, ManagedLogHealth,
     ManagedOptions, ManagedStartError, ManagedUpgradeChecks, NativeBrowserExit,
     NativeBrowserOutcome, NativeCompletionAction, NativeCompletionExit, NativeCompletionOutcome,
     NativeStoragePaths, NativeStoragePathsExit, NativeStoragePathsOutcome, NativeWatchLimitExit,
     NativeWatchLimitObservation, NativeWatchLimitOutcome, ProgramTransition, StateBackup,
-    StateBackupInfo, StateBackupOptions,
+    StateBackupInfo, StateBackupOptions, StateCopyCleanupPlan, StateCopyCleanupResult,
+    StateCopyEntry, StateCopyInventory, StateCopyKind, StateCopyPolicy, StateCopyRecoveryWitness,
+};
+#[cfg(feature = "download")]
+pub use managed::{
+    CacheGeneration, CacheGenerationRole, CacheInventory, CachePolicy, CacheProgramReference,
+    CacheStatus, CachedProgram, ProgramCache,
 };
 #[cfg(feature = "download")]
 pub use managed::{DownloadOptions, PreparedProgram};

@@ -342,7 +342,6 @@ pub(in crate::managed) fn create_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "download")]
 pub(in crate::managed) fn retain_private_directory(path: &Path) -> io::Result<File> {
     let file = open_directory(path)?;
     let metadata = file.metadata()?;
@@ -385,6 +384,56 @@ pub(in crate::managed) fn open_private(path: &Path, read_only: bool) -> io::Resu
     let file = options.open(path)?;
     check_private_control(&file)?;
     Ok(file)
+}
+
+pub(in crate::managed) fn open_existing_private_writable(path: &Path) -> io::Result<File> {
+    let file = options().read(true).write(true).open(path)?;
+    check_private_control(&file)?;
+    Ok(file)
+}
+
+pub(in crate::managed) fn open_movable_copy_lock(path: &Path) -> io::Result<File> {
+    open_existing_private_writable(path)
+}
+
+pub(in crate::managed) fn open_download_removal(path: &Path) -> io::Result<File> {
+    open_existing_private_writable(path)
+}
+
+pub(in crate::managed) fn remove_download_entry(
+    directory: &File,
+    path: &Path,
+    expected: File,
+) -> io::Result<()> {
+    use std::{ffi::CString, os::fd::AsRawFd, os::unix::ffi::OsStrExt};
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing download entry name"))?;
+    let leaf = CString::new(leaf.as_bytes())?;
+    // SAFETY: The directory descriptor and terminated leaf name remain live.
+    // Only this private staging directory is referenced; no link is followed.
+    let opened = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if opened < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: A successful openat returned a uniquely owned descriptor.
+    let opened = unsafe { File::from_raw_fd(opened) };
+    check_private_control(&opened)?;
+    if observed_file_stamp(&opened)? != observed_file_stamp(&expected)? {
+        return Err(io::Error::other("download entry changed before removal"));
+    }
+    // SAFETY: Same pinned private directory and leaf, under the download's
+    // exclusive registration lock. No recursive removal or target follows.
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(in crate::managed) fn create_private(path: &Path) -> io::Result<File> {

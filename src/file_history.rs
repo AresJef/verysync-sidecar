@@ -589,6 +589,50 @@ pub struct AuditHistorySettings {
     #[serde(rename = "folderHistoryMaxRecords")]
     pub maximum_records: u32,
 }
+/// The configured native audit retention, without a claim about actual records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AuditHistoryRetention {
+    /// Native configuration has recording turned off.
+    Disabled,
+    /// Native configuration has a positive record limit.
+    Limited(u32),
+    /// Native configuration requests no record-count limit.
+    Unlimited,
+    /// The readback used a limit outside the fixed engine's supported range.
+    Unrecognized,
+}
+
+impl AuditHistorySettings {
+    /// Interpret the native option values without querying, changing, or resetting history.
+    pub fn retention(&self) -> AuditHistoryRetention {
+        match (self.enabled, self.maximum_records) {
+            (false, _) => AuditHistoryRetention::Disabled,
+            (true, 0) => AuditHistoryRetention::Unlimited,
+            (true, count) if i32::try_from(count).is_ok() => AuditHistoryRetention::Limited(count),
+            (true, _) => AuditHistoryRetention::Unrecognized,
+        }
+    }
+}
+
+impl fmt::Display for AuditHistoryRetention {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => {
+                f.write_str("Audit recording is turned off in the current configuration.")
+            }
+            Self::Limited(count) => write!(
+                f,
+                "Audit retention is configured to keep up to {count} records."
+            ),
+            Self::Unlimited => f.write_str("Audit retention has no configured record-count limit."),
+            Self::Unrecognized => {
+                f.write_str("The engine reported an unrecognized audit retention limit.")
+            }
+        }
+    }
+}
+
 /// Readback after one attempted global audit-log configuration change.
 #[derive(Clone, Debug)]
 pub struct AuditHistoryUpdate {

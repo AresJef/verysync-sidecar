@@ -151,6 +151,41 @@ They check identity, sharing/authentication, old index counts and retained
 external samples. This is evidence for that specific version pair, not a
 general database downgrade or power-loss recovery guarantee.
 
+### Plan cleanup of a private backup directory
+
+Keep backup and restore copies in a dedicated directory that your application
+controls. `inspect_state_copies` distinguishes completed snapshots, incomplete
+backups, incomplete restores, restored state, active copies, and entries the SDK
+could not identify. The scan reports observed logical bytes. A blank byte count
+means the SDK could not verify the size.
+
+`preview_state_copy_cleanup` estimates what a count, byte, or age limit would
+remove. It reads existing data only. Call `StateBackup::open` with a manifest
+SHA-256 saved outside the snapshot, then call `verify_recovery` with a different,
+new private destination to establish a replacement. Open and read back that
+new restore before considering older snapshots of the same device for cleanup.
+A good manifest alone does not establish recoverable data. The verification
+destination contains the same private state and credentials as a regular restore.
+
+Inspect the proposed removals and retained space. Call
+`apply_state_copy_cleanup` only after selecting that preview. It checks the
+replacement and each selected copy again. A copy that changed, is in use, or
+has unclear ownership stays protected. If the result reports a cleanup error,
+inspect the directory before trying again. Old copies without ownership
+records stay available for manual review.
+
+### Inspect cached programs
+
+`ProgramCache::inventory` reads an existing cache. It lists the current
+indexed generation, retained generations with verified provenance, and
+unknown directories. It reports measured executable hashes and logical bytes
+where available. You can supply a running observation from a managed handle
+or a verified program that your application retains for a possible rollback.
+
+The cache inventory makes zero modifications. A persistent core can continue
+running after its original caller exits. Without affirmative evidence, leave
+its use unverified and keep the generation.
+
 ## Kernel check, trigger and streaming upload
 
 The default managed core receives `--no-upgrade`; its check endpoint can return
