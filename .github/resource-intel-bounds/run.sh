@@ -34,7 +34,7 @@ case "$1" in
         python -B "$harness/check_calibration.py" "$evidence/controls/calibration.json" \
             "$evidence/controls/verified-threshold-controls.json"
         cargo +"$TEST_TOOLCHAIN" package --no-verify --locked --offline --target-dir "$build/crate-target"
-        python -B "$harness/check_package.py" "$build/crate-target/package/verysync-sidecar-0.1.1.crate" \
+        python -B "$harness/check_package.py" "$build/crate-target/package" \
             "$GITHUB_SHA" "$evidence/candidate-package.json"
         ;;
     cleanup)

@@ -1,19 +1,19 @@
 {
-  "id": "VS045-intel-rss-bounds-stable-0.1.1",
+  "id": "VS045-intel-rss-bounds-production-32",
   "scope": "macos-amd64-standard on native Intel macOS 15",
-  "resource_protocol_sha256": "0f7a60100d76bed6c07b6aa0746a1a44756d81139d880a00f916aaf03226d479",
+  "resource_protocol_sha256": "b0bf18ab642576a2521efbbca8b8cf2cb9f9ee09bd903e25579a069bfccc0368",
   "engine_sha256": "531b6df93546b591080025007a141be51a4c63be94900bf86b50555db149c182",
   "observer_inputs": {
     "calibrate.py": "0022b2beabd5dc07c6aedb2239e0efcc38f294e14d65737e2976b9752dfa4119",
     "check_calibration.py": "521bc415cc89d74fb8091a4b14d6865f62fea9c8c82f2d2b92857b44add1766a",
-    "check_package.py": "098cc622eeccd0591bdd910bd6031dc8300feaa1c93385dc3dfa7627bf87594d",
+    "check_package.py": "2c408e9427c736d73f0cc12284b6cf84db84ee86ec18fc3a195b21ffd552cb74",
     "measure_cycles.py": "0db27e925b4f040304785c48f33abd8567f84fe8eed0f51eaf576003ecafe930",
     "observe.py": "67ef700035dcd8b4256472d58e0d527696451d8dcb2b5f1a03d47ca6d972d924",
     "probe/rss_worker.c": "390865c1f9033a32467e00689ba26091a9d2eb9eb6272e1a906a03e916b5df93",
     "probe/run_probe.py": "6e8cc5e07c25b35abe11221c94d387ddd4d0eb83f7c311fd82f66252e4f8d88b",
     "read-peak.c": "df809d519ea5509d94b225fb043d12037728fbecdee72d2908417034b4740ad0",
     "rss_limits.py": "928ed10752c6d1acd82c1adf222c32b3cc30edacd3d56175c37993a5b907de29",
-    "run.sh": "de76d8d899a8e65f1d3044eb379cbc6f3a28545f4fb5ca8ec84250b66960178b",
+    "run.sh": "c8d6a5790b5dc403176e37b4ea8e0a91c1b29c4acf041b28809f4156b75e61fb",
     "test_gate.py": "55245cff5e85156b5ae2a8bb611043c4b7f3379b426f1933cd08aafc4d65e73c"
   },
   "historical_method_run": "https://github.com/AresJef/verysync-sidecar/actions/runs/44906299987/job/136852498144",
