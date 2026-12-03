@@ -1,6 +1,9 @@
 //! Fixed-workload driver used by the external production resource observer.
 
 use super::{managed_fixture::options, resource_faults, resource_fixture, verified_file_download};
+#[allow(dead_code)]
+#[path = "private_fixture_directory.rs"]
+mod private_fixture_directory;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -86,6 +89,7 @@ async fn production_reliability_continuous() -> TestResult {
     ] {
         fs::create_dir(root.join(directory))?;
     }
+    private_fixture_directory::protect_directory(&root.join("backups"))?;
     let evidence = root.join("instruments");
     let mut journal = Journal(
         File::options()
@@ -336,11 +340,6 @@ async fn backup_round(
     let exit = second.shutdown(timeout).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     let backups = root.join("backups");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&backups, fs::Permissions::from_mode(0o700))?;
-    }
     let newest = backups.join(format!("round-{round:02}"));
     let saved = second
         .backup_state(StateBackupOptions::new(&newest)?)

@@ -16,6 +16,16 @@ use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+#[path = "private_fixture_directory.rs"]
+mod private_fixture_directory;
+#[cfg(test)]
+use private_fixture_directory::sid_from_csv;
+#[cfg(windows)]
+use private_fixture_directory::windows_sid;
+#[cfg(all(test, windows))]
+use private_fixture_directory::windows_tool;
+use private_fixture_directory::{command, protect_directory};
+
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn readiness_error_summary(error: &(dyn std::error::Error + 'static)) -> Json {
@@ -495,18 +505,6 @@ impl EngineFixture {
     }
 }
 
-fn command(program: &Path) -> Command {
-    let command = Command::new(program);
-    #[cfg(windows)]
-    let command = {
-        use std::os::windows::process::CommandExt;
-        let mut command = command;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW for test helpers.
-        command
-    };
-    command
-}
-
 fn engine_command(program: &Path, home: &Path) -> TestResult<Command> {
     #[cfg(target_os = "macos")]
     let mut c = {
@@ -679,74 +677,6 @@ fn protect_file(path: &Path) -> TestResult {
         let _ = path;
     } // Files inherit the private, protected directory DACL.
     Ok(())
-}
-
-fn protect_directory(path: &Path) -> TestResult {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(windows)]
-    {
-        let sid = windows_sid()?;
-        // The new, empty directory may contain explicit permissions inherited
-        // from its creation policy. Reset first; /inheritance:r alone removes
-        // only inherited ACEs. No credentials exist in this directory yet.
-        let reset = command(&windows_tool("icacls.exe")?)
-            .arg(path)
-            .arg("/reset")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if !reset.success() {
-            return Err("could not reset the new empty fixture DACL".into());
-        }
-        let status = command(&windows_tool("icacls.exe")?)
-            .arg(path)
-            .args(["/inheritance:r", "/grant:r"])
-            .arg(format!("*{sid}:(OI)(CI)F"))
-            .args(["/grant:r", "*S-1-5-18:(OI)(CI)F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err("could not protect the private fixture DACL".into());
-        }
-    }
-    Ok(())
-}
-
-fn sid_from_csv(text: &str) -> Option<&str> {
-    text.split(|c: char| c == '"' || c == ',' || c.is_whitespace())
-        .find(|field| {
-            field.strip_prefix("S-1-").is_some_and(|tail| {
-                !tail.is_empty()
-                    && tail
-                        .split('-')
-                        .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
-            })
-        })
-}
-
-#[cfg(windows)]
-fn windows_tool(name: &str) -> TestResult<PathBuf> {
-    let root = std::env::var_os("SystemRoot").ok_or("Windows SystemRoot missing")?;
-    Ok(PathBuf::from(root).join("System32").join(name))
-}
-
-#[cfg(windows)]
-fn windows_sid() -> TestResult<String> {
-    let output = command(&windows_tool("whoami.exe")?)
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()?;
-    if !output.status.success() {
-        return Err("native Windows identity tool failed".into());
-    }
-    let text = String::from_utf8(output.stdout)?;
-    sid_from_csv(&text)
-        .map(str::to_owned)
-        .ok_or_else(|| "could not determine the fixture owner's SID".into())
 }
 
 #[cfg(windows)]

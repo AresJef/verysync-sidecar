@@ -1,4 +1,7 @@
 use super::{options, ManagedInstance, TestResult};
+#[allow(dead_code)]
+#[path = "private_fixture_directory.rs"]
+mod private_fixture_directory;
 use std::{fs, time::Duration};
 use verysync_sidecar::{
     apply_state_copy_cleanup, inspect_state_copies, preview_state_copy_cleanup, StateBackup,
@@ -12,13 +15,7 @@ async fn actual_state_copy_inventory_cleanup_preserves_independent_recovery() ->
         .prefix("copies-")
         .tempdir_in(temporary.path())?;
     let repository = parent.path();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // The application selects a private repository. tempfile's newest
-        // default defers to the process umask on this platform.
-        fs::set_permissions(repository, fs::Permissions::from_mode(0o700))?;
-    }
+    private_fixture_directory::protect_directory(repository)?;
     let timeout = Duration::from_secs(30);
     let mut instance = ManagedInstance::start(options(&temporary.path().join("c"))?).await?;
     let source_id = instance.client().instance().device_id.clone();
