@@ -162,11 +162,13 @@ def public_package_member(relative):
     root = relative.parts[0]
     name = relative.as_posix()
     if root in ("src", "examples", "tests"):
-        return relative.suffix == ".rs" or name == "tests/fixtures/resource-protocol.json"
+        return relative.suffix == ".rs" or name in (
+            "tests/fixtures/resource-protocol.json", "tests/common/control_loopback_capture.py",
+        )
     if root == "scripts":
         return relative.suffix == ".py" or name in (
             "scripts/trace-native-folder-opener.ps1", "scripts/storage-test-requirements.txt",
-            "scripts/run-windows-managed-permissions.ps1",
+            "scripts/run-windows-managed-permissions.ps1", "scripts/sdk-completion-cases.tsv",
         )
     if root == "docs":
         return (relative.parts[1] == "public" and len(relative.parts) > 2 and relative.suffix == ".md"

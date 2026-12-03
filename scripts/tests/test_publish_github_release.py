@@ -97,6 +97,18 @@ class ReleaseIdentityTests(unittest.TestCase):
             ):
                 HELPER.validate_package(*self.package(((unregistered, original),)))
 
+    def test_only_the_two_named_public_regression_inputs_are_accepted(self):
+        originals = ("tests/common/control_loopback_capture.py",
+                     "scripts/sdk-completion-cases.tsv")
+        for name in originals:
+            data = (ROOT / name).read_bytes()
+            with self.subTest(name=name):
+                self.assertEqual(HELPER.validate_package(*self.package(((name, data),)))[name], data)
+        for name in ("tests/other_capture.py", "tests/common/other.py",
+                     "scripts/another-table.tsv", "scripts/private/sdk-completion-cases.tsv"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "outside the public package"):
+                HELPER.validate_package(*self.package(((name, "synthetic unknown input"),)))
+
     def test_unpublished_inputs_and_binary_content_fail_even_with_the_correct_digest(self):
         for name, data, error in (
             ("docs/internal/work.md", "private", "outside the public package"),
