@@ -3,12 +3,26 @@
 use std::path::PathBuf;
 use verysync_sidecar::{ApiKey, Client, ConnectOptions, DeviceId, FolderId, ManagementEndpoint};
 
+const USAGE: &str =
+    "Usage: connect_existing <http|socket> <address> [expected-device-id] [folder-id]";
+const HELP: &str = "Read from a running VerySync test instance you trust.
+Use http with its management URL, or socket with its Unix socket path on Unix.
+Pass the expected device ID to check the instance identity. Pass a folder ID to read that folder's status.
+Set VERYSYNC_EXAMPLE_API_KEY in your local environment to the test instance's API key.
+The instance stays under its owner's control after this example exits.
+See docs/public/first-success.md in the package for a walkthrough.";
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    let mode = args.next().ok_or(
-        "usage: connect_existing <http|socket> <address> [expected-device-id] [folder-id]",
-    )?;
+    let mode = args.next().ok_or(USAGE)?;
+    if mode == "--help" {
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        println!("{USAGE}\n\n{HELP}");
+        return Ok(());
+    }
     let address = args
         .next()
         .ok_or("Supply the address of the VerySync test instance you want to read.")?;
@@ -19,14 +33,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("socket") => ManagementEndpoint::unix_socket(PathBuf::from(address))?,
         _ => return Err("Choose http for a URL or socket for a Unix socket path.".into()),
     };
-    let key = std::env::var("VERYSYNC_EXAMPLE_API_KEY")
-        .map_err(|_| "VERYSYNC_EXAMPLE_API_KEY must contain the dedicated instance's API key")?;
-    let mut options = ConnectOptions::new(endpoint, ApiKey::new(&key)?);
-    if let Some(expected) = args.next() {
-        options = options.expected_device_id(DeviceId::parse(
-            expected.to_str().ok_or("device ID must be ASCII")?,
-        )?);
-    }
+    let expected = if let Some(id) = args.next() {
+        Some(DeviceId::parse(
+            id.to_str().ok_or("Use an ASCII device ID.")?,
+        )?)
+    } else {
+        None
+    };
     let folder = if let Some(id) = args.next() {
         Some(FolderId::parse(
             id.to_str().ok_or("folder ID must be UTF-8")?,
@@ -38,6 +51,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(
             "Use at most one expected device ID and one folder ID after the address.".into(),
         );
+    }
+    let key = std::env::var("VERYSYNC_EXAMPLE_API_KEY")
+        .map_err(|_| "Set VERYSYNC_EXAMPLE_API_KEY to the dedicated instance's API key.")?;
+    let mut options = ConnectOptions::new(endpoint, ApiKey::new(&key)?);
+    if let Some(expected) = expected {
+        options = options.expected_device_id(expected);
     }
     let client = Client::connect(options).await?;
     let info = client.instance();

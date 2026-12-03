@@ -90,10 +90,8 @@ impl ControlOperationResult<DeviceRemoval> {
         let acknowledged = matches!(submission, ControlSubmission::Acknowledged { .. });
         let readback = self.result.as_ref().ok();
         let error = self.result.as_ref().err();
-        let disconnection_observed = self
-            .receipt
-            .device_removal_progress()
-            .is_some_and(|progress| progress.disconnection_observed);
+        let progress = self.receipt.device_removal_progress();
+        let disconnection_observed = progress.is_some_and(|phase| phase.disconnection_observed);
         let original_error = error.filter(|_| !acknowledged);
         let observation_error = error.filter(|_| acknowledged);
         let (dispatch, reply) = self.request_evidence(original_error);
@@ -118,10 +116,18 @@ impl ControlOperationResult<DeviceRemoval> {
         };
         let next_step = if completion == OperationCompletion::Completed {
             OperationNextStep::Done
-        } else if observation_error.is_some_and(access_refused) {
-            OperationNextStep::CheckReadAccess
-        } else if original_error.is_some_and(access_refused) {
-            OperationNextStep::CheckWriteAccess
+        } else if error.is_some_and(access_refused) {
+            // A failed pause ends the operation before any later read. An acknowledged
+            // pause may instead be followed by a refused read before DELETE.
+            let pause_refused = progress.is_some_and(|phase| {
+                phase.pause_request == Some(ControlSubmission::PossiblySubmitted)
+                    && phase.pause_response_status.is_some()
+            });
+            if denied || pause_refused {
+                OperationNextStep::CheckWriteAccess
+            } else {
+                OperationNextStep::CheckReadAccess
+            }
         } else if error
             .is_some_and(|cause| matches!(operation_cause(cause), Error::IdentityMismatch { .. }))
         {

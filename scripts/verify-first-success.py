@@ -313,6 +313,7 @@ def main():
         thread = Thread(target=blocker.serve_forever, daemon=True)
         thread.start()
         try:
+            run_help(args, apps, env, fixture_env, cleanup, blocker)
             run_native(args, apps, env, fixture_env, cleanup)
         finally:
             blocker.shutdown()
@@ -329,6 +330,31 @@ def main():
                 "handler_errors": errors,
             }, indent=2) + "\n", encoding="utf-8")
     print("Three independent Rust consumers verified, including one saved run reopened without a write.")
+
+
+def run_help(args, apps, env, fixture_env, cleanup, blocker):
+    assert "VERYSYNC_EXAMPLE_API_KEY" not in env
+    entries = sorted(item.name for item in args.work.iterdir())
+    for name in ("first-read", "first-owned", "first-delivery"):
+        help_result = call([apps[name], "--help"], args.work, env,
+                           args.evidence / f"{name}-help.log")
+        assert "Usage:" in help_result.stdout and not help_result.stderr
+        if name == "first-read":
+            for phrase in ("http|socket", "expected-device-id", "folder-id",
+                           "VERYSYNC_EXAMPLE_API_KEY", "docs/public/first-success.md"):
+                assert phrase in help_result.stdout
+    call([apps["first-read"], "--help", "unexpected"], args.work, env,
+         args.evidence / "first-read-extra-argument.log", expected=1)
+    call(cleanup, args.work, fixture_env, args.evidence / "exact-engine-after-help.log")
+    assert sorted(item.name for item in args.work.iterdir()) == entries
+    with blocker.guard:
+        assert not blocker.observed and not blocker.errors
+    (args.evidence / "help-receipt.json").write_text(json.dumps({
+        "address_supplied": False, "key_supplied": False, "program_supplied": False,
+        "blocked_proxy_requests": 0, "new_work_entries": 0,
+        "exact_image_checks": ["exact-engine-before.log", "exact-engine-after-help.log"],
+        "runs": {"first-read": 0, "first-owned": 0, "first-delivery": 0, "extra_argument": 1},
+    }, indent=2) + "\n", encoding="utf-8")
 
 
 def run_native(args, apps, env, fixture_env, cleanup):

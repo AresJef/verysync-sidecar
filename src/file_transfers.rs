@@ -188,18 +188,35 @@ pub struct VerifiedDownloadReport {
     pub cleanup_error: Option<Error>,
     pub(crate) partial: Option<PathBuf>,
     pub(crate) publication_entered: bool,
+    pub(crate) destination_check_failed: bool,
 }
 
 impl VerifiedDownloadReport {
     /// Read the outcome of this verified download. The local file is written
     /// only after verification. The engine receives no modifying request.
     pub fn operation_summary(&self) -> crate::OperationSummary<'_, Option<&ResourceDownload>> {
-        use crate::{OperationDispatch, OperationNextStep, OperationObservation, OperationReply};
-        let completion = self.completion();
+        use crate::{
+            operation_summary::access_refused, OperationDispatch, OperationNextStep,
+            OperationObservation, OperationReply,
+        };
+        let next_step = if self.cleanup_error.is_some() {
+            OperationNextStep::CheckLocalDestination
+        } else if self.completed.is_some() {
+            OperationNextStep::Done
+        } else if self.error.as_ref().is_some_and(access_refused) {
+            OperationNextStep::CheckReadAccess
+        } else if matches!(self.error, Some(Error::IdentityMismatch { .. })) {
+            OperationNextStep::VerifyTarget
+        } else if self.destination_check_failed || matches!(self.error, Some(Error::LocalIo { .. }))
+        {
+            OperationNextStep::CheckLocalDestination
+        } else {
+            OperationNextStep::ReviewBeforeNewOperation
+        };
         crate::OperationSummary {
             dispatch: OperationDispatch::NotApplicable,
             reply: OperationReply::NotApplicable,
-            completion,
+            completion: self.completion(),
             observation: if self.completed.is_some() {
                 OperationObservation::OriginalOperation
             } else {
@@ -209,11 +226,7 @@ impl VerifiedDownloadReport {
             original_error: self.initial_error.as_ref(),
             observation_error: self.error.as_ref(),
             persistence_error: None,
-            next_step: if self.completed.is_some() && self.cleanup_error.is_none() {
-                OperationNextStep::Done
-            } else {
-                OperationNextStep::CheckLocalDestination
-            },
+            next_step,
         }
     }
 
@@ -254,11 +267,18 @@ impl fmt::Debug for VerifiedDownloadReport {
 impl fmt::Display for VerifiedDownloadReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(download) = &self.completed {
-            return write!(
+            write!(
                 f,
                 "The verified file was saved with {} bytes.",
                 download.bytes
-            );
+            )?;
+            if let Some(error) = &self.cleanup_error {
+                write!(
+                    f,
+                    " Private download staging could not be fully removed. {error}"
+                )?;
+            }
+            return Ok(());
         }
         if self.publication_entered {
             f.write_str("The local file could not be confirmed at the chosen destination. Check that destination before trying again.")?;

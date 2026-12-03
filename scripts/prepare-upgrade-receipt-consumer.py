@@ -21,11 +21,12 @@ def extract(args):
     if args.crate.stat().st_size != identity["candidate_crate_bytes"]:
         raise ValueError("wrong candidate crate size")
     current = subprocess.check_output(
-        ["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True, timeout=20
+        ["git", "-C", args.source, "rev-parse", "HEAD", "HEAD^{tree}"],
+        text=True, timeout=20
     ).splitlines()
     if current != [identity["source"], identity["tree"]]:
         raise ValueError("wrong candidate checkout")
-    if sha256(Path("Cargo.lock")) != identity["locked_source_dependencies_sha256"]:
+    if sha256(args.source / "Cargo.lock") != identity["locked_source_dependencies_sha256"]:
         raise ValueError("wrong candidate source lockfile")
     args.work.mkdir(mode=0o700)
     with tarfile.open(args.crate, "r:gz") as archive:
@@ -148,6 +149,8 @@ windows-sys = {{ version = "0.61.2", features = ["Win32_Foundation", "Win32_Secu
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, default=Path.cwd(),
+                        help="checkout to verify against the frozen crate identity")
     parser.add_argument("--work", required=True, type=Path)
     parser.add_argument("--crate", required=True, type=Path)
     parser.add_argument("--identity", required=True, type=Path)

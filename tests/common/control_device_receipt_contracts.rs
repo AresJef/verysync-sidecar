@@ -560,3 +560,373 @@ async fn reconnected_peer_during_checkpoint_never_reaches_delete() -> TestResult
         .all(|request| request.starts_with("GET ")));
     Ok(())
 }
+
+#[tokio::test]
+async fn sdk311_device_removal_attributes_denials_to_the_actual_request() -> TestResult {
+    use verysync_sidecar::{OperationDispatch, OperationNextStep, OperationReply};
+
+    let peer = peer()?;
+    for (case, explicit, stage) in [
+        ("registration-read", false, 5),
+        ("delete", false, 8),
+        ("registration-read-after-delete", false, 9),
+        ("pause-write", true, 8),
+        ("read-after-pause", true, 9),
+    ] {
+        let mut replies = vec![
+            version(),
+            identity(),
+            version(),
+            identity(),
+            record(&peer, false),
+            version(),
+            identity(),
+            Reply::json(serde_json::json!({})),
+            identity(),
+        ];
+        replies.truncate(stage);
+        replies[stage - 1] = Reply {
+            status: 403,
+            ..Reply::json(serde_json::json!({"error":"controlled permission refusal"}))
+        };
+        let (finished, wait_for_client) = tokio::sync::oneshot::channel();
+        let server = ScriptedServer::watch_for_extra_requests(replies, wait_for_client).await?;
+        let client = Client::connect(server.options()?).await?;
+        let prepared = if explicit {
+            client.prepare_device_disconnect_and_remove(&peer, Duration::from_secs(5))?
+        } else {
+            client.prepare_device_removal(&peer)?
+        };
+        let report = client.execute_device_removal(prepared).await;
+        let summary = report.operation_summary();
+        let next = if matches!(case, "delete" | "pause-write") {
+            OperationNextStep::CheckWriteAccess
+        } else {
+            OperationNextStep::CheckReadAccess
+        };
+        assert_eq!(summary.next_step, next);
+        assert_eq!(report.operation_summary().next_step, next);
+        let cause = summary
+            .original_error
+            .or(summary.observation_error)
+            .ok_or("missing reported denial")?;
+        let original = if let Error::MutationOutcomeUnknown { source, .. } = cause {
+            source.as_ref()
+        } else {
+            cause
+        };
+        assert!(matches!(original, Error::AccessDenied { response } if response.status() == 403));
+        assert_eq!(summary.effect.registration_present, None);
+        if !explicit && stage >= 8 {
+            assert_eq!(summary.dispatch, OperationDispatch::Dispatched);
+            assert_eq!(
+                summary.reply,
+                OperationReply::HttpComplete {
+                    status: Some(if stage == 8 { 403 } else { 200 })
+                }
+            );
+        } else {
+            assert_eq!(summary.dispatch, OperationDispatch::NotDispatched);
+            assert_eq!(summary.reply, OperationReply::Unobserved);
+        }
+        if explicit {
+            let pause = report
+                .receipt
+                .device_removal_progress()
+                .ok_or("missing pause evidence")?;
+            assert_eq!(
+                pause.pause_request,
+                Some(if stage == 8 {
+                    ControlSubmission::PossiblySubmitted
+                } else {
+                    ControlSubmission::Acknowledged { status: 200 }
+                })
+            );
+            assert_eq!(
+                pause.pause_response_status,
+                Some(if stage == 8 { 403 } else { 200 })
+            );
+        }
+        finished.send(()).map_err(|()| "finished signal lost")?;
+        let requests = server.finish().await?;
+        let methods: Vec<_> = requests
+            .iter()
+            .map(|request| request.split_whitespace().next().unwrap())
+            .collect();
+        let write = if explicit {
+            Some("PATCH")
+        } else if stage >= 8 {
+            Some("DELETE")
+        } else {
+            None
+        };
+        assert_eq!(methods.len(), stage);
+        assert!(methods.iter().enumerate().all(|(index, method)| {
+            *method
+                == if index == 7 {
+                    write.unwrap_or("GET")
+                } else {
+                    "GET"
+                }
+        }));
+        println!("section31.1 removal {case}: requests={methods:?} dispatch={:?} reply={:?} progress={:?} next={next:?} text={next} cause={cause}",
+            summary.dispatch, summary.reply, report.receipt.device_removal_progress());
+        if case == "registration-read-after-delete" {
+            let reopened = ControlOperationReceipt::decode(&report.receipt.encode()?)?;
+            let recovery = ScriptedServer::start(vec![
+                version(),
+                identity(),
+                identity(),
+                Reply::json(serde_json::json!({"devices":[],"folders":[]})),
+                version(),
+                identity(),
+            ])
+            .await?;
+            let observed = reopened.observe_device_removal(recovery.options()?).await?;
+            assert!(
+                observed.configuration_absent && observed.remaining_folder_associations.is_empty()
+            );
+            let read_only = recovery.finish().await?;
+            assert_eq!(read_only.len(), 6);
+            assert!(read_only.iter().all(|request| request.starts_with("GET ")));
+            println!("section31.1 removal recovered: reads=6 writes=0 registration_absent=true");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sdk311_download_distinguishes_origin_refusal_local_conflict_and_published_bytes(
+) -> TestResult {
+    use sha2::{Digest, Sha256};
+    use verysync_sidecar::{
+        OperationNextStep, OperationOptions, PathStyle, ResourcePath, ResourceVolumeId,
+        VerifiedDownloadOptions,
+    };
+
+    let data = b"controlled verified download";
+    let digest: [u8; 32] = Sha256::digest(data).into();
+    let configured = format!("{:x}", Sha256::digest(data));
+    let metadata = || {
+        Reply::json(serde_json::json!({
+            "path":"item", "name":"item", "size":data.len(), "mode":420, "modified":"1970-01-01T00:00:00Z",
+            "isDir":false, "checksums":{"sha256":configured}
+        }))
+    };
+    let denied = || Reply {
+        status: 403,
+        ..Reply::json(serde_json::json!({"error":"controlled refusal"}))
+    };
+    let raw_body = |partial| Reply {
+        body: if partial {
+            data[..5].to_vec()
+        } else {
+            data.to_vec()
+        },
+        headers: format!(
+            "Content-Length: {}\r\nContent-Type: application/octet-stream\r\n",
+            data.len()
+        ),
+        ..Reply::json(serde_json::json!({}))
+    };
+    let resource =
+        ResourcePath::root(ResourceVolumeId::parse("synthetic")?, PathStyle::Unix).child("item")?;
+    for case in [
+        "metadata",
+        "stream",
+        "refused-after-prefix",
+        "existing",
+        "publish-conflict",
+        "cleanup-failed",
+        "clean",
+    ] {
+        let root = tempfile::tempdir()?;
+        let destination = root.path().join("destination");
+        let sentinel = root.path().join("sentinel");
+        std::fs::write(&sentinel, b"untouched")?;
+        let mut replies = vec![version(), identity()];
+        if case == "existing" {
+            std::fs::write(&destination, b"previous")?;
+        } else {
+            replies.extend([
+                identity(),
+                if case == "metadata" {
+                    denied()
+                } else {
+                    metadata()
+                },
+            ]);
+            if case != "metadata" {
+                replies.extend([
+                    identity(),
+                    if case == "stream" {
+                        denied()
+                    } else {
+                        raw_body(case == "refused-after-prefix")
+                    },
+                ]);
+                if case != "stream" {
+                    replies.extend([
+                        identity(),
+                        if case == "refused-after-prefix" {
+                            denied()
+                        } else {
+                            metadata()
+                        },
+                    ]);
+                }
+            }
+        }
+        let total = replies.len();
+        let (server, competitor) = if matches!(case, "publish-conflict" | "cleanup-failed") {
+            let (ready, after_read) = tokio::sync::oneshot::channel();
+            let (release, after_write) = tokio::sync::oneshot::channel();
+            let competing_path = destination.clone();
+            let writer = tokio::spawn(async move {
+                after_read.await?;
+                if case == "cleanup-failed" {
+                    let parent = competing_path
+                        .parent()
+                        .ok_or("missing private test directory")?;
+                    let stage = download_stage_directory(parent)?;
+                    std::fs::write(stage.join("cleanup-sentinel"), b"keep")?;
+                } else {
+                    std::fs::write(competing_path, b"previous")?;
+                }
+                release.send(()).map_err(|()| "release signal lost")?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            });
+            (
+                ScriptedServer::with_deferred_reply(replies, (total, ready, after_write)).await?,
+                Some(writer),
+            )
+        } else {
+            (ScriptedServer::start(replies).await?, None)
+        };
+        let client = Client::connect(server.options()?).await?;
+        let opts =
+            VerifiedDownloadOptions::new(1024, OperationOptions::new(Duration::from_secs(5)))
+                .resume_once();
+        let report = client
+            .download_file_and_verify(&resource, &destination, opts)
+            .await?;
+        let summary = report.operation_summary();
+        let requests = server.finish().await?;
+        if let Some(writer) = competitor {
+            writer.await??;
+        }
+        assert_eq!(requests.len(), total);
+        assert!(requests.iter().all(|request| request.starts_with("GET ")));
+        assert_eq!(
+            usize::from(report.data_requests),
+            requests
+                .iter()
+                .filter(|request| request.contains("/rest/f/api/raw/"))
+                .count()
+        );
+        let next = match case {
+            "existing" | "publish-conflict" | "cleanup-failed" => {
+                OperationNextStep::CheckLocalDestination
+            }
+            "clean" => OperationNextStep::Done,
+            _ => OperationNextStep::CheckReadAccess,
+        };
+        assert_eq!(summary.next_step, next);
+        assert_eq!(report.operation_summary().next_step, next);
+        assert_eq!(std::fs::read(&sentinel)?, b"untouched");
+        let cleanup_failed = case == "cleanup-failed";
+        assert_eq!(report.cleanup_error.is_some(), cleanup_failed);
+        let retained = report.retained_staging_path();
+        if next == OperationNextStep::CheckReadAccess {
+            assert!(!destination.exists());
+            assert!(matches!(
+                summary.observation_error, Some(Error::AccessDenied { response }) if response.status() == 403
+            ));
+            assert_eq!(report.data_requests, u8::from(case != "metadata"));
+            if case == "refused-after-prefix" {
+                assert!(report.initial_error.is_some());
+                assert_eq!(report.staged_bytes, 5);
+                assert_eq!(
+                    std::fs::read(retained.ok_or("missing retained prefix")?)?,
+                    &data[..5]
+                );
+            } else {
+                assert_eq!(report.staged_bytes, 0);
+                assert!(report.initial_error.is_none());
+            }
+        } else if matches!(case, "existing" | "publish-conflict") {
+            assert_eq!(std::fs::read(&destination)?, b"previous");
+            if case == "publish-conflict" {
+                assert_eq!(report.data_requests, 1);
+                assert_eq!(
+                    std::fs::read(retained.ok_or("no retained file after publish collision")?)?,
+                    data
+                );
+                assert!(matches!(report.error, Some(Error::LocalIo { .. })));
+            } else {
+                assert_eq!(report.data_requests, 0);
+                assert!(retained.is_none());
+            }
+        } else {
+            let actual = std::fs::read(&destination)?;
+            assert_eq!(actual, data);
+            let file = summary.effect.ok_or("missing verified byte receipt")?;
+            assert_eq!(file.bytes, actual.len() as u64);
+            assert_eq!(file.sha256, <[u8; 32]>::from(Sha256::digest(&actual)));
+            assert_eq!(file.sha256, digest);
+            assert_eq!(report.data_requests, 1);
+            assert!(retained.is_none());
+            if cleanup_failed {
+                let stage = download_stage_directory(root.path())?;
+                assert_eq!(std::fs::read(stage.join("cleanup-sentinel"))?, b"keep");
+                assert!(!stage.join("download.part").exists());
+                assert!(report
+                    .to_string()
+                    .contains("staging could not be fully removed"));
+                assert!(matches!(report.cleanup_error, Some(Error::LocalIo { .. })));
+            }
+        }
+        let entry_count = root.path().read_dir()?.count();
+        assert_eq!(
+            entry_count,
+            1 + usize::from(destination.exists())
+                + usize::from(retained.is_some() || cleanup_failed)
+        );
+        println!("section31.1 download {case}: requests={total} data_requests={} bytes_staged={} destination={} retained={} entries={entry_count} next={next:?} text={next} cause={:?} cleanup={:?} report={report}",
+            report.data_requests, report.staged_bytes, destination.exists(), retained.is_some(),
+            summary.observation_error, report.cleanup_error);
+        root.close()?;
+    }
+    Ok(())
+}
+
+fn download_stage_directory(parent: &std::path::Path) -> TestResult<std::path::PathBuf> {
+    let mut stages = Vec::new();
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".verysync-download-")
+        {
+            stages.push(entry.path());
+        }
+    }
+    assert_eq!(stages.len(), 1);
+    Ok(stages.remove(0))
+}
+
+#[test]
+fn sdk311_navigation_declarations_compile_through_the_public_crate() {
+    use std::{future::Future, path::PathBuf};
+    use verysync_sidecar::{EventOptions, EventSubscription, LocalApiClient, StateBackup};
+
+    fn require_future<T>(_: impl Future<Output = verysync_sidecar::Result<T>>) {}
+    fn verify_types(local: &LocalApiClient, folder: PathBuf, checksum: [u8; 32]) {
+        require_future::<StateBackup>(StateBackup::open(folder, checksum, Duration::from_secs(1)));
+        require_future::<EventSubscription>(local.subscribe_index_events(EventOptions::default()));
+    }
+
+    let _: fn(&LocalApiClient, PathBuf, [u8; 32]) = verify_types;
+    println!("section31.1 navigation 09 and 37: the external caller types compile");
+}

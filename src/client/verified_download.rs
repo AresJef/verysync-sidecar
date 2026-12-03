@@ -70,12 +70,16 @@ impl Client {
             cleanup_error: None,
             partial: None,
             publication_entered: false,
+            destination_check_failed: false,
         };
         let mut staged = StagedBytes::default();
         let result = context.wait(context.deadline, DOWNLOAD, async {
             context.phase(OperationPhase::Checking);
             match tokio::fs::symlink_metadata(destination).await {
-                Ok(_) => return Err(rejected("the selected output already exists")),
+                Ok(_) => {
+                    report.destination_check_failed = true;
+                    return Err(rejected("the selected output already exists"));
+                }
                 Err(source) if source.kind() == io::ErrorKind::NotFound => {}
                 Err(source) => return Err(local("inspect the selected download destination", source)),
             }
@@ -103,7 +107,8 @@ impl Client {
                 report.initial_error = Some(source);
                 self.require_same_file_version(path, version).await?;
                 output.flush().await.map_err(|source| local("settle the staged prefix", source))?;
-                verify_staged_bytes(&mut output, staged.bytes, staged.hash.clone().finalize().into()).await?;
+                verify_staged_bytes(&mut output, staged.bytes, staged.hash.clone().finalize().into())
+                    .await.inspect_err(|_| report.destination_check_failed = true)?;
                 let range = ResourceByteRange::new(staged.bytes, version.bytes - 1)?;
                 let mut suffix = self.open_verified_stream(path, version, Some(range), &mut report, &context).await?;
                 stream_into_file(&mut suffix, &mut output, &mut staged, version.bytes).await?;
@@ -115,12 +120,15 @@ impl Client {
             }
             self.require_same_file_version(path, version).await?;
             let before_read = output.try_clone().await.map_err(|source| local("duplicate the staged file handle", source))?.into_std().await;
-            let stamp = staging.file_stamp(&before_read, version.bytes)?;
-            verify_staged_bytes(&mut output, version.bytes, version.sha256).await?;
+            let stamp = staging.file_stamp(&before_read, version.bytes)
+                .inspect_err(|_| report.destination_check_failed = true)?;
+            verify_staged_bytes(&mut output, version.bytes, version.sha256)
+                .await.inspect_err(|_| report.destination_check_failed = true)?;
             output.sync_all().await.map_err(|source| local("sync the verified local file", source))?;
             let file = output.into_std().await;
             drop(before_read);
-            staging.verify_file_handle(&file, stamp)?;
+            staging.verify_file_handle(&file, stamp)
+                .inspect_err(|_| report.destination_check_failed = true)?;
             if tokio::time::Instant::now() >= context.deadline {
                 return Err(Error::Timeout { operation: PUBLISH });
             }
@@ -138,11 +146,10 @@ impl Client {
             report.completed = Some(ResourceDownload {
                 bytes: version.bytes, sha256: version.sha256, media_type, content_range: None,
             });
-            let cleanup = staging.cleanup();
-            if cleanup.is_ok() {
+            report.cleanup_error = staging.remove_file().and_then(|()| {
                 report.partial = None;
-            }
-            report.cleanup_error = cleanup.err();
+                staging.remove_directory()
+            }).err();
             Ok(())
         }).await;
         report.staged_bytes = staged.bytes;

@@ -81,9 +81,12 @@ impl DownloadStaging {
         })
     }
 
-    pub(crate) fn cleanup(self) -> Result<()> {
+    pub(crate) fn remove_file(&self) -> Result<()> {
         fs::remove_file(&self.path)
-            .map_err(|source| local("remove private download staging", source))?;
+            .map_err(|source| local("remove private download staging", source))
+    }
+
+    pub(crate) fn remove_directory(self) -> Result<()> {
         fs::remove_dir(&self.directory)
             .map_err(|source| local("remove the private download directory", source))
     }

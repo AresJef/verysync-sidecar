@@ -413,7 +413,12 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
                 let summary = first.operation_summary();
                 assert!(summary.effect.is_none());
                 assert_eq!(summary.observation, OperationObservation::Unverified);
-                assert_eq!(summary.next_step, OperationNextStep::CheckLocalDestination);
+                let next_step = if matches!(fault, FirstFault::AlterPrefix) {
+                    OperationNextStep::CheckLocalDestination
+                } else {
+                    OperationNextStep::ReviewBeforeNewOperation
+                };
+                assert_eq!(summary.next_step, next_step);
                 println!("sdk31 40 {label}: {first} {}", summary.next_step);
                 if matches!(fault, FirstFault::Replace | FirstFault::WrongSuffix) {
                     assert_retained_prefix(&first, &pattern)?;

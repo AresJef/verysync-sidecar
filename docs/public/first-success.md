@@ -31,10 +31,11 @@ Ask the test instance's owner for its local management URL, device ID and API ke
 
 ```sh
 cp "$VSS_SOURCE/examples/connect_existing.rs" src/main.rs
+cargo run -- --help
 cargo run -- http "$TEST_URL" "$TEST_DEVICE"
 ```
 
-The example prints a `Connected:` line with the device ID, version, OS and architecture. If authentication fails, check the key and address for the chosen instance. If the device ID differs, check the address with the owner before connecting again. The example only reads the engine. Its exit leaves the instance available to its owner.
+You can read the help without an address or key. The example prints a `Connected:` line with the device ID, version, OS and architecture. If authentication fails, check the key and address for the chosen instance. If the device ID differs, check the address with the owner before connecting again. The example only reads the engine. Its exit leaves the instance available to its owner.
 
 ### Start and stop your own instance
 
