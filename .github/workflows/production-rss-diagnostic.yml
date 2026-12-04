@@ -1,4 +1,4 @@
-name: Section 32 continuity diagnosis
+name: Section 32 Windows registration diagnosis
 
 on:
   push:
@@ -10,22 +10,14 @@ permissions:
 
 jobs:
   diagnose:
-    if: github.repository == 'AresJef/verysync-sidecar' && !github.event.deleted && startsWith(github.event.head_commit.message, '[section32-pilot]')
-    name: Diagnose isolated continuity (${{ matrix.package }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 70
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { package: linux-amd64-standard, runner: ubuntu-24.04, rust: x86_64-unknown-linux-gnu }
-          - { package: macos-amd64-standard, runner: macos-15-intel, rust: x86_64-apple-darwin }
-          - { package: macos-arm64-standard, runner: macos-15, rust: aarch64-apple-darwin }
-          - { package: windows-arm64-standard, runner: windows-11-arm, rust: aarch64-pc-windows-msvc }
+    if: github.repository == 'AresJef/verysync-sidecar' && !github.event.deleted && startsWith(github.event.head_commit.message, '[section32-pilot] Trace Windows registration')
+    name: Identify the local registration call on Windows ARM64
+    runs-on: windows-11-arm
+    timeout-minutes: 60
     env:
       EXACT_CANDIDATE: da40c176fa66c763beb04e72f899e820bdc80702
       EXACT_PACKAGE_SHA: 578ba3e8390753922df67af0c1e559f4cef6021fb5988012a375104d8ea2ddd4
-      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
+      TEST_TOOLCHAIN: 1.85.0-aarch64-pc-windows-msvc
       PYTHONDONTWRITEBYTECODE: '1'
     defaults:
       run:
@@ -33,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
@@ -53,7 +45,7 @@ jobs:
           pkg="$RUNNER_TEMP/exact-production-package"
           out="$RUNNER_TEMP/section32-rss-diagnostic"
           mkdir "$out"
-          test "$(git rev-parse HEAD^)" = "$EXACT_CANDIDATE"
+          test "$(git rev-parse HEAD^^)" = "$EXACT_CANDIDATE"
           git config --local core.autocrlf false
           git worktree add --detach "$src" "$EXACT_CANDIDATE"
           mv "$pkg/candidate.crate" "$pkg/verysync-sidecar-0.1.2.crate"
@@ -64,40 +56,19 @@ jobs:
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
           rustc +"$TEST_TOOLCHAIN" -vV | tee "$out/rust-version.txt"
           cargo +"$TEST_TOOLCHAIN" fetch --locked
-          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}" \
+          python scripts/prepare-test-engine.py prepare --package windows-arm64-standard \
             --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" | tee "$out/engine.json"
           set -- --commit "$EXACT_CANDIDATE" --toolchain "$TEST_TOOLCHAIN" \
             --package "$pkg/verysync-sidecar-0.1.2.crate" --work "$RUNNER_TEMP/section32-rss-build"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            python "$diagnostics/prepare-windows-download-diagnosis.py" \
-              --receipt "$out/windows-test-only-overlay.json" -- "$@" | tee "$out/candidate.json"
-          else
-            python scripts/prepare-production-run.py "$@" | tee "$out/candidate.json"
-          fi
-      - name: Check Darwin supplemental reads with a known owned private mapping
-        if: runner.os == 'macOS'
-        run: >-
-          python scripts/production-rss-diagnosis/calibrate-darwin-rusage.py
-          --output "$RUNNER_TEMP/section32-rss-diagnostic/darwin-counter-control.json"
-      - name: Run the original calibration with independent supplemental reads
-        if: runner.os != 'Windows'
-        run: |
-          set -e -o pipefail
-          python scripts/production-rss-diagnosis/run-continuity-rss-diagnostic.py \
-            --source "$RUNNER_TEMP/section32-exact-source" \
-            --build "$RUNNER_TEMP/section32-rss-build/build-receipt.json" \
-            --output "$RUNNER_TEMP/section32-rss-attribution"
-          python "$RUNNER_TEMP/section32-exact-source/scripts/check-production-continuity.py" \
-            "$RUNNER_TEMP/section32-rss-attribution/native-calibration" \
-            --output "$RUNNER_TEMP/section32-rss-diagnostic/native-calibration.json"
-      - name: Capture pre-stream errors in two original Windows warm-ups
-        if: runner.os == 'Windows'
+          python "$diagnostics/prepare-windows-download-diagnosis.py" --registration-stages \
+            --receipt "$out/windows-private-overlay.json" -- "$@" | tee "$out/candidate.json"
+      - name: Capture the Windows registration call in three fresh warm-ups
         run: |
           set -e -o pipefail
           python scripts/production-rss-diagnosis/run-windows-download-diagnosis.py \
             --source "$RUNNER_TEMP/section32-exact-source" \
             --build "$RUNNER_TEMP/section32-rss-build/build-receipt.json" \
-            --output "$RUNNER_TEMP/section32-rss-attribution"
+            --output "$RUNNER_TEMP/section32-rss-attribution" --warmups 3
       - name: Confirm owned exit and archive the named diagnostic files
         if: always() && env.VERYSYNC_TEST_BINARY != ''
         run: |
@@ -108,19 +79,18 @@ jobs:
           cleanup_code=0
           python "$src/scripts/prepare-test-engine.py" check-cleanup \
             | tee "$out/program-cleanup.log" || cleanup_code=$?
-          for file in native.log observer.log supplemental-phases.jsonl supplemental-receipt.json \
-              windows-download-diagnostic.json windows-download-1-supervisor.log \
-              windows-download-2-supervisor.log; do
+          for file in windows-download-diagnostic.json windows-download-1-supervisor.log \
+              windows-download-2-supervisor.log windows-download-3-supervisor.log; do
             if [ -f "$result/$file" ]; then cp "$result/$file" "$out/$file"; fi
           done
           python "$src/scripts/collect-production-run-evidence.py" \
-            --input "$result/native-calibration" --input "$result/windows-download-1" \
-            --input "$result/windows-download-2" --output "$out"
+            --input "$result/windows-download-1" --input "$result/windows-download-2" \
+            --input "$result/windows-download-3" --output "$out"
           exit "$cleanup_code"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: always()
         with:
-          name: rss-subphase-diagnostic-${{ matrix.package }}-a${{ github.run_attempt }}
+          name: registration-call-windows-arm64-standard-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/section32-rss-diagnostic/
           if-no-files-found: error
           retention-days: 1

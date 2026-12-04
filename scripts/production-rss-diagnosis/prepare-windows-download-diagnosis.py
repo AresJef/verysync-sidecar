@@ -1,4 +1,4 @@
-"""Build the frozen package with one diagnostic print in the unpacked test only."""
+"""Add checked private Windows diagnostics to an unpacked copy of the frozen crate."""
 
 import argparse
 import hashlib
@@ -10,6 +10,8 @@ import sys
 
 FIXTURE = Path("tests/common/production_reliability.rs")
 ORIGINAL = "204127b69466a4e629696c74e5ec1485837fc82ed7ca4ecda06960dec0072984"
+STAGING = Path("src/managed/transfer_staging.rs")
+STAGING_ORIGINAL = "a1b6770f023bc920c6736f654446deb69e10b36db542f470f440833453419b12"
 NEEDLE = b"            assert!(report.cleanup_error.is_none());\n            assert_eq!(report.data_requests, 1);\n"
 DIAGNOSTIC = b"""            if report.data_requests == 0 {
                 use verysync_sidecar::Error;
@@ -51,20 +53,97 @@ DIAGNOSTIC = b"""            if report.data_requests == 0 {
 """
 
 
-def overlay(source):
-    fixture = source / FIXTURE
-    body = fixture.read_bytes()
-    if hashlib.sha256(body).hexdigest() != ORIGINAL or body.count(NEEDLE) != 1:
-        raise ValueError("Windows diagnostic fixture does not match the frozen test")
-    changed = body.replace(NEEDLE, DIAGNOSTIC + NEEDLE, 1)
-    fixture.write_bytes(changed)
-    return {"path": FIXTURE.as_posix(), "original_sha256": ORIGINAL,
-            "annotated_sha256": hashlib.sha256(changed).hexdigest()}
+CHECKS = (
+    ("native::retain_private_directory(&directory)", "retain-directory"),
+    ("dunce::canonicalize(parent)", "canonicalize-parent"),
+    ("native::open_observed_resource(&parent_path, true)", "open-parent"),
+    ("native::create_private(&directory.join(REGISTRATION))", "create-lease"),
+    ("native::observed_file_stamp(&lease)", "stamp-lease"),
+    ("lease.try_lock_exclusive()", "lock-lease"),
+    ("native::create_private(&path)", "create-payload"),
+    ("native::observed_file_stamp(&file)", "stamp-payload"),
+    ("fs::hard_link(&path, directory.join(FILE_ANCHOR))", "create-anchor"),
+    ("native::observed_file_stamp(&parent_handle)", "stamp-parent"),
+    ("native::observed_file_stamp(&owned.directory)", "stamp-directory"),
+    ("file.sync_all()", "sync-payload"),
+    ("lease.write_all(&[WRITING])", "write-phase"),
+    ("serde_json::to_writer(&mut lease, &registration).map_err(io::Error::from)", "write-registration"),
+    ("lease.sync_all()", "sync-lease"),
+    ("owned.discard(&directory)", "rollback"),
+)
+TRACE = """    fn trace_register<T>(
+        output: &OsStr,
+        stage: &'static str,
+        result: io::Result<T>,
+    ) -> io::Result<T> {
+        if cfg!(windows) {
+            if let (Some(name @ ("empty" | "small" | "medium" | "large")), Err(error)) =
+                (output.to_str(), &result)
+            {
+                if error.raw_os_error() == Some(32) {
+                    eprintln!("section32_register_conflict {stage} {name} 32");
+                }
+            }
+        }
+        result
+    }
+
+"""
+
+
+def replace_once(body, needle, update):
+    if body.count(needle) != 1:
+        raise ValueError("expected exactly one frozen Windows diagnostic insertion point")
+    return body.replace(needle, update, 1)
+
+
+def staged_details(body):
+    begin = body.index("    fn register(\n")
+    end = body.index("    pub(crate) fn write_lease", begin)
+    scope = body[begin:end]
+    scope = replace_once(
+        scope,
+        "        let parent_handle = native::open_observed_resource(&dunce::canonicalize(parent)?, true)?;",
+        "        let parent_path = dunce::canonicalize(parent)?;\n"
+        "        #[cfg(windows)]\n"
+        "        let parent_handle = native::open_observed_resource(&parent_path, true)?;",
+    )
+    scope = replace_once(
+        scope, "serde_json::to_writer(&mut lease, &registration)?;",
+        "serde_json::to_writer(&mut lease, &registration).map_err(io::Error::from)?;",
+    )
+    for expression, stage in CHECKS:
+        scope = replace_once(scope, expression, f'Self::trace_register(output, "{stage}", {expression})')
+    return (body[:begin] + TRACE + scope + body[end:]).encode("utf-8")
+
+
+def prepare_annotation(source, member, original, annotate):
+    file = source / member
+    body = file.read_bytes()
+    if hashlib.sha256(body).hexdigest() != original:
+        raise ValueError(f"Windows diagnostic input does not match the frozen {member.as_posix()}")
+    changed = annotate(body)
+    receipt = {"path": member.as_posix(), "original_sha256": original,
+               "annotated_sha256": hashlib.sha256(changed).hexdigest()}
+    return file, changed, receipt
+
+
+def overlay(source, registration_stages=False):
+    fixture = prepare_annotation(source, FIXTURE, ORIGINAL,
+                                 lambda body: replace_once(body, NEEDLE, DIAGNOSTIC + NEEDLE))
+    touched = [fixture]
+    if registration_stages:
+        touched.append(prepare_annotation(source, STAGING, STAGING_ORIGINAL,
+                                          lambda body: staged_details(body.decode("utf-8"))))
+    for file, body, _ in touched:
+        file.write_bytes(body)
+    return [receipt for _, _, receipt in touched]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt", type=Path, required=True)
+    parser.add_argument("--registration-stages", action="store_true")
     options, arguments = parser.parse_known_args()
     if not arguments or arguments[0] != "--":
         parser.error("pass the frozen build arguments after --")
@@ -74,7 +153,7 @@ def main():
 
     def unpack_then_annotate(*args):
         source = original_unpack(*args)
-        annotated.append(overlay(source))
+        annotated.append(overlay(source, options.registration_stages))
         return source
 
     build.__globals__["unpack"] = unpack_then_annotate
@@ -83,8 +162,8 @@ def main():
     if len(annotated) != 1:
         raise ValueError("expected exactly one frozen workload fixture overlay")
     with options.receipt.open("x", encoding="utf-8") as stream:
-        json.dump({"formal_eligible": False, "product_sources_changed": False,
-                   "test_only": annotated[0]}, stream, indent=2, sort_keys=True)
+        json.dump({"formal_eligible": False, "archive_changed": False,
+                   "private_source_annotation_only": annotated[0]}, stream, indent=2, sort_keys=True)
         stream.write("\n")
 
 

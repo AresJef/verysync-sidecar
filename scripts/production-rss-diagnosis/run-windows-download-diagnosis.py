@@ -1,9 +1,10 @@
-"""Exercise two fresh original hosted warm-ups and stop before formal collection."""
+"""Exercise fresh original hosted warm-ups and stop before formal collection."""
 
 import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -17,6 +18,24 @@ def read_journal(path):
     if raw and not raw.endswith(b"\n"):
         raw = raw.rpartition(b"\n")[0]
     return [json.loads(line) for line in raw.splitlines()]
+
+
+def recorded_diagnostics(path):
+    problems = []
+    conflicts = []
+    allowed_prefixes = {"", "test production_reliability::production_reliability_continuous ... "}
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        prefix, separator, detail = line.partition("section32_pre_body_failure ")
+        if separator and prefix in allowed_prefixes:
+            problems.append({"sdk_line": number, "report": json.loads(detail)})
+        prefix, separator, detail = line.partition("section32_register_conflict ")
+        if separator and prefix in allowed_prefixes:
+            matched = re.fullmatch(r"([a-z-]+) (empty|small|medium|large) (32)", detail)
+            if matched is None:
+                raise ValueError(f"invalid private staging marker at SDK line {number}")
+            stage, fixture, error = matched.groups()
+            conflicts.append({"sdk_line": number, "stage": stage, "file": fixture, "code": int(error)})
+    return problems, conflicts
 
 
 def run_warmup(source, build, root, log):
@@ -49,10 +68,7 @@ def run_warmup(source, build, root, log):
 
     exit_record = json.loads((root / "execution.json").read_bytes())
     events = read_journal(root / "instruments/events.jsonl")
-    problems = []
-    for line in (root / "sdk.log").read_text(encoding="utf-8").splitlines():
-        if line.startswith("section32_pre_body_failure "):
-            problems.append(json.loads(line.removeprefix("section32_pre_body_failure ")))
+    problems, conflicts = recorded_diagnostics(root / "sdk.log")
     if (exit_record["forced"] or exit_record["cleanup_exit"] != 0
             or exit_record["rounds"] != 0 or not exit_record["driver_exit_records"]
             or not exit_record["driver_exit_records"][0]["clean"]
@@ -65,7 +81,7 @@ def run_warmup(source, build, root, log):
     else:
         outcome = "inconclusive"
     return {"outcome": outcome, "stop_reason": stop_reason, "sdk_exit": exit_record["sdk_exit"],
-            "supervisor_exit": supervisor.returncode, "failures": problems,
+            "supervisor_exit": supervisor.returncode, "failures": problems, "registration_errors": conflicts,
             "completed_warmup_groups": sum(row["event"] == "warmup_effects" for row in events),
             "formal_rounds": exit_record["rounds"], "owned_cleanup": True}
 
@@ -75,6 +91,7 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--warmups", type=int, choices=(2, 3), default=2)
     args = parser.parse_args()
     source = args.source.resolve(strict=True)
     build = args.build.resolve(strict=True)
@@ -98,7 +115,7 @@ def main():
     result = {"formal_eligible": False, "candidate_commit": receipt["commit"],
               "crate_sha256": receipt["crate_sha256"],
               "diagnostic_binary_sha256": receipt["sdk_binary_sha256"], "warmups": []}
-    for number in (1, 2):
+    for number in range(1, args.warmups + 1):
         warmup = run_warmup(source, build, root / f"windows-download-{number}",
                             root / f"windows-download-{number}-supervisor.log")
         result["warmups"].append(warmup)
@@ -108,7 +125,7 @@ def main():
         json.dump(result, file, indent=2, sort_keys=True)
         file.write("\n")
     print(json.dumps(result, sort_keys=True))
-    return 0 if len(result["warmups"]) == 2 and all(
+    return 0 if len(result["warmups"]) == args.warmups and all(
         row["outcome"] != "inconclusive" for row in result["warmups"]) else 1
 
 
