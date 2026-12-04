@@ -21,7 +21,8 @@ MIN_FREE = 20 * 1024**3
 MAX_GROWTH = 32 * 1024**3
 BUCKETS = ("staging", "backups", "witnesses", "cache", "receipts", "coredata", "instruments")
 MODES = {"smoke": (1, 2, 20, 25, 35, 2), "calibration": (3, 1200, 35, 45, 360, 300),
-         "hosted": (8, 1200, 600, 600, 600, 300), "local": (48, 1200, 600, 600, 600, 300)}
+         "hosted": (8, 1200, 600, 600, 600, 300), "local": (48, 1200, 600, 600, 600, 300),
+         "diagnostic": (6, 1200, 60, 60, 600, 300)}
 
 
 def sha256(path):
@@ -121,6 +122,7 @@ def run(options):
     samples = root / "instruments" / "samples.jsonl"
     requested = []
     sampler = None
+    attribution = None
     fixture = None
     failure = None
     forced = False
@@ -173,6 +175,11 @@ def run(options):
                 if sampler.poll() is not None or time.monotonic() >= limit or requested:
                     raise RuntimeError("independent sampler did not establish its first heartbeat")
                 time.sleep(.1)
+            if scope == "diagnostic":
+                with (root / "attribution.log").open("xb") as log:
+                    attribution = isolate_child([
+                        sys.executable, str(SCRIPTS / "probe-production-attribution.py"), str(root),
+                    ], log, environment)
             (root / "go").touch()
             stop_at = None
             wall_deadline = time.monotonic() + full_span + 90
@@ -180,6 +187,9 @@ def run(options):
                 if sampler.poll() is not None and not requested:
                     stop(f"sampler-exited-{sampler.returncode}")
                     failure = "independent sampler ended while the workload was active"
+                if attribution is not None and attribution.poll() is not None and not requested:
+                    stop(f"attribution-exited-{attribution.returncode}")
+                    failure = "the diagnostic observer ended while the workload was active"
                 if time.monotonic() >= wall_deadline and not requested:
                     stop("workload-deadline")
                     failure = "continuous workload exceeded its fixed duration and shutdown grace"
@@ -200,13 +210,17 @@ def run(options):
                     fixture.wait(timeout=10)
                     forced = True
             (root / "sampler-stop").touch()
-            if sampler is not None and sampler.poll() is None:
-                try:
-                    sampler.wait(timeout=35)
-                except subprocess.TimeoutExpired:
-                    sampler.kill()
-                    sampler.wait(timeout=10)
-                    forced = True
+            for observer in (sampler, attribution):
+                if observer is not None and observer.poll() is None:
+                    try:
+                        observer.wait(timeout=35)
+                    except subprocess.TimeoutExpired:
+                        observer.kill()
+                        observer.wait(timeout=10)
+                        forced = True
+
+    if scope == "diagnostic" and (attribution is None or attribution.returncode != 0):
+        failure = failure or "diagnostic attribution did not complete"
 
     with (root / "cleanup.log").open("xb") as clean:
         cleanup = subprocess.run(
@@ -222,6 +236,8 @@ def run(options):
         "sampler_exit": sampler.returncode if sampler is not None else None,
         "rounds": len(finished), "sampler_records": len(journal(samples)), "driver_exit_records": exit_rows,
     }
+    if attribution is not None:
+        inspected["attribution_exit"] = attribution.returncode
     atomic_receipt(root / "execution.json", inspected)
     print(json.dumps(inspected, sort_keys=True))
     if requested == ["SIGINT"] and not failure and not forced and cleanup == 0:

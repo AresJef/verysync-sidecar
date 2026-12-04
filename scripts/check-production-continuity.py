@@ -178,7 +178,7 @@ def run_facts(root):
         check(finish["log_health"] and finish["log_health"]["failed"] == 0,
               f"native capture maintenance failed in round {number+1}")
 
-    backup_every = 1 if scope in {"smoke", "calibration"} else 4
+    backup_every = {"smoke": 1, "calibration": 1, "diagnostic": 2, "hosted": 4, "local": 4}[scope]
     expected_backup_rounds = list(range(backup_every, rounds + 1, backup_every))
     backups = events("backup")
     check([row["round"] for row in backups] == expected_backup_rounds, "expected backup round was missing")

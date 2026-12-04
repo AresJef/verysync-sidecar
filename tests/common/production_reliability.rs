@@ -41,6 +41,7 @@ impl RunMode {
             "calibration" => (3, 1200, 35, 45, 360, 1, 300),
             "hosted" => (8, 1200, 600, 600, 600, 4, 300),
             "local" => (48, 1200, 600, 600, 600, 4, 300),
+            "diagnostic" => (6, 1200, 60, 60, 600, 2, 300),
             _ => return Err("unknown continuous-run scope".into()),
         };
         Ok(Self {

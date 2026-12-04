@@ -1,0 +1,76 @@
+name: Section 32 resource diagnostics
+
+on:
+  push:
+    branches: ['ci/formal-candidate/production-32-4ac0c188']
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    if: github.repository == 'AresJef/verysync-sidecar' && !github.event.deleted && startsWith(github.event.head_commit.message, '[section32-pilot]')
+    name: Observe metadata and process residency (${{ matrix.package }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 118
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: linux-amd64-standard, runner: ubuntu-24.04, rust: x86_64-unknown-linux-gnu }
+          - { package: macos-amd64-standard, runner: macos-15-intel, rust: x86_64-apple-darwin }
+          - { package: windows-amd64-standard, runner: windows-2022, rust: x86_64-pc-windows-msvc }
+    defaults:
+      run:
+        shell: bash
+    env:
+      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Build the exact packaged diagnostic workload
+        run: |
+          set -e -o pipefail
+          mkdir "$RUNNER_TEMP/resource-diagnostic-evidence"
+          python -m pip install -r scripts/resource-test-requirements.txt
+          python -m unittest discover -s scripts/tests -p 'test_sample_production_resources.py'
+          rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
+          rustc +"$TEST_TOOLCHAIN" -vV | tee "$RUNNER_TEMP/resource-diagnostic-evidence/rust-version.txt"
+          cargo +"$TEST_TOOLCHAIN" fetch --locked
+          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}" \
+            --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" \
+            | tee "$RUNNER_TEMP/resource-diagnostic-evidence/engine.json"
+          python scripts/prepare-production-run.py --commit "$GITHUB_SHA" --toolchain "$TEST_TOOLCHAIN" \
+            --work "$RUNNER_TEMP/resource-diagnostic-build" \
+            | tee "$RUNNER_TEMP/resource-diagnostic-evidence/candidate.json"
+      - name: Compare reopened backups and identify growth in the same owned processes
+        run: |
+          set -e -o pipefail
+          python scripts/run-production-reliability.py --scope diagnostic \
+            --root "$RUNNER_TEMP/resource-diagnostic-native" \
+            --build-receipt "$RUNNER_TEMP/resource-diagnostic-build/build-receipt.json"
+          python scripts/check-production-continuity.py "$RUNNER_TEMP/resource-diagnostic-native" \
+            --output "$RUNNER_TEMP/resource-diagnostic-evidence/diagnostic-workload.json"
+      - name: Confirm exact program exit and collect bounded original observations
+        if: always() && env.VERYSYNC_TEST_BINARY != ''
+        run: |
+          set -o pipefail
+          cleanup_status=0
+          python scripts/prepare-test-engine.py check-cleanup \
+            | tee "$RUNNER_TEMP/resource-diagnostic-evidence/program-cleanup.log" || cleanup_status=$?
+          python scripts/collect-production-run-evidence.py \
+            --input "$RUNNER_TEMP/resource-diagnostic-native" \
+            --output "$RUNNER_TEMP/resource-diagnostic-evidence" || exit $?
+          exit "$cleanup_status"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: resource-diagnostic-${{ matrix.package }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/resource-diagnostic-evidence/
+          if-no-files-found: error
+          retention-days: 1

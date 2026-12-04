@@ -8,7 +8,8 @@ import shutil
 
 
 FILES = ("identity.json", "processes.json", "execution.json", "cleanup.log",
-         "sdk.log", "sampler.log", "instruments/events.jsonl", "instruments/samples.jsonl")
+         "sdk.log", "sampler.log", "instruments/events.jsonl", "instruments/samples.jsonl",
+         "attribution.log", "instruments/attribution.jsonl")
 MAX_BYTES = 20 * 1024 * 1024
 
 

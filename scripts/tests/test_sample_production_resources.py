@@ -17,6 +17,10 @@ SPEC.loader.exec_module(SAMPLER)
 VERIFY_SPEC = importlib.util.spec_from_file_location("check_continuity", SCRIPT.with_name("check-production-continuity.py"))
 VERIFIER = importlib.util.module_from_spec(VERIFY_SPEC)
 VERIFY_SPEC.loader.exec_module(VERIFIER)
+ATTRIBUTION_SPEC = importlib.util.spec_from_file_location(
+    "production_attribution", SCRIPT.with_name("probe-production-attribution.py"))
+ATTRIBUTION = importlib.util.module_from_spec(ATTRIBUTION_SPEC)
+ATTRIBUTION_SPEC.loader.exec_module(ATTRIBUTION)
 
 
 class ResourceControls(unittest.TestCase):
@@ -134,6 +138,53 @@ class ResourceControls(unittest.TestCase):
             self.assertEqual(result["logical_bytes"], 24576)
             self.assertGreater(result["allocated_bytes"], result["file_bytes"]["c/.verysync-sidecar-core.log"][1])
             self.assertEqual(result["error_files"], {})
+
+    def test_diagnostic_inventory_keeps_unclassified_owned_files_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bucket = root / "coredata"
+            nested = bucket / "c"
+            nested.mkdir(parents=True)
+            (nested / ".verysync-sidecar-core.log").write_bytes(bytes(8192))
+            (nested / "unclassified.bin").write_bytes(bytes(16384))
+            (root / "unrelated.bin").write_bytes(bytes(4096))
+
+            ordinary = SAMPLER.disk_sample(bucket, track_parts=True)
+            diagnostic = SAMPLER.disk_sample(bucket, track_parts=True, inventory=True)
+
+            self.assertNotIn("inventory", ordinary)
+            self.assertEqual(diagnostic["file_bytes"], ordinary["file_bytes"])
+            self.assertEqual(diagnostic["logical_bytes"], ordinary["logical_bytes"])
+            self.assertEqual(diagnostic["allocated_bytes"], ordinary["allocated_bytes"])
+            self.assertEqual(diagnostic["inventory"]["c/unclassified.bin"][0], 16384)
+            self.assertEqual(set(diagnostic["inventory"]),
+                             {"c/.verysync-sidecar-core.log", "c/unclassified.bin"})
+
+    def test_diagnostic_wal_header_rejects_wrong_length_and_non_sqlite_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            wal = Path(directory) / "fixture.wal"
+            header = b"".join(value.to_bytes(4, "big") for value in (0x377F0682, 3007000, 4096))
+            wal.write_bytes(header + bytes(20 + 4120))
+            seen = ATTRIBUTION.sqlite_header(wal, wal.stat().st_size)
+            self.assertEqual(seen, {"state": "measured", "page_bytes": 4096,
+                                    "frame_bytes": 4120, "frames": 1, "size": 4152})
+            self.assertEqual(ATTRIBUTION.sqlite_header(wal, 32), {"state": "changed"})
+            wal.write_bytes(bytes(4152))
+            self.assertEqual(ATTRIBUTION.sqlite_header(wal, 4152), {"state": "unrecognized"})
+
+    def test_diagnostic_rss_is_bound_to_the_expected_creation_time(self):
+        process = SAMPLER.psutil.Process()
+        identity = {"pid": process.pid, "creation_time": process.create_time()}
+        observed = ATTRIBUTION.private_memory(identity)
+        self.assertEqual(observed["state"], "measured")
+        self.assertGreater(observed["bytes"]["rss"], 0)
+        with patch.object(SAMPLER.psutil.Process, "memory_full_info", side_effect=SAMPLER.psutil.AccessDenied):
+            basic = ATTRIBUTION.private_memory(identity)
+        self.assertEqual(basic["detail"], {"state": "unavailable", "reason": "AccessDenied"})
+        self.assertGreater(basic["bytes"]["rss"], 0)
+        self.assertNotIn("uss", basic["bytes"])
+        identity["creation_time"] -= 1
+        self.assertEqual(ATTRIBUTION.private_memory(identity), {"state": "different-process"})
 
     def test_disk_allocation_counts_a_hard_link_once(self):
         with tempfile.TemporaryDirectory() as directory:

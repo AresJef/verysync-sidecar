@@ -98,11 +98,11 @@ def file_measurement(path, metadata):
         close(handle)
 
 
-def disk_sample(directory, track_parts=False):
+def disk_sample(directory, track_parts=False, *, inventory=False):
     retries = []
     retry_details = []
     for _ in range(3):
-        result, stable = scan_disk_once(directory, track_parts)
+        result, stable = scan_disk_once(directory, track_parts, inventory=inventory)
         if stable:
             break
         if len(retries) < 2:
@@ -115,13 +115,14 @@ def disk_sample(directory, track_parts=False):
     return result
 
 
-def scan_disk_once(directory, track_parts=False):
+def scan_disk_once(directory, track_parts=False, *, inventory=False):
     files = logical = allocated = skipped = 0
     errors = {}
     changed = False
     unreadable = False
     inodes = set()
     details = {}
+    inventory_details = {} if inventory else None
     error_files = {}
     pending = [directory]
     while pending:
@@ -149,10 +150,12 @@ def scan_disk_once(directory, track_parts=False):
                     allocated += assigned
                     if identity is not None:
                         inodes.add(identity)
-                if track_parts:
+                if track_parts or inventory:
                     relative = path.relative_to(directory).as_posix()
-                    if resource_file(directory.name, relative):
+                    if track_parts and resource_file(directory.name, relative):
                         details[relative] = [length, assigned]
+                    if inventory_details is not None:
+                        inventory_details[relative] = [length, assigned]
             else:
                 skipped += 1
         except OSError as error:
@@ -171,6 +174,8 @@ def scan_disk_once(directory, track_parts=False):
     }
     if track_parts:
         result.update(file_bytes=details, error_files=error_files)
+    if inventory_details is not None:
+        result["inventory"] = inventory_details
     return result, not changed or unreadable
 
 
