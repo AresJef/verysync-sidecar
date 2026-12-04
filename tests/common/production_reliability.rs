@@ -41,7 +41,6 @@ impl RunMode {
             "calibration" => (3, 1200, 35, 45, 360, 1, 300),
             "hosted" => (8, 1200, 600, 600, 600, 4, 300),
             "local" => (48, 1200, 600, 600, 600, 4, 300),
-            "diagnostic" => (6, 1200, 60, 60, 600, 2, 300),
             _ => return Err("unknown continuous-run scope".into()),
         };
         Ok(Self {
@@ -126,6 +125,9 @@ async fn exercise(
 ) -> TestResult<bool> {
     let volumes = core.client().resource_volumes().await?;
     let (profile, remote, _) = resource_fixture::owned_base(core, &volumes)?;
+    let core_state = root.join("coredata").join("c");
+    let history_wal = core_state.join("history").join("recent.db-wal");
+    let index_wal = core_state.join("index-v2").join("main.db-wal");
     let mut fixtures = Vec::new();
     for (&name, bytes) in NAMES.iter().zip(SIZES) {
         let file = profile.join(format!("stability-{name}.bin"));
@@ -171,7 +173,7 @@ async fn exercise(
         }
         // Give both processes the same real operation mix before measuring
         // residency. These effects are separate from the scored round count.
-        for (number, offset) in [60, 360, 660].into_iter().enumerate() {
+        for (number, offset) in [60, 200, 340, 480, 620, 760].into_iter().enumerate() {
             if !hold_until(root, clock + Duration::from_secs(offset), clock, journal).await? {
                 return Ok(false);
             }
@@ -254,7 +256,8 @@ async fn exercise(
         assert_eq!(core.client().instance().device_id, sentinel);
         journal.log(json!({"event":"round_complete","round":round,"elapsed_ms":elapsed(clock),
             "staging_empty":true, "primary_identity_unchanged":true,
-            "history_wal_frame_bytes":history_wal_frame_bytes(root)?,
+            "history_wal_frame_bytes":wal_frame_bytes(&history_wal)?,
+            "index_wal_frame_bytes":wal_frame_bytes(&index_wal)?,
             "log_health":core.log_health().map(|state| json!({"failed":state.failed_truncations,
                 "successful":state.successful_truncations,"last_attempt_succeeded":state.last_attempt_succeeded})),
         }))?;
@@ -281,12 +284,7 @@ async fn fault_work(
     Ok(outcomes)
 }
 
-fn history_wal_frame_bytes(root: &Path) -> TestResult<Option<u32>> {
-    let path = root
-        .join("coredata")
-        .join("c")
-        .join("history")
-        .join("recent.db-wal");
+fn wal_frame_bytes(path: &Path) -> TestResult<Option<u32>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

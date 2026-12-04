@@ -14,10 +14,10 @@ concurrency:
 
 jobs:
   package:
-    if: github.repository == 'AresJef/verysync-sidecar' && github.ref == 'refs/heads/ci/formal-candidate/production-32-4ac0c188' && !github.event.deleted && !startsWith(github.event.head_commit.message, '[section32-pilot]')
+    if: github.repository == 'AresJef/verysync-sidecar' && github.ref == 'refs/heads/ci/formal-candidate/production-32-4ac0c188' && !github.event.deleted
     name: Seal the production reliability package
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

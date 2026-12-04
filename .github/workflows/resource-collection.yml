@@ -29,7 +29,7 @@ on:
       - .github/resource-intel-bounds/**
   workflow_dispatch:
   push:
-    branches: ['ci/formal-candidate/**', '!ci/formal-candidate/production-32-4ac0c188']
+    branches: ['ci/formal-candidate/**']
 
 permissions:
   contents: read
@@ -43,7 +43,7 @@ jobs:
     if: (github.event_name != 'push' || (github.repository == 'AresJef/verysync-sidecar' && !github.event.deleted)) && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'resource-formal') && (github.event_name != 'pull_request' || !github.event.pull_request.draft || github.head_ref != 'ci/arm-native-wait-diagnosis-20261118-01a1ca9b' || github.event.pull_request.head.repo.full_name != github.repository) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || github.head_ref != 'ci/intel-native-wait-diagnosis-20261118-01a1ca9b' || github.event.pull_request.head.repo.full_name != github.repository) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || github.head_ref != 'ci/intel-v27-preparation-window-20261118-01a1ca9b' || github.event.pull_request.head.repo.full_name != github.repository) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || github.event.pull_request.head.repo.full_name != github.repository || github.head_ref != 'test/native-introduction-encryption-20261118-01a1ca9b' || contains(github.event.pull_request.labels.*.name, 'resource-formal'))
     name: Plan frozen resource profiles
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 3
     outputs:
       profiles: ${{ steps.selection.outputs.profiles }}
     steps:

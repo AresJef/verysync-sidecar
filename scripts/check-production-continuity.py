@@ -21,6 +21,8 @@ runner = read_module("production_runner", "run-production-reliability.py")
 sampler = read_module("production_sampler", "sample-production-resources.py")
 NS = 10**9
 HISTORY_WAL = "c/history/recent.db-wal"
+INDEX_WAL = "c/index-v2/main.db-wal"
+INDEX_PERIOD = 3600 * NS
 CORE_LOGS = ("c/.verysync-sidecar-core.log", "secondary/.verysync-sidecar-core.log")
 SECONDARY_GENERATION = "secondary/.verysync-sidecar-generation"
 
@@ -38,15 +40,15 @@ def read_jsonl(path):
     return [json.loads(line) for line in path.read_bytes().splitlines()]
 
 
-def wal_frames(logical, frame_size):
+def wal_frames(logical, frame_size, label="history"):
     if logical == 0:
         return 0
     check(frame_size and logical >= 32 and (logical - 32) % frame_size == 0,
-          "history WAL length does not match the witnessed SQLite format")
+          f"{label} WAL length does not match the witnessed SQLite format")
     return (logical - 32) // frame_size
 
 
-def account_storage(point, backups, warm_frames, frame_size, verified_writes):
+def account_storage(point, backups, warm_frames, frame_size, verified_writes, index_reference):
     core = point["disk"]["coredata"]
     copies = point["disk"]["backups"]
     core_parts = core["file_bytes"]
@@ -81,6 +83,15 @@ def account_storage(point, backups, warm_frames, frame_size, verified_writes):
     frames = wal_frames(logical_wal, frame_size)
     check(frames <= warm_frames + verified_writes,
           "history WAL grew by more than one frame per independently verified write")
+    index_frame_size, index_warm_frames, run_started_ns = index_reference
+    index_length, index_allocation = core_parts.get(INDEX_WAL, (0, 0))
+    index_frames = wal_frames(index_length, index_frame_size, "index")
+    check(point["wall_ns"] >= run_started_ns
+          and index_frames <= index_warm_frames + (point["wall_ns"] - run_started_ns) // INDEX_PERIOD,
+          "index WAL grew faster than one frame per elapsed hour")
+    allocation_unit = 64 * 1024
+    check(index_allocation <= ((index_length + allocation_unit - 1) // allocation_unit) * allocation_unit,
+          "index WAL allocation exceeds the measured journal length and allocation rounding")
     result = {}
     for name, bucket, parts in (("coredata", core, core_parts), ("backups", copies, backup_parts)):
         for slot, metric in enumerate(("logical_bytes", "allocated_bytes")):
@@ -157,9 +168,10 @@ def run_facts(root):
               and mutation["current_effect_matches"], f"lost mutation reply or readback differs in round {number+1}")
 
     warmup_effects = events("warmup_effects")
-    check([row["round"] for row in warmup_effects] == ([] if scope == "smoke" else [1, 2, 3]),
+    warm_offsets = () if scope == "smoke" else (60, 200, 340, 480, 620, 760)
+    check([row["round"] for row in warmup_effects] == list(range(1, len(warm_offsets) + 1)),
           "the calibration and formal processes did not run the common warmup mix")
-    for row, offset in zip(warmup_effects, (60, 360, 660)):
+    for row, offset in zip(warmup_effects, warm_offsets):
         check(offset * 1000 <= row["elapsed_ms"] < (offset + 80) * 1000,
               "warmup operations ran outside their declared slot")
         workload(row["normal"], row["faults"], row["round"] - 1)
@@ -178,7 +190,7 @@ def run_facts(root):
         check(finish["log_health"] and finish["log_health"]["failed"] == 0,
               f"native capture maintenance failed in round {number+1}")
 
-    backup_every = {"smoke": 1, "calibration": 1, "diagnostic": 2, "hosted": 4, "local": 4}[scope]
+    backup_every = 1 if scope in {"smoke", "calibration"} else 4
     expected_backup_rounds = list(range(backup_every, rounds + 1, backup_every))
     backups = events("backup")
     check([row["round"] for row in backups] == expected_backup_rounds, "expected backup round was missing")
@@ -257,23 +269,37 @@ def run_facts(root):
                          if row["history_wal_frame_bytes"] is not None}
         check(len(header_frames) <= 1, "the owned SQLite WAL format changed during collection")
         frame_size = next(iter(header_frames), None)
+        index_frame_sizes = {row["index_wal_frame_bytes"] for row in round_rows["round_complete"]
+                             if row["index_wal_frame_bytes"] is not None}
+        check(len(index_frame_sizes) <= 1, "the owned index WAL format changed during collection")
+        index_frame_size = next(iter(index_frame_sizes), None)
         first_active = round_rows["active"][0]["unix_ns"]
         before = [point for point in points if point["wall_ns"] < first_active][-3:]
         check(len(before) == 3, "missing pre-workload quiet WAL observations")
         warm_frames = max(wal_frames(point["disk"]["coredata"]["file_bytes"].get(HISTORY_WAL, (0, 0))[0], frame_size)
                           for point in before)
+        index_warm_frames = max(wal_frames(point["disk"]["coredata"]["file_bytes"].get(INDEX_WAL, (0, 0))[0],
+                                          index_frame_size, "index") for point in before)
+        check(index_warm_frames <= 2, "index WAL did not reach its observed warmup range")
+        index_reference = (index_frame_size, index_warm_frames, starts[0]["unix_ns"])
         write_events = [row["unix_ns"] for row in round_rows["fault_effects"]]
         warm_tail = [point for point in points if first_active - 300 * NS <= point["wall_ns"] < first_active]
         check(len(warm_tail) >= 9, "missing the five-minute RSS reference for these same processes")
         warm_rss = {role: median(point["processes"][role]["rss_bytes"] for point in warm_tail)
                     for role in ("sdk", "engine", "sampler")}
+        warm_store = [account_storage(point, rotations, warm_frames, frame_size, 0, index_reference)
+                      for point in warm_tail]
+        warm_storage = {name: median(row[name] for row in warm_store) for name in warm_store[0]}
         attributed = {"warm_wal_frames": warm_frames, "frame_bytes": frame_size,
+                      "index_warm_frames": index_warm_frames, "index_frame_bytes": index_frame_size,
                       "recorded_writes": len(write_events), "quiet_samples": 0,
                       "warm_rss_samples": len(warm_tail), "warm_rss_bytes": warm_rss,
+                      "warm_storage_bytes": warm_storage,
                       "largest_quiet_core_parts": {}}
         for point in {row["sequence"]: row for window in idle_windows + [cooldown] for row in window}.values():
             writes = sum(timestamp <= point["wall_ns"] for timestamp in write_events)
-            point["comparable_storage"] = account_storage(point, rotations, warm_frames, frame_size, writes)
+            storage = account_storage(point, rotations, warm_frames, frame_size, writes, index_reference)
+            point["comparable_storage"] = {name: size - warm_storage[name] for name, size in storage.items()}
             point["warm_rss_bytes"] = warm_rss
             attributed["quiet_samples"] += 1
             for name, (logical, allocated) in point["disk"]["coredata"]["file_bytes"].items():

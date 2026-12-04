@@ -16,10 +16,9 @@ concurrency:
 
 jobs:
   package:
-    if: github.ref != 'refs/heads/ci/formal-candidate/production-32-4ac0c188' || !startsWith(github.event.head_commit.message, '[section32-pilot]')
     name: Package the selected SDK commit
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -44,7 +43,7 @@ jobs:
     name: Public API compatibility with the published crate and SDK baseline
     needs: package
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -580,7 +579,7 @@ jobs:
     name: Section 30.1 introduction diagnostics on Windows AMD64
     needs: package
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: 15
     defaults:
       run:
         shell: bash

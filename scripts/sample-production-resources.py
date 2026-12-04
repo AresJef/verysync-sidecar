@@ -22,6 +22,7 @@ class DiskScanChanged(OSError):
 
 CORE_RESOURCE_FILES = frozenset({
     "c/.verysync-sidecar-core.log", "c/history/recent.db-wal",
+    "c/index-v2/main.db-wal",
     "secondary/.verysync-sidecar-core.log", "secondary/.verysync-sidecar-generation",
 })
 BACKUP_METADATA = re.compile(r"round-[0-9]{2}/(?:manifest\.json|\.verysync-sidecar-copy-owner)")
@@ -98,11 +99,11 @@ def file_measurement(path, metadata):
         close(handle)
 
 
-def disk_sample(directory, track_parts=False, *, inventory=False):
+def disk_sample(directory, track_parts=False):
     retries = []
     retry_details = []
     for _ in range(3):
-        result, stable = scan_disk_once(directory, track_parts, inventory=inventory)
+        result, stable = scan_disk_once(directory, track_parts)
         if stable:
             break
         if len(retries) < 2:
@@ -115,14 +116,13 @@ def disk_sample(directory, track_parts=False, *, inventory=False):
     return result
 
 
-def scan_disk_once(directory, track_parts=False, *, inventory=False):
+def scan_disk_once(directory, track_parts=False):
     files = logical = allocated = skipped = 0
     errors = {}
     changed = False
     unreadable = False
     inodes = set()
     details = {}
-    inventory_details = {} if inventory else None
     error_files = {}
     pending = [directory]
     while pending:
@@ -150,12 +150,10 @@ def scan_disk_once(directory, track_parts=False, *, inventory=False):
                     allocated += assigned
                     if identity is not None:
                         inodes.add(identity)
-                if track_parts or inventory:
+                if track_parts:
                     relative = path.relative_to(directory).as_posix()
-                    if track_parts and resource_file(directory.name, relative):
+                    if resource_file(directory.name, relative):
                         details[relative] = [length, assigned]
-                    if inventory_details is not None:
-                        inventory_details[relative] = [length, assigned]
             else:
                 skipped += 1
         except OSError as error:
@@ -174,8 +172,6 @@ def scan_disk_once(directory, track_parts=False, *, inventory=False):
     }
     if track_parts:
         result.update(file_bytes=details, error_files=error_files)
-    if inventory_details is not None:
-        result["inventory"] = inventory_details
     return result, not changed or unreadable
 
 
@@ -240,6 +236,18 @@ def explicit_process(specification):
         raise argparse.ArgumentTypeError(str(error)) from error
 
 
+def sampler_allocator_cleanup():
+    if sys.platform != "linux":
+        return None
+    import ctypes
+
+    trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+    if trim is not None:
+        trim.argtypes = [ctypes.c_size_t]
+        trim.restype = ctypes.c_int
+    return trim
+
+
 def run_sampler(options):
     if psutil.__version__ != "7.2.2":
         raise RuntimeError("psutil 7.2.2 is required")
@@ -255,12 +263,14 @@ def run_sampler(options):
         raise ValueError("process roles and identities must be distinct")
     sampler = psutil.Process()
     processes = options.process + [("sampler", sampler, sampler.create_time())]
+    release_sampler_pages = sampler_allocator_cleanup()
     previous = None
     count = 0
     next_sample = time.monotonic()
     start_fs = shutil.disk_usage(root).free
     with options.output.open("x", encoding="utf-8") as output:
         while not options.stop or not options.stop.exists():
+            released = bool(release_sampler_pages(0)) if release_sampler_pages is not None else None
             point = {"sequence": count, "wall_ns": time.time_ns(),
                      "monotonic_ns": time.monotonic_ns()}
             point["clock_findings"] = clock_discontinuities(
@@ -268,6 +278,8 @@ def run_sampler(options):
             )
             point["processes"] = {role: process_sample(process, started)
                                   for role, process, started in processes}
+            if released is not None:
+                point["sampler_released_allocator_pages"] = released
             point["disk"] = {
                 name: disk_sample(root / name, name in options.track_parts) for name in options.bucket
             }
@@ -285,7 +297,8 @@ def run_sampler(options):
                 return 2
             if options.samples and count >= options.samples:
                 return 0
-            previous = point
+            previous = {key: point[key] for key in ("wall_ns", "monotonic_ns")}
+            del point
             next_sample += options.interval
             remaining = next_sample - time.monotonic()
             if remaining <= 0:

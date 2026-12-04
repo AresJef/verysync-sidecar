@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -17,10 +18,6 @@ SPEC.loader.exec_module(SAMPLER)
 VERIFY_SPEC = importlib.util.spec_from_file_location("check_continuity", SCRIPT.with_name("check-production-continuity.py"))
 VERIFIER = importlib.util.module_from_spec(VERIFY_SPEC)
 VERIFY_SPEC.loader.exec_module(VERIFIER)
-ATTRIBUTION_SPEC = importlib.util.spec_from_file_location(
-    "production_attribution", SCRIPT.with_name("probe-production-attribution.py"))
-ATTRIBUTION = importlib.util.module_from_spec(ATTRIBUTION_SPEC)
-ATTRIBUTION_SPEC.loader.exec_module(ATTRIBUTION)
 
 
 class ResourceControls(unittest.TestCase):
@@ -53,18 +50,44 @@ class ResourceControls(unittest.TestCase):
                                   "round-49/.verysync-sidecar-copy-owner": [34, 4096]},
                    "logical_bytes": 8326, "allocated_bytes": 16384, "files": 3}
         point = {"wall_ns": 20, "disk": {"coredata": core, "backups": backups}}
-        stable = VERIFIER.account_storage(point, [facts], 0, 4120, 1)
+        index_reference = (4120, 0, 0)
+        stable = VERIFIER.account_storage(point, [facts], 0, 4120, 1, index_reference)
         self.assertEqual(stable["backups.logical_bytes"], 8192)
         self.assertEqual(stable["coredata.logical_bytes"], 2528)
         core["logical_bytes"] += 1234
-        self.assertEqual(VERIFIER.account_storage(point, [facts], 0, 4120, 1)["coredata.logical_bytes"], 3762)
+        self.assertEqual(
+            VERIFIER.account_storage(point, [facts], 0, 4120, 1, index_reference)["coredata.logical_bytes"], 3762)
         with self.assertRaisesRegex(ValueError, "one frame per independently verified write"):
-            VERIFIER.account_storage(point, [facts], 0, 4120, 0)
+            VERIFIER.account_storage(point, [facts], 0, 4120, 0, index_reference)
         with self.assertRaisesRegex(ValueError, "actual verified replacements"):
-            VERIFIER.account_storage(point, [], 0, 4120, 1)
+            VERIFIER.account_storage(point, [], 0, 4120, 1, index_reference)
         core["file_bytes"][VERIFIER.CORE_LOGS[0]][0] = 65_537
         with self.assertRaisesRegex(ValueError, "above its maintenance threshold"):
-            VERIFIER.account_storage(point, [facts], 0, 4120, 1)
+            VERIFIER.account_storage(point, [facts], 0, 4120, 1, index_reference)
+
+    def test_native_index_frames_require_the_exact_path_format_and_hour_limit(self):
+        core = {"file_bytes": {VERIFIER.CORE_LOGS[0]: [2000, 4096],
+                               "c/index-v2/main.db-wal": [12392, 16384]},
+                "logical_bytes": 14848, "allocated_bytes": 24576}
+        backups = {"file_bytes": {}, "logical_bytes": 0, "allocated_bytes": 0, "files": 0}
+        middle = VERIFIER.NS * 3600
+        point = {"wall_ns": middle, "disk": {"coredata": core, "backups": backups}}
+        reference = (4120, 2, 0)
+        self.assertEqual(
+            VERIFIER.account_storage(point, [], 0, None, 0, reference)["coredata.logical_bytes"], 456)
+        point["wall_ns"] = middle - 1
+        with self.assertRaisesRegex(ValueError, "index WAL grew faster"):
+            VERIFIER.account_storage(point, [], 0, None, 0, reference)
+        point["wall_ns"] = middle
+        core["file_bytes"]["c/index-v2/main.db-wal"][0] += 1
+        with self.assertRaisesRegex(ValueError, "index WAL length"):
+            VERIFIER.account_storage(point, [], 0, None, 0, reference)
+        core["file_bytes"]["c/index-v2/main.db-wal"] = [12392, 128 * 1024]
+        with self.assertRaisesRegex(ValueError, "index WAL allocation exceeds"):
+            VERIFIER.account_storage(point, [], 0, None, 0, reference)
+        core["file_bytes"]["c/index-v2/main.db-wal.other"] = core["file_bytes"].pop("c/index-v2/main.db-wal")
+        with self.assertRaisesRegex(ValueError, "unexpected path"):
+            VERIFIER.account_storage(point, [], 0, None, 0, reference)
 
     def test_window_bounds_identify_stability_growth_and_insufficient_data(self):
         baseline = [[99, 100, 101], [100], [101]]
@@ -114,6 +137,8 @@ class ResourceControls(unittest.TestCase):
             self.assertNotEqual(rows[0]["processes"]["sampler"]["pid"], os.getpid())
             self.assertGreater(rows[0]["processes"]["sdk"]["rss_bytes"], 0)
             self.assertEqual(rows[1]["clock_findings"], [])
+            if sys.platform == "linux":
+                self.assertIsInstance(rows[0]["sampler_released_allocator_pages"], bool)
             guarded = root / "guarded.jsonl"
             result = subprocess.run(
                 command + ["--output", str(guarded), "--reserve-bytes", str(2**63)],
@@ -121,6 +146,59 @@ class ResourceControls(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 2)
             self.assertEqual(json.loads(guarded.read_text())["stop_reason"], "volume-free-space-floor")
+
+    def test_touched_resident_growth_still_fails_the_original_rss_guard(self):
+        code = """
+import mmap
+from pathlib import Path
+import sys
+import time
+
+root = Path(sys.argv[1])
+root.joinpath('ready').touch()
+while not root.joinpath('allocate').exists():
+    time.sleep(.02)
+payload = mmap.mmap(-1, 16 * 1024**2)
+for offset in range(0, len(payload), mmap.PAGESIZE):
+    payload[offset] = 1
+root.joinpath('allocated').touch()
+while not root.joinpath('exit').exists():
+    time.sleep(.02)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            child = subprocess.Popen([sys.executable, "-c", code, str(root)])
+
+            def wait_for_file(name):
+                deadline = time.monotonic() + 7
+                while not (root / name).exists():
+                    self.assertIsNone(child.poll())
+                    self.assertLess(time.monotonic(), deadline, f"memory control did not report {name}")
+                    time.sleep(.02)
+
+            try:
+                wait_for_file("ready")
+                process = SAMPLER.psutil.Process(child.pid)
+                created = process.create_time()
+                before = SAMPLER.process_sample(process, created)["rss_bytes"]
+                (root / "allocate").touch()
+                wait_for_file("allocated")
+                grown = SAMPLER.process_sample(process, created)["rss_bytes"]
+                self.assertGreaterEqual(grown - before, 14 * 1024**2)
+                stable_windows = [[before], [before], [before]]
+                grown_windows = [[grown], [grown], [grown]]
+                stable = SAMPLER.assess_tail_windows(stable_windows, stable_windows, [before], 4096, 2**63)
+                increased = SAMPLER.assess_tail_windows(stable_windows, grown_windows, [grown], 4096, 2**63)
+                self.assertEqual(stable["classification"], "within-baseline")
+                self.assertEqual(increased["classification"], "persistent-growth")
+            finally:
+                (root / "exit").touch()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+            self.assertEqual(child.returncode, 0)
 
     def test_accounted_paths_stay_in_their_owned_bucket(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -138,53 +216,6 @@ class ResourceControls(unittest.TestCase):
             self.assertEqual(result["logical_bytes"], 24576)
             self.assertGreater(result["allocated_bytes"], result["file_bytes"]["c/.verysync-sidecar-core.log"][1])
             self.assertEqual(result["error_files"], {})
-
-    def test_diagnostic_inventory_keeps_unclassified_owned_files_separate(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            bucket = root / "coredata"
-            nested = bucket / "c"
-            nested.mkdir(parents=True)
-            (nested / ".verysync-sidecar-core.log").write_bytes(bytes(8192))
-            (nested / "unclassified.bin").write_bytes(bytes(16384))
-            (root / "unrelated.bin").write_bytes(bytes(4096))
-
-            ordinary = SAMPLER.disk_sample(bucket, track_parts=True)
-            diagnostic = SAMPLER.disk_sample(bucket, track_parts=True, inventory=True)
-
-            self.assertNotIn("inventory", ordinary)
-            self.assertEqual(diagnostic["file_bytes"], ordinary["file_bytes"])
-            self.assertEqual(diagnostic["logical_bytes"], ordinary["logical_bytes"])
-            self.assertEqual(diagnostic["allocated_bytes"], ordinary["allocated_bytes"])
-            self.assertEqual(diagnostic["inventory"]["c/unclassified.bin"][0], 16384)
-            self.assertEqual(set(diagnostic["inventory"]),
-                             {"c/.verysync-sidecar-core.log", "c/unclassified.bin"})
-
-    def test_diagnostic_wal_header_rejects_wrong_length_and_non_sqlite_data(self):
-        with tempfile.TemporaryDirectory() as directory:
-            wal = Path(directory) / "fixture.wal"
-            header = b"".join(value.to_bytes(4, "big") for value in (0x377F0682, 3007000, 4096))
-            wal.write_bytes(header + bytes(20 + 4120))
-            seen = ATTRIBUTION.sqlite_header(wal, wal.stat().st_size)
-            self.assertEqual(seen, {"state": "measured", "page_bytes": 4096,
-                                    "frame_bytes": 4120, "frames": 1, "size": 4152})
-            self.assertEqual(ATTRIBUTION.sqlite_header(wal, 32), {"state": "changed"})
-            wal.write_bytes(bytes(4152))
-            self.assertEqual(ATTRIBUTION.sqlite_header(wal, 4152), {"state": "unrecognized"})
-
-    def test_diagnostic_rss_is_bound_to_the_expected_creation_time(self):
-        process = SAMPLER.psutil.Process()
-        identity = {"pid": process.pid, "creation_time": process.create_time()}
-        observed = ATTRIBUTION.private_memory(identity)
-        self.assertEqual(observed["state"], "measured")
-        self.assertGreater(observed["bytes"]["rss"], 0)
-        with patch.object(SAMPLER.psutil.Process, "memory_full_info", side_effect=SAMPLER.psutil.AccessDenied):
-            basic = ATTRIBUTION.private_memory(identity)
-        self.assertEqual(basic["detail"], {"state": "unavailable", "reason": "AccessDenied"})
-        self.assertGreater(basic["bytes"]["rss"], 0)
-        self.assertNotIn("uss", basic["bytes"])
-        identity["creation_time"] -= 1
-        self.assertEqual(ATTRIBUTION.private_memory(identity), {"state": "different-process"})
 
     def test_disk_allocation_counts_a_hard_link_once(self):
         with tempfile.TemporaryDirectory() as directory:
