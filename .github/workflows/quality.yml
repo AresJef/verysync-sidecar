@@ -19,7 +19,6 @@ env:
 
 jobs:
   quality:
-    if: github.ref != 'refs/heads/ci/formal-candidate/production-32-4ac0c188' || !startsWith(github.event.head_commit.message, '[section32-pilot]')
     name: Format, build, lint and docs
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -41,7 +40,6 @@ jobs:
         run: python3 scripts/run-dependency-audit.py --toolchain 1.99.1
 
   msrv:
-    if: github.ref != 'refs/heads/ci/formal-candidate/production-32-4ac0c188' || !startsWith(github.event.head_commit.message, '[section32-pilot]')
     name: Minimum Rust 1.85
     runs-on: ubuntu-24.04
     timeout-minutes: 15

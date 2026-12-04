@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::Write,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -38,8 +38,7 @@ impl RunMode {
     fn parse(scope: &str) -> TestResult<Self> {
         let value = match scope {
             "smoke" => (1, 2, 20, 25, 35, 1, 2),
-            "calibration" => (3, 1200, 35, 45, 300, 4, 300),
-            "diagnostic" => (6, 180, 45, 75, 120, 2, 120),
+            "calibration" => (3, 1200, 35, 45, 360, 1, 300),
             "hosted" => (8, 1200, 600, 600, 600, 4, 300),
             "local" => (48, 1200, 600, 600, 600, 4, 300),
             _ => return Err("unknown continuous-run scope".into()),
@@ -158,14 +157,9 @@ async fn exercise(
     journal.log(json!({"event":"warmup", "elapsed_ms":0}))?;
     let mut standby = None;
     if scope != "smoke" {
-        // Establish the two-copy retention footprint before any measured round.
-        // Both the calibration and the formal run get independent same-shape warm-up.
-        let seeds: &[u8] = if scope == "diagnostic" {
-            &[0, 49, 50]
-        } else {
-            &[0, 50]
-        };
-        for &seed in seeds {
+        // Retire the initial snapshot so the two measured copies both contain
+        // state from reopen, as they will after the periodic backup rotates.
+        for seed in [0, 49, 50] {
             let result = tokio::time::timeout_at(
                 clock + mode.warmup,
                 backup_round(root, seed, &mut standby),
@@ -173,6 +167,43 @@ async fn exercise(
             .await??;
             journal.log(json!({"event":"warmup_backup","round":seed,
                 "elapsed_ms":elapsed(clock),"result":result}))?;
+        }
+        // Give both processes the same real operation mix before measuring
+        // residency. These effects are separate from the scored round count.
+        for (number, offset) in [60, 360, 660].into_iter().enumerate() {
+            if !hold_until(root, clock + Duration::from_secs(offset), clock, journal).await? {
+                return Ok(false);
+            }
+            let normal = tokio::time::timeout_at(
+                clock + Duration::from_secs(offset + 35),
+                active_work(
+                    core,
+                    &remote,
+                    root,
+                    &secret,
+                    &core.client().instance().device_id,
+                    &fixtures,
+                ),
+            )
+            .await??;
+            if !hold_until(
+                root,
+                clock + Duration::from_secs(offset + 35),
+                clock,
+                journal,
+            )
+            .await?
+            {
+                return Ok(false);
+            }
+            let faults = tokio::time::timeout_at(
+                clock + Duration::from_secs(offset + 80),
+                fault_work(core, &profile, &remote, &root.join("staging")),
+            )
+            .await??;
+            assert_eq!(fs::read_dir(root.join("staging"))?.count(), 0);
+            journal.log(json!({"event":"warmup_effects","round":number + 1,
+                "elapsed_ms":elapsed(clock),"normal":normal,"faults":faults}))?;
         }
     }
     if !hold_until(root, clock + mode.warmup, clock, journal).await? {
@@ -195,23 +226,10 @@ async fn exercise(
         }
         journal.log(json!({"event":"faults","round":round,"elapsed_ms":elapsed(clock)}))?;
         let faults_stop = stop + mode.faults;
-        let faults = tokio::time::timeout_at(faults_stop, async {
-            let mut outcomes = verified_file_download::continuous_download_faults(
-                core,
-                &profile,
-                &remote,
-                &root.join("staging"),
-            )
-            .await?;
-            let mutation =
-                super::production_upload_fault::run(core, &profile, &remote, &root.join("staging"))
-                    .await?;
-            outcomes
-                .as_array_mut()
-                .ok_or("expected download fault evidence")?
-                .push(mutation);
-            TestResult::Ok(outcomes)
-        })
+        let faults = tokio::time::timeout_at(
+            faults_stop,
+            fault_work(core, &profile, &remote, &root.join("staging")),
+        )
         .await??;
         journal.log(json!({"event":"fault_effects","round":round,"result":faults,"elapsed_ms":elapsed(clock)}))?;
         if !hold_until(root, faults_stop, clock, journal).await? {
@@ -235,6 +253,7 @@ async fn exercise(
         assert_eq!(core.client().instance().device_id, sentinel);
         journal.log(json!({"event":"round_complete","round":round,"elapsed_ms":elapsed(clock),
             "staging_empty":true, "primary_identity_unchanged":true,
+            "history_wal_frame_bytes":history_wal_frame_bytes(root)?,
             "log_health":core.log_health().map(|state| json!({"failed":state.failed_truncations,
                 "successful":state.successful_truncations,"last_attempt_succeeded":state.last_attempt_succeeded})),
         }))?;
@@ -243,6 +262,46 @@ async fn exercise(
         clock + mode.warmup + (mode.active + mode.faults + mode.idle) * u32::from(mode.rounds);
     journal.log(json!({"event":"cooldown","elapsed_ms":elapsed(clock)}))?;
     hold_until(root, formal_end + mode.cooldown, clock, journal).await
+}
+
+async fn fault_work(
+    core: &ManagedInstance,
+    profile: &Path,
+    remote: &ResourcePath,
+    staging: &Path,
+) -> TestResult<Value> {
+    let mut outcomes =
+        verified_file_download::continuous_download_faults(core, profile, remote, staging).await?;
+    let mutation = super::production_upload_fault::run(core, profile, remote, staging).await?;
+    outcomes
+        .as_array_mut()
+        .ok_or("expected download fault evidence")?
+        .push(mutation);
+    Ok(outcomes)
+}
+
+fn history_wal_frame_bytes(root: &Path) -> TestResult<Option<u32>> {
+    let path = root
+        .join("coredata")
+        .join("c")
+        .join("history")
+        .join("recent.db-wal");
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if file.metadata()?.len() == 0 {
+        return Ok(None);
+    }
+    let mut header = [0; 12];
+    file.read_exact(&mut header)?;
+    let magic = u32::from_be_bytes(header[0..4].try_into()?);
+    let version = u32::from_be_bytes(header[4..8].try_into()?);
+    let page_size = u32::from_be_bytes(header[8..12].try_into()?);
+    assert!(matches!(magic, 0x377f0682 | 0x377f0683) && version == 3007000);
+    assert!((512..=65536).contains(&page_size) && page_size.is_power_of_two());
+    Ok(Some(page_size + 24))
 }
 
 async fn active_work(
@@ -362,7 +421,7 @@ async fn backup_round(
         .backup_state(StateBackupOptions::new(&newest)?)
         .await?;
     let pin = saved.info().manifest_sha256;
-    let reopened = StateBackup::open(newest, pin, timeout).await?;
+    let reopened = StateBackup::open(&newest, pin, timeout).await?;
     let restore_path = root.join("witnesses").join(format!("round-{round:02}"));
     let verified = reopened.verify_recovery(&restore_path, timeout).await?;
     assert_eq!(verified.device_id(), &id);
@@ -376,11 +435,27 @@ async fn backup_round(
         preview_state_copy_cleanup(&backups, policy, Some(&verified), 32, timeout).await?;
     let cleaned = apply_state_copy_cleanup(preview, timeout).await?;
     assert!(cleaned.error.is_none() && cleaned.preserved == 0);
+    let mut retained = Vec::new();
+    for entry in fs::read_dir(&backups)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            retained.push(
+                entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| "unexpected snapshot name")?,
+            );
+        }
+    }
+    retained.sort_unstable();
     let readback = verified.verified_files();
     fs::remove_dir_all(restore_path)?;
     Ok(
         json!({"normal_secondary_exit":true,"secondary_pid":pid,"pin":pin,"verified_files":readback.0,
-        "verified_bytes":readback.1,"backup_removals":cleaned.removed,"sentinel_equal":true}),
+        "verified_bytes":readback.1,"backup_removals":cleaned.removed,"sentinel_equal":true,
+        "retained_snapshots":retained,
+        "manifest_bytes":fs::metadata(newest.join("manifest.json"))?.len(),
+        "copy_owner_bytes":fs::metadata(newest.join(".verysync-sidecar-copy-owner"))?.len()}),
     )
 }
 

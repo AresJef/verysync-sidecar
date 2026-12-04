@@ -5,6 +5,7 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
+from statistics import median
 import sys
 
 
@@ -19,6 +20,9 @@ def read_module(name, filename):
 runner = read_module("production_runner", "run-production-reliability.py")
 sampler = read_module("production_sampler", "sample-production-resources.py")
 NS = 10**9
+HISTORY_WAL = "c/history/recent.db-wal"
+CORE_LOGS = ("c/.verysync-sidecar-core.log", "secondary/.verysync-sidecar-core.log")
+SECONDARY_GENERATION = "secondary/.verysync-sidecar-generation"
 
 
 def check(condition, description):
@@ -32,6 +36,58 @@ def read_json(path):
 
 def read_jsonl(path):
     return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+
+def wal_frames(logical, frame_size):
+    if logical == 0:
+        return 0
+    check(frame_size and logical >= 32 and (logical - 32) % frame_size == 0,
+          "history WAL length does not match the witnessed SQLite format")
+    return (logical - 32) // frame_size
+
+
+def account_storage(point, backups, warm_frames, frame_size, verified_writes):
+    core = point["disk"]["coredata"]
+    copies = point["disk"]["backups"]
+    core_parts = core["file_bytes"]
+    backup_parts = copies["file_bytes"]
+    check(set(core_parts) <= sampler.CORE_RESOURCE_FILES, "unexpected path used for core accounting")
+    present = [row for row in backups if row["unix_ns"] <= point["wall_ns"]][-2:]
+    expected_metadata = {}
+    verified_payload = 0
+    verified_files = 0
+    for row in present:
+        label = f"round-{row['round']:02d}"
+        data = row["result"]
+        expected_metadata[f"{label}/manifest.json"] = data["manifest_bytes"]
+        expected_metadata[f"{label}/.verysync-sidecar-copy-owner"] = data["copy_owner_bytes"]
+        verified_payload += data["verified_bytes"]
+        verified_files += data["verified_files"]
+    check({key: sizes[0] for key, sizes in backup_parts.items()} == expected_metadata,
+          "quiet backup metadata does not belong to the actual verified replacements")
+    check(copies["files"] == verified_files + len(backup_parts)
+          and copies["logical_bytes"] == verified_payload + sum(expected_metadata.values()),
+          "quiet backup inventory has missing files or unaccounted bytes")
+    for name in CORE_LOGS:
+        if name in core_parts:
+            check(0 <= core_parts[name][0] <= 64 * 1024,
+                  f"{name}: native capture remains above its maintenance threshold at idle")
+    check(CORE_LOGS[0] in core_parts and (not present or CORE_LOGS[1] in core_parts),
+          "quiet native capture size is missing")
+    secondary = core_parts.get(SECONDARY_GENERATION)
+    check((not present and secondary is None) or (secondary and 0 < secondary[0] <= 1024),
+          "secondary generation record exceeds the stopped reader's verified limit")
+    logical_wal = core_parts.get(HISTORY_WAL, (0, 0))[0]
+    frames = wal_frames(logical_wal, frame_size)
+    check(frames <= warm_frames + verified_writes,
+          "history WAL grew by more than one frame per independently verified write")
+    result = {}
+    for name, bucket, parts in (("coredata", core, core_parts), ("backups", copies, backup_parts)):
+        for slot, metric in enumerate(("logical_bytes", "allocated_bytes")):
+            value = bucket[metric] - sum(part[slot] for part in parts.values())
+            check(value >= 0, "qualified resource parts exceed the original measured total")
+            result[f"{name}.{metric}"] = value
+    return result
 
 
 def run_facts(root):
@@ -80,21 +136,12 @@ def run_facts(root):
         check([row["round"] for row in rows] == list(range(1, rounds + 1)),
               f"{name} missing, duplicate or out of order")
         round_rows[name] = rows
-    for number in range(rounds):
-        stages = [rows[number]["elapsed_ms"] for rows in round_rows.values()]
-        check(stages == sorted(stages), f"stage order differs in round {number+1}")
-        start = (warm + number * span) * 1000
-        check(stages[0] >= start and stages[-1] >= start + span*1000,
-              f"fixed workload interval shortened in round {number+1}")
-        check(stages[1] <= start + normal*1000 + 1000 and stages[3] <= start + (normal+faults)*1000 + 1000,
-              f"work ran outside its scheduled phase in round {number+1}")
-        operations = round_rows["active_effects"][number]["result"]
+    def workload(operations, cases, number):
         actual = operations["files"]
         check(len(actual) == 4 and {row["file"]: (row["bytes"], row["sha256"]) for row in actual} == expected
               and all(row["data_requests"] == 1 for row in actual), f"file bytes, digest or counts differ in round {number+1}")
         check((operations["status_reads"], operations["borrowed_reconnects"], operations["subscription_closes"])
               == (80, 4, 4), f"query or lifecycle counts differ in round {number+1}")
-        cases = round_rows["fault_effects"][number]["result"]
         check([row["fault"] for row in cases] == ["cancel", "abort", "body_reply_interrupted", "mutation_reply_lost"],
               f"missing the measured fault paths in round {number+1}")
         for fault, custody in zip(cases, ("RetainedByCaller", "Abandoned")):
@@ -108,20 +155,55 @@ def run_facts(root):
         check(mutation["modifying_requests"] == 1 and mutation["observed_reads"] == 7
               and mutation["native_status"] == 200 and not mutation["response_complete"]
               and mutation["current_effect_matches"], f"lost mutation reply or readback differs in round {number+1}")
+
+    warmup_effects = events("warmup_effects")
+    check([row["round"] for row in warmup_effects] == ([] if scope == "smoke" else [1, 2, 3]),
+          "the calibration and formal processes did not run the common warmup mix")
+    for row, offset in zip(warmup_effects, (60, 360, 660)):
+        check(offset * 1000 <= row["elapsed_ms"] < (offset + 80) * 1000,
+              "warmup operations ran outside their declared slot")
+        workload(row["normal"], row["faults"], row["round"] - 1)
+    for number in range(rounds):
+        stages = [rows[number]["elapsed_ms"] for rows in round_rows.values()]
+        check(stages == sorted(stages), f"stage order differs in round {number+1}")
+        start = (warm + number * span) * 1000
+        check(stages[0] >= start and stages[-1] >= start + span*1000,
+              f"fixed workload interval shortened in round {number+1}")
+        check(stages[1] <= start + normal*1000 + 1000 and stages[3] <= start + (normal+faults)*1000 + 1000,
+              f"work ran outside its scheduled phase in round {number+1}")
+        workload(round_rows["active_effects"][number]["result"], round_rows["fault_effects"][number]["result"], number)
         finish = round_rows["round_complete"][number]
         check(finish["staging_empty"] and finish["primary_identity_unchanged"],
               f"data ownership or primary identity failed in round {number+1}")
+        check(finish["log_health"] and finish["log_health"]["failed"] == 0,
+              f"native capture maintenance failed in round {number+1}")
 
-    expected_backup_rounds = [1] if scope == "smoke" else list(range(4, rounds + 1, 4))
+    backup_every = 1 if scope in {"smoke", "calibration"} else 4
+    expected_backup_rounds = list(range(backup_every, rounds + 1, backup_every))
     backups = events("backup")
     check([row["round"] for row in backups] == expected_backup_rounds, "expected backup round was missing")
-    check([row["round"] for row in events("warmup_backup")] == ([] if scope == "smoke" else [0, 50]),
+    warmup_backups = events("warmup_backup")
+    check([row["round"] for row in warmup_backups] == ([] if scope == "smoke" else [0, 49, 50]),
           "the calibrated two-copy backup footprint was not established")
-    for backup in backups + events("warmup_backup"):
+    rotations = warmup_backups + backups
+    for number, backup in enumerate(rotations):
         facts = backup["result"]
         check(facts["normal_secondary_exit"] and facts["sentinel_equal"] and facts["verified_files"] > 0
               and facts["secondary_pid"] != processes["engine"]["pid"],
               "a backup did not restore and verify the separate native state")
+        check(facts["backup_removals"] == int(number >= 2), "rotation did not retain exactly two verified backups")
+        expected_retained = sorted(f"round-{row['round']:02d}" for row in rotations[max(0, number - 1):number + 1])
+        check(facts["retained_snapshots"] == expected_retained,
+              f"rotation retained a snapshot out of order after round {backup['round']}")
+        check(0 < facts["manifest_bytes"] <= 16 * 1024**2 and facts["copy_owner_bytes"] > 0,
+              "backup metadata sizing evidence is missing")
+    if scope != "smoke":
+        check(warmup_backups[-1]["elapsed_ms"] < 1000 * warm,
+              "the comparable backup pair was not established before the first round")
+        for backup in backups:
+            round_end = (warm + backup["round"] * span) * 1000
+            check(backup["elapsed_ms"] <= round_end - 300_000,
+                  f"backup rotation crossed the start of idle tail {backup['round']}")
 
     start_ns = starts[0]["unix_ns"]
     end_ns = end[0]["unix_ns"]
@@ -170,24 +252,57 @@ def run_facts(root):
     cooldown = [point for point in raw_samples if end_ns <= point["wall_ns"] < stops[0]["unix_ns"]
                 and all("rss_bytes" in info for info in point["processes"].values())
                 and all(not info["errors"] for info in point["disk"].values())]
+    if scope != "smoke":
+        header_frames = {row["history_wal_frame_bytes"] for row in round_rows["round_complete"]
+                         if row["history_wal_frame_bytes"] is not None}
+        check(len(header_frames) <= 1, "the owned SQLite WAL format changed during collection")
+        frame_size = next(iter(header_frames), None)
+        first_active = round_rows["active"][0]["unix_ns"]
+        before = [point for point in points if point["wall_ns"] < first_active][-3:]
+        check(len(before) == 3, "missing pre-workload quiet WAL observations")
+        warm_frames = max(wal_frames(point["disk"]["coredata"]["file_bytes"].get(HISTORY_WAL, (0, 0))[0], frame_size)
+                          for point in before)
+        write_events = [row["unix_ns"] for row in round_rows["fault_effects"]]
+        warm_tail = [point for point in points if first_active - 300 * NS <= point["wall_ns"] < first_active]
+        check(len(warm_tail) >= 9, "missing the five-minute RSS reference for these same processes")
+        warm_rss = {role: median(point["processes"][role]["rss_bytes"] for point in warm_tail)
+                    for role in ("sdk", "engine", "sampler")}
+        attributed = {"warm_wal_frames": warm_frames, "frame_bytes": frame_size,
+                      "recorded_writes": len(write_events), "quiet_samples": 0,
+                      "warm_rss_samples": len(warm_tail), "warm_rss_bytes": warm_rss,
+                      "largest_quiet_core_parts": {}}
+        for point in {row["sequence"]: row for window in idle_windows + [cooldown] for row in window}.values():
+            writes = sum(timestamp <= point["wall_ns"] for timestamp in write_events)
+            point["comparable_storage"] = account_storage(point, rotations, warm_frames, frame_size, writes)
+            point["warm_rss_bytes"] = warm_rss
+            attributed["quiet_samples"] += 1
+            for name, (logical, allocated) in point["disk"]["coredata"]["file_bytes"].items():
+                limit = attributed["largest_quiet_core_parts"].get(name, [0, 0])
+                attributed["largest_quiet_core_parts"][name] = [max(limit[0], logical), max(limit[1], allocated)]
+        identity = {**identity, "resource_reference": attributed}
     return identity, points, idle_windows, cooldown
 
 
-def metrics(window):
+def metrics(window, comparable=False):
     result = {}
     for item in window:
         for role, values in item["processes"].items():
             for name in ("rss_bytes", "fds", "handles"):
                 if name in values:
-                    result.setdefault(f"{role}.{name}", []).append(values[name])
+                    amount = values[name]
+                    if comparable and name == "rss_bytes":
+                        amount -= item["warm_rss_bytes"][role]
+                    result.setdefault(f"{role}.{name}", []).append(amount)
         for bucket, values in item["disk"].items():
             for name in ("files", "logical_bytes", "allocated_bytes"):
+                key = f"{bucket}.{name}"
                 if values[name] is not None:
-                    result.setdefault(f"{bucket}.{name}", []).append(values[name])
+                    amount = item["comparable_storage"].get(key, values[name]) if comparable else values[name]
+                    result.setdefault(key, []).append(amount)
     return result
 
 
-def compare(formal, baseline):
+def compare(formal, baseline, comparable):
     identity, _, windows, cold = formal
     calibration, _, stable, _ = baseline
     for key in ("commit", "tree", "crate_sha256", "engine_sha256", "sdk_binary_sha256",
@@ -196,9 +311,9 @@ def compare(formal, baseline):
     check(calibration["scope"] == "calibration" and len(stable) >= 3,
           "resource comparison requires at least three correct calibration windows")
     check(len(cold) >= 8, "the cooldown did not capture the required final resource observations")
-    data = [metrics(window) for window in stable]
-    finish = [metrics(window) for window in windows[-3:]]
-    cool = metrics(cold)
+    data = [metrics(window, comparable) for window in stable]
+    finish = [metrics(window, comparable) for window in windows[-3:]]
+    cool = metrics(cold, comparable)
     comparisons = {}
     for name in data[0]:
         if name.startswith("instruments."):
@@ -226,7 +341,15 @@ def main():
     scope = identity["scope"]
     if scope in {"hosted", "local"} and args.baseline is None:
         raise ValueError("formal verification requires its independent calibration root")
-    comparison = compare(observed, run_facts(args.baseline)) if args.baseline else {}
+    raw_comparison = {}
+    comparison = {}
+    if args.baseline:
+        baseline = run_facts(args.baseline)
+        raw_comparison = compare(observed, baseline, comparable=False)
+        comparison = compare(observed, baseline, comparable=True)
+        for name, measurement in raw_comparison.items():
+            if measurement["classification"] == "hard-limit":
+                comparison[name] = measurement
     failures = [name for name, result in comparison.items() if result["classification"] not in
                 {"within-baseline", "recovered"}]
     result = {
@@ -234,6 +357,7 @@ def main():
         "rounds": len(windows), "samples": len(points), "cooldown_samples": len(cooldown),
         "tail_counts": [len(window) for window in windows], "resource_comparisons": comparison,
         "resource_failures": failures, "verdict": "failed" if failures else "verified",
+        "raw_resource_comparisons": raw_comparison, "resource_reference": identity.get("resource_reference"),
     }
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(result, output, indent=2, sort_keys=True)

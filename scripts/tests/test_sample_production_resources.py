@@ -14,9 +14,54 @@ SCRIPT = Path(__file__).resolve().parents[1] / "sample-production-resources.py"
 SPEC = importlib.util.spec_from_file_location("sample_production_resources", SCRIPT)
 SAMPLER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SAMPLER)
+VERIFY_SPEC = importlib.util.spec_from_file_location("check_continuity", SCRIPT.with_name("check-production-continuity.py"))
+VERIFIER = importlib.util.module_from_spec(VERIFY_SPEC)
+VERIFY_SPEC.loader.exec_module(VERIFIER)
 
 
 class ResourceControls(unittest.TestCase):
+    def test_rss_comparison_uses_each_owned_process_warm_reference(self):
+        def windows(warm, observed):
+            return [[{"processes": {"sdk": {"rss_bytes": value}}, "disk": {},
+                      "warm_rss_bytes": {"sdk": warm}}] for value in observed]
+
+        def observed(warm, values):
+            return [VERIFIER.metrics(window, comparable=True)["sdk.rss_bytes"] for window in windows(warm, values)]
+
+        reference = observed(1_000_000, (1_000_000, 1_001_000, 999_000))
+        stable = observed(2_000_000, (2_000_000, 2_001_000, 2_000_000))
+        growing = observed(2_000_000, (2_020_000, 2_040_000, 2_060_000))
+        limit = 2**63
+        self.assertEqual(SAMPLER.assess_tail_windows(reference, stable, [0], 4096, limit)["classification"],
+                         "within-baseline")
+        self.assertEqual(SAMPLER.assess_tail_windows(reference, growing, [60000], 4096, limit)["classification"],
+                         "persistent-growth")
+
+    def test_owned_storage_is_reconciled_without_absorbing_unknown_growth(self):
+        facts = {"round": 49, "unix_ns": 10, "result": {"verified_bytes": 8192, "verified_files": 1,
+                 "manifest_bytes": 100, "copy_owner_bytes": 34}}
+        core = {"file_bytes": {VERIFIER.CORE_LOGS[0]: [1000, 4096],
+                               VERIFIER.CORE_LOGS[1]: [2000, 4096],
+                               VERIFIER.SECONDARY_GENERATION: [320, 4096],
+                               VERIFIER.HISTORY_WAL: [4152, 8192]},
+                "logical_bytes": 10000, "allocated_bytes": 24576}
+        backups = {"file_bytes": {"round-49/manifest.json": [100, 4096],
+                                  "round-49/.verysync-sidecar-copy-owner": [34, 4096]},
+                   "logical_bytes": 8326, "allocated_bytes": 16384, "files": 3}
+        point = {"wall_ns": 20, "disk": {"coredata": core, "backups": backups}}
+        stable = VERIFIER.account_storage(point, [facts], 0, 4120, 1)
+        self.assertEqual(stable["backups.logical_bytes"], 8192)
+        self.assertEqual(stable["coredata.logical_bytes"], 2528)
+        core["logical_bytes"] += 1234
+        self.assertEqual(VERIFIER.account_storage(point, [facts], 0, 4120, 1)["coredata.logical_bytes"], 3762)
+        with self.assertRaisesRegex(ValueError, "one frame per independently verified write"):
+            VERIFIER.account_storage(point, [facts], 0, 4120, 0)
+        with self.assertRaisesRegex(ValueError, "actual verified replacements"):
+            VERIFIER.account_storage(point, [], 0, 4120, 1)
+        core["file_bytes"][VERIFIER.CORE_LOGS[0]][0] = 65_537
+        with self.assertRaisesRegex(ValueError, "above its maintenance threshold"):
+            VERIFIER.account_storage(point, [facts], 0, 4120, 1)
+
     def test_window_bounds_identify_stability_growth_and_insufficient_data(self):
         baseline = [[99, 100, 101], [100], [101]]
         compare = lambda tail, cooldown: SAMPLER.assess_tail_windows(
@@ -73,21 +118,57 @@ class ResourceControls(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertEqual(json.loads(guarded.read_text())["stop_reason"], "volume-free-space-floor")
 
-    def test_diagnostic_paths_reconcile_with_only_owned_bucket(self):
+    def test_accounted_paths_stay_in_their_owned_bucket(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             bucket = root / "coredata"
-            nested = bucket / "primary"
+            nested = bucket / "c"
             nested.mkdir(parents=True)
-            (nested / "expected.log").write_bytes(bytes(8192))
-            (bucket / "empty").touch()
+            (nested / ".verysync-sidecar-core.log").write_bytes(bytes(8192))
+            (nested / "unclassified.log").write_bytes(bytes(16384))
             (root / "outside").write_bytes(b"outside the bucket")
-            result = SAMPLER.disk_sample(bucket, include_details=True)
-            self.assertEqual(set(result["file_bytes"]), {"primary/expected.log", "empty"})
-            self.assertEqual(result["file_bytes"]["primary/expected.log"][0], 8192)
-            self.assertEqual(result["logical_bytes"], sum(row[0] for row in result["file_bytes"].values()))
-            self.assertEqual(result["allocated_bytes"], sum(row[1] for row in result["file_bytes"].values()))
+            result = SAMPLER.disk_sample(bucket, track_parts=True)
+            self.assertEqual(set(result["file_bytes"]), {"c/.verysync-sidecar-core.log"})
+            self.assertEqual(result["file_bytes"]["c/.verysync-sidecar-core.log"][0], 8192)
+            self.assertEqual(result["files"], 2)
+            self.assertEqual(result["logical_bytes"], 24576)
+            self.assertGreater(result["allocated_bytes"], result["file_bytes"]["c/.verysync-sidecar-core.log"][1])
             self.assertEqual(result["error_files"], {})
+
+    def test_disk_allocation_counts_a_hard_link_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / "original"
+            original.write_bytes(bytes(8192))
+            one = SAMPLER.disk_sample(root)
+            os.link(original, root / "alias")
+            both = SAMPLER.disk_sample(root)
+            self.assertEqual(both["files"], 2)
+            self.assertEqual(both["logical_bytes"], 2 * one["logical_bytes"])
+            self.assertIsNotNone(one["allocated_bytes"])
+            self.assertEqual(both["allocated_bytes"], one["allocated_bytes"])
+
+    @unittest.skipUnless(os.name == "nt", "checks the native Windows file information query")
+    def test_windows_counts_same_handle_sizes_after_a_write_between_stat_and_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            file = root / "growing.log"
+            file.write_bytes(bytes(8192))
+            initial = file.lstat()
+            real = SAMPLER.file_measurement
+
+            def grow_then_read(path, metadata):
+                self.assertEqual(metadata.st_size, initial.st_size)
+                with path.open("ab") as output:
+                    output.write(bytes(8192))
+                return real(path, metadata)
+
+            with patch.object(SAMPLER, "file_measurement", side_effect=grow_then_read):
+                result = SAMPLER.disk_sample(root)
+            self.assertEqual(result["discarded_scans"], [])
+            self.assertEqual(result["errors"], {})
+            self.assertEqual(result["logical_bytes"], 16384)
+            self.assertGreaterEqual(result["allocated_bytes"], 16384)
 
     @unittest.skipIf(os.name == "nt", "symlink creation can require Windows privileges")
     def test_disk_observer_preserves_and_does_not_follow_external_links(self):
@@ -127,13 +208,13 @@ class ResourceControls(unittest.TestCase):
             self.assertEqual(observed["errors"], {})
             self.assertEqual(observed["discarded_scans"], [{"2": 1}])
 
-            with patch.object(SAMPLER, "allocated_bytes", side_effect=PermissionError(13, "fixture")):
+            with patch.object(SAMPLER, "file_measurement", side_effect=PermissionError(13, "fixture")):
                 observed = SAMPLER.disk_sample(bucket)
             self.assertIsNone(observed["allocated_bytes"])
             self.assertEqual(observed["errors"], {"13": 1})
             self.assertEqual(observed["discarded_scans"], [])
 
-            with patch.object(SAMPLER, "allocated_bytes", side_effect=SAMPLER.DiskScanChanged):
+            with patch.object(SAMPLER, "file_measurement", side_effect=SAMPLER.DiskScanChanged):
                 observed = SAMPLER.disk_sample(bucket)
             self.assertIsNone(observed["allocated_bytes"])
             self.assertEqual(observed["errors"], {"DiskScanChanged": 1})

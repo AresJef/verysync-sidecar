@@ -2,8 +2,6 @@
 """Observe only registered test processes and disjoint directories in a test root."""
 
 import argparse
-import ctypes
-import gc
 import json
 import math
 import os
@@ -22,10 +20,26 @@ class DiskScanChanged(OSError):
     """A file disappeared or changed length during an otherwise readable scan."""
 
 
-def allocated_bytes(path, metadata):
-    if os.name != "nt":
-        return metadata.st_blocks * 512
+CORE_RESOURCE_FILES = frozenset({
+    "c/.verysync-sidecar-core.log", "c/history/recent.db-wal",
+    "secondary/.verysync-sidecar-core.log", "secondary/.verysync-sidecar-generation",
+})
+BACKUP_METADATA = re.compile(r"round-[0-9]{2}/(?:manifest\.json|\.verysync-sidecar-copy-owner)")
+
+
+def resource_file(bucket, relative):
+    if bucket == "coredata":
+        return relative in CORE_RESOURCE_FILES
+    return bucket == "backups" and BACKUP_METADATA.fullmatch(relative) is not None
+
+
+if os.name == "nt":
+    import ctypes
     from ctypes import wintypes
+
+    FILE_STANDARD_INFO = 1
+    FILE_ATTRIBUTE_TAG_INFO = 9
+    FILE_ID_INFO = 18
 
     class FileStandardInfo(ctypes.Structure):
         _fields_ = [("allocation_size", ctypes.c_longlong),
@@ -33,6 +47,12 @@ def allocated_bytes(path, metadata):
                     ("links", wintypes.DWORD),
                     ("delete_pending", ctypes.c_byte),
                     ("directory", ctypes.c_byte)]
+
+    class FileAttributeTagInfo(ctypes.Structure):
+        _fields_ = [("attributes", wintypes.DWORD), ("reparse_tag", wintypes.DWORD)]
+
+    class FileIdInfo(ctypes.Structure):
+        _fields_ = [("volume_serial", ctypes.c_ulonglong), ("file_id", ctypes.c_ubyte * 16)]
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     open_file = kernel.CreateFileW
@@ -45,42 +65,57 @@ def allocated_bytes(path, metadata):
     close = kernel.CloseHandle
     close.argtypes = [wintypes.HANDLE]
     close.restype = wintypes.BOOL
+
+
+def file_measurement(path, metadata):
+    if os.name != "nt":
+        identity = (metadata.st_dev, metadata.st_ino) if metadata.st_ino else None
+        return metadata.st_size, metadata.st_blocks * 512, identity
+
     # FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING,
-    # FILE_FLAG_OPEN_REPARSE_POINT. Use the allocation counter for this handle.
+    # FILE_FLAG_OPEN_REPARSE_POINT. Do not follow a replaced file as a link.
     handle = open_file(str(path), 0x80, 7, None, 3, 0x00200000, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        record = FileStandardInfo()
-        if not read_info(handle, 1, ctypes.byref(record), ctypes.sizeof(record)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        if record.directory:
-            raise OSError("a file became a directory during the allocation read")
-        if record.end_of_file != metadata.st_size:
-            raise DiskScanChanged("file changed during the allocation read")
-        return record.allocation_size
+        standard = FileStandardInfo()
+        attributes = FileAttributeTagInfo()
+        identity = FileIdInfo()
+        records = ((FILE_STANDARD_INFO, standard), (FILE_ATTRIBUTE_TAG_INFO, attributes),
+                   (FILE_ID_INFO, identity))
+        for kind, record in records:
+            if not read_info(handle, kind, ctypes.byref(record), ctypes.sizeof(record)):
+                raise ctypes.WinError(ctypes.get_last_error())
+        if (standard.directory or standard.delete_pending
+                or attributes.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise DiskScanChanged("file changed type or was removed during the allocation read")
+        file_key = (identity.volume_serial, bytes(identity.file_id))
+        # FILE_STANDARD_INFO reports EOF and allocated size for the same handle.
+        if standard.end_of_file < 0 or standard.allocation_size < 0:
+            raise OSError("Windows reported an invalid file size")
+        return standard.end_of_file, standard.allocation_size, file_key
     finally:
         close(handle)
 
 
-def disk_sample(directory, include_details=False):
+def disk_sample(directory, track_parts=False):
     retries = []
     retry_details = []
     for _ in range(3):
-        result, stable = scan_disk_once(directory, include_details)
+        result, stable = scan_disk_once(directory, track_parts)
         if stable:
             break
         if len(retries) < 2:
             retries.append(result["errors"])
-            if include_details:
+            if track_parts:
                 retry_details.append(result["error_files"])
     result["discarded_scans"] = retries
-    if include_details:
+    if track_parts:
         result["discarded_error_files"] = retry_details
     return result
 
 
-def scan_disk_once(directory, include_details=False):
+def scan_disk_once(directory, track_parts=False):
     files = logical = allocated = skipped = 0
     errors = {}
     changed = False
@@ -97,29 +132,33 @@ def scan_disk_once(directory, include_details=False):
                 stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
             )
             if stat.S_ISLNK(metadata.st_mode) or is_reparse:
+                if track_parts and resource_file(directory.name, path.relative_to(directory).as_posix()):
+                    raise OSError("tracked sample path became a symbolic link or reparse point")
                 skipped += 1
                 continue
             if stat.S_ISDIR(metadata.st_mode):
                 with os.scandir(path) as entries:
                     pending.extend(Path(entry.path) for entry in entries)
             elif stat.S_ISREG(metadata.st_mode):
+                length, blocks, identity = file_measurement(path, metadata)
                 files += 1
-                logical += metadata.st_size
-                identity = (metadata.st_dev, metadata.st_ino)
+                logical += length
                 assigned = 0
-                if metadata.st_ino == 0 or identity not in inodes:
-                    assigned = allocated_bytes(path, metadata)
+                if identity is None or identity not in inodes:
+                    assigned = blocks
                     allocated += assigned
-                    if metadata.st_ino:
+                    if identity is not None:
                         inodes.add(identity)
-                if include_details:
-                    details[path.relative_to(directory).as_posix()] = [metadata.st_size, assigned]
+                if track_parts:
+                    relative = path.relative_to(directory).as_posix()
+                    if resource_file(directory.name, relative):
+                        details[relative] = [length, assigned]
             else:
                 skipped += 1
         except OSError as error:
             code = error.errno if error.errno is not None else type(error).__name__
             errors[str(code)] = errors.get(str(code), 0) + 1
-            if include_details:
+            if track_parts:
                 error_files[path.relative_to(directory).as_posix()] = str(code)
             if path != directory and isinstance(error, (FileNotFoundError, DiskScanChanged)):
                 changed = True
@@ -130,7 +169,7 @@ def scan_disk_once(directory, include_details=False):
         "allocated_bytes": allocated if not errors else None,
         "skipped_special": skipped, "errors": errors,
     }
-    if include_details:
+    if track_parts:
         result.update(file_bytes=details, error_files=error_files)
     return result, not changed or unreadable
 
@@ -225,13 +264,10 @@ def run_sampler(options):
             point["processes"] = {role: process_sample(process, started)
                                   for role, process, started in processes}
             point["disk"] = {
-                name: disk_sample(root / name, name in options.disk_details) for name in options.bucket
+                name: disk_sample(root / name, name in options.track_parts) for name in options.bucket
             }
-            if options.disk_details:
-                point["sampler_diagnostic"] = {
-                    "allocated_blocks": sys.getallocatedblocks(), "gc_counts": gc.get_count(),
-                    "before_write_ns": time.monotonic_ns() - point["monotonic_ns"],
-                }
+            if options.track_parts:
+                point["sampler_allocated_blocks"] = sys.getallocatedblocks()
             point["volume_free_bytes"] = shutil.disk_usage(root).free
             if point["volume_free_bytes"] < options.reserve_bytes:
                 point["stop_reason"] = "volume-free-space-floor"
@@ -258,7 +294,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--bucket", action="append", default=[])
-    parser.add_argument("--disk-details", action="append", default=[], choices=("coredata", "backups"))
+    parser.add_argument("--track-parts", action="append", default=[], choices=("coredata", "backups"))
     parser.add_argument("--process", type=explicit_process, action="append", default=[],
                         metavar="ROLE=PID=CREATION_TIME")
     parser.add_argument("--output", type=Path, required=True)

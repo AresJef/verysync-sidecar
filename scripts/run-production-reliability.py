@@ -20,8 +20,7 @@ SCRIPTS = Path(__file__).resolve().parent
 MIN_FREE = 20 * 1024**3
 MAX_GROWTH = 32 * 1024**3
 BUCKETS = ("staging", "backups", "witnesses", "cache", "receipts", "coredata", "instruments")
-MODES = {"smoke": (1, 2, 20, 25, 35, 2), "calibration": (3, 1200, 35, 45, 300, 300),
-         "diagnostic": (6, 180, 45, 75, 120, 120),
+MODES = {"smoke": (1, 2, 20, 25, 35, 2), "calibration": (3, 1200, 35, 45, 360, 300),
          "hosted": (8, 1200, 600, 600, 600, 300), "local": (48, 1200, 600, 600, 600, 300)}
 
 
@@ -162,8 +161,8 @@ def run(options):
                                "--stop", str(root / "sampler-stop")]
             if scope == "smoke":
                 sampler_command += ["--interval", "1", "--max-gap", "5"]
-            if scope == "diagnostic":
-                sampler_command += ["--disk-details", "coredata", "--disk-details", "backups"]
+            for bucket in ("coredata", "backups"):
+                sampler_command += ["--track-parts", bucket]
             for name in BUCKETS:
                 sampler_command += ["--bucket", name]
             for role, info in process_roles.items():
