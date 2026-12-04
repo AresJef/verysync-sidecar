@@ -39,6 +39,7 @@ impl RunMode {
         let value = match scope {
             "smoke" => (1, 2, 20, 25, 35, 1, 2),
             "calibration" => (3, 1200, 35, 45, 300, 4, 300),
+            "diagnostic" => (6, 180, 45, 75, 120, 2, 120),
             "hosted" => (8, 1200, 600, 600, 600, 4, 300),
             "local" => (48, 1200, 600, 600, 600, 4, 300),
             _ => return Err("unknown continuous-run scope".into()),
@@ -159,7 +160,12 @@ async fn exercise(
     if scope != "smoke" {
         // Establish the two-copy retention footprint before any measured round.
         // Both the calibration and the formal run get independent same-shape warm-up.
-        for seed in [0, 50] {
+        let seeds: &[u8] = if scope == "diagnostic" {
+            &[0, 49, 50]
+        } else {
+            &[0, 50]
+        };
+        for &seed in seeds {
             let result = tokio::time::timeout_at(
                 clock + mode.warmup,
                 backup_round(root, seed, &mut standby),

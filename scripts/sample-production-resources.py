@@ -3,6 +3,7 @@
 
 import argparse
 import ctypes
+import gc
 import json
 import math
 import os
@@ -11,6 +12,7 @@ import re
 import shutil
 import stat
 from statistics import median
+import sys
 import time
 
 import psutil
@@ -61,24 +63,31 @@ def allocated_bytes(path, metadata):
         close(handle)
 
 
-def disk_sample(directory):
+def disk_sample(directory, include_details=False):
     retries = []
+    retry_details = []
     for _ in range(3):
-        result, stable = scan_disk_once(directory)
+        result, stable = scan_disk_once(directory, include_details)
         if stable:
             break
         if len(retries) < 2:
             retries.append(result["errors"])
+            if include_details:
+                retry_details.append(result["error_files"])
     result["discarded_scans"] = retries
+    if include_details:
+        result["discarded_error_files"] = retry_details
     return result
 
 
-def scan_disk_once(directory):
+def scan_disk_once(directory, include_details=False):
     files = logical = allocated = skipped = 0
     errors = {}
     changed = False
     unreadable = False
     inodes = set()
+    details = {}
+    error_files = {}
     pending = [directory]
     while pending:
         path = pending.pop()
@@ -97,24 +106,33 @@ def scan_disk_once(directory):
                 files += 1
                 logical += metadata.st_size
                 identity = (metadata.st_dev, metadata.st_ino)
+                assigned = 0
                 if metadata.st_ino == 0 or identity not in inodes:
-                    allocated += allocated_bytes(path, metadata)
+                    assigned = allocated_bytes(path, metadata)
+                    allocated += assigned
                     if metadata.st_ino:
                         inodes.add(identity)
+                if include_details:
+                    details[path.relative_to(directory).as_posix()] = [metadata.st_size, assigned]
             else:
                 skipped += 1
         except OSError as error:
             code = error.errno if error.errno is not None else type(error).__name__
             errors[str(code)] = errors.get(str(code), 0) + 1
+            if include_details:
+                error_files[path.relative_to(directory).as_posix()] = str(code)
             if path != directory and isinstance(error, (FileNotFoundError, DiskScanChanged)):
                 changed = True
             else:
                 unreadable = True
-    return {
+    result = {
         "files": files, "logical_bytes": logical,
         "allocated_bytes": allocated if not errors else None,
         "skipped_special": skipped, "errors": errors,
-    }, not changed or unreadable
+    }
+    if include_details:
+        result.update(file_bytes=details, error_files=error_files)
+    return result, not changed or unreadable
 
 
 def process_sample(process, expected_creation_time):
@@ -206,7 +224,14 @@ def run_sampler(options):
             )
             point["processes"] = {role: process_sample(process, started)
                                   for role, process, started in processes}
-            point["disk"] = {name: disk_sample(root / name) for name in options.bucket}
+            point["disk"] = {
+                name: disk_sample(root / name, name in options.disk_details) for name in options.bucket
+            }
+            if options.disk_details:
+                point["sampler_diagnostic"] = {
+                    "allocated_blocks": sys.getallocatedblocks(), "gc_counts": gc.get_count(),
+                    "before_write_ns": time.monotonic_ns() - point["monotonic_ns"],
+                }
             point["volume_free_bytes"] = shutil.disk_usage(root).free
             if point["volume_free_bytes"] < options.reserve_bytes:
                 point["stop_reason"] = "volume-free-space-floor"
@@ -233,6 +258,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--bucket", action="append", default=[])
+    parser.add_argument("--disk-details", action="append", default=[], choices=("coredata", "backups"))
     parser.add_argument("--process", type=explicit_process, action="append", default=[],
                         metavar="ROLE=PID=CREATION_TIME")
     parser.add_argument("--output", type=Path, required=True)

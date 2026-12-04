@@ -73,6 +73,22 @@ class ResourceControls(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertEqual(json.loads(guarded.read_text())["stop_reason"], "volume-free-space-floor")
 
+    def test_diagnostic_paths_reconcile_with_only_owned_bucket(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bucket = root / "coredata"
+            nested = bucket / "primary"
+            nested.mkdir(parents=True)
+            (nested / "expected.log").write_bytes(bytes(8192))
+            (bucket / "empty").touch()
+            (root / "outside").write_bytes(b"outside the bucket")
+            result = SAMPLER.disk_sample(bucket, include_details=True)
+            self.assertEqual(set(result["file_bytes"]), {"primary/expected.log", "empty"})
+            self.assertEqual(result["file_bytes"]["primary/expected.log"][0], 8192)
+            self.assertEqual(result["logical_bytes"], sum(row[0] for row in result["file_bytes"].values()))
+            self.assertEqual(result["allocated_bytes"], sum(row[1] for row in result["file_bytes"].values()))
+            self.assertEqual(result["error_files"], {})
+
     @unittest.skipIf(os.name == "nt", "symlink creation can require Windows privileges")
     def test_disk_observer_preserves_and_does_not_follow_external_links(self):
         with tempfile.TemporaryDirectory() as directory:

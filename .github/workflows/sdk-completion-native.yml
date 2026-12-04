@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   package:
+    if: github.ref != 'refs/heads/ci/formal-candidate/production-32-4ac0c188' || !startsWith(github.event.head_commit.message, '[section32-pilot]')
     name: Package the selected SDK commit
     runs-on: ubuntu-24.04
     timeout-minutes: 15
