@@ -11,6 +11,29 @@ import sys
 CANDIDATE = "da40c176fa66c763beb04e72f899e820bdc80702"
 CANDIDATE_TREE = "214022b839a0238544037812dfc50c016259f065"
 PACKAGE = "578ba3e8390753922df67af0c1e559f4cef6021fb5988012a375104d8ea2ddd4"
+ALTERNATE_SAMPLER = "8cbad0d7773748f71bd531fcb118eec6c70228790ec735f1bee1fc572b7c9477"
+
+
+def verify_alternate(original, alternate):
+    result = subprocess.check_output(
+        ["git", "-C", str(alternate), "rev-parse", "HEAD", "HEAD^{tree}"], text=True, timeout=15,
+    ).splitlines()
+    if result != [CANDIDATE, CANDIDATE_TREE]:
+        raise ValueError("the alternate sampler must start from the same frozen source")
+    changes = subprocess.check_output(
+        ["git", "-C", str(alternate), "status", "--porcelain"], text=True, timeout=15,
+    ).splitlines()
+    if changes != [" M scripts/sample-production-resources.py",
+                   " M scripts/tests/test_sample_production_resources.py"]:
+        raise ValueError("the alternate test directory has other source changes")
+    for relative in ("scripts/run-production-reliability.py", "scripts/prepare-test-engine.py"):
+        if (original / relative).read_bytes() != (alternate / relative).read_bytes():
+            raise ValueError(f"the alternate test changed {relative}")
+    probe = alternate / "scripts/sample-production-resources.py"
+    with probe.open("rb") as payload:
+        if hashlib.file_digest(payload, "sha256").hexdigest() != ALTERNATE_SAMPLER:
+            raise ValueError("the alternate sampler differs from the qualified directory observer")
+    return alternate / "scripts/run-production-reliability.py"
 
 
 def main():
@@ -18,6 +41,7 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--alternate-sampler-source", type=Path)
     args = parser.parse_args()
     source = args.source.resolve(strict=True)
     build_path = args.build.resolve(strict=True)
@@ -34,11 +58,14 @@ def main():
         raise ValueError("the source checkout does not identify the frozen candidate")
     if subprocess.check_output(["git", "-C", str(source), "status", "--porcelain"], timeout=15):
         raise ValueError("the frozen source checkout is dirty")
+    supervisor = source / "scripts/run-production-reliability.py"
+    if args.alternate_sampler_source:
+        supervisor = verify_alternate(source, args.alternate_sampler_source.resolve(strict=True))
     root.mkdir(mode=0o700)
     native_root = root / "native-calibration"
     observer_output = root / "supplemental-phases.jsonl"
     method = Path(__file__).with_name("collect-continuity-rss-subphases.py").resolve(strict=True)
-    start_native = [sys.executable, "-B", str(source / "scripts/run-production-reliability.py"),
+    start_native = [sys.executable, "-B", str(supervisor),
                     "--scope", "calibration", "--root", str(native_root),
                     "--build-receipt", str(build_path)]
     start_observer = [sys.executable, "-B", str(method), "--root", str(native_root),
@@ -81,6 +108,7 @@ def main():
             raw = raw.rpartition(b"\n")[0]
         measured = [json.loads(line) for line in raw.splitlines()]
     result = {"formal_eligible": False, "candidate_commit": CANDIDATE, "crate_sha256": PACKAGE,
+              "alternate_sampler_sha256": ALTERNATE_SAMPLER if args.alternate_sampler_source else None,
               "supervisor_exit": native.returncode, "observer_exit": observer.returncode,
               "supervisor_timed_out": timed_out, "supervisor_forced": native_forced,
               "observer_forced": observer_forced,

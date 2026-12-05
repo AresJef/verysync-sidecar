@@ -1,0 +1,92 @@
+diff --git a/scripts/sample-production-resources.py b/scripts/sample-production-resources.py
+index ef29336..05efb24 100644
+--- a/scripts/sample-production-resources.py
++++ b/scripts/sample-production-resources.py
+@@ -124,22 +124,24 @@ def scan_disk_once(directory, track_parts=False):
+     inodes = set()
+     details = {}
+     error_files = {}
+-    pending = [directory]
++    bucket = directory.name
++    pending = [(os.fspath(directory), ".")]
+     while pending:
+-        path = pending.pop()
++        path, relative = pending.pop()
+         try:
+-            metadata = path.lstat()
++            metadata = os.stat(path, follow_symlinks=False)
+             is_reparse = getattr(metadata, "st_file_attributes", 0) & getattr(
+                 stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
+             )
+             if stat.S_ISLNK(metadata.st_mode) or is_reparse:
+-                if track_parts and resource_file(directory.name, path.relative_to(directory).as_posix()):
++                if track_parts and resource_file(bucket, relative):
+                     raise OSError("tracked sample path became a symbolic link or reparse point")
+                 skipped += 1
+                 continue
+             if stat.S_ISDIR(metadata.st_mode):
+                 with os.scandir(path) as entries:
+-                    pending.extend(Path(entry.path) for entry in entries)
++                    prefix = "" if relative == "." else relative + "/"
++                    pending.extend((entry.path, prefix + entry.name) for entry in entries)
+             elif stat.S_ISREG(metadata.st_mode):
+                 length, blocks, identity = file_measurement(path, metadata)
+                 files += 1
+@@ -150,18 +152,16 @@ def scan_disk_once(directory, track_parts=False):
+                     allocated += assigned
+                     if identity is not None:
+                         inodes.add(identity)
+-                if track_parts:
+-                    relative = path.relative_to(directory).as_posix()
+-                    if resource_file(directory.name, relative):
+-                        details[relative] = [length, assigned]
++                if track_parts and resource_file(bucket, relative):
++                    details[relative] = [length, assigned]
+             else:
+                 skipped += 1
+         except OSError as error:
+             code = error.errno if error.errno is not None else type(error).__name__
+             errors[str(code)] = errors.get(str(code), 0) + 1
+             if track_parts:
+-                error_files[path.relative_to(directory).as_posix()] = str(code)
+-            if path != directory and isinstance(error, (FileNotFoundError, DiskScanChanged)):
++                error_files[relative] = str(code)
++            if relative != "." and isinstance(error, (FileNotFoundError, DiskScanChanged)):
+                 changed = True
+             else:
+                 unreadable = True
+diff --git a/scripts/tests/test_sample_production_resources.py b/scripts/tests/test_sample_production_resources.py
+index 04cf111..8c6a355 100644
+--- a/scripts/tests/test_sample_production_resources.py
++++ b/scripts/tests/test_sample_production_resources.py
+@@ -241,7 +241,7 @@ while not root.joinpath('exit').exists():
+
+             def grow_then_read(path, metadata):
+                 self.assertEqual(metadata.st_size, initial.st_size)
+-                with path.open("ab") as output:
++                with open(path, "ab") as output:
+                     output.write(bytes(8192))
+                 return real(path, metadata)
+
+@@ -273,16 +273,16 @@ while not root.joinpath('exit').exists():
+             steady = bucket / "stable"
+             moving.write_bytes(b"transient")
+             steady.write_bytes(b"stable contents")
+-            real_lstat = Path.lstat
++            real_stat = os.stat
+             removed = []
+
+-            def disappearing(path):
+-                if path == moving and not removed:
++            def disappearing(path, *flags, **options):
++                if isinstance(path, (str, os.PathLike)) and Path(path) == moving and not removed:
+                     moving.unlink()
+                     removed.append(True)
+-                return real_lstat(path)
++                return real_stat(path, *flags, **options)
+
+-            with patch.object(Path, "lstat", disappearing):
++            with patch.object(os, "stat", disappearing):
+                 observed = SAMPLER.disk_sample(bucket)
+             self.assertEqual(observed["files"], 1)
+             self.assertEqual(observed["logical_bytes"], len(b"stable contents"))
