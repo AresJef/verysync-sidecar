@@ -1,0 +1,411 @@
+diff --git a/docs/public/file-transfers.md b/docs/public/file-transfers.md
+index 0bc97a0..c524e19 100644
+--- a/docs/public/file-transfers.md
++++ b/docs/public/file-transfers.md
+@@ -117,10 +117,12 @@ For an abandoned operation, pass its identifier and the same parent to
+ any published destination. Review entries with unverified ownership manually.
+ Older downloads without a registration remain unverified.
+
+-If registration fails during setup, the SDK reports the original local error
+-before requesting the file body. It removes the temporary entries it can
+-verify as its own. An interrupted setup or a changed directory can leave an
+-unverified entry for your application to inspect.
++On Windows, the SDK can retry a short sharing conflict during setup after it
++verifies and removes the temporary entries from that attempt. If registration
++still fails, the SDK reports the local error before requesting the file body.
++The SDK checks ownership before removing temporary entries. An interrupted
++setup or a changed directory can leave an unverified entry for your
++application to inspect.
+
+ A returned staging path belongs to your application. Take any copy you need
+ and coordinate cleanup when no one is using it. The private staging directory
+diff --git a/src/client/verified_download.rs b/src/client/verified_download.rs
+index dcca326..ca0c91a 100644
+--- a/src/client/verified_download.rs
++++ b/src/client/verified_download.rs
+@@ -2,6 +2,7 @@
+
+ use std::{
+     fs::File,
++    future::Future,
+     io::{self, Write},
+     path::Path,
+     sync::Arc,
+@@ -14,9 +15,11 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+ use super::{transport_error, Client};
+ use crate::{
+-    managed::DownloadStaging, operation_options::OperationContext, Error, OperationPhase,
+-    ResourceByteRange, ResourceChecksum, ResourceDownload, ResourcePath, ResponseDiagnostic,
+-    Result, VerifiedDownloadOptions, VerifiedDownloadReport, BASELINE_ENGINE_VERSION,
++    managed::{DownloadStaging, StagingSetupFailure},
++    operation_options::OperationContext,
++    Error, OperationPhase, ResourceByteRange, ResourceChecksum, ResourceDownload, ResourcePath,
++    ResponseDiagnostic, Result, VerifiedDownloadOptions, VerifiedDownloadReport,
++    BASELINE_ENGINE_VERSION,
+ };
+
+ const DOWNLOAD: &str = "download the verified single file";
+@@ -98,9 +101,14 @@ impl Client {
+             if options.expected_sha256.is_some_and(|expected| expected != version.sha256) {
+                 return Err(rejected("the source SHA-256 differs from the expected version"));
+             }
+-            let output_path = destination.to_path_buf();
+-            let (staging, file) = tokio::task::spawn_blocking(move || DownloadStaging::allocate(&output_path))
+-                .await.map_err(|source| local("join the private staging setup", io::Error::other(source)))??;
++            let (staging, file) = prepare_staging(&context, || {
++                let output_path = destination.to_path_buf();
++                async move {
++                    tokio::task::spawn_blocking(move || DownloadStaging::allocate(&output_path))
++                        .await
++                        .map_err(|source| local("join the private staging setup", io::Error::other(source)))?
++                }
++            }).await?;
+             let staging = registration.insert(staging);
+             let writer = Arc::new(file);
+             let read_handle = writer.try_clone()
+@@ -155,7 +163,7 @@ impl Client {
+                 if matches!(&source, Error::LocalIo { source, .. } if source.kind() == io::ErrorKind::AlreadyExists) {
+                     report.publication_entered = false;
+                 }
+-                let Some(delay) = publication_retry_delay(&source, retries) else {
++                let Some(delay) = windows_sharing_retry_delay(&source, retries) else {
+                     return Err(source);
+                 };
+                 if tokio::time::Instant::now() + delay >= context.deadline {
+@@ -300,7 +308,44 @@ impl Client {
+     }
+ }
+
+-fn publication_retry_delay(error: &Error, retries: usize) -> Option<Duration> {
++async fn prepare_staging<F>(
++    context: &OperationContext,
++    mut prepare: impl FnMut() -> F,
++) -> Result<(DownloadStaging, File)>
++where
++    F: Future<Output = std::result::Result<(DownloadStaging, File), StagingSetupFailure>>,
++{
++    let mut retries = 0;
++    loop {
++        if tokio::time::Instant::now() >= context.deadline {
++            return Err(Error::Timeout {
++                operation: DOWNLOAD,
++            });
++        }
++        if context
++            .cancelled_on()
++            .is_some_and(|cancel| *cancel.borrow())
++        {
++            return Err(Error::OperationWaitCancelled {
++                operation: DOWNLOAD,
++            });
++        }
++        let failure = match prepare().await {
++            Ok(prepared) => return Ok(prepared),
++            Err(failure) => failure,
++        };
++        let Some(delay) = windows_sharing_retry_delay(&failure.error, retries) else {
++            return Err(failure.error);
++        };
++        if !failure.rollback_complete || tokio::time::Instant::now() + delay >= context.deadline {
++            return Err(failure.error);
++        }
++        retries += 1;
++        tokio::time::sleep(delay).await;
++    }
++}
++
++fn windows_sharing_retry_delay(error: &Error, retries: usize) -> Option<Duration> {
+     #[cfg(windows)]
+     {
+         use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+@@ -436,23 +481,115 @@ fn local(operation: &'static str, source: io::Error) -> Error {
+ #[cfg(test)]
+ mod publication_tests {
+     use super::*;
++    use crate::OperationOptions;
++
++    #[tokio::test]
++    async fn download_staging_retries_only_a_sharing_conflict_after_rollback() -> Result<()> {
++        for (raw_error, rollback_complete) in [(32, true), (32, false), (5, true)] {
++            let root = tempfile::tempdir().unwrap();
++            let target = root.path().join("selected.bin");
++            let context = OperationOptions::new(Duration::from_secs(2)).start()?;
++            let mut attempts = 0;
++            let result = prepare_staging(&context, || {
++                attempts += 1;
++                std::future::ready(if attempts == 1 {
++                    Err(StagingSetupFailure {
++                        error: local(
++                            "register the private download before receiving data",
++                            io::Error::from_raw_os_error(raw_error),
++                        ),
++                        rollback_complete,
++                    })
++                } else {
++                    DownloadStaging::allocate(&target)
++                })
++            })
++            .await;
++            let retried = cfg!(windows) && raw_error == 32 && rollback_complete;
++            assert_eq!(attempts, if retried { 2 } else { 1 });
++            if retried {
++                assert!(result.is_ok());
++            } else {
++                let Err(Error::LocalIo { source, .. }) = result else {
++                    panic!("the original staging error must remain available");
++                };
++                assert_eq!(source.raw_os_error(), Some(raw_error));
++            }
++            assert!(!target.exists());
++            eprintln!(
++                "staging retry control: os_code={raw_error} rollback={rollback_complete} attempts={attempts}"
++            );
++        }
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn download_staging_does_not_start_after_its_deadline() -> Result<()> {
++        let mut context = OperationOptions::new(Duration::from_secs(2)).start()?;
++        context.deadline = tokio::time::Instant::now();
++        let mut attempts = 0;
++        let result = prepare_staging(&context, || {
++            attempts += 1;
++            std::future::ready(Err(rejected("unexpected staging attempt").into()))
++        })
++        .await;
++        assert_eq!(attempts, 0);
++        assert!(matches!(
++            result,
++            Err(Error::Timeout {
++                operation: DOWNLOAD
++            })
++        ));
++        Ok(())
++    }
++
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn download_staging_does_not_retry_after_cancellation() -> Result<()> {
++        let (cancel, receiver) = tokio::sync::watch::channel(false);
++        let context = OperationOptions::new(Duration::from_secs(2))
++            .cancel_wait_on(receiver)
++            .start()?;
++        let mut attempts = 0;
++        let result = prepare_staging(&context, || {
++            attempts += 1;
++            cancel.send_replace(true);
++            std::future::ready(Err(StagingSetupFailure {
++                error: local(
++                    "register the private download before receiving data",
++                    io::Error::from_raw_os_error(32),
++                ),
++                rollback_complete: true,
++            }))
++        })
++        .await;
++        assert_eq!(attempts, 1);
++        assert!(matches!(
++            result,
++            Err(Error::OperationWaitCancelled {
++                operation: DOWNLOAD
++            })
++        ));
++        eprintln!("staging retry control: cancelled=True attempts={attempts}");
++        Ok(())
++    }
+
+     #[test]
+     fn download_publication_retries_only_bounded_windows_sharing_conflicts() {
+         let sharing = local(PUBLISH, io::Error::from_raw_os_error(32));
+         let denied = local(PUBLISH, io::Error::from(io::ErrorKind::PermissionDenied));
+         let exists = local(PUBLISH, io::Error::from(io::ErrorKind::AlreadyExists));
+-        assert_eq!(publication_retry_delay(&denied, 0), None);
+-        assert_eq!(publication_retry_delay(&exists, 0), None);
+-        assert_eq!(publication_retry_delay(&sharing, 8), None);
++        assert_eq!(windows_sharing_retry_delay(&denied, 0), None);
++        assert_eq!(windows_sharing_retry_delay(&exists, 0), None);
++        assert_eq!(windows_sharing_retry_delay(&sharing, 8), None);
+         #[cfg(windows)]
+         assert_eq!(
+             (0..8)
+-                .map(|attempt| publication_retry_delay(&sharing, attempt).unwrap())
++                .map(|attempt| windows_sharing_retry_delay(&sharing, attempt).unwrap())
+                 .sum::<Duration>(),
+             Duration::from_millis(2270)
+         );
+         #[cfg(not(windows))]
+-        assert_eq!(publication_retry_delay(&sharing, 0), None);
++        assert_eq!(windows_sharing_retry_delay(&sharing, 0), None);
+     }
+ }
+diff --git a/src/managed/mod.rs b/src/managed/mod.rs
+index 6099fc5..a389ae3 100644
+--- a/src/managed/mod.rs
++++ b/src/managed/mod.rs
+@@ -52,11 +52,11 @@ pub use shutdown::{ManagedShutdownReport, ShutdownRequestEvidence};
+ pub(crate) use shutdown::{ShutdownAdmission, ShutdownRequestTracking};
+ mod state;
+ mod transfer_staging;
+-pub(crate) use transfer_staging::DownloadStaging;
+ pub use transfer_staging::{
+     inspect_download_staging, reclaim_download_staging, DownloadStagingEntry, DownloadStagingId,
+     DownloadStagingReclaim, DownloadStagingState,
+ };
++pub(crate) use transfer_staging::{DownloadStaging, StagingSetupFailure};
+ mod upgrade;
+ mod upgrade_installation;
+ mod upgrade_observation;
+diff --git a/src/managed/transfer_staging.rs b/src/managed/transfer_staging.rs
+index 0e7fc76..f19a82b 100644
+--- a/src/managed/transfer_staging.rs
++++ b/src/managed/transfer_staging.rs
+@@ -118,6 +118,20 @@ pub(crate) struct DownloadStaging {
+
+ pub(crate) struct StagedFileStamp(native::FileStamp);
+
++pub(crate) struct StagingSetupFailure {
++    pub(crate) error: Error,
++    pub(crate) rollback_complete: bool,
++}
++
++impl From<Error> for StagingSetupFailure {
++    fn from(error: Error) -> Self {
++        Self {
++            error,
++            rollback_complete: false,
++        }
++    }
++}
++
+ struct UnsealedStaging {
+     directory: File,
+     marker: Option<native::FileIdentity>,
+@@ -183,7 +197,9 @@ fn check_staging_directory(path: &Path, expected: &File) -> io::Result<File> {
+ }
+
+ impl DownloadStaging {
+-    pub(crate) fn allocate(destination: &Path) -> Result<(Self, File)> {
++    pub(crate) fn allocate(
++        destination: &Path,
++    ) -> std::result::Result<(Self, File), StagingSetupFailure> {
+         let parent = destination.parent().ok_or(Error::InvalidPath {
+             reason: "the download destination must name a file within an existing directory",
+         })?;
+@@ -204,21 +220,18 @@ impl DownloadStaging {
+         native::create_directory(&directory)
+             .map_err(|source| local("create the private download directory", source))?;
+         // A failed registration precedes the body request.
+-        Self::register(directory, id, output).map_err(|source| {
+-            local(
+-                "register the private download before receiving data",
+-                source,
+-            )
+-        })
++        Self::register(directory, id, output)
+     }
+
+     fn register(
+         directory: PathBuf,
+         id: DownloadStagingId,
+         output: &OsStr,
+-    ) -> io::Result<(Self, File)> {
++    ) -> std::result::Result<(Self, File), StagingSetupFailure> {
++        const REGISTER: &str = "register the private download before receiving data";
+         let mut owned = UnsealedStaging {
+-            directory: native::retain_private_directory(&directory)?,
++            directory: native::retain_private_directory(&directory)
++                .map_err(|source| local(REGISTER, source))?,
+             marker: None,
+             payload: None,
+             anchor: false,
+@@ -226,10 +239,13 @@ impl DownloadStaging {
+         let (lease, file, registration) = match Self::seal(&directory, id, output, &mut owned) {
+             Ok(sealed) => sealed,
+             Err(error) => {
+-                // Report the original failure even if safe rollback cannot
+-                // establish ownership of a changed or inaccessible entry.
+-                let _ = owned.discard(&directory);
+-                return Err(error);
++                // A new attempt is safe only after verifying and removing
++                // the entries created by this attempt.
++                let rollback_complete = owned.discard(&directory).is_ok();
++                return Err(StagingSetupFailure {
++                    error: local(REGISTER, error),
++                    rollback_complete,
++                });
+             }
+         };
+         Ok((
+@@ -622,6 +638,50 @@ fn local(operation: &'static str, source: io::Error) -> Error {
+ mod tests {
+     use super::*;
+
++    #[cfg(windows)]
++    #[test]
++    fn download_registration_rolls_back_after_a_real_windows_parent_sharing_refusal() -> Result<()>
++    {
++        use std::os::windows::fs::OpenOptionsExt;
++        use windows_sys::Win32::{
++            Foundation::ERROR_SHARING_VIOLATION,
++            Storage::FileSystem::{
++                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_WRITE,
++            },
++        };
++
++        let root = tempfile::tempdir().unwrap();
++        let sentinel = root.path().join("ordinary-file");
++        fs::write(&sentinel, b"keep this file").unwrap();
++        let directory = root.path().join("controlled-staging");
++        native::create_directory(&directory).unwrap();
++        let held_parent = fs::OpenOptions::new()
++            .read(true)
++            .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
++            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
++            .open(root.path())
++            .unwrap();
++        let id = DownloadStagingId("00112233445566778899aabbccddeeff".into());
++        let Err(failure) = DownloadStaging::register(directory.clone(), id, OsStr::new("selected"))
++        else {
++            panic!("the held directory must reject a new shared reader");
++        };
++        let Error::LocalIo { operation, source } = failure.error else {
++            panic!("Windows sharing refusal must preserve its original I/O cause");
++        };
++        assert_eq!(
++            operation,
++            "register the private download before receiving data"
++        );
++        assert_eq!(source.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
++        assert!(failure.rollback_complete);
++        drop(held_parent);
++        assert!(!directory.exists());
++        assert_eq!(fs::read(sentinel).unwrap(), b"keep this file");
++        eprintln!("Windows registration control: os_code=32 rollback=true sentinel_preserved=true");
++        Ok(())
++    }
++
+     #[test]
+     fn failed_registration_removes_only_its_original_private_entries() -> Result<()> {
+         for change in ["owned", "replaced", "unexpected"] {
+@@ -673,7 +733,8 @@ mod tests {
+     fn reclaim_preserves_a_file_published_before_the_writer_ended() -> Result<()> {
+         let root = tempfile::tempdir().unwrap();
+         let target = root.path().join("selected.bin");
+-        let (staging, mut file) = DownloadStaging::allocate(&target)?;
++        let (staging, mut file) =
++            DownloadStaging::allocate(&target).map_err(|failure| failure.error)?;
+         file.write_all(b"published sample").unwrap();
+         staging.prepare_to_publish()?;
+         staging.publish(&target)?;
+@@ -694,7 +755,8 @@ mod tests {
+     ) -> Result<()> {
+         for change in ["replaced", "renamed", "linked", "legacy"] {
+             let root = tempfile::tempdir().unwrap();
+-            let (staging, mut file) = DownloadStaging::allocate(&root.path().join("selected.bin"))?;
++            let (staging, mut file) = DownloadStaging::allocate(&root.path().join("selected.bin"))
++                .map_err(|failure| failure.error)?;
+             file.write_all(b"original").unwrap();
+             let path = staging.path.clone();
+             let mut directory = staging.directory.clone();
