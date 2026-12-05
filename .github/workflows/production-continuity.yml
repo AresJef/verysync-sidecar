@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   package:
-    if: github.repository == 'AresJef/verysync-sidecar' && github.ref == 'refs/heads/ci/formal-candidate/production-32-4ac0c188' && !github.event.deleted && !startsWith(github.event.head_commit.message, '[section32-pilot]')
+    if: github.repository == 'AresJef/verysync-sidecar' && github.ref == 'refs/heads/ci/formal-candidate/production-32-4ac0c188' && !github.event.deleted
     name: Seal the production reliability package
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -44,11 +44,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  hosted:
+  calibration:
     needs: package
-    name: Four-hour owned workload (${{ matrix.package }})
+    name: Comparable three-window baseline (${{ matrix.package }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 345
+    timeout-minutes: 145
     strategy:
       fail-fast: false
       matrix:
@@ -79,7 +79,7 @@ jobs:
       - name: Create the exact private official test program and build the packaged workload
         run: |
           set -e -o pipefail
-          mkdir "$RUNNER_TEMP/production-evidence"
+          mkdir "$RUNNER_TEMP/production-evidence" "$RUNNER_TEMP/pr-inputs"
           python -m pip install -r scripts/resource-test-requirements.txt
           python -m unittest discover -s scripts/tests -p 'test_sample_production_resources.py'
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
@@ -91,7 +91,8 @@ jobs:
           python -c 'import hashlib,pathlib,sys; root=pathlib.Path(sys.argv[1]); expected=(root/"SHA256SUMS").read_text().split()[0]; assert hashlib.sha256((root/"verysync-sidecar-0.1.2.crate").read_bytes()).hexdigest()==expected' "$RUNNER_TEMP/pr-package"
           python scripts/prepare-production-run.py --commit "$GITHUB_SHA" --toolchain "$TEST_TOOLCHAIN" \
             --package "$RUNNER_TEMP/pr-package/verysync-sidecar-0.1.2.crate" \
-            --work "$RUNNER_TEMP/pr-build" | tee "$RUNNER_TEMP/production-evidence/candidate.json"
+            --work "$RUNNER_TEMP/pr-build" --export-workload "$RUNNER_TEMP/pr-inputs/driver" \
+            | tee "$RUNNER_TEMP/production-evidence/candidate.json"
       - name: Check the packaged workload and backup repository before calibration
         run: |
           set -e -o pipefail
@@ -99,14 +100,21 @@ jobs:
             --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
           python scripts/check-production-continuity.py "$RUNNER_TEMP/pr-smoke" \
             --output "$RUNNER_TEMP/production-evidence/smoke.json"
-      - name: Repeat the concurrent downloads in a fresh Windows instance
+      - name: Check Windows staging rollback and repeat the concurrent downloads
         if: runner.os == 'Windows'
         run: |
           set -e -o pipefail
-          cargo +"$TEST_TOOLCHAIN" test --locked --offline --release --features engine-tests,download \
-            --manifest-path "$RUNNER_TEMP/pr-build/unpacked/verysync-sidecar-0.1.2/Cargo.toml" \
-            --target-dir "$RUNNER_TEMP/pr-build/target" --lib \
-            download_publication_retries_only_bounded_windows_sharing_conflicts
+          for case in download_staging download_registration_rolls_back_after_a_real_windows_parent_sharing_refusal \
+              download_publication_retries_only_bounded_windows_sharing_conflicts; do
+            log="$RUNNER_TEMP/production-evidence/$case.log"
+            cargo +"$TEST_TOOLCHAIN" test --locked --offline --release --features engine-tests,download \
+              --manifest-path "$RUNNER_TEMP/pr-build/unpacked/verysync-sidecar-0.1.2/Cargo.toml" \
+              --target-dir "$RUNNER_TEMP/pr-build/target" --lib "$case" -- --test-threads=1 --nocapture \
+              2>&1 | tee "$log"
+            grep -E 'test result: ok. [1-9][0-9]* passed; 0 failed;' "$log"
+          done
+          grep -F 'staging retry native control: os_code=32 attempts=2 private_cleanup=true' \
+            "$RUNNER_TEMP/production-evidence/download_staging.log"
           python scripts/run-production-reliability.py --scope smoke --root "$RUNNER_TEMP/pr-windows-repeat" \
             --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
           python scripts/check-production-continuity.py "$RUNNER_TEMP/pr-windows-repeat" \
@@ -118,24 +126,124 @@ jobs:
             --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
           python scripts/check-production-continuity.py "$RUNNER_TEMP/pr-calibration" \
             --output "$RUNNER_TEMP/production-evidence/calibration.json"
+      - name: Confirm exact calibration exit and collect original receipts
+        if: always() && env.VERYSYNC_TEST_BINARY != ''
+        run: |
+          set -e -o pipefail
+          cleanup_code=0
+          python scripts/prepare-test-engine.py check-cleanup \
+            | tee "$RUNNER_TEMP/production-evidence/program-cleanup.log" || cleanup_code=$?
+          python scripts/collect-production-run-evidence.py \
+            --input "$RUNNER_TEMP/pr-smoke" --input "$RUNNER_TEMP/pr-calibration" \
+            --input "$RUNNER_TEMP/pr-windows-repeat" --output "$RUNNER_TEMP/production-evidence"
+          exit "$cleanup_code"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: production-calibration-evidence-${{ matrix.package }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production-evidence/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Hand over the exact tested executable and verified baseline
+        run: |
+          set -e -o pipefail
+          mkdir "$RUNNER_TEMP/pr-inputs/baseline"
+          cp -R "$RUNNER_TEMP/production-evidence/pr-calibration" "$RUNNER_TEMP/pr-inputs/baseline/"
+          cp "$RUNNER_TEMP/production-evidence/calibration.json" "$RUNNER_TEMP/pr-inputs/baseline/"
+          python -c 'import json,os; print(json.dumps({k:os.environ[k] for k in ("GITHUB_SHA","GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT","RUNNER_NAME")},sort_keys=True))' \
+            > "$RUNNER_TEMP/pr-inputs/baseline/origin.json"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: production-continuity-inputs-${{ matrix.package }}
+          path: ${{ runner.temp }}/pr-inputs/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  hosted:
+    needs: [package, calibration]
+    name: Four-hour owned workload (${{ matrix.package }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 310
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: linux-amd64-standard, runner: ubuntu-24.04, rust: x86_64-unknown-linux-gnu }
+          - { package: linux-arm64-standard, runner: ubuntu-24.04-arm, rust: aarch64-unknown-linux-gnu }
+          - { package: macos-amd64-standard, runner: macos-15-intel, rust: x86_64-apple-darwin }
+          - { package: macos-arm64-standard, runner: macos-15, rust: aarch64-apple-darwin }
+          - { package: windows-amd64-standard, runner: windows-2022, rust: x86_64-pc-windows-msvc }
+          - { package: windows-arm64-standard, runner: windows-11-arm, rust: aarch64-pc-windows-msvc }
+    defaults:
+      run:
+        shell: bash
+    env:
+      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: production-continuity-package
+          path: ${{ runner.temp }}/pr-package
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: production-continuity-inputs-${{ matrix.package }}
+          path: ${{ runner.temp }}/pr-inputs
+      - name: Verify the platform baseline and restore the exact tested executable
+        run: |
+          set -e -o pipefail
+          out="$RUNNER_TEMP/production-evidence"
+          baseline="$RUNNER_TEMP/pr-inputs/baseline"
+          mkdir "$out"
+          python - "$baseline/origin.json" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          origin = json.loads(Path(sys.argv[1]).read_bytes())
+          assert all(origin[key] == os.environ[key] for key in ("GITHUB_SHA", "GITHUB_RUN_ID"))
+          assert 1 <= int(origin["GITHUB_RUN_ATTEMPT"]) <= int(os.environ["GITHUB_RUN_ATTEMPT"])
+          PY
+          python -m pip install -r scripts/resource-test-requirements.txt
+          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}" \
+            --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" | tee "$out/engine.json"
+          python scripts/prepare-production-run.py --commit "$GITHUB_SHA" --toolchain "$TEST_TOOLCHAIN" \
+            --package "$RUNNER_TEMP/pr-package/verysync-sidecar-0.1.2.crate" \
+            --work "$RUNNER_TEMP/pr-build" --restore-workload "$RUNNER_TEMP/pr-inputs/driver" \
+            | tee "$out/candidate.json"
+          python scripts/check-production-continuity.py "$baseline/pr-calibration" \
+            --output "$out/calibration.json"
+          cmp "$baseline/calibration.json" "$out/calibration.json"
+          cp "$baseline/origin.json" "$out/calibration-origin.json"
       - name: Run the same SDK host and main official engine through eight complete rounds
         run: |
           set -e -o pipefail
           python scripts/run-production-reliability.py --scope hosted --root "$RUNNER_TEMP/pr-hosted" \
-            --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
+            --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json" \
+            --calibration-identity "$RUNNER_TEMP/pr-inputs/baseline/pr-calibration/identity.json"
           python scripts/check-production-continuity.py "$RUNNER_TEMP/pr-hosted" \
-            --baseline "$RUNNER_TEMP/pr-calibration" --output "$RUNNER_TEMP/production-evidence/hosted.json"
+            --baseline "$RUNNER_TEMP/pr-inputs/baseline/pr-calibration" \
+            --output "$RUNNER_TEMP/production-evidence/hosted.json"
       - name: Confirm exact program exit and collect bounded original receipts
         if: always() && env.VERYSYNC_TEST_BINARY != ''
         run: |
           set -e -o pipefail
+          cleanup_code=0
           python scripts/prepare-test-engine.py check-cleanup \
-            | tee "$RUNNER_TEMP/production-evidence/program-cleanup.log"
+            | tee "$RUNNER_TEMP/production-evidence/program-cleanup.log" || cleanup_code=$?
           python scripts/collect-production-run-evidence.py \
-            --input "$RUNNER_TEMP/pr-smoke" --input "$RUNNER_TEMP/pr-calibration" \
-            --input "$RUNNER_TEMP/pr-windows-repeat" \
+            --input "$RUNNER_TEMP/pr-inputs/baseline/pr-calibration" \
             --input "$RUNNER_TEMP/pr-hosted" \
             --output "$RUNNER_TEMP/production-evidence"
+          exit "$cleanup_code"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: always()
         with:

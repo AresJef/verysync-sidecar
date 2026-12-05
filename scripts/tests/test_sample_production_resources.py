@@ -241,7 +241,7 @@ while not root.joinpath('exit').exists():
 
             def grow_then_read(path, metadata):
                 self.assertEqual(metadata.st_size, initial.st_size)
-                with path.open("ab") as output:
+                with open(path, "ab") as output:
                     output.write(bytes(8192))
                 return real(path, metadata)
 
@@ -273,16 +273,16 @@ while not root.joinpath('exit').exists():
             steady = bucket / "stable"
             moving.write_bytes(b"transient")
             steady.write_bytes(b"stable contents")
-            real_lstat = Path.lstat
+            real_stat = os.stat
             removed = []
 
-            def disappearing(path):
-                if path == moving and not removed:
+            def disappearing(path, *flags, **options):
+                if isinstance(path, (str, os.PathLike)) and Path(path) == moving and not removed:
                     moving.unlink()
                     removed.append(True)
-                return real_lstat(path)
+                return real_stat(path, *flags, **options)
 
-            with patch.object(Path, "lstat", disappearing):
+            with patch.object(os, "stat", disappearing):
                 observed = SAMPLER.disk_sample(bucket)
             self.assertEqual(observed["files"], 1)
             self.assertEqual(observed["logical_bytes"], len(b"stable contents"))

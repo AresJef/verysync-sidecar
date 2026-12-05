@@ -124,22 +124,24 @@ def scan_disk_once(directory, track_parts=False):
     inodes = set()
     details = {}
     error_files = {}
-    pending = [directory]
+    bucket = directory.name
+    pending = [(os.fspath(directory), ".")]
     while pending:
-        path = pending.pop()
+        path, relative = pending.pop()
         try:
-            metadata = path.lstat()
+            metadata = os.stat(path, follow_symlinks=False)
             is_reparse = getattr(metadata, "st_file_attributes", 0) & getattr(
                 stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
             )
             if stat.S_ISLNK(metadata.st_mode) or is_reparse:
-                if track_parts and resource_file(directory.name, path.relative_to(directory).as_posix()):
+                if track_parts and resource_file(bucket, relative):
                     raise OSError("tracked sample path became a symbolic link or reparse point")
                 skipped += 1
                 continue
             if stat.S_ISDIR(metadata.st_mode):
                 with os.scandir(path) as entries:
-                    pending.extend(Path(entry.path) for entry in entries)
+                    prefix = "" if relative == "." else relative + "/"
+                    pending.extend((entry.path, prefix + entry.name) for entry in entries)
             elif stat.S_ISREG(metadata.st_mode):
                 length, blocks, identity = file_measurement(path, metadata)
                 files += 1
@@ -150,18 +152,16 @@ def scan_disk_once(directory, track_parts=False):
                     allocated += assigned
                     if identity is not None:
                         inodes.add(identity)
-                if track_parts:
-                    relative = path.relative_to(directory).as_posix()
-                    if resource_file(directory.name, relative):
-                        details[relative] = [length, assigned]
+                if track_parts and resource_file(bucket, relative):
+                    details[relative] = [length, assigned]
             else:
                 skipped += 1
         except OSError as error:
             code = error.errno if error.errno is not None else type(error).__name__
             errors[str(code)] = errors.get(str(code), 0) + 1
             if track_parts:
-                error_files[path.relative_to(directory).as_posix()] = str(code)
-            if path != directory and isinstance(error, (FileNotFoundError, DiskScanChanged)):
+                error_files[relative] = str(code)
+            if relative != "." and isinstance(error, (FileNotFoundError, DiskScanChanged)):
                 changed = True
             else:
                 unreadable = True

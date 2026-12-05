@@ -111,6 +111,9 @@ def run_facts(root):
     config = runner.MODES[scope]
     rounds, warm, normal, faults, idle, cool = config
     span = normal + faults + idle
+    timing = ("rounds", "warmup_s", "active_s", "faults_s", "idle_s", "cooldown_s")
+    check(tuple(identity.get(field) for field in timing) == config,
+          "the workload identity timing does not match the required scope")
     check(result["scope"] == scope, "supervisor scope differs from prepared identity")
     check(not result["forced"] and not result["failure"] and not result["stop_requests"],
           "continuous run was interrupted or reported an external failure")
@@ -133,6 +136,8 @@ def run_facts(root):
           "the same SDK-run primary engine did not cleanly finish")
     check(ready[0]["scope"] == scope and bytes(ready[0]["sdk_image_sha256"]).hex() == identity["sdk_binary_sha256"]
           and ready[0]["engine_sha256"] == identity["engine_sha256"], "SDK/engine image mismatch")
+    check(tuple(ready[0].get(field) for field in timing) == config,
+          "the native workload timing does not match the required scope")
     for role in ("sdk", "engine"):
         check(ready[0][role + "_pid"] == processes[role]["pid"], f"{role} PID mismatch")
     check(end[0]["elapsed_ms"] >= 1000 * (warm + rounds * span),
@@ -190,7 +195,7 @@ def run_facts(root):
         check(finish["log_health"] and finish["log_health"]["failed"] == 0,
               f"native capture maintenance failed in round {number+1}")
 
-    backup_every = 1 if scope in {"smoke", "calibration"} else 4
+    backup_every = {"smoke": 1, "calibration": 3, "hosted": 4, "local": 4}[scope]
     expected_backup_rounds = list(range(backup_every, rounds + 1, backup_every))
     backups = events("backup")
     check([row["round"] for row in backups] == expected_backup_rounds, "expected backup round was missing")
@@ -331,10 +336,8 @@ def metrics(window, comparable=False):
 def compare(formal, baseline, comparable):
     identity, _, windows, cold = formal
     calibration, _, stable, _ = baseline
-    for key in ("commit", "tree", "crate_sha256", "engine_sha256", "sdk_binary_sha256",
-                "platform", "platform_release", "architecture"):
-        check(identity[key] and identity[key] == calibration[key], f"formal/calibration {key} differs")
-    check(calibration["scope"] == "calibration" and len(stable) >= 3,
+    runner.verify_calibration_identity(identity, calibration)
+    check(len(stable) >= 3,
           "resource comparison requires at least three correct calibration windows")
     check(len(cold) >= 8, "the cooldown did not capture the required final resource observations")
     data = [metrics(window, comparable) for window in stable]

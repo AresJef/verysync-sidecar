@@ -118,6 +118,20 @@ pub(crate) struct DownloadStaging {
 
 pub(crate) struct StagedFileStamp(native::FileStamp);
 
+pub(crate) struct StagingSetupFailure {
+    pub(crate) error: Error,
+    pub(crate) rollback_complete: bool,
+}
+
+impl From<Error> for StagingSetupFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            rollback_complete: false,
+        }
+    }
+}
+
 struct UnsealedStaging {
     directory: File,
     marker: Option<native::FileIdentity>,
@@ -183,7 +197,9 @@ fn check_staging_directory(path: &Path, expected: &File) -> io::Result<File> {
 }
 
 impl DownloadStaging {
-    pub(crate) fn allocate(destination: &Path) -> Result<(Self, File)> {
+    pub(crate) fn allocate(
+        destination: &Path,
+    ) -> std::result::Result<(Self, File), StagingSetupFailure> {
         let parent = destination.parent().ok_or(Error::InvalidPath {
             reason: "the download destination must name a file within an existing directory",
         })?;
@@ -204,21 +220,18 @@ impl DownloadStaging {
         native::create_directory(&directory)
             .map_err(|source| local("create the private download directory", source))?;
         // A failed registration precedes the body request.
-        Self::register(directory, id, output).map_err(|source| {
-            local(
-                "register the private download before receiving data",
-                source,
-            )
-        })
+        Self::register(directory, id, output)
     }
 
     fn register(
         directory: PathBuf,
         id: DownloadStagingId,
         output: &OsStr,
-    ) -> io::Result<(Self, File)> {
+    ) -> std::result::Result<(Self, File), StagingSetupFailure> {
+        const REGISTER: &str = "register the private download before receiving data";
         let mut owned = UnsealedStaging {
-            directory: native::retain_private_directory(&directory)?,
+            directory: native::retain_private_directory(&directory)
+                .map_err(|source| local(REGISTER, source))?,
             marker: None,
             payload: None,
             anchor: false,
@@ -226,10 +239,13 @@ impl DownloadStaging {
         let (lease, file, registration) = match Self::seal(&directory, id, output, &mut owned) {
             Ok(sealed) => sealed,
             Err(error) => {
-                // Report the original failure even if safe rollback cannot
-                // establish ownership of a changed or inaccessible entry.
-                let _ = owned.discard(&directory);
-                return Err(error);
+                // A new attempt is safe only after verifying and removing
+                // the entries created by this attempt.
+                let rollback_complete = owned.discard(&directory).is_ok();
+                return Err(StagingSetupFailure {
+                    error: local(REGISTER, error),
+                    rollback_complete,
+                });
             }
         };
         Ok((
@@ -622,6 +638,50 @@ fn local(operation: &'static str, source: io::Error) -> Error {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn download_registration_rolls_back_after_a_real_windows_parent_sharing_refusal() -> Result<()>
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{
+            Foundation::ERROR_SHARING_VIOLATION,
+            Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_WRITE,
+            },
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let sentinel = root.path().join("ordinary-file");
+        fs::write(&sentinel, b"keep this file").unwrap();
+        let directory = root.path().join("controlled-staging");
+        native::create_directory(&directory).unwrap();
+        let held_parent = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(root.path())
+            .unwrap();
+        let id = DownloadStagingId("00112233445566778899aabbccddeeff".into());
+        let Err(failure) = DownloadStaging::register(directory.clone(), id, OsStr::new("selected"))
+        else {
+            panic!("the held directory must reject a new shared reader");
+        };
+        let Error::LocalIo { operation, source } = failure.error else {
+            panic!("Windows sharing refusal must preserve its original I/O cause");
+        };
+        assert_eq!(
+            operation,
+            "register the private download before receiving data"
+        );
+        assert_eq!(source.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+        assert!(failure.rollback_complete);
+        drop(held_parent);
+        assert!(!directory.exists());
+        assert_eq!(fs::read(sentinel).unwrap(), b"keep this file");
+        eprintln!("Windows registration control: os_code=32 rollback=true sentinel_preserved=true");
+        Ok(())
+    }
+
     #[test]
     fn failed_registration_removes_only_its_original_private_entries() -> Result<()> {
         for change in ["owned", "replaced", "unexpected"] {
@@ -673,7 +733,8 @@ mod tests {
     fn reclaim_preserves_a_file_published_before_the_writer_ended() -> Result<()> {
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("selected.bin");
-        let (staging, mut file) = DownloadStaging::allocate(&target)?;
+        let (staging, mut file) =
+            DownloadStaging::allocate(&target).map_err(|failure| failure.error)?;
         file.write_all(b"published sample").unwrap();
         staging.prepare_to_publish()?;
         staging.publish(&target)?;
@@ -694,7 +755,8 @@ mod tests {
     ) -> Result<()> {
         for change in ["replaced", "renamed", "linked", "legacy"] {
             let root = tempfile::tempdir().unwrap();
-            let (staging, mut file) = DownloadStaging::allocate(&root.path().join("selected.bin"))?;
+            let (staging, mut file) = DownloadStaging::allocate(&root.path().join("selected.bin"))
+                .map_err(|failure| failure.error)?;
             file.write_all(b"original").unwrap();
             let path = staging.path.clone();
             let mut directory = staging.directory.clone();

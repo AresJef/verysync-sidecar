@@ -52,11 +52,11 @@ pub use shutdown::{ManagedShutdownReport, ShutdownRequestEvidence};
 pub(crate) use shutdown::{ShutdownAdmission, ShutdownRequestTracking};
 mod state;
 mod transfer_staging;
-pub(crate) use transfer_staging::DownloadStaging;
 pub use transfer_staging::{
     inspect_download_staging, reclaim_download_staging, DownloadStagingEntry, DownloadStagingId,
     DownloadStagingReclaim, DownloadStagingState,
 };
+pub(crate) use transfer_staging::{DownloadStaging, StagingSetupFailure};
 mod upgrade;
 mod upgrade_installation;
 mod upgrade_observation;

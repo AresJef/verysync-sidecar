@@ -29,7 +29,7 @@ on:
       - .github/resource-intel-bounds/**
   workflow_dispatch:
   push:
-    branches: ['ci/formal-candidate/**', '!ci/formal-candidate/production-32-4ac0c188']
+    branches: ['ci/formal-candidate/**']
 
 permissions:
   contents: read

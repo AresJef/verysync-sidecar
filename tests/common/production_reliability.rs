@@ -38,7 +38,7 @@ impl RunMode {
     fn parse(scope: &str) -> TestResult<Self> {
         let value = match scope {
             "smoke" => (1, 2, 20, 25, 35, 1, 2),
-            "calibration" => (3, 1200, 35, 45, 360, 1, 300),
+            "calibration" => (3, 1200, 600, 600, 600, 3, 300),
             "hosted" => (8, 1200, 600, 600, 600, 4, 300),
             "local" => (48, 1200, 600, 600, 600, 4, 300),
             _ => return Err("unknown continuous-run scope".into()),

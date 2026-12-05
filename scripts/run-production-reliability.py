@@ -20,8 +20,23 @@ SCRIPTS = Path(__file__).resolve().parent
 MIN_FREE = 20 * 1024**3
 MAX_GROWTH = 32 * 1024**3
 BUCKETS = ("staging", "backups", "witnesses", "cache", "receipts", "coredata", "instruments")
-MODES = {"smoke": (1, 2, 20, 25, 35, 2), "calibration": (3, 1200, 35, 45, 360, 300),
+MODES = {"smoke": (1, 2, 20, 25, 35, 2), "calibration": (3, 1200, 600, 600, 600, 300),
          "hosted": (8, 1200, 600, 600, 600, 300), "local": (48, 1200, 600, 600, 600, 300)}
+MATCHED_IDENTITY_FIELDS = (
+    "commit", "tree", "cargo_lock_sha256", "crate_sha256", "sdk_binary_sha256", "engine_sha256",
+    "platform", "platform_release", "platform_version", "architecture",
+    "warmup_s", "active_s", "faults_s", "idle_s", "cooldown_s",
+)
+
+
+def verify_calibration_identity(current, prior):
+    if prior.get("scope") != "calibration":
+        raise ValueError("the comparison must use a calibration receipt")
+    for key in MATCHED_IDENTITY_FIELDS:
+        if not current.get(key) or current[key] != prior.get(key):
+            raise ValueError(f"formal/calibration {key} differs")
+    if current.get("runner_image_version") != prior.get("runner_image_version"):
+        raise ValueError("formal/calibration hosted runner images differ")
 
 
 def sha256(path):
@@ -102,10 +117,10 @@ def run(options):
     root = options.root.parent.resolve(strict=True) / options.root.name
     if shutil.disk_usage(root.parent).free < MIN_FREE:
         raise RuntimeError("the volume has less than 20 GiB available")
-    root.mkdir(mode=0o700)
     config = {
         "scope": scope, "sdk_binary_sha256": binary_hash, "engine_sha256": expected_engine,
         "platform": platform.system(), "platform_release": platform.release(),
+        "platform_version": platform.version(), "runner_image_version": os.environ.get("ImageVersion"),
         "architecture": platform.machine(),
         "commit": build_receipt.get("commit") if build_receipt else None,
         "tree": build_receipt.get("tree") if build_receipt else None,
@@ -115,6 +130,9 @@ def run(options):
         "capacity_floor_bytes": MIN_FREE, "max_volume_growth_bytes": MAX_GROWTH,
         "started_unix_ns": time.time_ns(),
     }
+    if options.calibration_identity is not None:
+        verify_calibration_identity(config, json.loads(options.calibration_identity.read_bytes()))
+    root.mkdir(mode=0o700)
     atomic_receipt(root / "identity.json", config)
     environment = os.environ | {"VERYSYNC_CONTINUOUS_ROOT": str(root), "VERYSYNC_CONTINUOUS_SCOPE": scope}
     events = root / "instruments" / "events.jsonl"
@@ -237,6 +255,7 @@ def main():
     parser.add_argument("--scope", choices=MODES, required=True)
     parser.add_argument("--root", type=Path, required=True, help="new run directory")
     parser.add_argument("--build-receipt", type=Path, help="build receipt from the clean candidate package")
+    parser.add_argument("--calibration-identity", type=Path, help="matched calibration identity to verify before native startup")
     parser.add_argument("--test-bin", type=Path, help="prebuilt file_transfer_engine test executable")
     parser.add_argument("--crate", type=Path, help="exact frozen Cargo archive")
     parser.add_argument("--crate-sha256")
