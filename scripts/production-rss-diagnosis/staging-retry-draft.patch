@@ -20,7 +20,7 @@ index 0bc97a0..c524e19 100644
  A returned staging path belongs to your application. Take any copy you need
  and coordinate cleanup when no one is using it. The private staging directory
 diff --git a/src/client/verified_download.rs b/src/client/verified_download.rs
-index dcca326..ca0c91a 100644
+index dcca326..add5e71 100644
 --- a/src/client/verified_download.rs
 +++ b/src/client/verified_download.rs
 @@ -2,6 +2,7 @@
@@ -119,7 +119,7 @@ index dcca326..ca0c91a 100644
      #[cfg(windows)]
      {
          use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
-@@ -436,23 +481,115 @@ fn local(operation: &'static str, source: io::Error) -> Error {
+@@ -436,23 +481,166 @@ fn local(operation: &'static str, source: io::Error) -> Error {
  #[cfg(test)]
  mod publication_tests {
      use super::*;
@@ -213,6 +213,57 @@ index dcca326..ca0c91a 100644
 +            })
 +        ));
 +        eprintln!("staging retry control: cancelled=True attempts={attempts}");
++        Ok(())
++    }
++
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn download_staging_recovers_after_a_real_sharing_conflict_releases() -> Result<()> {
++        use std::os::windows::fs::OpenOptionsExt;
++        use windows_sys::Win32::Storage::FileSystem::{
++            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_WRITE,
++        };
++
++        let root = tempfile::tempdir().unwrap();
++        let target = root.path().join("selected.bin");
++        let sentinel = root.path().join("ordinary.bin");
++        std::fs::write(&sentinel, b"unrelated file").unwrap();
++        let mut held = Some(
++            std::fs::OpenOptions::new()
++                .read(true)
++                .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
++                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
++                .open(root.path())
++                .unwrap(),
++        );
++        let context = OperationOptions::new(Duration::from_secs(10)).start()?;
++        let mut attempts = 0;
++        let (staging, file) = prepare_staging(&context, || {
++            attempts += 1;
++            let outcome = DownloadStaging::allocate(&target);
++            if attempts == 1 {
++                drop(held.take());
++                let Err(failure) = &outcome else {
++                    panic!("the first native registration must be refused");
++                };
++                assert!(failure.rollback_complete);
++                let Error::LocalIo { source, .. } = &failure.error else {
++                    panic!("the first attempt must expose the observed Windows error");
++                };
++                assert_eq!(source.raw_os_error(), Some(32));
++                assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
++            }
++            std::future::ready(outcome)
++        })
++        .await?;
++        assert_eq!(attempts, 2);
++        assert!(staging.path.is_file() && !target.exists());
++        assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated file");
++        drop(file);
++        staging.remove_file()?;
++        staging.remove_directory()?;
++        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
++        eprintln!("staging retry native control: os_code=32 attempts=2 private_cleanup=true");
 +        Ok(())
 +    }
 

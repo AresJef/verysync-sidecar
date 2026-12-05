@@ -12,12 +12,12 @@ jobs:
     if: github.repository == 'AresJef/verysync-sidecar' && !github.event.deleted && startsWith(github.event.head_commit.message, '[section32-pilot] Exercise localized Windows rollback')
     name: Exercise native Windows ARM64 sharing and the proposed rollback retry
     runs-on: windows-11-arm
-    timeout-minutes: 35
+    timeout-minutes: 25
     env:
       EXACT_CANDIDATE: da40c176fa66c763beb04e72f899e820bdc80702
       EXACT_LOCK_SHA: 4279285db955c48ec64481187873358e52936b8c9ed984e3a24ba33a68d899d9
-      EXACT_DRAFT_PATCH_SHA: 5ff7084558e77cd029ff7d17fac9d9ba1e0964de334e10b1502cfea6640012dc
-      EXACT_NATIVE_PATCH_SHA: c6a258cfcca235c31281bf58743d1c02cfaa00d7033fe13804c7d19ff88dabe7
+      EXACT_DRAFT_PATCH_SHA: 02fe9e3ef210a3053e7cc9f0b8ec7005571189150066b2d7a355d958ebb0bcfa
+      EXACT_NATIVE_PATCH_SHA: 23bf26bba136421c2a3b68274be275f77a7c87951dcbabc7586ae64e1b6944a7
       TEST_TOOLCHAIN: 1.85.0-aarch64-pc-windows-msvc
       PYTHONDONTWRITEBYTECODE: '1'
     defaults:
@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          fetch-depth: 6
+          fetch-depth: 7
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
@@ -102,6 +102,7 @@ jobs:
           grep -F 'os_code=32 rollback=true attempts=2' "$out/download_staging.log"
           grep -F 'os_code=32 rollback=false attempts=1' "$out/download_staging.log"
           grep -F 'cancelled=True attempts=1' "$out/download_staging.log"
+          grep -F 'staging retry native control: os_code=32 attempts=2 private_cleanup=true' "$out/download_staging.log"
       - name: Verify real downloads against the pinned native engine
         run: |
           set -e -o pipefail
