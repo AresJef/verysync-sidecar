@@ -16,6 +16,8 @@ jobs:
     env:
       EXACT_CANDIDATE: da40c176fa66c763beb04e72f899e820bdc80702
       EXACT_LOCK_SHA: 4279285db955c48ec64481187873358e52936b8c9ed984e3a24ba33a68d899d9
+      EXACT_DRAFT_PATCH_SHA: 5ff7084558e77cd029ff7d17fac9d9ba1e0964de334e10b1502cfea6640012dc
+      EXACT_NATIVE_PATCH_SHA: c6a258cfcca235c31281bf58743d1c02cfaa00d7033fe13804c7d19ff88dabe7
       TEST_TOOLCHAIN: 1.85.0-aarch64-pc-windows-msvc
       PYTHONDONTWRITEBYTECODE: '1'
     defaults:
@@ -24,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          fetch-depth: 5
+          fetch-depth: 6
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
@@ -36,21 +38,38 @@ jobs:
           old="$RUNNER_TEMP/section32-sharing-baseline"
           draft="$RUNNER_TEMP/section32-sharing-draft"
           scripts="$(pwd -P)/scripts/production-rss-diagnosis"
+          stored_patch="$RUNNER_TEMP/section32-staging-retry-tracked.patch"
+          patch="$RUNNER_TEMP/section32-staging-retry-original.patch"
           mkdir "$out"
-          test "$(git rev-parse HEAD^^^^)" = "$EXACT_CANDIDATE"
+          git merge-base --is-ancestor "$EXACT_CANDIDATE" HEAD
+          git cat-file blob HEAD:scripts/production-rss-diagnosis/staging-retry-draft.patch > "$stored_patch"
+          python - "$stored_patch" "$patch" <<'PY' | tee "$out/draft-patch-sha256.txt"
+          import hashlib
+          import os
+          from pathlib import Path
+          import sys
+
+          payload = Path(sys.argv[1]).read_bytes()
+          tracked = hashlib.sha256(payload).hexdigest()
+          print("tracked", tracked)
+          assert tracked == os.environ["EXACT_DRAFT_PATCH_SHA"]
+          restored = b"".join(b" \n" if line == b"\n" else line for line in payload.splitlines(keepends=True))
+          native = hashlib.sha256(restored).hexdigest()
+          print("standard", native)
+          assert native == os.environ["EXACT_NATIVE_PATCH_SHA"]
+          Path(sys.argv[2]).write_bytes(restored)
+          PY
           git config --local core.autocrlf false
           git worktree add --detach "$old" "$EXACT_CANDIDATE"
           git worktree add --detach "$draft" "$EXACT_CANDIDATE"
+          git -C "$old" rev-parse HEAD 'HEAD^{tree}' | tee "$out/baseline-git.txt"
           python "$scripts/observe-windows-registration-baseline.py" "$old/src/managed/transfer_staging.rs"
-          git -C "$draft" apply --check "$scripts/staging-retry-draft.patch"
-          git -C "$draft" apply "$scripts/staging-retry-draft.patch"
+          git -C "$draft" apply --check "$patch"
+          git -C "$draft" apply "$patch"
           git -C "$draft" diff --check
           python -c 'from pathlib import Path; import hashlib,sys; assert all(hashlib.sha256((Path(p)/"Cargo.lock").read_bytes()).hexdigest()==sys.argv[3] for p in sys.argv[1:3])' \
             "$old" "$draft" "$EXACT_LOCK_SHA"
-          git -C "$old" rev-parse HEAD 'HEAD^{tree}' | tee "$out/baseline-git.txt"
           git -C "$draft" diff --name-only | tee "$out/draft-members.txt"
-          python -c 'from pathlib import Path; import hashlib,sys; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' \
-            "$scripts/staging-retry-draft.patch" | tee "$out/draft-patch-sha256.txt"
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
           rustc +"$TEST_TOOLCHAIN" -vV | tee "$out/rust-version.txt"
           cd "$draft"
