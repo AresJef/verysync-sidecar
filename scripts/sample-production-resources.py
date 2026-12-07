@@ -261,6 +261,7 @@ def run_sampler(options):
         {pid for _, pid in roles}
     ) != len(roles) or any(role == "sampler" or pid == os.getpid() for role, pid in roles):
         raise ValueError("process roles and identities must be distinct")
+    buckets = {name: root / name for name in options.bucket}
     sampler = psutil.Process()
     processes = options.process + [("sampler", sampler, sampler.create_time())]
     release_sampler_pages = sampler_allocator_cleanup()
@@ -281,7 +282,7 @@ def run_sampler(options):
             if released is not None:
                 point["sampler_released_allocator_pages"] = released
             point["disk"] = {
-                name: disk_sample(root / name, name in options.track_parts) for name in options.bucket
+                name: disk_sample(directory, name in options.track_parts) for name, directory in buckets.items()
             }
             if options.track_parts:
                 point["sampler_allocated_blocks"] = sys.getallocatedblocks()
