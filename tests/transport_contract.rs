@@ -56,6 +56,10 @@ mod control_device_receipt_contracts;
 mod control_receipt_contracts;
 #[path = "common/download_progress_contracts.rs"]
 mod download_progress_contracts;
+#[path = "common/download_failure_diagnostics.rs"]
+mod download_failure_diagnostics;
+#[path = "common/download_receipt_controls.rs"]
+mod download_receipt_controls;
 #[path = "common/download_staging_contracts.rs"]
 mod download_staging_contracts;
 #[path = "common/gui_listener_contracts.rs"]

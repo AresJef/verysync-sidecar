@@ -1,6 +1,6 @@
 //! Fixed-workload driver used by the external production resource observer.
 
-use super::{managed_fixture::options, resource_faults, resource_fixture, verified_file_download};
+use super::{download_failure_diagnostics::DownloadAttempt, managed_fixture::options, resource_faults, resource_fixture, verified_file_download};
 #[allow(dead_code)]
 #[path = "private_fixture_directory.rs"]
 mod private_fixture_directory;
@@ -15,7 +15,7 @@ use std::{
 use tokio::time::Instant;
 use verysync_sidecar::{
     apply_state_copy_cleanup, preview_state_copy_cleanup, ApiKey, DeviceId, EventOptions,
-    ManagedInstance, OperationOptions, RawMethod, RawRequest, RequestEffect, ResourcePath,
+    ManagedInstance, OperationDiagnostics, OperationOptions, RawMethod, RawRequest, RequestEffect, ResourcePath,
     StateBackup, StateBackupOptions, StateCopyPolicy, VerifiedDownloadOptions,
 };
 
@@ -39,6 +39,7 @@ impl RunMode {
         let value = match scope {
             "smoke" => (1, 2, 20, 25, 35, 1, 2),
             "calibration" => (3, 1200, 600, 600, 600, 3, 300),
+            "diagnostic" => (3, 960, 30, 35, 120, 3, 120),
             "hosted" => (8, 1200, 600, 600, 600, 4, 300),
             "local" => (48, 1200, 600, 600, 600, 4, 300),
             _ => return Err("unknown continuous-run scope".into()),
@@ -61,6 +62,12 @@ impl Journal {
     fn log(&mut self, mut record: Value) -> TestResult {
         let unix_time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
         record["unix_ns"] = json!(unix_time.as_nanos() as u64);
+        #[cfg(target_os = "linux")]
+        {
+            let (bytes, allocations) = crate::section32_heap_observation::snapshot();
+            record["live_rust_requested_bytes"] = json!(bytes);
+            record["live_rust_allocations"] = json!(allocations);
+        }
         serde_json::to_writer(&mut self.0, &record)?;
         self.0.write_all(b"\n")?;
         self.0.sync_all()?;
@@ -158,6 +165,11 @@ async fn exercise(
     }
     let clock = Instant::now();
     journal.log(json!({"event":"warmup", "elapsed_ms":0}))?;
+    #[cfg(target_os = "linux")]
+    if scope == "diagnostic" {
+        let touched = crate::section32_heap_observation::control();
+        journal.log(json!({"event":"independent_heap_control","before_touch_and_after_release":touched}))?;
+    }
     let mut standby = None;
     if scope != "smoke" {
         // Retire the initial snapshot so the two measured copies both contain
@@ -186,6 +198,7 @@ async fn exercise(
                     &secret,
                     &core.client().instance().device_id,
                     &fixtures,
+                    ("warmup", number as u8 + 1),
                 ),
             )
             .await??;
@@ -220,7 +233,7 @@ async fn exercise(
         journal.log(json!({"event":"active","round":round,"elapsed_ms":elapsed(clock)}))?;
         let normal = tokio::time::timeout_at(
             stop,
-            active_work(core, &remote, root, &secret, &sentinel, &fixtures),
+            active_work(core, &remote, root, &secret, &sentinel, &fixtures, ("active", round)),
         )
         .await??;
         journal.log(json!({"event":"active_effects","round":round,"result":normal,"elapsed_ms":elapsed(clock)}))?;
@@ -310,6 +323,7 @@ async fn active_work(
     secret: &ApiKey,
     identity: &DeviceId,
     fixtures: &[(Vec<u8>, [u8; 32])],
+    (phase, round): (&'static str, u8),
 ) -> TestResult<Value> {
     for _ in 0..80 {
         assert_eq!(&core.client().system_status().await?.device_id, identity);
@@ -333,18 +347,28 @@ async fn active_work(
         let output = root.join("staging").join(name);
         let pattern = pattern.clone();
         let expected = *hash;
+        let operation = format!("{phase}-{round:02}-{name}");
+        let receipt = root.join("instruments").join(format!("download-{operation}.jsonl"));
         downloads.spawn(async move {
-            let report = client
+            let budget = Duration::from_secs(25);
+            let attempt = DownloadAttempt { operation: &operation, phase, file: name, budget };
+            let mut receipt = File::options().create_new(true).write(true).open(receipt)?;
+            attempt.record_start(&mut receipt)?;
+            let clock = Instant::now();
+            let diagnostics = OperationDiagnostics::new();
+            let result = client
                 .download_file_and_verify(
                     &remote,
                     &output,
                     VerifiedDownloadOptions::new(
                         size.max(1),
-                        OperationOptions::new(Duration::from_secs(25)),
+                        OperationOptions::new(budget).with_diagnostics(diagnostics.clone()),
                     )
                     .expected_sha256(expected),
                 )
-                .await?;
+                .await;
+            attempt.record_end(&mut receipt, clock.elapsed(), &result, &diagnostics, &output, None, None)?;
+            let report = result?;
             assert!(report.cleanup_error.is_none());
             assert_eq!(report.data_requests, 1);
             if report.completed.as_ref().map(|file| (file.bytes, file.sha256))
@@ -371,8 +395,15 @@ async fn active_work(
         });
     }
     let mut files = Vec::new();
+    let mut first_failure = None;
     while let Some(result) = downloads.join_next().await {
-        files.push(result??);
+        match result.map_err(Into::into).and_then(|result| result) {
+            Ok(file) => files.push(file),
+            Err(error) => { first_failure.get_or_insert(error); }
+        }
+    }
+    if let Some(error) = first_failure {
+        return Err(error);
     }
     files.sort_by(|lhs, rhs| lhs["file"].as_str().cmp(&rhs["file"].as_str()));
     Ok(json!({"status_reads":80,"borrowed_reconnects":4,"subscription_closes":4,"files":files}))

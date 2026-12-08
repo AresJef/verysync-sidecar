@@ -1,4 +1,6 @@
 //! Actual file payloads through public APIs, independent of raw characterization.
+#[path = "common/download_failure_diagnostics.rs"]
+mod download_failure_diagnostics;
 #[path = "common/file_only_download.rs"]
 mod file_only_download;
 #[path = "common/managed_fixture.rs"]
@@ -11,6 +13,9 @@ mod production_upload_fault;
 mod resource_faults;
 #[path = "common/resource_fixture.rs"]
 mod resource_fixture;
+#[cfg(target_os = "linux")]
+#[path = "common/section32_heap_observation.rs"]
+mod section32_heap_observation;
 #[path = "common/single_file_version_probe.rs"]
 mod single_file_version_probe;
 #[path = "common/verified_file_download.rs"]
