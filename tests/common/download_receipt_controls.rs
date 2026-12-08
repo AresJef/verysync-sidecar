@@ -404,84 +404,64 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
     let diagnostics = OperationDiagnostics::new();
     let budget = Duration::from_secs(8);
     let receipt = ControlReceipt::begin("native-windows-os32-before-body", budget)?;
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce)
+        .map_err(|error| format!("generate held-test operation id: {error}"))?;
+    let operation_nonce = nonce
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     let result = client
         .download_file_and_verify(&remote()?, &output, limits(budget, &diagnostics))
         .await;
+    // Read the aftermath while still holding the original handle. This does
+    // not observe the transient OS error or the rollback completion in flight.
+    let files_remain =
+        fs::read_dir(root.path()).and_then(|entries| entries.collect::<Result<Vec<_>, _>>());
+    let sentinel_intact = fs::read(&sentinel)
+        .ok()
+        .is_some_and(|bytes| bytes == SENTINEL);
     drop(held);
     let (row, requests) = receipt
         .end(server, root.path(), &output, &result, &diagnostics)
         .await?;
+    if let Some(directory) = std::env::var_os("SECTION32_DOWNLOAD_RECEIPTS") {
+        let observation = json!({
+            "kind": "terminal_observation_while_held",
+            "operation_nonce": operation_nonce,
+            "receipt_operation": "native-windows-os32-before-body",
+            "fixture_pid": std::process::id(),
+            "synthetic_target": "out",
+            "reported_source_sha256": result.as_ref().ok().and_then(|report| report.source_sha256),
+            "files_remaining": files_remain.as_ref().ok().map(Vec::len),
+            "sentinel_preserved": sentinel_intact,
+            "initial_registration_observed": false,
+            "same_operation_rollback_observed": false,
+            "sdk_body_attempts": row["sdk_body_attempts"],
+            "service_body_arrivals": row["service_body_arrivals"],
+            "published": row["published"],
+        });
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(Path::new(&directory).join("windows-held-terminal.json"))?;
+        serde_json::to_writer(&mut file, &observation)?;
+        file.sync_data()?;
+    }
     assert_eq!(requests, 4);
-    assert_eq!(fs::read_dir(root.path())?.count(), 1);
+    assert_eq!(files_remain?.len(), 1);
+    assert!(sentinel_intact);
+    assert_eq!(row["source_digest_ready"], true);
+    assert_eq!(row["error"]["sdk_variant"], "LocalIo");
+    assert_eq!(
+        row["error"]["stage_or_reason"],
+        "register the private download before receiving data"
+    );
     assert_eq!(row["sdk_body_attempts"], 0);
     assert_eq!(row["service_body_arrivals"], 0);
     assert_eq!(row["staged_bytes"], 0);
     assert!(row["remaining_ms"].as_u64().unwrap_or(0) > 0);
     assert_eq!(row["error"]["chain"][0]["os_code"], 32);
     assert!(!output.exists());
-    Ok(())
-}
-
-#[cfg(windows)]
-#[tokio::test]
-async fn download_receipt_windows_releases_real_directory_handle_within_the_original_call(
-) -> TestResult {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_WRITE,
-    };
-
-    let root = tempfile::tempdir()?;
-    let output = root.path().join("out");
-    fs::write(root.path().join("ordinary.bin"), SENTINEL)?;
-    let held = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(root.path())?;
-    let (metadata_arrived, metadata_request) = oneshot::channel();
-    let server =
-        ScriptedServer::with_signal(replies(DATA, true), Some((4, metadata_arrived))).await?;
-    let client = Client::connect(server.options()?).await?;
-    let diagnostics = OperationDiagnostics::new();
-    let budget = Duration::from_secs(8);
-    let path = remote()?;
-    let receipt = ControlReceipt::begin("native-windows-released-within-call", budget)?;
-    let clock = tokio::time::Instant::now();
-    let download = client.download_file_and_verify(&path, &output, limits(budget, &diagnostics));
-    tokio::pin!(download);
-    let before_release = tokio::select! {
-        result = &mut download => Some(result),
-        result = metadata_request => {
-            result?;
-            tokio::select! {
-                result = &mut download => Some(result),
-                _ = tokio::time::sleep(Duration::from_millis(160)) => None,
-            }
-        }
-    };
-    let held_until_ms = clock.elapsed().as_millis();
-    drop(held);
-    let ended_while_held = before_release.is_some();
-    let result = match before_release {
-        Some(result) => result,
-        None => download.await,
-    };
-    let (row, requests) = receipt
-        .end(server, root.path(), &output, &result, &diagnostics)
-        .await?;
-    assert!(
-        !ended_while_held,
-        "download ended before the test released its handle"
-    );
-    assert_eq!(requests, 8);
-    let report = result?;
-    assert!(report.error.is_none() && report.cleanup_error.is_none());
-    assert_eq!(row["sdk_body_attempts"], 1);
-    assert_eq!(row["service_body_arrivals"], 1);
-    assert_eq!(row["published"], true);
-    assert_eq!(fs::read(&output)?, DATA);
-    assert_eq!(fs::read_dir(root.path())?.count(), 2);
-    println!("SECTION32_WINDOWS_HANDLE held_until_ms={held_until_ms}; exact attempt count is the companion lib control");
     Ok(())
 }

@@ -77,9 +77,7 @@ def run(args, timeline):
     source = Path(__file__).resolve().parent
     supervisor = subprocess.Popen(
         [sys.executable, "-B", str(source / "section32-linux-supervisor.py"), "--scope", "diagnostic",
-         "--root", str(args.root), "--build-receipt", str(args.receipt),
-         "--crate", str(Path(os.environ["RUNNER_TEMP"]) / "k3-package" / "verysync-sidecar-0.1.2.crate"),
-         "--crate-sha256", os.environ["PACKAGE_SHA256"]], env=dict(os.environ))
+         "--root", str(args.root), "--build-receipt", str(args.receipt)], env=dict(os.environ))
     roles_file = args.root / "processes.json"
     events_file = args.root / "instruments/events.jsonl"
     planned_end = time.monotonic() + 1800

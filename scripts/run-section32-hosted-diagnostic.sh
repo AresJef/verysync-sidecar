@@ -39,7 +39,7 @@ case "$1" in
       --release --locked --offline --features engine-tests,download --lib \
       download_staging_recovers_after_a_real_sharing_conflict_releases -- --test-threads=1 --nocapture
     record_exit windows-smoke python scripts/run-production-reliability.py --scope smoke --root "$root/windows-smoke" \
-      --build-receipt "$build/build-receipt.json" --crate "$archive" --crate-sha256 "$PACKAGE_SHA256"
+      --build-receipt "$build/build-receipt.json"
     ;;
   linux)
     export TMPDIR="$root"
@@ -54,10 +54,7 @@ case "$1" in
     else
       printf '{"stage":"engine-cleanup","exit":null,"reason":"engine_not_prepared"}\n' >"$evidence/exit-engine-cleanup.json"
     fi
-    exported=0
-    record_exit evidence-export python scripts/section32-diagnostic-evidence.py "$root" "$evidence" || exported=$?
-    if [[ $cleanup != 0 ]]; then exit "$cleanup"; fi
-    exit "$exported"
+    exit "$cleanup"
     ;;
   *)
     exit 2

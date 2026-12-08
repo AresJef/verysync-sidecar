@@ -1,53 +1,454 @@
 #!/usr/bin/env python3
-"""Retain only the small diagnostic allowlist, including partial failures."""
+"""Seal one size-bounded diagnostic artifact; admit only its verified file."""
+import argparse
+import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import re
-import shutil
+import stat
 import sys
+import zipfile
 
-MAX = 4 * 1024 * 1024
-MAX_FILE = 2 * 1024 * 1024
-# The source is a private fixture directory; these are its fixed, synthetic records.
-TRACKED = {
-    "identity.json": "engine-and-package",
-    "execution.json": "execution",
-    "processes.json": "owned-processes",
-}
-NATIVE_DOWNLOAD = re.compile(r"download-(warmup|active)-[0-9]{2}-(empty|small|medium|large)\.jsonl")
+LARGE_LIMIT = 4 * 1024 * 1024
+HANDSHAKE_LIMIT = 24 * 1024
+CAPS = {"package": LARGE_LIMIT, "windows_handshake": HANDSHAKE_LIMIT,
+        "linux_handshake": HANDSHAKE_LIMIT, "windows": LARGE_LIMIT, "linux": LARGE_LIMIT}
+OUTER_ZIP_RESERVE = 4096
+CRATE = "verysync-sidecar-0.1.2.crate"
+PAYLOAD = "section32-payload.zip"
+MANIFEST = "manifest.json"
+FAILURE = "sealing-failure.json"
+CHILD_STAGES = {"windows": {"windows-loopback", "windows-os-control", "windows-smoke"},
+                "linux": {"linux-diagnostic"}}
+EXIT_NAME = "exit-{}.json"
+DOWNLOADS = frozenset({
+    "missing-parent", "deadline-before-body", "deadline-during-body", "truncated-body",
+    "normal-empty", "normal-bytes", "published-cleanup-error", "outer-validation",
+    "native-windows-os32-before-body",
+})
+NATIVE_PREFIX = {"windows": "windows-smoke", "linux": "linux-diagnostic"}
+NATIVE_FILES = {"identity.json": "engine-and-package",
+                "execution.json": "execution", "processes.json": "owned-processes"}
+NATIVE_RECEIPT = re.compile(r"download-(warmup|active)-[0-9]{2}-(empty|small|medium|large)\.jsonl")
+PRIVATE_KEY = re.compile(r"^(?:auth|authorization|cookie|setcookie|apikey|(?:access|refresh|session)?token|"
+                         r"password|passwd|secret|credentials?|privatekey|rawrequest|rawresponse)$")
+PRIVATE_TEXT = re.compile(r"https?://|[A-Za-z]:[\\/]|(?:^|\s)/(?:Users|home|private|tmp|runner)/|"
+                          r"-----BEGIN |(?:Bearer|Basic)\s+\S+|gh[pousr]_[a-z0-9]{16,}|github_pat_[a-z0-9_]{16,}|"
+                          r"(?:password|token|api[_-]?key)\s*[:=]", re.I)
+ERRORS = {"file_set", "oversize", "unsafe_path", "sensitive_field", "invalid_schema",
+          "archive_over_limit", "read_failed"}
 
 
-def collect(root, evidence):
-    missing, copied, rejected = [], [], []
-    total = sum(item.stat().st_size for item in evidence.iterdir() if item.is_file())
-    for lane in ("windows-smoke", "linux-diagnostic"):
-        directory = root / lane
-        if not directory.is_dir():
-            continue
-        sources = {directory / file: f"{lane}-{label}.json" for file, label in TRACKED.items()}
-        for path in (directory / "instruments").glob("download-*.jsonl"):
-            if not NATIVE_DOWNLOAD.fullmatch(path.name):
-                # The native journal name is fixed and limited to a synthetic route.
-                rejected.append(f"{lane}/instruments/{path.name}")
+class Rejected(ValueError):
+    """A stable, non-sensitive rejection reason suitable for a failure receipt."""
+
+
+def require(condition, code):
+    if not condition:
+        raise Rejected(code)
+
+
+def encoded(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def event(lane):
+    run = os.environ["GITHUB_RUN_ID"]
+    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+    commit = os.environ["GITHUB_SHA"]
+    require(bool(re.fullmatch(r"[0-9]{1,20}", run)) and attempt == "1"
+            and bool(re.fullmatch(r"[0-9a-f]{40}", commit)), "invalid_schema")
+    return {"run": run, "attempt": attempt, "commit": commit, "lane": lane}
+
+
+def regular(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def checked_dir(path):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode)
+            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+            "unsafe_path")
+
+
+def read_regular(path, cap):
+    info = path.lstat()
+    require(regular(info), "unsafe_path")
+    require(0 < info.st_size <= cap, "oversize")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "rb") as file:
+        initial = os.fstat(file.fileno())
+        require(regular(initial) and os.path.samestat(info, initial), "unsafe_path")
+        data = file.read(cap + 1)
+        final = os.fstat(file.fileno())
+        require(final.st_mtime_ns == initial.st_mtime_ns and final.st_size == initial.st_size
+                and len(data) == final.st_size <= cap, "read_failed")
+    return data
+
+
+def public_fields(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            require(PRIVATE_KEY.fullmatch(re.sub(r"[^a-z]", "", key.lower())) is None
+                    and not PRIVATE_TEXT.search(key), "sensitive_field")
+            public_fields(child)
+    elif isinstance(value, list):
+        for child in value:
+            public_fields(child)
+    elif isinstance(value, str):
+        require(len(value) <= 1024 and not PRIVATE_TEXT.search(value), "sensitive_field")
+
+
+def reject_json(_):
+    raise Rejected("invalid_schema")
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "invalid_schema")
+    return result
+
+
+def decoded(data):
+    try:
+        return json.loads(data, parse_constant=reject_json, object_pairs_hook=unique_fields)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise Rejected("invalid_schema") from None
+
+
+def json_records(name, data):
+    if name.endswith(".jsonl"):
+        require(data.endswith(b"\n"), "invalid_schema")
+        rows = [decoded(line) for line in data.splitlines()]
+    else:
+        rows = [decoded(data)]
+    require(bool(rows) and all(isinstance(row, dict) for row in rows), "invalid_schema")
+    for row in rows:
+        public_fields(row)
+    return rows
+
+
+def accepted_files(lane):
+    if lane == "package":
+        return {CRATE, "package.json"}
+    if lane.endswith("_handshake"):
+        return {"handshake.json"}
+    names = {EXIT_NAME.format(stage) for stage in CHILD_STAGES[lane] | {"engine-cleanup"}}
+    if lane == "windows":
+        names.add("windows-held-terminal.json")
+        names |= {f"download-{label}.jsonl" for label in DOWNLOADS}
+        names |= {f"wire-{label}.json" for label in DOWNLOADS}
+    else:
+        names.add("linux-timeline.jsonl")
+    return names
+
+
+def is_native_name(lane, name):
+    prefix = NATIVE_PREFIX[lane] + "-"
+    return (name.startswith(prefix) and
+            (name in {f"{prefix}{label}.json" for label in NATIVE_FILES.values()}
+             or NATIVE_RECEIPT.fullmatch(name[len(prefix):]) is not None))
+
+
+def child_summary(lane, raw_files):
+    result = {}
+    if lane in CHILD_STAGES:
+        for stage in sorted(CHILD_STAGES[lane] | {"engine-cleanup"}):
+            name = EXIT_NAME.format(stage)
+            result[stage] = None
+            if name in raw_files:
+                row, = json_records(name, raw_files[name])
+                code = row.get("exit")
+                require(row.get("stage") == stage and (code is None or type(code) is int
+                        and 0 <= code <= 255), "invalid_schema")
+                require(set(row) == {"stage", "exit"} or
+                        (row == {"stage": "engine-cleanup", "exit": None, "reason": "engine_not_prepared"}),
+                        "invalid_schema")
+                result[stage] = code
+    return result
+
+
+def normal_files(lane, source):
+    checked_dir(source)
+    raw = source / "evidence" if lane in CHILD_STAGES else source
+    checked_dir(raw)
+    listing = set(os.listdir(raw))
+    allowed = accepted_files(lane)
+    require(0 < len(listing) <= 128, "file_set")
+    require(sum((raw / name).lstat().st_size for name in listing) <= CAPS[lane], "oversize")
+    require(listing <= allowed, "file_set")
+    if lane not in CHILD_STAGES:
+        require(listing == allowed, "file_set")
+    files = {name: read_regular(raw / name, CAPS[lane]) for name in sorted(listing)}
+    if lane not in CHILD_STAGES:
+        return files
+    total = sum(len(data) for data in files.values())
+    native = source / NATIVE_PREFIX[lane]
+    if native.exists() or native.is_symlink():
+        checked_dir(native)
+        for name, label in NATIVE_FILES.items():
+            path = native / name
+            if not path.exists() and not path.is_symlink():
                 continue
-            sources[path] = f"{lane}-{path.name}"
-        for path, name in sources.items():
-            if not path.exists():
-                missing.append(name)
-            elif (path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_FILE
-                  or total + path.stat().st_size + 64 * 1024 > MAX):
-                rejected.append(name)
-            else:
-                with path.open("rb") as src, (evidence / name).open("xb") as dst:
-                    shutil.copyfileobj(src, dst)
-                total += (evidence / name).stat().st_size
-                copied.append(name)
-    result = {"copied": sorted(copied), "missing": sorted(missing), "rejected": sorted(rejected),
-              "retained_bytes_before_manifest": total}
-    (evidence / "evidence-export.json").write_text(json.dumps(result, sort_keys=True) + "\n")
-    if rejected or total + 4096 > MAX:
-        raise SystemExit("diagnostic evidence exceeds its file allowlist or byte ceiling")
+            data = read_regular(path, min(LARGE_LIMIT // 2, CAPS[lane] - total))
+            if name == "execution.json":
+                row = decoded(data)
+                require(isinstance(row, dict), "invalid_schema")
+                if row.get("failure") is not None:
+                    row["failure"] = "reported_in_private_runner_log"
+                # Retain code-like stop causes; omit arbitrary upstream exception strings.
+                if isinstance(row.get("stop_requests"), list):
+                    row["stop_requests"] = [reason if isinstance(reason, str) and re.fullmatch(
+                        r"SIG(INT|TERM)|workload-deadline|supervisor-error|sampler-exited--?[0-9]{1,3}",
+                        reason) else "other_stop_cause" for reason in row["stop_requests"]]
+                data = encoded(row)
+            total += len(data)
+            files[f"{native.name}-{label}.json"] = data
+        journal = native / "instruments"
+        if journal.exists() or journal.is_symlink():
+            checked_dir(journal)
+            for path in sorted(journal.glob("download-*.jsonl")):
+                require(NATIVE_RECEIPT.fullmatch(path.name), "file_set")
+                data = read_regular(path, min(LARGE_LIMIT // 2, CAPS[lane] - total))
+                total += len(data)
+                files[f"{native.name}-{path.name}"] = data
+    return files
+
+
+START = {"kind", "operation", "phase", "file", "unix_ns", "budget_ms"}
+TERMINAL = START | {
+    "elapsed_ms", "remaining_ms", "source_digest_ready", "outer_error", "initial_error",
+    "error", "cleanup_error", "sdk_body_attempts", "service_body_arrivals", "service_responses",
+    "client_body_observation", "modifying_reply", "staged_bytes", "staging_retained", "published",
+    "completion", "sdk_diagnostics", "sentinel_preserved", "destination",
+}
+SAFE_VARIANT = {"typed_cause", "sdk_variant", "stage_or_reason", "chain", "chain_truncated"}
+
+
+def shape_specialty(lane, name, rows):
+    if name.startswith("wire-"):
+        row, = rows
+        require(set(row) == {"operation", "all_requests", "non_body_requests", "body_gets",
+                            "fixture_server_cleanup"}
+                and row["operation"] == name[len("wire-"):-len(".json")], "invalid_schema")
+    elif name.endswith(".jsonl") and name != "linux-timeline.jsonl":
+        label = name.removeprefix(NATIVE_PREFIX[lane] + "-")[len("download-"):-len(".jsonl")]
+        require(len(rows) in (1, 2) and set(rows[0]) == START
+                and rows[0]["kind"] == "download_start"
+                and all(row["operation"] == label for row in rows if "operation" in row),
+                "invalid_schema")
+        if len(rows) == 2:
+            end = rows[1]
+            require(set(end) == TERMINAL and end["kind"] == "download_end", "invalid_schema")
+            for field in ("outer_error", "initial_error", "error", "cleanup_error"):
+                error = end[field]
+                require(error is None or isinstance(error, dict) and set(error) == SAFE_VARIANT,
+                        "invalid_schema")
+    elif name == "linux-timeline.jsonl":
+        require(all(set(row) == {"kind", "payload"} and row["kind"] in {"event", "sample", "supervisor"}
+                    and isinstance(row["payload"], dict) for row in rows), "invalid_schema")
+
+
+
+def check_normal(lane, files):
+    allowed = accepted_files(lane)
+    require(bool(files) and all(name in allowed or lane in CHILD_STAGES
+                                and is_native_name(lane, name) for name in files), "file_set")
+    if lane not in CHILD_STAGES:
+        require(set(files) == allowed, "file_set")
+    for name, data in files.items():
+        if name != CRATE:
+            rows = json_records(name, data)
+            if lane in CHILD_STAGES:
+                shape_specialty(lane, name, rows)
+    if lane in CHILD_STAGES:
+        return child_summary(lane, files)
+    if lane.endswith("_handshake"):
+        row = decoded(files["handshake.json"])
+        identity = event(lane)
+        code = 37 if lane == "windows_handshake" else 0
+        marker = ("section32-intentional-failure-after-write" if code
+                  else "section32-success-after-write")
+        require({key: row.get(key) for key in ("commit", "attempt", "run")}
+                == {key: identity[key] for key in ("commit", "attempt", "run")}
+                and row.get("job") == lane and type(row.get("child_exit")) is int and row["child_exit"] == code
+                and row.get("child_stdout") == marker
+                and row.get("effect_bytes") == len(marker)
+                and row.get("effect_sha256") == digest(marker.encode())
+                and row.get("sentinel_preserved") is True
+                and row.get("owned_directory_removed") is True, "invalid_schema")
+        return {"handshake": code}
+    row = decoded(files["package.json"])
+    identity = {key: value for key, value in event(lane).items() if key != "lane"}
+    require(row == {**identity, "job": "package", "file": CRATE,
+                    "bytes": len(files[CRATE]), "sha256": digest(files[CRATE])}, "invalid_schema")
+    return {}
+
+
+def zip_bytes(files, header, exits):
+    result = io.BytesIO()
+    manifest = {**header, "exits": exits, "files": {
+        name: {"bytes": len(data), "sha256": digest(data)} for name, data in sorted(files.items())}}
+    with zipfile.ZipFile(result, "w", compression=zipfile.ZIP_STORED) as archive:
+        for name, data in sorted({**files, MANIFEST: encoded(manifest)}.items()):
+            entry = zipfile.ZipInfo(name)
+            # A Windows producer and a Linux verifier must encode identical metadata.
+            entry.create_system = 3
+            entry.external_attr = (stat.S_IFREG | 0o400) << 16
+            archive.writestr(entry, data)
+    return result.getvalue()
+
+
+def validate(lane, payload):
+    require(0 < len(payload) <= CAPS[lane], "archive_over_limit")
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            entries = archive.infolist()
+            names = {entry.filename for entry in entries}
+            require(len(names) == len(entries) <= 128 and MANIFEST in names, "file_set")
+            total = 0
+            for entry in entries:
+                require(bool(re.fullmatch(r"[a-z0-9._-]{1,99}", entry.filename))
+                        and entry.filename not in {".", ".."} and entry.compress_type == zipfile.ZIP_STORED
+                        and not entry.is_dir() and 0 < entry.file_size <= CAPS[lane]
+                        and entry.compress_size == entry.file_size, "unsafe_path")
+                total += entry.file_size
+            require(total <= CAPS[lane], "archive_over_limit")
+            files = {entry.filename: archive.read(entry) for entry in entries}
+    except (zipfile.BadZipFile, RuntimeError, OSError):
+        raise Rejected("invalid_schema") from None
+    manifest = decoded(files.pop(MANIFEST))
+    require(isinstance(manifest, dict), "invalid_schema")
+    kind = manifest.get("kind")
+    if kind == "failure":
+        require(lane in CHILD_STAGES and set(files) == {FAILURE} and len(payload) <= 4096, "file_set")
+        row, = json_records(FAILURE, files[FAILURE])
+        exits = row.get("exits")
+        require(row.get("reason") in ERRORS and isinstance(exits, dict)
+                and row == {"reason": row.get("reason"), "exits": exits}
+                and set(exits) == CHILD_STAGES[lane] | {"engine-cleanup"}
+                and all(code is None or type(code) is int and 0 <= code <= 255
+                        for code in exits.values()), "invalid_schema")
+    else:
+        require(kind == "evidence", "invalid_schema")
+        exits = check_normal(lane, files)
+    # Require the physical archive, member set, member bytes, and manifest to agree.
+    require(payload == zip_bytes(files, {**event(lane), "kind": kind}, exits), "invalid_schema")
+    return manifest, files
+
+
+def rescue_exits(lane, source):
+    known = {}
+    for stage in CHILD_STAGES[lane] | {"engine-cleanup"}:
+        name = EXIT_NAME.format(stage)
+        try:
+            checked_dir(source)
+            checked_dir(source / "evidence")
+            data = read_regular(source / "evidence" / name, 1024)
+            child_summary(lane, {name: data})
+            known[name] = data
+        except (OSError, Rejected):
+            continue
+    return child_summary(lane, known)
+
+
+def seal(lane, source, destination):
+    require(os.environ["GITHUB_JOB"] == lane, "invalid_schema")
+    header = event(lane)
+    try:
+        files = normal_files(lane, source)
+        exits = check_normal(lane, files)
+        payload = zip_bytes(files, {**header, "kind": "evidence"}, exits)
+        validate(lane, payload)
+        code = 0
+    except (Rejected, OSError, RecursionError) as error:
+        reason = str(error) if isinstance(error, Rejected) else "read_failed"
+        if lane not in CHILD_STAGES:
+            raise Rejected(reason) from None
+        exits = rescue_exits(lane, source)
+        payload = zip_bytes({FAILURE: encoded({"reason": reason, "exits": exits})},
+                            {**header, "kind": "failure"}, exits)
+        validate(lane, payload)
+        print(f"Section 32 evidence sealing failed: {reason}. Retained a bounded failure receipt.",
+              file=sys.stderr)
+        code = 1
+    destination.mkdir(mode=0o700, parents=True)
+    with (destination / PAYLOAD).open("xb") as file:
+        file.write(payload)
+    (destination / PAYLOAD).chmod(0o400)
+    publish("sealed_sha256", digest(payload))
+    return code
+
+
+def payload_at(lane, source):
+    checked_dir(source)
+    require(set(os.listdir(source)) == {PAYLOAD}, "file_set")
+    data = read_regular(source / PAYLOAD, CAPS[lane])
+    manifest, files = validate(lane, data)
+    return data, manifest, files
+
+
+def publish(key, value):
+    value = str(value)
+    require("\n" not in value and "\r" not in value, "unsafe_path")
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+        print(f"{key}={value}", file=output)
+
+
+def admit(lane, source):
+    require(os.environ["GITHUB_JOB"] == lane, "invalid_schema")
+    data, manifest, _ = payload_at(lane, source)
+    require(digest(data) == os.environ["SECTION32_SEALED_SHA256"], "invalid_schema")
+    outcome = os.environ["SECTION32_SEAL_OUTCOME"]
+    require((manifest["kind"], outcome) in {("evidence", "success"), ("failure", "failure")},
+            "invalid_schema")
+    path = (source.resolve(strict=True) / PAYLOAD).as_posix()
+    require(not any(character in path for character in "*?[]\r\n"), "unsafe_path")
+    publish("upload_path", path)
+    publish("upload_allowed", "true")
+    print(encoded({"archive_bytes": len(data), "archive_sha256": digest(data), **manifest}).decode().strip())
+
+
+def receive(lane, source, destination):
+    _, manifest, files = payload_at(lane, source)
+    require(manifest["kind"] == "evidence", "invalid_schema")
+    destination.mkdir(mode=0o700, parents=True)
+    for name, data in files.items():
+        with (destination / name).open("xb") as file:
+            file.write(data)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("seal", "admit", "receive"))
+    parser.add_argument("lane", choices=CAPS)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("destination", type=Path, nargs="?")
+    args = parser.parse_args()
+    if args.command == "admit":
+        admit(args.lane, args.source)
+    elif args.destination is None:
+        parser.error("the output directory is required")
+    elif args.command == "receive":
+        receive(args.lane, args.source, args.destination)
+    else:
+        return seal(args.lane, args.source, args.destination)
+    return 0
 
 
 if __name__ == "__main__":
-    collect(*map(Path, sys.argv[1:]))
+    try:
+        raise SystemExit(main())
+    except (KeyError, OSError, Rejected, RecursionError) as error:
+        # Avoid printing paths or contents from a rejected input.
+        reason = str(error) if isinstance(error, Rejected) else "read_failed"
+        print(f"Section 32 artifact rejected: {reason}.", file=sys.stderr)
+        raise SystemExit(2)
