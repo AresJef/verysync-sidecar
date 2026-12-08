@@ -20,13 +20,13 @@ CRATE = "verysync-sidecar-0.1.2.crate"
 PAYLOAD = "section32-payload.zip"
 MANIFEST = "manifest.json"
 FAILURE = "sealing-failure.json"
-CHILD_STAGES = {"windows": {"windows-loopback", "windows-os-control", "windows-smoke"},
+CHILD_STAGES = {"windows": {"windows-loopback", "windows-os-control", "windows-smoke", "windows-witness"},
                 "linux": {"linux-diagnostic"}}
 EXIT_NAME = "exit-{}.json"
 DOWNLOADS = frozenset({
     "missing-parent", "deadline-before-body", "deadline-during-body", "truncated-body",
     "normal-empty", "normal-bytes", "published-cleanup-error", "outer-validation",
-    "native-windows-os32-before-body",
+    "native-windows-os32-before-body", "windows-witness-ordinary",
 })
 NATIVE_PREFIX = {"windows": "windows-smoke", "linux": "linux-diagnostic"}
 NATIVE_FILES = {"identity.json": "engine-and-package",
@@ -143,7 +143,7 @@ def accepted_files(lane):
         return {"handshake.json"}
     names = {EXIT_NAME.format(stage) for stage in CHILD_STAGES[lane] | {"engine-cleanup"}}
     if lane == "windows":
-        names.add("windows-held-terminal.json")
+        names.update(("windows-held-terminal.json", "windows-witness-hosted.json"))
         names |= {f"download-{label}.jsonl" for label in DOWNLOADS}
         names |= {f"wire-{label}.json" for label in DOWNLOADS}
     else:
@@ -361,7 +361,8 @@ def rescue_exits(lane, source):
 
 
 def seal(lane, source, destination):
-    require(os.environ["GITHUB_JOB"] == lane, "invalid_schema")
+    require(os.environ["GITHUB_JOB"] in ({"windows", "windows_witness"} if lane == "windows" else {lane}),
+            "invalid_schema")
     header = event(lane)
     try:
         files = normal_files(lane, source)
@@ -404,7 +405,8 @@ def publish(key, value):
 
 
 def admit(lane, source):
-    require(os.environ["GITHUB_JOB"] == lane, "invalid_schema")
+    require(os.environ["GITHUB_JOB"] in ({"windows", "windows_witness"} if lane == "windows" else {lane}),
+            "invalid_schema")
     data, manifest, _ = payload_at(lane, source)
     require(digest(data) == os.environ["SECTION32_SEALED_SHA256"], "invalid_schema")
     outcome = os.environ["SECTION32_SEAL_OUTCOME"]

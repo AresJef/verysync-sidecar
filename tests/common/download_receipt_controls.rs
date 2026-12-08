@@ -384,21 +384,63 @@ async fn download_receipt_preserves_an_outer_validation_error_and_unknown_sdk_co
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
+fn windows_witness_self_birth() -> Option<u64> {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // The pseudo-handle is this test process and the output buffers are valid.
+    let observed = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    (observed != 0)
+        .then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+#[cfg(windows)]
 #[tokio::test]
 async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResult {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_WRITE,
     };
-    let root = tempfile::tempdir()?;
-    let output = root.path().join("out");
-    let sentinel = root.path().join("ordinary.bin");
-    fs::write(&sentinel, SENTINEL)?;
-    let held = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(root.path())?;
+    let external = std::env::var_os("SECTION32_WITNESS_LOCK_ROOT").map(std::path::PathBuf::from);
+    let owned = external.is_none().then(tempfile::tempdir).transpose()?;
+    let root = external
+        .as_deref()
+        .or_else(|| owned.as_ref().map(tempfile::TempDir::path))
+        .ok_or("the held control needs an owned private target")?;
+    let output = root.join("out");
+    let sentinel = root.join("ordinary.bin");
+    let held = if external.is_some() {
+        // Only the named debugger route supplies this owned fixture, already held
+        // by a sibling process before this public call begins.
+        assert!(root.is_absolute() && root.file_name().is_some_and(|leaf| leaf == "owned-target"));
+        assert_eq!(fs::read(&sentinel)?, SENTINEL);
+        assert!(!output.exists());
+        None
+    } else {
+        fs::write(&sentinel, SENTINEL)?;
+        Some(
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(root)?,
+        )
+    };
     let server = ScriptedServer::start(replies(DATA, false)).await?;
     let client = Client::connect(server.options()?).await?;
     let diagnostics = OperationDiagnostics::new();
@@ -417,13 +459,13 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
     // Read the aftermath while still holding the original handle. This does
     // not observe the transient OS error or the rollback completion in flight.
     let files_remain =
-        fs::read_dir(root.path()).and_then(|entries| entries.collect::<Result<Vec<_>, _>>());
+        fs::read_dir(root).and_then(|entries| entries.collect::<Result<Vec<_>, _>>());
     let sentinel_intact = fs::read(&sentinel)
         .ok()
         .is_some_and(|bytes| bytes == SENTINEL);
     drop(held);
     let (row, requests) = receipt
-        .end(server, root.path(), &output, &result, &diagnostics)
+        .end(server, root, &output, &result, &diagnostics)
         .await?;
     if let Some(directory) = std::env::var_os("SECTION32_DOWNLOAD_RECEIPTS") {
         let observation = json!({
@@ -431,6 +473,9 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
             "operation_nonce": operation_nonce,
             "receipt_operation": "native-windows-os32-before-body",
             "fixture_pid": std::process::id(),
+            "fixture_birth_filetime": windows_witness_self_birth(),
+            "external_holder": external.is_some(),
+            "holder_handle_label": std::env::var("SECTION32_WITNESS_HANDLE_LABEL").ok(),
             "synthetic_target": "out",
             "reported_source_sha256": result.as_ref().ok().and_then(|report| report.source_sha256),
             "files_remaining": files_remain.as_ref().ok().map(Vec::len),
@@ -463,5 +508,95 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
     assert!(row["remaining_ms"].as_u64().unwrap_or(0) > 0);
     assert_eq!(row["error"]["chain"][0]["os_code"], 32);
     assert!(!output.exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run the single-call witness baseline explicitly"]
+async fn download_receipt_witness_ordinary_baseline() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let target = root.path().join("out");
+    fs::write(root.path().join("ordinary.bin"), SENTINEL)?;
+    let server = ScriptedServer::start(replies(DATA, true)).await?;
+    let client = Client::connect(server.options()?).await?;
+    let diagnostics = OperationDiagnostics::new();
+    let budget = Duration::from_secs(8);
+    let receipt = ControlReceipt::begin("windows-witness-ordinary", budget)?;
+    let result = client
+        .download_file_and_verify(&remote()?, &target, limits(budget, &diagnostics))
+        .await;
+    let (row, requests) = receipt
+        .end(server, root.path(), &target, &result, &diagnostics)
+        .await?;
+    assert_eq!(requests, 8);
+    assert_eq!(row["sdk_body_attempts"], 1);
+    assert_eq!(row["service_body_arrivals"], 1);
+    assert_eq!(row["published"], true);
+    assert_eq!(
+        row["destination"]["sha256"],
+        format!("{:x}", Sha256::digest(DATA))
+    );
+    assert!(result?.cleanup_error.is_none());
+    assert_eq!(fs::read(target)?, DATA);
+    assert_eq!(fs::read_dir(root.path())?.count(), 2);
+    root.close()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[inline(never)]
+fn section32_witness_calibration_values(os_code: i32, rollback_complete: bool, sample_id: u32) {
+    // Keep the argument values of this owned calibration point available for a
+    // debugger survey. This function is not in the public download path.
+    std::hint::black_box((os_code, rollback_complete, sample_id));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "owned Windows debugger calibration only"]
+fn download_receipt_witness_win32_calibration() -> TestResult {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("held");
+    fs::create_dir(&dir)?;
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&dir)?;
+    let denied = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&dir)
+        .err()
+        .ok_or("calibration directory share conflict did not occur")?;
+    let empty = root.path().join("empty");
+    fs::create_dir(&empty)?;
+    let rollback_complete = fs::remove_dir(&empty).is_ok();
+    let os_code = denied
+        .raw_os_error()
+        .ok_or("calibration OS error code is missing")?;
+    section32_witness_calibration_values(os_code, rollback_complete, 1);
+    assert_eq!((os_code, rollback_complete), (32, true));
+
+    let populated = root.path().join("populated");
+    fs::create_dir(&populated)?;
+    fs::write(populated.join("sentinel"), SENTINEL)?;
+    let missing = fs::File::open(root.path().join("missing"))
+        .err()
+        .ok_or("calibration open unexpectedly succeeded")?;
+    let rollback_complete = fs::remove_dir(&populated).is_ok();
+    let os_code = missing
+        .raw_os_error()
+        .ok_or("calibration negative OS code is missing")?;
+    section32_witness_calibration_values(os_code, rollback_complete, 2);
+    assert_eq!((os_code, rollback_complete), (2, false));
+    assert_eq!(fs::read(populated.join("sentinel"))?, SENTINEL);
+    drop(held);
+    root.close()?;
     Ok(())
 }

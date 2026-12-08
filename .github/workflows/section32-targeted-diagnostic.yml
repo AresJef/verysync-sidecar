@@ -1,4 +1,4 @@
-name: Section 32 targeted diagnostics
+name: Section 32 Windows same-download witness
 on:
   push:
     branches: ['ci/section32-diag-20261208']
@@ -178,7 +178,6 @@ jobs:
     timeout-minutes: 10
     outputs:
       admitted: ${{ steps.receipts.outputs.admitted }}
-      windows_witness: ${{ steps.windows_preflight.outputs.ready }}
     env:
       PACKAGE_SHA256: ${{ needs.package.outputs.sha256 }}
     steps:
@@ -212,22 +211,16 @@ jobs:
         run: |
           python -B scripts/section32-diagnostic-package.py verify "$RUNNER_TEMP/k3-windows-handshake" \
             "$RUNNER_TEMP/k3-linux-handshake" "$RUNNER_TEMP/k3-package" --sha256 "$PACKAGE_SHA256"
-      - name: Report whether the same-operation Windows observer is available
-        id: windows_preflight
-        run: python -B scripts/section32-windows-download-witness.py readiness
-
-  windows:
-    name: Windows ARM64 bounded download diagnostics
+  windows_witness:
+    name: Section 32 Windows ARM64 witness calibration and held survey
     needs: [package, verify]
     if: >-
       always() && !cancelled() && github.run_attempt == 1 && needs.package.result == 'success' &&
-      needs.verify.result == 'success' && needs.verify.outputs.admitted == 'true' &&
-      needs.verify.outputs.windows_witness == 'true'
+      needs.verify.result == 'success' && needs.verify.outputs.admitted == 'true'
     runs-on: windows-11-arm
     timeout-minutes: 55
     env:
       TOOLCHAIN: 1.85.0-aarch64-pc-windows-msvc
-      ENGINE_TARGET: windows-arm64-standard
       PACKAGE_SHA256: ${{ needs.package.outputs.sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -243,15 +236,22 @@ jobs:
           path: ${{ runner.temp }}/k3-package-download
       - name: Validate and open the sealed package payload
         run: python -B scripts/section32-diagnostic-evidence.py receive package "$RUNNER_TEMP/k3-package-download" "$RUNNER_TEMP/k3-package"
-      - name: Verify the package before preparing the engine
+      - name: Verify the same crate before the owned witness trial
         run: python -B scripts/section32-diagnostic-package.py check "$RUNNER_TEMP/k3-package" --sha256 "$PACKAGE_SHA256"
-      - name: Prepare the fixed private test program
-        run: bash scripts/run-section32-hosted-diagnostic.sh prepare
-      - name: Run the bounded windows diagnostics
-        run: bash scripts/run-section32-hosted-diagnostic.sh windows
-      - name: Record owned cleanup and retain the diagnostic evidence
-        if: always() && !cancelled()
-        run: bash scripts/run-section32-hosted-diagnostic.sh cleanup
+      - name: Calibrate an owned debugger before any public download comparison
+        run: |
+          mkdir -p "$RUNNER_TEMP/section32-a/evidence"
+          code=0
+          (
+            rustup toolchain install "$TOOLCHAIN" --profile minimal &&
+            cargo +"$TOOLCHAIN" fetch --locked &&
+            python -B scripts/section32-windows-witness-probe.py \
+              "$RUNNER_TEMP/k3-package/verysync-sidecar-0.1.2.crate" \
+              "$RUNNER_TEMP/section32-a/private-witness" \
+              "$RUNNER_TEMP/section32-a/evidence" "$TOOLCHAIN"
+          ) || code=$?
+          printf '{"stage":"windows-witness","exit":%d}\n' "$code" >"$RUNNER_TEMP/section32-a/evidence/exit-windows-witness.json"
+          exit "$code"
       - name: Seal one bounded diagnostic payload
         id: seal_artifact
         if: always() && !cancelled()
@@ -268,65 +268,7 @@ jobs:
           always() && !cancelled() && steps.admit.outcome == 'success' &&
           steps.admit.outputs.upload_allowed == 'true'
         with:
-          name: k5-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-windows-evidence
-          path: ${{ steps.admit.outputs.upload_path }}
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
-
-  linux:
-    name: Linux AMD64 bounded process diagnosis
-    needs: [package, verify]
-    if: >-
-      always() && !cancelled() && github.run_attempt == 1 && needs.package.result == 'success' &&
-      needs.verify.result == 'success' && needs.verify.outputs.admitted == 'true' &&
-      needs.verify.outputs.windows_witness == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      TOOLCHAIN: 1.85.0-x86_64-unknown-linux-gnu
-      ENGINE_TARGET: linux-amd64-standard
-      PACKAGE_SHA256: ${{ needs.package.outputs.sha256 }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with:
-          python-version: '3.13'
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          name: k5-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-crate
-          path: ${{ runner.temp }}/k3-package-download
-      - name: Validate and open the sealed package payload
-        run: python -B scripts/section32-diagnostic-evidence.py receive package "$RUNNER_TEMP/k3-package-download" "$RUNNER_TEMP/k3-package"
-      - name: Verify the package before preparing the engine
-        run: python -B scripts/section32-diagnostic-package.py check "$RUNNER_TEMP/k3-package" --sha256 "$PACKAGE_SHA256"
-      - name: Prepare the fixed private test program
-        run: bash scripts/run-section32-hosted-diagnostic.sh prepare
-      - name: Run the bounded linux diagnostics
-        run: bash scripts/run-section32-hosted-diagnostic.sh linux
-      - name: Record owned cleanup and retain the diagnostic evidence
-        if: always() && !cancelled()
-        run: bash scripts/run-section32-hosted-diagnostic.sh cleanup
-      - name: Seal one bounded diagnostic payload
-        id: seal_artifact
-        if: always() && !cancelled()
-        run: python -B scripts/section32-diagnostic-evidence.py seal linux "$RUNNER_TEMP/section32-a" "$RUNNER_TEMP/k5-upload"
-      - name: Recheck the exact file selected for upload
-        id: admit
-        if: always() && !cancelled()
-        env:
-          SECTION32_SEALED_SHA256: ${{ steps.seal_artifact.outputs.sealed_sha256 }}
-          SECTION32_SEAL_OUTCOME: ${{ steps.seal_artifact.outcome }}
-        run: python -B scripts/section32-diagnostic-evidence.py admit linux "$RUNNER_TEMP/k5-upload"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: >-
-          always() && !cancelled() && steps.admit.outcome == 'success' &&
-          steps.admit.outputs.upload_allowed == 'true'
-        with:
-          name: k5-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-linux-evidence
+          name: k5-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-windows-witness
           path: ${{ steps.admit.outputs.upload_path }}
           compression-level: 0
           retention-days: 1

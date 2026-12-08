@@ -16,8 +16,7 @@ SLOTS = {
     "windows_handshake": ("windows-11-arm", 10, ("package",)),
     "linux_handshake": ("ubuntu-24.04", 10, ("package",)),
     "verify": ("ubuntu-24.04", 10, ("package", "windows_handshake", "linux_handshake")),
-    "windows": ("windows-11-arm", 55, ("package", "verify")),
-    "linux": ("ubuntu-24.04", 60, ("package", "verify")),
+    "windows_witness": ("windows-11-arm", 55, ("package", "verify")),
 }
 ATTEMPT = "github.run_attempt == 1"
 GATE = (
@@ -28,17 +27,15 @@ VERIFY = (
     f"always() && !cancelled() && {ATTEMPT} && needs.package.result == 'success' && "
     "needs.windows_handshake.result == 'failure' && needs.linux_handshake.result == 'success'"
 )
-PRODUCT = (
+WITNESS = (
     f"always() && !cancelled() && {ATTEMPT} && needs.package.result == 'success' && "
-    "needs.verify.result == 'success' && needs.verify.outputs.admitted == 'true' && "
-    "needs.verify.outputs.windows_witness == 'true'"
+    "needs.verify.result == 'success' && needs.verify.outputs.admitted == 'true'"
 )
 UPLOAD = ("always() && !cancelled() && steps.admit.outcome == 'success' && "
           "steps.admit.outputs.upload_allowed == 'true'")
 RECHECK = "always() && !cancelled()"
 UPLOAD_NAMES = {"package": "crate", "windows_handshake": "windows-handshake",
-                "linux_handshake": "linux-handshake", "windows": "windows-evidence",
-                "linux": "linux-evidence"}
+                "linux_handshake": "linux-handshake", "windows_witness": "windows-witness"}
 ACTIONS = {
     "actions/checkout": "d23441a48e516b6c34aea4fa41551a30e30af803",
     "actions/setup-python": "ece7cb06caefa5fff74198d8649806c4678c61a1",
@@ -105,9 +102,9 @@ def scenarios():
     base = {"repo": REPO, "ref": REF, "attempt": 1, "before": PARENT,
             "created": False, "deleted": False, "forced": False}
     good = {"package": "success", "windows_handshake": "failure", "linux_handshake": "success",
-            "verify": "success", "admitted": True, "windows_witness": True, "cancelled": False}
+            "verify": "success", "admitted": True, "cancelled": False}
     cases = {
-        "ordinary_fast_forward": (base, good, 155),
+        "ordinary_fast_forward": (base, good, 95),
         "wrong_repo": ({**base, "repo": "example/fork"}, good, 0),
         "wrong_ref": ({**base, "ref": "refs/heads/main"}, good, 0),
         "subsequent_push": ({**base, "before": "0" * 40}, good, 0),
@@ -121,7 +118,7 @@ def scenarios():
         "cancelled_before_verification": (base, {**good, "cancelled": True}, 30),
         "missing_or_bad_receipt": (base, {**good, "verify": "failure", "admitted": False}, 40),
         "missing_approval_output": (base, {**good, "admitted": False}, 40),
-        "current_missing_windows_observer": (base, {**good, "windows_witness": False}, 40),
+
     }
     results = {}
     for name, (event, observed, limit) in cases.items():
@@ -133,8 +130,8 @@ def scenarios():
                 if (observed["windows_handshake"] == "failure"
                         and observed["linux_handshake"] == "success" and not observed["cancelled"]):
                     jobs.append("verify")
-                    if observed["verify"] == "success" and observed["admitted"] and observed["windows_witness"]:
-                        jobs.extend(("windows", "linux"))
+                    if observed["verify"] == "success" and observed["admitted"]:
+                        jobs.append("windows_witness")
         minutes = sum(SLOTS[job][1] for job in jobs)
         if minutes != limit:
             raise ValueError(f"incorrect approved runner budget for {name}")
@@ -148,11 +145,11 @@ def audit_artifact_step(name, job):
     uploads = [i for i, step in enumerate(steps)
                if step.get("uses", "").startswith("actions/upload-artifact@")]
     if name == "verify":
-        declaration = job["outputs"].get("windows_witness")
-        if (uploads or declaration != "${{ steps.windows_preflight.outputs.ready }}"
-                or steps[-1].get("id") != "windows_preflight"
-                or steps[-1].get("run") != "python -B scripts/section32-windows-download-witness.py readiness"):
-            raise ValueError("independent prerequisite for both specialists differs")
+        final = steps[-1]
+        if (uploads or job["outputs"] != {"admitted": "${{ steps.receipts.outputs.admitted }}"}
+                or final.get("id") != "receipts"
+                or "section32-diagnostic-package.py verify " not in final.get("run", "")):
+            raise ValueError("independent prerequisite for the Windows witness differs")
         return
     if len(uploads) != 1 or uploads[0] < 2:
         raise ValueError(f"expected one bounded upload in {name}")
@@ -168,9 +165,10 @@ def audit_artifact_step(name, job):
         raise ValueError(f"upload is not limited to one admitted file in {name}")
     raw_path = ("k3-crate" if name == "package" else
                 "k3-handshake" if name.endswith("_handshake") else "section32-a")
-    seal_command = (f'python -B scripts/section32-diagnostic-evidence.py seal {name} '
+    lane = "windows" if name == "windows_witness" else name
+    seal_command = (f'python -B scripts/section32-diagnostic-evidence.py seal {lane} '
                     f'"$RUNNER_TEMP/{raw_path}" "$RUNNER_TEMP/k5-upload"')
-    admit_command = (f'python -B scripts/section32-diagnostic-evidence.py admit {name} '
+    admit_command = (f'python -B scripts/section32-diagnostic-evidence.py admit {lane} '
                      '"$RUNNER_TEMP/k5-upload"')
     if (seal_step.get("id"), seal_step.get("if"), seal_step.get("run")) != (
             "seal_artifact", RECHECK, seal_command):
@@ -201,7 +199,7 @@ def audit(workflows):
         if file.name != WORKFLOW:
             raise ValueError(f"unexpected workflow can claim this push: {file.name}")
         if workflow["on"] != {"push": {"branches": [BRANCH]}} or set(jobs) != set(SLOTS):
-            raise ValueError("the dedicated workflow does not have the approved route and six jobs")
+            raise ValueError("the dedicated workflow does not have the five-job Windows witness route")
         if workflow.get("permissions") != {"contents": "read"}:
             raise ValueError("the dedicated workflow requests unexpected token permissions")
         for name, (runner, minutes, predecessors) in SLOTS.items():
@@ -209,7 +207,7 @@ def audit(workflows):
             needs = job.get("needs", [])
             if isinstance(needs, str):
                 needs = [needs]
-            condition = {"package": GATE, "verify": VERIFY, "windows": PRODUCT, "linux": PRODUCT}.get(name, ATTEMPT)
+            condition = {"package": GATE, "verify": VERIFY, "windows_witness": WITNESS}.get(name, ATTEMPT)
             if (job["runs-on"], job["timeout-minutes"], tuple(needs), job["if"]) != (
                     runner, minutes, predecessors, condition):
                 raise ValueError(f"runner, cap, dependency or attempt gate differs for {name}")
