@@ -1,7 +1,12 @@
 use super::{download_failure_diagnostics::DownloadAttempt, Reply, ScriptedServer, TestResult, ID};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    io::{Read, Seek},
+    path::Path,
+    time::Duration,
+};
 use tokio::sync::oneshot;
 use verysync_sidecar::{
     Client, Error, OperationDiagnostics, OperationOptions, PathStyle, ResourcePath,
@@ -56,64 +61,96 @@ fn limits(budget: Duration, diagnostics: &OperationDiagnostics) -> VerifiedDownl
     )
 }
 
-fn traffic_observation(requests: &[String], first_body_complete: bool) -> Vec<Value> {
-    requests.iter().filter_map(|request| {
-        let route = request.lines().next()?;
-        if !route.contains("/rest/f/api/raw/") {
-            return None;
-        }
-        let has_range = request.lines().skip(1).any(|line| line.to_ascii_lowercase().starts_with("range:"));
-        Some(json!({"status": 200, "response_complete": first_body_complete, "range_requested": has_range}))
-    }).collect()
+struct ControlReceipt<'a> {
+    attempt: DownloadAttempt<'a>,
+    journal: fs::File,
+    started: tokio::time::Instant,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn save(
-    root: &Path,
-    output: &Path,
-    label: &str,
-    elapsed: Duration,
-    budget: Duration,
-    result: &verysync_sidecar::Result<verysync_sidecar::VerifiedDownloadReport>,
-    diagnostics: &OperationDiagnostics,
-    requests: &[String],
-    body_complete: bool,
-) -> TestResult<Value> {
-    let receipt_path = root.join("receipt.jsonl");
-    let mut receipt = fs::File::create(&receipt_path)?;
-    let attempt = DownloadAttempt {
-        operation: label,
-        phase: "controlled",
-        file: "item",
-        budget,
-    };
-    attempt.record_start(&mut receipt)?;
-    let sentinel = fs::read(root.join("ordinary.bin"))? == SENTINEL;
-    let body_requests = traffic_observation(requests, body_complete);
-    let row = attempt.record_end(
-        &mut receipt,
-        elapsed,
-        result,
-        diagnostics,
-        output,
-        Some(&body_requests),
-        Some(sentinel),
-    )?;
-    assert_eq!(row["sentinel_preserved"], true);
-    let journal = fs::read_to_string(receipt_path)?;
-    assert_eq!(journal.lines().count(), 2);
-    assert_eq!(
-        serde_json::from_str::<Value>(journal.lines().nth(1).unwrap())?,
-        row
-    );
-    let preparations = requests.len() - body_requests.len();
-    println!("SECTION32_RECEIPT {row}");
-    println!(
-        "SECTION32_WIRE {}",
-        json!({"operation":label,"all_gets":requests.len(),
-                                         "non_body_gets":preparations,"body_gets":body_requests.len()})
-    );
-    Ok(row)
+impl<'a> ControlReceipt<'a> {
+    fn begin(label: &'a str, budget: Duration) -> TestResult<Self> {
+        let attempt = DownloadAttempt {
+            operation: label,
+            phase: "controlled",
+            file: "item",
+            budget,
+        };
+        let mut journal = match std::env::var_os("SECTION32_DOWNLOAD_RECEIPTS") {
+            Some(directory) => fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(Path::new(&directory).join(format!("download-{label}.jsonl")))?,
+            None => tempfile::tempfile()?,
+        };
+        attempt.record_start(&mut journal)?;
+        Ok(Self {
+            attempt,
+            journal,
+            started: tokio::time::Instant::now(),
+        })
+    }
+
+    async fn end(
+        mut self,
+        server: ScriptedServer,
+        root: &Path,
+        output: &Path,
+        result: &verysync_sidecar::Result<verysync_sidecar::VerifiedDownloadReport>,
+        diagnostics: &OperationDiagnostics,
+    ) -> TestResult<(Value, usize)> {
+        let elapsed = self.started.elapsed();
+        let wire = server.wire.clone();
+        let server_cleanup = server.finish().await;
+        let observed = wire.snapshot();
+        let body = observed
+            .bodies
+            .into_iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        let sentinel_preserved = fs::read(root.join("ordinary.bin"))
+            .ok()
+            .map(|bytes| bytes == SENTINEL);
+        let row = self.attempt.record_end(
+            &mut self.journal,
+            elapsed,
+            result,
+            diagnostics,
+            output,
+            Some(&body),
+            sentinel_preserved,
+        )?;
+        let service = json!({
+            "operation": self.attempt.operation, "all_requests": observed.requests,
+            "non_body_requests": observed.requests - body.len(), "body_gets": body.len(),
+            "fixture_server_cleanup": if server_cleanup.is_ok() { "joined" } else { "server_error" }
+        });
+        if let Some(directory) = std::env::var_os("SECTION32_DOWNLOAD_RECEIPTS") {
+            let path = Path::new(&directory).join(format!("wire-{}.json", self.attempt.operation));
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(path)?;
+            serde_json::to_writer(&mut file, &service)?;
+            file.sync_data()?;
+        }
+        println!("SECTION32_RECEIPT {row}");
+        println!("SECTION32_WIRE {service}");
+        let mut journal = String::new();
+        self.journal.rewind()?;
+        self.journal.read_to_string(&mut journal)?;
+        assert_eq!(journal.lines().count(), 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(journal.lines().nth(1).unwrap())?,
+            row
+        );
+        assert_eq!(row["sentinel_preserved"], true);
+        if std::env::var("SECTION32_FAIL_AFTER_RECEIPT").as_deref() == Ok(self.attempt.operation) {
+            return Err("section32 intentional post-receipt failure".into());
+        }
+        server_cleanup?;
+        Ok((row, observed.requests))
+    }
 }
 
 #[tokio::test]
@@ -125,24 +162,14 @@ async fn download_receipt_retains_a_real_error_before_the_body_assertion() -> Te
     let client = Client::connect(server.options()?).await?;
     let diagnostics = OperationDiagnostics::new();
     let budget = Duration::from_secs(3);
-    let clock = tokio::time::Instant::now();
+    let receipt = ControlReceipt::begin("missing-parent", budget)?;
     let result = client
         .download_file_and_verify(&remote()?, &output, limits(budget, &diagnostics))
         .await;
-    let elapsed = clock.elapsed();
-    let requests = server.finish().await?;
-    assert_eq!(requests.len(), 4);
-    let row = save(
-        root.path(),
-        &output,
-        "missing-parent",
-        elapsed,
-        budget,
-        &result,
-        &diagnostics,
-        &requests,
-        false,
-    )?;
+    let (row, requests) = receipt
+        .end(server, root.path(), &output, &result, &diagnostics)
+        .await?;
+    assert_eq!(requests, 4);
     assert_eq!(row["sdk_body_attempts"], 0);
     assert_eq!(row["service_body_arrivals"], 0);
     assert_eq!(row["error"]["typed_cause"]["cause"], "local_io");
@@ -172,7 +199,14 @@ async fn download_receipt_retains_real_timeouts_before_and_during_body() -> Test
         let client = Client::connect(server.options()?).await?;
         let budget = Duration::from_millis(900);
         let diagnostics = OperationDiagnostics::new();
-        let clock = tokio::time::Instant::now();
+        let receipt = ControlReceipt::begin(
+            if during {
+                "deadline-during-body"
+            } else {
+                "deadline-before-body"
+            },
+            budget,
+        )?;
         let path = remote()?;
         let transfer =
             client.download_file_and_verify(&path, &output, limits(budget, &diagnostics));
@@ -186,25 +220,11 @@ async fn download_receipt_retains_real_timeouts_before_and_during_body() -> Test
         } else {
             transfer.await
         };
-        let elapsed = clock.elapsed();
         let _ = release.send(());
-        let requests = server.finish().await?;
-        assert_eq!(requests.len(), if during { 6 } else { 4 });
-        let row = save(
-            root.path(),
-            &output,
-            if during {
-                "deadline-during-body"
-            } else {
-                "deadline-before-body"
-            },
-            elapsed,
-            budget,
-            &result,
-            &diagnostics,
-            &requests,
-            false,
-        )?;
+        let (row, requests) = receipt
+            .end(server, root.path(), &output, &result, &diagnostics)
+            .await?;
+        assert_eq!(requests, if during { 6 } else { 4 });
         assert!(matches!(result?.error, Some(Error::Timeout { .. })));
         assert_eq!(row["remaining_ms"], 0);
         assert_eq!(row["sdk_body_attempts"], u8::from(during));
@@ -213,6 +233,40 @@ async fn download_receipt_retains_real_timeouts_before_and_during_body() -> Test
         assert_eq!(row["published"], false);
         assert!(!output.exists());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_receipt_distinguishes_response_length_from_bytes_written_and_staged() -> TestResult
+{
+    let root = tempfile::tempdir()?;
+    let output = root.path().join("out");
+    fs::write(root.path().join("ordinary.bin"), SENTINEL)?;
+    let mut wire = replies(DATA, true);
+    wire.truncate(6);
+    wire[5].headers = "Content-Length: 3\r\n".into();
+    wire[5].body.truncate(1);
+    let server = ScriptedServer::start(wire).await?;
+    let client = Client::connect(server.options()?).await?;
+    let diagnostics = OperationDiagnostics::new();
+    let budget = Duration::from_secs(3);
+    let receipt = ControlReceipt::begin("truncated-body", budget)?;
+    let result = client
+        .download_file_and_verify(&remote()?, &output, limits(budget, &diagnostics))
+        .await;
+    let (row, requests) = receipt
+        .end(server, root.path(), &output, &result, &diagnostics)
+        .await?;
+    assert_eq!(requests, 6);
+    assert_eq!(row["sdk_body_attempts"], 1);
+    assert_eq!(row["service_body_arrivals"], 1);
+    assert_eq!(row["service_responses"][0]["declared_body_bytes"], 3);
+    assert_eq!(row["service_responses"][0]["written_body_bytes"], 1);
+    assert_eq!(row["service_responses"][0]["response_complete"], false);
+    assert_eq!(row["client_body_observation"]["http_status"], Value::Null);
+    assert_eq!(row["client_body_observation"]["staged_bytes"], 1);
+    assert!(matches!(result?.error, Some(Error::Transport { .. })));
+    assert_eq!(row["destination"]["exists"], false);
     Ok(())
 }
 
@@ -238,7 +292,7 @@ async fn download_receipt_retains_success_and_cleanup_failure_separately() -> Te
         let diagnostics = OperationDiagnostics::new();
         let budget = Duration::from_secs(4);
         let path = remote()?;
-        let clock = tokio::time::Instant::now();
+        let receipt = ControlReceipt::begin(label, budget)?;
         let download =
             client.download_file_and_verify(&path, &output, limits(budget, &diagnostics));
         tokio::pin!(download);
@@ -264,20 +318,10 @@ async fn download_receipt_retains_success_and_cleanup_failure_separately() -> Te
             None
         };
         let result = download.await;
-        let elapsed = clock.elapsed();
-        let requests = server.finish().await?;
-        assert_eq!(requests.len(), 8);
-        let row = save(
-            root.path(),
-            &output,
-            label,
-            elapsed,
-            budget,
-            &result,
-            &diagnostics,
-            &requests,
-            true,
-        )?;
+        let (row, requests) = receipt
+            .end(server, root.path(), &output, &result, &diagnostics)
+            .await?;
+        assert_eq!(requests, 8);
         assert_eq!(row["sdk_body_attempts"], 1);
         assert_eq!(row["service_body_arrivals"], 1);
         assert_eq!(row["published"], true);
@@ -309,7 +353,7 @@ async fn download_receipt_preserves_an_outer_validation_error_and_unknown_sdk_co
     let client = Client::connect(server.options()?).await?;
     let diagnostics = OperationDiagnostics::new();
     let budget = Duration::from_secs(1);
-    let clock = tokio::time::Instant::now();
+    let receipt = ControlReceipt::begin("outer-validation", budget)?;
     let result = client
         .download_file_and_verify(
             &remote()?,
@@ -317,24 +361,23 @@ async fn download_receipt_preserves_an_outer_validation_error_and_unknown_sdk_co
             limits(budget, &diagnostics),
         )
         .await;
+    let (row, _) = receipt
+        .end(
+            server,
+            root.path(),
+            &root.path().join("relative-out"),
+            &result,
+            &diagnostics,
+        )
+        .await?;
     assert!(matches!(
         result,
         Err(Error::ResourceTransferRejected { .. })
     ));
-    let elapsed = clock.elapsed();
-    let requests = server.finish().await?;
-    let row = save(
-        root.path(),
-        &root.path().join("relative-out"),
-        "outer-validation",
-        elapsed,
-        budget,
-        &result,
-        &diagnostics,
-        &requests,
-        false,
-    )?;
-    assert!(row["outer_error"].is_object());
+    assert_eq!(
+        row["outer_error"]["sdk_variant"],
+        "ResourceTransferRejected"
+    );
     assert!(row["sdk_body_attempts"].is_null());
     assert_eq!(row["service_body_arrivals"], 0);
     Ok(())
@@ -360,26 +403,16 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
     let client = Client::connect(server.options()?).await?;
     let diagnostics = OperationDiagnostics::new();
     let budget = Duration::from_secs(8);
-    let clock = tokio::time::Instant::now();
+    let receipt = ControlReceipt::begin("native-windows-os32-before-body", budget)?;
     let result = client
         .download_file_and_verify(&remote()?, &output, limits(budget, &diagnostics))
         .await;
-    let elapsed = clock.elapsed();
     drop(held);
-    let requests = server.finish().await?;
-    assert_eq!(requests.len(), 4);
+    let (row, requests) = receipt
+        .end(server, root.path(), &output, &result, &diagnostics)
+        .await?;
+    assert_eq!(requests, 4);
     assert_eq!(fs::read_dir(root.path())?.count(), 1);
-    let row = save(
-        root.path(),
-        &output,
-        "native-windows-os32-before-body",
-        elapsed,
-        budget,
-        &result,
-        &diagnostics,
-        &requests,
-        false,
-    )?;
     assert_eq!(row["sdk_body_attempts"], 0);
     assert_eq!(row["service_body_arrivals"], 0);
     assert_eq!(row["staged_bytes"], 0);
@@ -413,41 +446,42 @@ async fn download_receipt_windows_releases_real_directory_handle_within_the_orig
     let diagnostics = OperationDiagnostics::new();
     let budget = Duration::from_secs(8);
     let path = remote()?;
+    let receipt = ControlReceipt::begin("native-windows-released-within-call", budget)?;
     let clock = tokio::time::Instant::now();
     let download = client.download_file_and_verify(&path, &output, limits(budget, &diagnostics));
     tokio::pin!(download);
-    tokio::select! {
-        result = &mut download => return Err(format!("the metadata request did not arrive: {result:?}").into()),
-        result = metadata_request => result?,
-    }
-    tokio::select! {
-        result = &mut download => return Err(format!("download ended while its directory handle was still held: {result:?}").into()),
-        _ = tokio::time::sleep(Duration::from_millis(160)) => (),
-    }
+    let before_release = tokio::select! {
+        result = &mut download => Some(result),
+        result = metadata_request => {
+            result?;
+            tokio::select! {
+                result = &mut download => Some(result),
+                _ = tokio::time::sleep(Duration::from_millis(160)) => None,
+            }
+        }
+    };
     let held_until_ms = clock.elapsed().as_millis();
     drop(held);
-    let result = download.await;
-    let elapsed = clock.elapsed();
-    let requests = server.finish().await?;
-    assert_eq!(requests.len(), 8);
-    let row = save(
-        root.path(),
-        &output,
-        "native-windows-released-within-call",
-        elapsed,
-        budget,
-        &result,
-        &diagnostics,
-        &requests,
-        true,
-    )?;
+    let ended_while_held = before_release.is_some();
+    let result = match before_release {
+        Some(result) => result,
+        None => download.await,
+    };
+    let (row, requests) = receipt
+        .end(server, root.path(), &output, &result, &diagnostics)
+        .await?;
+    assert!(
+        !ended_while_held,
+        "download ended before the test released its handle"
+    );
+    assert_eq!(requests, 8);
     let report = result?;
     assert!(report.error.is_none() && report.cleanup_error.is_none());
     assert_eq!(row["sdk_body_attempts"], 1);
     assert_eq!(row["service_body_arrivals"], 1);
     assert_eq!(row["published"], true);
     assert_eq!(fs::read(&output)?, DATA);
-    assert_eq!(fs::read_dir(root.path())?.count(), 3);
+    assert_eq!(fs::read_dir(root.path())?.count(), 2);
     println!("SECTION32_WINDOWS_HANDLE held_until_ms={held_until_ms}; exact attempt count is the companion lib control");
     Ok(())
 }

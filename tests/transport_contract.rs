@@ -54,10 +54,10 @@ mod auxiliary_maintenance_contracts;
 mod control_device_receipt_contracts;
 #[path = "common/control_receipt_contracts.rs"]
 mod control_receipt_contracts;
-#[path = "common/download_progress_contracts.rs"]
-mod download_progress_contracts;
 #[path = "common/download_failure_diagnostics.rs"]
 mod download_failure_diagnostics;
+#[path = "common/download_progress_contracts.rs"]
+mod download_progress_contracts;
 #[path = "common/download_receipt_controls.rs"]
 mod download_receipt_controls;
 #[path = "common/download_staging_contracts.rs"]
@@ -4560,6 +4560,19 @@ struct Reply {
     delay: Duration,
 }
 impl Reply {
+    fn declared_body_length(&self) -> Option<usize> {
+        if let Some((_, value)) = self
+            .headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        {
+            value.trim().parse().ok()
+        } else {
+            Some(self.body.len())
+        }
+    }
+
     fn json(value: serde_json::Value) -> Self {
         Self {
             status: 200,
@@ -4570,7 +4583,84 @@ impl Reply {
     }
 }
 
+#[derive(Clone, Default)]
+struct ScriptedWire(std::sync::Arc<std::sync::Mutex<ScriptedWireRows>>);
+
+#[derive(Clone, Default)]
+struct ScriptedWireRows {
+    requests: usize,
+    bodies: Vec<ScriptedBody>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ScriptedBody {
+    request_no: usize,
+    range_requested: bool,
+    status_written: Option<u16>,
+    declared_body_bytes: Option<usize>,
+    planned_body_bytes: usize,
+    written_body_bytes: usize,
+    response_complete: Option<bool>,
+}
+
+impl ScriptedWire {
+    fn received(&self, request: &str, reply: &Reply) -> Option<usize> {
+        let mut rows = self.0.lock().unwrap();
+        rows.requests += 1;
+        let first = request.lines().next()?;
+        if !first.starts_with("GET ") || !first.contains("/rest/f/api/raw/") {
+            return None;
+        }
+        let index = rows.bodies.len();
+        let request_no = rows.requests;
+        rows.bodies.push(ScriptedBody {
+            request_no,
+            range_requested: request.lines().skip(1).any(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case("range"))
+            }),
+            status_written: None,
+            declared_body_bytes: reply.declared_body_length(),
+            planned_body_bytes: reply.body.len(),
+            written_body_bytes: 0,
+            response_complete: None,
+        });
+        Some(index)
+    }
+
+    fn record(&self, index: Option<usize>, update: impl FnOnce(&mut ScriptedBody)) {
+        if let Some(index) = index {
+            update(&mut self.0.lock().unwrap().bodies[index]);
+        }
+    }
+
+    async fn write_body(
+        &self,
+        index: Option<usize>,
+        stream: &mut tokio::net::TcpStream,
+        mut body: &[u8],
+    ) -> std::io::Result<()> {
+        if index.is_none() {
+            return stream.write_all(body).await;
+        }
+        while !body.is_empty() {
+            let count = stream.write(body).await?;
+            if count == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            self.record(index, |row| row.written_body_bytes += count);
+            body = &body[count..];
+        }
+        Ok(())
+    }
+
+    fn snapshot(&self) -> ScriptedWireRows {
+        self.0.lock().unwrap().clone()
+    }
+}
+
 struct ScriptedServer {
+    wire: ScriptedWire,
     base: String,
     task: Option<JoinHandle<TestResult<Vec<String>>>>,
 }
@@ -4617,6 +4707,8 @@ impl ScriptedServer {
     ) -> TestResult<Self> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let base = format!("http://{}/prefix", listener.local_addr()?);
+        let wire = ScriptedWire::default();
+        let service_wire = wire.clone();
         let task = tokio::spawn(async move {
             let mut requests = Vec::new();
             let mut deferred_tasks = tokio::task::JoinSet::new();
@@ -4660,7 +4752,9 @@ impl ScriptedServer {
                     }
                     bytes.extend_from_slice(&buffer[..count]);
                 }
-                requests.push(String::from_utf8(bytes)?);
+                let request = String::from_utf8(bytes)?;
+                let body_index = service_wire.received(&request, &reply);
+                requests.push(request);
                 if signal
                     .as_ref()
                     .is_some_and(|(index, _)| *index == requests.len())
@@ -4672,6 +4766,7 @@ impl ScriptedServer {
                 tokio::time::sleep(reply.delay).await;
                 if reply.status == 0 {
                     // Close the connection after reading the request without a reply.
+                    service_wire.record(body_index, |row| row.response_complete = Some(false));
                     continue;
                 }
                 let default_length = if reply.headers.lines().any(|line| {
@@ -4693,22 +4788,40 @@ impl ScriptedServer {
                 {
                     let (_, ready, release) = deferred.take().ok_or("deferred reply absent")?;
                     let _ = ready.send(());
+                    let service_wire = service_wire.clone();
                     deferred_tasks.spawn(async move {
                         tokio::time::timeout(Duration::from_secs(5), release).await??;
                         stream.write_all(head.as_bytes()).await?;
-                        stream.write_all(&reply.body).await?;
+                        service_wire
+                            .record(body_index, |row| row.status_written = Some(reply.status));
+                        let result = service_wire
+                            .write_body(body_index, &mut stream, &reply.body)
+                            .await;
+                        service_wire.record(body_index, |row| {
+                            row.response_complete = Some(
+                                result.is_ok()
+                                    && row.declared_body_bytes == Some(row.written_body_bytes),
+                            )
+                        });
+                        result?;
                         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
                     });
                     continue;
                 }
-                let _ = stream.write_all(head.as_bytes()).await;
+                let header_ok = stream.write_all(head.as_bytes()).await.is_ok();
+                service_wire.record(body_index, |row| {
+                    row.status_written = header_ok.then_some(reply.status);
+                    row.response_complete = Some(false);
+                });
                 if body_gate
                     .as_ref()
                     .is_some_and(|(index, _, _)| *index == requests.len())
                 {
                     let (_, ready, competitor) = body_gate.take().ok_or("body gate absent")?;
                     let split = reply.body.len() / 2;
-                    stream.write_all(&reply.body[..split]).await?;
+                    service_wire
+                        .write_body(body_index, &mut stream, &reply.body[..split])
+                        .await?;
                     let _ = ready.send(());
                     tokio::time::timeout(Duration::from_secs(5), competitor).await??;
                     // This is a bounded transport ordering assertion, not a
@@ -4723,9 +4836,28 @@ impl ScriptedServer {
                                 .into(),
                         );
                     }
-                    stream.write_all(&reply.body[split..]).await?;
+                    let result = service_wire
+                        .write_body(body_index, &mut stream, &reply.body[split..])
+                        .await;
+                    service_wire.record(body_index, |row| {
+                        row.response_complete = Some(
+                            header_ok
+                                && result.is_ok()
+                                && row.declared_body_bytes == Some(row.written_body_bytes),
+                        )
+                    });
+                    result?;
                 } else {
-                    let _ = stream.write_all(&reply.body).await;
+                    let result = service_wire
+                        .write_body(body_index, &mut stream, &reply.body)
+                        .await;
+                    service_wire.record(body_index, |row| {
+                        row.response_complete = Some(
+                            header_ok
+                                && result.is_ok()
+                                && row.declared_body_bytes == Some(row.written_body_bytes),
+                        )
+                    });
                 }
             }
             while let Some(observed) = deferred_tasks.join_next().await {
@@ -4743,6 +4875,7 @@ impl ScriptedServer {
         Ok(Self {
             base,
             task: Some(task),
+            wire,
         })
     }
     fn options(&self) -> verysync_sidecar::Result<ConnectOptions> {

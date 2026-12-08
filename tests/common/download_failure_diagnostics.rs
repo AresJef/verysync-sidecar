@@ -59,6 +59,12 @@ impl DownloadAttempt<'_> {
             "sdk_body_attempts": report.map(|r| r.data_requests),
             "service_body_arrivals": service_requests.map(<[Value]>::len),
             "service_responses": service_requests,
+            "client_body_observation": {
+                // The public result does not identify the raw GET status separately.
+                "http_status": null,
+                "staged_bytes": report.map(|r| r.staged_bytes),
+                "verified_and_published": published,
+            },
             "modifying_reply": "not_applicable",
             "staged_bytes": report.map(|r| r.staged_bytes),
             "staging_retained": report.map(|r| r.retained_staging_path().is_some()),
@@ -68,7 +74,7 @@ impl DownloadAttempt<'_> {
             "sentinel_preserved": sentinel_preserved,
         });
         // Preserve the original result even if the independent file check fails.
-        row["destination"] = match destination_facts(destination, published == Some(true)) {
+        row["destination"] = match destination_facts(destination) {
             Ok(observed) => observed,
             Err(error) => json!({"observation_error": io_cause(&error)}),
         };
@@ -102,12 +108,21 @@ fn io_cause(error: &io::Error) -> Value {
 }
 
 fn safe_error(error: &Error) -> Value {
-    let operation = match error {
-        Error::LocalIo { operation, .. }
-        | Error::Timeout { operation }
-        | Error::Transport { operation, .. }
-        | Error::OperationWaitCancelled { operation } => Some(operation),
-        _ => None,
+    let (variant, stage_or_reason) = match error {
+        Error::LocalIo { operation, .. } => ("LocalIo", Some(*operation)),
+        Error::Timeout { operation } => ("Timeout", Some(*operation)),
+        Error::Transport { operation, .. } => ("Transport", Some(*operation)),
+        Error::OperationWaitCancelled { operation } => ("OperationWaitCancelled", Some(*operation)),
+        Error::ResourceTransferRejected { reason } => ("ResourceTransferRejected", Some(*reason)),
+        Error::InvalidConfiguration { reason } => ("InvalidConfiguration", Some(*reason)),
+        Error::InvalidResponse { operation, .. } => ("InvalidResponse", Some(*operation)),
+        Error::IdentityMismatch { .. } => ("IdentityMismatch", None),
+        Error::Authentication { .. } => ("Authentication", None),
+        Error::AccessDenied { .. } => ("AccessDenied", None),
+        Error::Http { .. } => ("Http", None),
+        Error::Api { operation, .. } => ("Api", Some(*operation)),
+        Error::ResponseTooLarge { .. } => ("ResponseTooLarge", None),
+        _ => ("other_sdk_error", None),
     };
     let mut source = error.source();
     let mut chain = Vec::new();
@@ -129,13 +144,14 @@ fn safe_error(error: &Error) -> Value {
     }
     json!({
         "typed_cause": OperationDiagnosticCause::from_error(error),
-        "operation": operation,
+        "sdk_variant": variant,
+        "stage_or_reason": stage_or_reason,
         "chain": chain,
         "chain_truncated": source.is_some(),
     })
 }
 
-fn destination_facts(path: &Path, hash_delivered: bool) -> io::Result<Value> {
+fn destination_facts(path: &Path) -> io::Result<Value> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -144,7 +160,7 @@ fn destination_facts(path: &Path, hash_delivered: bool) -> io::Result<Value> {
         Err(error) => return Err(error),
     };
     let regular = metadata.is_file();
-    let digest = if hash_delivered && regular && metadata.len() <= MAX_FILE_BYTES {
+    let digest = if regular && metadata.len() <= MAX_FILE_BYTES {
         let mut file = File::open(path)?.take(MAX_FILE_BYTES + 1);
         let mut digest = Sha256::new();
         let count = io::copy(&mut file, &mut digest)?;

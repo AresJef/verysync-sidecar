@@ -36,21 +36,50 @@ def sample(roles):
                     if unit != "kB":
                         raise ValueError("unexpected kernel aggregate unit")
                     metrics[field + "_bytes"] = int(count) * 1024
-            row["roles"][name] = {**role, **metrics, "thread_count": process.num_threads()}
+            missing = sorted(field for field in METRICS if field + "_bytes" not in metrics)
+            row["roles"][name] = {**role, **metrics, "thread_count": process.num_threads(),
+                                  "missing": missing}
         except (OSError, RuntimeError, psutil.Error) as error:
             row["roles"][name] = {**role, "unavailable": type(error).__name__}
+    row["read_elapsed_ns"] = time.monotonic_ns() - row["monotonic_ns"]
     return row
+
+
+def append_record(timeline, label, payload):
+    entry = (json.dumps({"kind": label, "payload": payload}, sort_keys=True) + "\n").encode()
+    if timeline.tell() + len(entry) > 1024 * 1024:
+        raise ValueError("the Linux timeline exceeds its upload limit")
+    timeline.write(entry)
+    timeline.flush()
+
+
+def emit_events(timeline, events):
+    for event in events:
+        subset = {key: event[key] for key in (
+            "event", "round", "elapsed_ms", "unix_ns", "monotonic_ns",
+            "live_rust_requested_bytes", "live_rust_allocations",
+            "before_touch_and_after_release", "clean", "files", "sizes", "sha256",
+        ) if key in event}
+        append_record(timeline, "event", subset)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--receipt", required=True, type=Path)
+    parser.add_argument("--timeline", required=True, type=Path)
     args = parser.parse_args()
+    with args.timeline.open("xb") as timeline:
+        return run(args, timeline)
+
+
+def run(args, timeline):
     source = Path(__file__).resolve().parent
     supervisor = subprocess.Popen(
         [sys.executable, "-B", str(source / "section32-linux-supervisor.py"), "--scope", "diagnostic",
-         "--root", str(args.root), "--build-receipt", str(args.receipt)], env=dict(os.environ))
+         "--root", str(args.root), "--build-receipt", str(args.receipt),
+         "--crate", str(Path(os.environ["RUNNER_TEMP"]) / "k3-package" / "verysync-sidecar-0.1.2.crate"),
+         "--crate-sha256", os.environ["PACKAGE_SHA256"]], env=dict(os.environ))
     roles_file = args.root / "processes.json"
     events_file = args.root / "instruments/events.jsonl"
     planned_end = time.monotonic() + 1800
@@ -64,16 +93,9 @@ def main():
                     sampler = original[0]["processes"]["sampler"]
                     roles["sampler"] = {key: sampler[key] for key in ("pid", "creation_time")}
                 events = read_jsonl(events_file)
-                if len(events) > last_count:
-                    for event in events[last_count:]:
-                        subset = {k: v for k, v in event.items() if k in (
-                            "event", "round", "elapsed_ms", "unix_ns",
-                            "live_rust_requested_bytes", "live_rust_allocations",
-                            "before_touch_and_after_release", "clean",
-                        )}
-                        print("SECTION32_LINUX_EVENT " + json.dumps(subset, sort_keys=True), flush=True)
-                    last_count = len(events)
-                print("SECTION32_LINUX_SAMPLE " + json.dumps(sample(roles), sort_keys=True), flush=True)
+                emit_events(timeline, events[last_count:])
+                last_count = len(events)
+                append_record(timeline, "sample", sample(roles))
             try:
                 supervisor.wait(timeout=10)
             except subprocess.TimeoutExpired:
@@ -83,13 +105,8 @@ def main():
             if args.root.is_dir():
                 (args.root / "stop").touch()
             supervisor.wait(timeout=120)
-    events = read_jsonl(events_file)
-    for event in events[last_count:]:
-        subset = {k: v for k, v in event.items() if k in (
-            "event", "round", "elapsed_ms", "unix_ns", "live_rust_requested_bytes",
-            "live_rust_allocations", "before_touch_and_after_release", "clean",
-        )}
-        print("SECTION32_LINUX_EVENT " + json.dumps(subset, sort_keys=True), flush=True)
+    emit_events(timeline, read_jsonl(events_file)[last_count:])
+    append_record(timeline, "supervisor", {"exit": supervisor.returncode})
     return supervisor.returncode
 
 

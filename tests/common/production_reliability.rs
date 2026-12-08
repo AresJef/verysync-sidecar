@@ -67,6 +67,7 @@ impl Journal {
             let (bytes, allocations) = crate::section32_heap_observation::snapshot();
             record["live_rust_requested_bytes"] = json!(bytes);
             record["live_rust_allocations"] = json!(allocations);
+            record["monotonic_ns"] = json!(crate::section32_heap_observation::monotonic_ns());
         }
         serde_json::to_writer(&mut self.0, &record)?;
         self.0.write_all(b"\n")?;

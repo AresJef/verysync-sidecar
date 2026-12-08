@@ -1,95 +1,211 @@
 #!/usr/bin/env python3
-"""Relay a built public source crate through retained Actions job logs."""
+"""Seal and verify the diagnostic crate and the same-attempt handshake receipts."""
 import argparse
-import base64
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import subprocess
-import time
+import sys
+import tarfile
+import tempfile
 
-CHUNK = 24 * 1024
-MAX = 4 * 1024 * 1024
-REPO = "AresJef/verysync-sidecar"
-MARKER = re.compile(rb"SECTION32_PUBLIC_CRATE (\d+) (\d+) ([A-Za-z0-9+/=]+)\s*$")
-
-
-def emit(package):
-    data = package.read_bytes()
-    if not data or len(data) > MAX:
-        raise ValueError("the public source crate is outside the relay size limit")
-    digest = hashlib.sha256(data).hexdigest()
-    parts = [data[i:i + CHUNK] for i in range(0, len(data), CHUNK)]
-    for index, part in enumerate(parts):
-        print(f"SECTION32_PUBLIC_CRATE {index} {len(parts)} {base64.b64encode(part).decode('ascii')}", flush=True)
-    print(f"SECTION32_PACKAGE_SHA256 {digest}")
-    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-        print(f"sha256={digest}", file=output)
+CRATE = "verysync-sidecar-0.1.2.crate"
+VCS_INFO = "verysync-sidecar-0.1.2/.cargo_vcs_info.json"
+MAX_CRATE = 4 * 1024 * 1024
+MAX_JSON = 24 * 1024
+FAIL_EXIT = 37
+FAIL_MARKER = "section32-intentional-failure-after-write"
+ARCH = {"windows_handshake": ("Windows", "ARM64"), "linux_handshake": ("Linux", "X64")}
 
 
-def extract(data, digest):
-    received = {}
-    counts = set()
-    for line in data.splitlines():
-        match = MARKER.search(line)
-        if not match:
-            continue
-        i, total, raw = match.groups()
-        idx, count = int(i), int(total)
-        if not 0 <= idx < count <= (MAX + CHUNK - 1) // CHUNK or idx in received:
-            raise ValueError("incorrect or repeated public crate segment")
-        counts.add(count)
-        received[idx] = base64.b64decode(raw, validate=True)
-    if len(counts) != 1 or len(received) != next(iter(counts)):
-        raise ValueError("incomplete public crate in job log")
-    size = sum(map(len, received.values()))
-    result = b"".join(received[i] for i in range(len(received)))
-    if size > MAX or hashlib.sha256(result).hexdigest() != digest:
-        raise ValueError("public crate SHA-256 differs")
+def identity():
+    run, attempt, commit, job = (os.environ[k] for k in
+                                  ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "GITHUB_JOB"))
+    if not run.isdecimal() or attempt != "1" or not re.fullmatch("[a-f0-9]{40}", commit):
+        raise ValueError("invalid diagnostic event identity")
+    return {"run": run, "attempt": attempt, "commit": commit, "job": job}
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read(path, cap):
+    with path.open("rb") as stream:
+        result = stream.read(cap + 1)
+    if not result or len(result) > cap:
+        raise ValueError(f"{path.name} is outside its size limit")
     return result
 
 
-def get_log(run, attempt):
-    def get(path):
-        return subprocess.run(["gh", "api", path], stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, check=True, timeout=45).stdout
+def json_read(path):
+    return json.loads(read(path, MAX_JSON))
 
-    endpoint = f"repos/{REPO}/actions"
-    deadline = time.monotonic() + 150
-    while True:
-        try:
-            jobs = json.loads(get(f"{endpoint}/runs/{run}/attempts/{attempt}/jobs?per_page=100"))["jobs"]
-            package, = (job for job in jobs if job["name"] == "Section 32 source crate")
-            if package["conclusion"] != "success":
-                raise ValueError("package job has no verified success")
-            return get(f"{endpoint}/jobs/{int(package['id'])}/logs")
-        except (subprocess.SubprocessError, ValueError, KeyError):
-            if time.monotonic() >= deadline:
-                raise RuntimeError("the same attempt's prepare job log is unavailable") from None
-            time.sleep(5)
+
+def json_write(path, value):
+    data = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+    if len(data) > MAX_JSON:
+        raise ValueError("receipt is outside its size limit")
+    with path.open("xb") as stream:
+        stream.write(data)
+
+
+def publish(key, value):
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+        print(f"{key}={value}", file=output)
+
+
+def package_identity(directory, event, expected_sha):
+    current = json_read(directory / "package.json")
+    data = read(directory / CRATE, MAX_CRATE)
+    expected = {**event, "job": "package", "file": CRATE,
+                "bytes": len(data), "sha256": digest(data)}
+    if current != expected or expected["sha256"] != expected_sha:
+        raise ValueError("crate length, SHA-256, or same-attempt identity differs")
+    return expected
+
+
+def seal(directory, other):
+    event = identity()
+    if event["job"] != "package":
+        raise ValueError("only the package job may seal the crate")
+    package = directory / CRATE
+    data = read(package, MAX_CRATE)
+    if data != read(other, MAX_CRATE):
+        raise ValueError("two independent packages differ")
+    with tarfile.open(package, "r:gz") as archive:
+        info = archive.getmember(VCS_INFO)
+        if not info.isfile() or info.size > MAX_JSON:
+            raise ValueError("crate VCS metadata has an invalid shape")
+        vcs = json.load(archive.extractfile(info))
+    if vcs["git"] != {"sha1": event["commit"]}:
+        raise ValueError("crate VCS metadata does not bind the clean event commit")
+    sha = digest(data)
+    json_write(directory / "package.json",
+               {**event, "file": CRATE, "bytes": len(data), "sha256": sha})
+    publish("sha256", sha)
+
+
+def controls(directory, event, sha):
+    good = package_identity(directory, event, sha)
+    with tempfile.TemporaryDirectory(prefix="section32-package-control-") as temp:
+        root = Path(temp)
+        payload = read(directory / CRATE, MAX_CRATE)
+        cases = {"wrong-bytes": (bytes([payload[0] ^ 1]) + payload[1:], good),
+                 "truncated": (payload[:-1], good),
+                 "wrong-attempt": (payload, {**good, "attempt": "2"}),
+                 "wrong-run": (payload, {**good, "run": good["run"] + "1"})}
+        for name, (data, manifest) in cases.items():
+            trial = root / name
+            trial.mkdir()
+            (trial / CRATE).write_bytes(data)
+            json_write(trial / "package.json", manifest)
+            try:
+                package_identity(trial, event, sha)
+            except ValueError as error:
+                if str(error) != "crate length, SHA-256, or same-attempt identity differs":
+                    raise
+            else:
+                raise ValueError(f"{name} was accepted")
+    return good, sorted(cases)
+
+
+def handshake(directory, expected_sha, evidence):
+    event = identity()
+    expected_platform, expected_arch = ARCH[event["job"]]
+    reported_arch = os.environ["RUNNER_ARCH"]
+    system, machine = platform.system(), platform.machine()
+    valid_machine = {"X64": {"x86_64", "amd64"}, "ARM64": {"arm64", "aarch64"}}
+    if ((system, reported_arch) != (expected_platform, expected_arch)
+            or machine.lower() not in valid_machine[expected_arch]):
+        raise ValueError("handshake is on the wrong native platform")
+    package, rejections = controls(directory, event, expected_sha)
+    fail = event["job"] == "windows_handshake"
+    marker = FAIL_MARKER if fail else "section32-success-after-write"
+    owner = tempfile.TemporaryDirectory(prefix="section32-handshake-control-")
+    root = Path(owner.name)
+    file = root / "effect.bin"
+    sentinel = root / "sentinel.bin"
+    sentinel.write_bytes(b"section32 independent handshake sentinel")
+    command = (
+        "from pathlib import Path; import sys; "
+        "Path(sys.argv[1]).write_bytes(sys.argv[2].encode()); "
+        "print(sys.argv[2], flush=True); sys.exit(int(sys.argv[3]))"
+    )
+    try:
+        child = subprocess.run(
+            [sys.executable, "-c", command, str(file), marker, str(FAIL_EXIT if fail else 0)],
+            capture_output=True, timeout=30, check=False,
+        )
+        effect = file.read_bytes()
+        result = {**event, "system": system, "runner_arch": reported_arch, "native_machine": machine,
+                  "package": package, "required_rejections": rejections,
+                  "child_exit": child.returncode, "child_stdout": child.stdout.decode().strip(),
+                  "effect_bytes": len(effect), "effect_sha256": digest(effect),
+                  "sentinel_preserved": sentinel.read_bytes() == b"section32 independent handshake sentinel"}
+    finally:
+        owner.cleanup()
+    result["owned_directory_removed"] = not root.exists()
+    evidence.mkdir()
+    json_write(evidence / "handshake.json", result)
+    return child.returncode
+
+
+def verify(windows, linux, package_directory, expected_sha):
+    event = identity()
+    if event["job"] != "verify":
+        raise ValueError("only the independent job can release the next gate")
+    package = package_identity(package_directory, event, expected_sha)
+    for directory, name, marker, status, machine_names in [
+        (windows, "windows_handshake", FAIL_MARKER, FAIL_EXIT, {"arm64", "aarch64"}),
+        (linux, "linux_handshake", "section32-success-after-write", 0, {"amd64", "x86_64"}),
+    ]:
+        observed = json_read(directory / "handshake.json")
+        machine = observed.get("native_machine", "")
+        if machine.lower() not in machine_names:
+            raise ValueError(f"{name} native machine mismatch")
+        expected = {**event, "job": name, "system": ARCH[name][0],
+                    "runner_arch": ARCH[name][1], "native_machine": machine, "package": package,
+                    "required_rejections": ["truncated", "wrong-attempt", "wrong-bytes", "wrong-run"],
+                    "child_exit": status, "child_stdout": marker, "effect_bytes": len(marker),
+                    "effect_sha256": digest(marker.encode()), "sentinel_preserved": True,
+                    "owned_directory_removed": True}
+        if observed != expected:
+            fields = sorted(k for k in expected if observed.get(k) != expected[k])
+            raise ValueError(f"{name} receipt differs: {', '.join(fields)}")
+    publish("admitted", "true")
+    print(json.dumps({"verified_jobs": list(ARCH), "package": package}, sort_keys=True))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    command = parser.add_subparsers(required=True, dest="command")
-    sending = command.add_parser("emit")
-    sending.add_argument("package", type=Path)
-    receiving = command.add_parser("receive")
-    receiving.add_argument("package", type=Path)
-    receiving.add_argument("--sha256", required=True)
+    commands = parser.add_subparsers(dest="mode", required=True)
+    for name, keys in {"seal": ("directory", "other"), "check": ("directory",),
+                       "handshake": ("directory", "evidence"),
+                       "verify": ("windows", "linux", "package_directory")}.items():
+        sub = commands.add_parser(name)
+        for key in keys:
+            sub.add_argument(key, type=Path)
+        if name != "seal":
+            sub.add_argument("--sha256", required=True)
     args = parser.parse_args()
-    if args.command == "emit":
-        emit(args.package)
+    if args.mode == "seal":
+        seal(args.directory, args.other)
+    elif args.mode == "check":
+        print(json.dumps(package_identity(args.directory, identity(), args.sha256), sort_keys=True))
+    elif args.mode == "handshake":
+        return handshake(args.directory, args.sha256, args.evidence)
     else:
-        run, attempt = (int(os.environ[name]) for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
-        payload = extract(get_log(run, attempt), args.sha256)
-        args.package.parent.mkdir(parents=True, exist_ok=True)
-        with args.package.open("xb") as package:
-            package.write(payload)
-        print(f"SECTION32_CANONICAL_PACKAGE bytes={len(payload)} sha256={args.sha256}")
+        verify(args.windows, args.linux, args.package_directory, args.sha256)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        raise SystemExit(main())
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"section32 artifact: {error}", file=sys.stderr)
+        raise SystemExit(2)
