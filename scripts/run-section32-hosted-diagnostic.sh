@@ -25,9 +25,28 @@ case "$1" in
     rustup toolchain install "$TOOLCHAIN" --profile minimal
     cargo +"$TOOLCHAIN" fetch --locked
     python -m pip install --no-cache-dir -r scripts/resource-test-requirements.txt
-    python scripts/prepare-test-engine.py prepare --package "$ENGINE_TARGET" --parent "$root" --github-env "$GITHUB_ENV"
-    python scripts/prepare-production-run.py --commit "$GITHUB_SHA" --toolchain "$TOOLCHAIN" \
-      --package "$archive" --work "$build"
+    prepare_sdk=(python scripts/prepare-production-run.py --commit "$GITHUB_SHA"
+                 --toolchain "$TOOLCHAIN" --package "$archive" --work "$build")
+    prepare_engine=(python scripts/prepare-test-engine.py prepare --package "$ENGINE_TARGET"
+                    --parent "$root" --github-env "$GITHUB_ENV")
+    if [[ "$ENGINE_TARGET" == linux-amd64-standard ]]; then
+      record_exit linux-engine-prepare "${prepare_engine[@]}" >"$root/prepared-engine.json"
+      python -c '
+import json, sys
+from pathlib import Path
+record = json.loads(Path(sys.argv[1]).read_bytes())
+catalog = json.loads(Path("releases/verysync-v2.33.2-standard-binaries.json").read_bytes())
+pinned, = (row for row in catalog["packages"] if row["id"] == record["package"])
+if record["version"] != catalog["version"] or any(
+        record[key] != pinned[key] for key in ("archive_sha256", "binary_sha256")):
+    raise SystemExit("The Linux engine bytes differ from the fixed official program.")
+print(json.dumps({key: record[key] for key in ("package", "version", "archive_sha256", "binary_sha256")}, sort_keys=True))
+' "$root/prepared-engine.json" >"$evidence/linux-engine-prepared.json"
+      record_exit linux-sdk-build "${prepare_sdk[@]}"
+    else
+      "${prepare_engine[@]}"
+      "${prepare_sdk[@]}"
+    fi
     ;;
   windows)
     export TEMP="$root" TMP="$root" TMPDIR="$root"

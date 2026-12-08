@@ -23,7 +23,10 @@ BASELINE = "download_receipt_controls::download_receipt_witness_ordinary_baselin
 HELD = "download_receipt_controls::download_receipt_windows_real_handle_refusal_before_body"
 CAL_MARK = "SECTION32_CDB_CALIBRATION_BOUNDARY"
 BEFORE_ROLLBACK = "SECTION32_CDB_BEFORE_ROLLBACK"
+CONSUMER_START = "SECTION32_CDB_CONSUMER_START"
+CONSUMER_EXIT = "SECTION32_CDB_PROCESS_EXIT"
 AFTER_ROLLBACK = "SECTION32_CDB_AFTER_ROLLBACK"
+RETRY_DECISION = "SECTION32_CDB_RETRY_DECISION"
 ARM64 = 0xAA64
 MSF7_MAGIC = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00"
 MAX_LOG_BYTES = 256 * 1024
@@ -31,6 +34,12 @@ MAX_LOG_BYTES = 256 * 1024
 
 class Unavailable(RuntimeError):
     """A stable reason code; private paths and debugger data stay local."""
+
+
+class StageRejected(Unavailable):
+    def __init__(self, stage, observation):
+        super().__init__(f"{stage}_{observation['reason']}")
+        self.exit_code = observation["consumer_exit"] or observation["tool_exit"] or 2
 
 
 def need(condition, reason):
@@ -135,7 +144,9 @@ def find_cdb():
 
 
 def observer_commands(point, module="transport_contract"):
-    intro = f".symopt+ 0x400; .symopt- 0x40; .reload /f; lmv m {module}*; "
+    intro = (f".symopt+ 0x400; .symopt- 0x40; .reload /f; lmv m {module}*; "
+             f".echo {CONSUMER_START}; ? @$tpid; "
+             f'sxe -c ".echo {CONSUMER_EXIT}; .lastevent; g" epr; ')
     if point == "calibration":
         return (intro + f'bm *!*section32_witness_calibration_values* ".echo {CAL_MARK}; '
                 'dv /t sample_id; dv /t os_code; dv /t rollback_complete; gc"; bl; g')
@@ -144,9 +155,11 @@ def observer_commands(point, module="transport_contract"):
         # same-operation event. A calibrated decoder is deliberately required
         # before this path can signal a holder.
         return (intro + f'bp `transfer_staging.rs:244` ".echo {BEFORE_ROLLBACK}; '
-                '? @$tpid; ? @$tid; dv /t error; dv /t id; gc"; '
+                '? @$tpid; ? @$tid; dv /t error; dx -r3 error; dv /t id; gc"; '
                 f'bp `transfer_staging.rs:245` ".echo {AFTER_ROLLBACK}; '
-                '? @$tpid; ? @$tid; dv /t error; dv /t rollback_complete; dv /t id; gc"; bl; g')
+                '? @$tpid; ? @$tid; dv /t error; dv /t rollback_complete; dv /t id; gc"; '
+                f'bp `verified_download.rs:337` ".echo {RETRY_DECISION}; '
+                '? @$tpid; ? @$tid; dv /t failure; dx -r3 failure; gc"; bl; g')
     raise ValueError("unknown witness probe")
 
 
@@ -154,7 +167,7 @@ def debugger_args(cdb, exe, pdb, source, point):
     actual_test = CALIBRATION if point == "calibration" else HELD
     args = [str(cdb), "-G", "-lines", "-y", str(pdb.parent), "-srcpath", str(source),
             "-c", observer_commands(point), str(exe), "--exact", actual_test,
-            "--nocapture", "--test-threads=1"]
+            "--show-output", "--test-threads=1"]
     if point == "calibration":
         args.append("--ignored")
     return args
@@ -185,6 +198,7 @@ def run_logged(args, log, env, timeout):
         pending = b""
         with log.open("rb") as feed:
             while True:
+                finished = child.poll() is not None
                 feed.seek(scan_at)
                 batch = feed.read(MAX_LOG_BYTES - scan_at + 1)
                 if batch:
@@ -193,11 +207,11 @@ def run_logged(args, log, env, timeout):
                         if line.endswith(b"\n"):
                             pending = b""
                             marker = line.decode(errors="replace").strip()
-                            if marker in (CAL_MARK, BEFORE_ROLLBACK, AFTER_ROLLBACK):
+                            if marker in (CAL_MARK, BEFORE_ROLLBACK, AFTER_ROLLBACK, RETRY_DECISION):
                                 flags.append({"marker": marker, "observed_monotonic_ns": time.monotonic_ns()})
                         else:
                             pending = line
-                if child.poll() is not None:
+                if finished:
                     break
                 if scan_at > MAX_LOG_BYTES or time.monotonic() >= deadline:
                     live.wait_owned(child, timeout=0)
@@ -211,8 +225,65 @@ def run_logged(args, log, env, timeout):
     return {"tool_exit": child.returncode, "observed_breakpoints": flags}
 
 
-def check_test(log):
-    return bool(re.search(rb"(?m)^test result: ok\. 1 passed; 0 failed;", log.read_bytes()))
+def debugger_consumer_exit(output):
+    starts = re.findall(rf"(?m)^{CONSUMER_START}\s*\nEvaluate expression: (\d+)\s*=", output)
+    exits = re.findall(
+        rf"(?im)^{CONSUMER_EXIT}\s*\nLast event: ([0-9a-f]+)\.[0-9a-f]+:\s*"
+        r"Exit process [0-9a-f]+:[0-9a-f]+, code (?:0x)?([0-9a-f]+)\b", output)
+    if len(starts) != 1 or len(exits) != 1 or int(starts[0]) != int(exits[0][0], 16):
+        return None
+    return int(exits[0][1], 16)
+
+
+def test_outcome(log, observer, name, *, debugged=False):
+    output = log.read_text(errors="replace")
+    test_lines = re.findall(r"(?m)^test (\S+) \.\.\. ok[ \r]*$", output)
+    totals = re.findall(r"(?m)^test result: ([^\n]+)", output)
+    passed = (test_lines == [name] and len(totals) == 1
+              and totals[0].startswith("ok. 1 passed; 0 failed;"))
+    tool_exit = observer["tool_exit"]
+    consumer_exit = debugger_consumer_exit(output) if debugged else tool_exit
+    reason = None
+    if tool_exit != 0:
+        reason = "observer_exit_nonzero" if debugged else "consumer_exit_nonzero"
+    elif consumer_exit is None:
+        reason = "consumer_exit_unconfirmed"
+    elif consumer_exit != 0:
+        reason = "consumer_exit_nonzero"
+    elif not passed:
+        reason = "expected_test_pass_missing"
+    return {"test": name, "expected_test_passed": passed, "tool_exit": tool_exit,
+            "consumer_exit": consumer_exit, "admitted": reason is None, "reason": reason}
+
+
+def held_locals(output, observer):
+    # Keep structural values only. An aggregate or a type without a value
+    # cannot establish the first error, rollback or a binding to the holder.
+    rows = []
+    pattern = rf"(?m)^({BEFORE_ROLLBACK}|{AFTER_ROLLBACK}|{RETRY_DECISION})[ \r]*$"
+    chunks = re.split(pattern, output)
+    for marker, block in zip(chunks[1::2], chunks[2::2]):
+        identities = re.findall(r"(?m)^Evaluate expression: (\d+)\s*=", block[:4096])
+        rollback = re.search(r"(?mi)^.*\brollback_complete\s*=\s*(true|false|[01])\s*$", block[:4096])
+        # Accept an explicit decoder value only. A naked "32" elsewhere in a
+        # debugger log (for example a thread ID) is not the error.
+        os_code = re.search(r"(?mi)^.*\b(?:raw_os_error|os_code)\s*(?:=|:)\s*(?:0n)?([0-9]+)[ \r]*$", block[:4096])
+        variant = re.search(r"(?m)^.*\bLocalIo\b", block[:4096])
+        rows.append({
+            "source_point": marker, "debuggee_pid": int(identities[0]) if identities else None,
+            "thread_id": int(identities[1]) if len(identities) >= 2 else None,
+            "error_local_status": ("raw_rust_local_without_typed_os_code" if re.search(
+                r"(?m)^.*\berror\s*=", block[:4096]) else "not_readable"),
+            "os_code": int(os_code[1]) if os_code else None,
+            "sdk_variant": "LocalIo" if variant else None,
+            "rollback_complete": rollback[1].lower() in ("true", "1") if rollback else None,
+            "operation_binding": "not_established",
+        })
+    return {"source_hits": rows, "breakpoint_count": len(observer["observed_breakpoints"]),
+            "sdk_first_error": ("matching_typed_local_binding_unconfirmed" if any(
+                row["os_code"] == 32 and row["sdk_variant"] == "LocalIo" for row in rows)
+            else "not_readable_as_typed_value" if rows else "source_point_not_hit"),
+            "same_operation_and_holder_confirmed": False}
 
 
 def compile_own(crate, private, toolchain):
@@ -262,10 +333,12 @@ def survey_held(executable, pdb, cdb, source, env, private):
         report["holder_birth_filetime"] = hello["owner_birth_filetime"]
         report["holder_handle_label"] = nonce
         held_log = private / "held-debugger.log"
-        report.update(run_logged(debugger_args(cdb, executable, pdb, source / "src/managed", "held"),
+        report.update(run_logged(debugger_args(cdb, executable, pdb, f"{source / 'src/managed'};{source / 'src/client'}", "held"),
                                  held_log, {**env, "SECTION32_WITNESS_LOCK_ROOT": str(target),
                                             "SECTION32_WITNESS_HANDLE_LABEL": nonce}, 35))
-        report["held_test_reported_success"] = check_test(held_log)
+        report["held_outcome"] = test_outcome(held_log, report, HELD, debugged=True)
+        report["held_test_reported_success"] = report["held_outcome"]["admitted"]
+        report["local_values"] = held_locals(held_log.read_text(errors="replace"), report)
         live.pipewrite(locker.stdin, {"command": "probe", "handle": nonce})
         report["still_held_after_debugger"] = reader.next(2) == ("event", {"handle": nonce, "still_held": True})
         report["destination_absent"] = not (target / "out").exists()
@@ -324,29 +397,44 @@ def hosted(crate, private, evidence, toolchain):
         log = private / "calibration-debugger.log"
         summary["calibration_observer"] = run_logged(
             debugger_args(cdb, executable, pdb, source / "tests/common", "calibration"), log, env, 25)
-        need(check_test(log), "calibration_test_effects_not_confirmed")
+        summary["calibration_outcome"] = test_outcome(
+            log, summary["calibration_observer"], CALIBRATION, debugged=True)
+        if not summary["calibration_outcome"]["admitted"]:
+            summary["calibration"] = "failed"
+            raise StageRejected("calibration", summary["calibration_outcome"])
         printed = log.read_text(errors="replace")
         version = re.search(r"Windows Debugger Version ([0-9.]+)", printed)
         summary["cdb_version"] = version[1] if version else None
         summary["calibration_values"] = calibration_values(printed)
         summary["calibration"] = "own_controls_readable"
+        summary["native_decoder_calibrated"] = True
         baseline = private / "ordinary.log"
         summary["ordinary_observer"] = run_logged(
-            [str(executable), "--exact", BASELINE, "--ignored", "--nocapture", "--test-threads=1"],
+            [str(executable), "--exact", BASELINE, "--ignored", "--show-output", "--test-threads=1"],
             baseline, env, 20)
-        summary["ordinary"] = "owned_baseline_observed" if check_test(baseline) else "baseline_failed"
-        need(summary["ordinary"] == "owned_baseline_observed", "ordinary_baseline_failed")
+        summary["ordinary_outcome"] = test_outcome(baseline, summary["ordinary_observer"], BASELINE)
+        if not summary["ordinary_outcome"]["admitted"]:
+            summary["ordinary"] = "baseline_failed"
+            raise StageRejected("ordinary", summary["ordinary_outcome"])
+        summary["ordinary"] = "owned_baseline_observed"
         summary["held_survey"] = survey_held(executable, pdb, cdb, source, env, private)
         summary["held"] = ("terminal_fixture_observed" if summary["held_survey"].get("held_test_reported_success")
                            else "held_survey_incomplete")
-        # An external debugger line hit and calibration in a different
-        # operation cannot authorize release within the SDK operation.
-        raise Unavailable("typed_sdk_first_error_and_rollback_decoder_unavailable")
+        held = summary["held_survey"]
+        outcome = held.get("held_outcome")
+        if outcome is not None and not outcome["admitted"]:
+            raise StageRejected("held", outcome)
+        if not held.get("held_test_reported_success"):
+            raise Unavailable(held.get("stop_reason", "held_terminal_unconfirmed"))
+        locals_report = held.get("local_values")
+        if not locals_report or not locals_report["same_operation_and_holder_confirmed"]:
+            raise Unavailable("held_same_operation_values_unconfirmed")
+        return 0
     except (Unavailable, subprocess.SubprocessError, OSError, ValueError) as error:
         code = str(error) if isinstance(error, Unavailable) else type(error).__name__
         summary["stop_reason"] = code
         print(f"Section 32 Windows witness stopped: {code}.", file=sys.stderr)
-        return 2
+        return error.exit_code if isinstance(error, StageRejected) else 2
     finally:
         (evidence / "windows-witness-hosted.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
 

@@ -2,6 +2,7 @@
 """Seal and verify the diagnostic crate and the same-attempt handshake receipts."""
 import argparse
 import hashlib
+import io
 import json
 import os
 import platform
@@ -58,13 +59,39 @@ def publish(key, value):
         print(f"{key}={value}", file=output)
 
 
+def frozen_source(event, data):
+    def git(*args):
+        return subprocess.check_output(["git", *args], stderr=subprocess.PIPE)
+
+    commit = git("rev-parse", "HEAD").decode().strip()
+    if commit != event["commit"]:
+        raise ValueError("checked out source differs from the diagnostic commit")
+    tree = git("rev-parse", "HEAD^{tree}").decode().strip()
+    source_lock = git("show", "HEAD:Cargo.lock")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        def member(path, cap):
+            entry = archive.getmember(path)
+            if not entry.isfile() or not 0 < entry.size <= cap:
+                raise ValueError("crate identity member has an invalid shape")
+            return archive.extractfile(entry).read(cap + 1)
+
+        vcs = json.loads(member(VCS_INFO, MAX_JSON))
+        if (vcs["git"] != {"sha1": commit}
+                or member("verysync-sidecar-0.1.2/Cargo.lock", MAX_CRATE) != source_lock):
+            raise ValueError("crate commit or lock does not bind the frozen source")
+    return {"tree": tree, "cargo_lock_sha256": digest(source_lock)}
+
+
 def package_identity(directory, event, expected_sha):
     current = json_read(directory / "package.json")
     data = read(directory / CRATE, MAX_CRATE)
     expected = {**event, "job": "package", "file": CRATE,
                 "bytes": len(data), "sha256": digest(data)}
-    if current != expected or expected["sha256"] != expected_sha:
+    if any(current.get(key) != value for key, value in expected.items()) or expected["sha256"] != expected_sha:
         raise ValueError("crate length, SHA-256, or same-attempt identity differs")
+    expected.update(frozen_source(event, data))
+    if current != expected:
+        raise ValueError("crate tree or lock receipt differs from the frozen source")
     return expected
 
 
@@ -72,20 +99,12 @@ def seal(directory, other):
     event = identity()
     if event["job"] != "package":
         raise ValueError("only the package job may seal the crate")
-    package = directory / CRATE
-    data = read(package, MAX_CRATE)
+    data = read(directory / CRATE, MAX_CRATE)
     if data != read(other, MAX_CRATE):
         raise ValueError("two independent packages differ")
-    with tarfile.open(package, "r:gz") as archive:
-        info = archive.getmember(VCS_INFO)
-        if not info.isfile() or info.size > MAX_JSON:
-            raise ValueError("crate VCS metadata has an invalid shape")
-        vcs = json.load(archive.extractfile(info))
-    if vcs["git"] != {"sha1": event["commit"]}:
-        raise ValueError("crate VCS metadata does not bind the clean event commit")
     sha = digest(data)
-    json_write(directory / "package.json",
-               {**event, "file": CRATE, "bytes": len(data), "sha256": sha})
+    manifest = {**event, **frozen_source(event, data), "file": CRATE, "bytes": len(data), "sha256": sha}
+    json_write(directory / "package.json", manifest)
     publish("sha256", sha)
 
 

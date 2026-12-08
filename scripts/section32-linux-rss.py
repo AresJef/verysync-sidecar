@@ -39,7 +39,7 @@ def sample(roles):
             missing = sorted(field for field in METRICS if field + "_bytes" not in metrics)
             row["roles"][name] = {**role, **metrics, "thread_count": process.num_threads(),
                                   "missing": missing}
-        except (OSError, RuntimeError, psutil.Error) as error:
+        except (OSError, RuntimeError, ValueError, psutil.Error) as error:
             row["roles"][name] = {**role, "unavailable": type(error).__name__}
     row["read_elapsed_ns"] = time.monotonic_ns() - row["monotonic_ns"]
     return row
@@ -53,13 +53,43 @@ def append_record(timeline, label, payload):
     timeline.flush()
 
 
+ACTIVE_FIELDS = {"status_reads", "borrowed_reconnects", "subscription_closes"}
+FILE_FIELDS = {"file", "bytes", "sha256", "data_requests"}
+FAULT_FIELDS = {"fault", "native_status", "data_requests", "verified_prefix", "verified_prefix_sha256",
+                "final_exists", "record_state", "suffix_status", "sha256", "bytes",
+                "modifying_requests", "observed_reads", "response_complete", "current_effect_matches"}
+BACKUP_FIELDS = {"normal_secondary_exit", "secondary_pid", "pin", "verified_files", "verified_bytes",
+                 "backup_removals", "sentinel_equal", "retained_snapshots", "manifest_bytes", "copy_owner_bytes"}
+
+
+def select(row, names):
+    return {key: value for key, value in row.items() if key in names}
+
+
+def active_effects(row):
+    return {**select(row, ACTIVE_FIELDS), "files": [select(item, FILE_FIELDS) for item in row["files"]]}
+
+
 def emit_events(timeline, events):
     for event in events:
         subset = {key: event[key] for key in (
             "event", "round", "elapsed_ms", "unix_ns", "monotonic_ns",
             "live_rust_requested_bytes", "live_rust_allocations",
             "before_touch_and_after_release", "clean", "files", "sizes", "sha256",
+            "staging_empty", "primary_identity_unchanged", "history_wal_frame_bytes",
+            "index_wal_frame_bytes", "rounds", "sdk_pid", "engine_pid", "engine_sha256",
+            "sdk_image_sha256", "warmup_s", "active_s", "faults_s", "idle_s", "cooldown_s",
         ) if key in event}
+        match event["event"]:
+            case "active_effects":
+                subset["result"] = active_effects(event["result"])
+            case "fault_effects":
+                subset["result"] = [select(row, FAULT_FIELDS) for row in event["result"]]
+            case "backup" | "warmup_backup":
+                subset["result"] = select(event["result"], BACKUP_FIELDS)
+            case "warmup_effects":
+                subset["normal"] = active_effects(event["normal"])
+                subset["faults"] = [select(row, FAULT_FIELDS) for row in event["faults"]]
         append_record(timeline, "event", subset)
 
 

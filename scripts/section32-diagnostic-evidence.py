@@ -21,7 +21,7 @@ PAYLOAD = "section32-payload.zip"
 MANIFEST = "manifest.json"
 FAILURE = "sealing-failure.json"
 CHILD_STAGES = {"windows": {"windows-loopback", "windows-os-control", "windows-smoke", "windows-witness"},
-                "linux": {"linux-diagnostic"}}
+                "linux": {"linux-diagnostic", "linux-engine-prepare", "linux-sdk-build"}}
 EXIT_NAME = "exit-{}.json"
 DOWNLOADS = frozenset({
     "missing-parent", "deadline-before-body", "deadline-during-body", "truncated-body",
@@ -147,7 +147,7 @@ def accepted_files(lane):
         names |= {f"download-{label}.jsonl" for label in DOWNLOADS}
         names |= {f"wire-{label}.json" for label in DOWNLOADS}
     else:
-        names.add("linux-timeline.jsonl")
+        names.update(("linux-timeline.jsonl", "linux-engine-prepared.json"))
     return names
 
 
@@ -252,6 +252,12 @@ def shape_specialty(lane, name, rows):
                 error = end[field]
                 require(error is None or isinstance(error, dict) and set(error) == SAFE_VARIANT,
                         "invalid_schema")
+    elif name == "linux-engine-prepared.json":
+        row, = rows
+        require(set(row) == {"package", "version", "archive_sha256", "binary_sha256"}
+                and row["package"] == "linux-amd64-standard" and row["version"] == "v2.33.2"
+                and all(isinstance(row[name], str) and re.fullmatch("[a-f0-9]{64}", row[name])
+                        for name in ("archive_sha256", "binary_sha256")), "invalid_schema")
     elif name == "linux-timeline.jsonl":
         require(all(set(row) == {"kind", "payload"} and row["kind"] in {"event", "sample", "supervisor"}
                     and isinstance(row["payload"], dict) for row in rows), "invalid_schema")
@@ -288,8 +294,11 @@ def check_normal(lane, files):
         return {"handshake": code}
     row = decoded(files["package.json"])
     identity = {key: value for key, value in event(lane).items() if key != "lane"}
-    require(row == {**identity, "job": "package", "file": CRATE,
-                    "bytes": len(files[CRATE]), "sha256": digest(files[CRATE])}, "invalid_schema")
+    source = {key: row.get(key) for key in ("tree", "cargo_lock_sha256")}
+    require(all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{%d}" % length, value)
+                for value, length in zip(source.values(), (40, 64)))
+            and row == {**identity, **source, "job": "package", "file": CRATE,
+                        "bytes": len(files[CRATE]), "sha256": digest(files[CRATE])}, "invalid_schema")
     return {}
 
 
