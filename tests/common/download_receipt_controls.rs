@@ -9,7 +9,8 @@ use std::{
 };
 use tokio::sync::oneshot;
 use verysync_sidecar::{
-    Client, DownloadStagingId, Error, OperationDiagnosticCause, OperationDiagnosticEventKind,
+    Client, DownloadStagingId, DownloadStagingToken, Error, OperationDiagnosticCause,
+    OperationDiagnosticEvent, OperationDiagnosticEventKind, OperationDiagnosticSnapshot,
     OperationDiagnostics, OperationOptions, PathStyle, ResourcePath, ResourceVolumeId,
     VerifiedDownloadOptions,
 };
@@ -502,17 +503,44 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
         event.kind,
         OperationDiagnosticEventKind::DownloadStagingReady { .. }
     )));
+    assert_eq!(requests, 4);
+    let files_remaining = files_remain?.len();
+    assert_eq!(files_remaining, 1);
+    assert!(sentinel_intact);
+    assert_eq!(row["source_digest_ready"], true);
+    assert_eq!(row["error"]["sdk_variant"], "LocalIo");
+    assert_eq!(
+        row["error"]["stage_or_reason"],
+        "register the private download before receiving data"
+    );
+    assert_eq!(row["sdk_body_attempts"], 0);
+    assert_eq!(row["service_body_arrivals"], 0);
+    assert_eq!(row["staged_bytes"], 0);
+    assert_eq!(row["published"], false);
+    assert!(row["remaining_ms"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(row["error"]["chain"][0]["os_code"], 32);
+    assert!(!output.exists());
     if let Some(directory) = std::env::var_os("SECTION32_DOWNLOAD_RECEIPTS") {
+        let source_sha256: [u8; 32] = Sha256::digest(DATA).into();
+        assert_eq!(result?.source_sha256, Some(source_sha256));
+        let holder_handle_label = if external.is_some() {
+            let label = std::env::var("SECTION32_WITNESS_HANDLE_LABEL")
+                .map_err(|_| "missing holder label")?;
+            DownloadStagingId::parse(&label)?;
+            Some(label)
+        } else {
+            None
+        };
         let observation = json!({
-            "kind": "terminal_observation_while_held",
+            "kind": "held_terminal_witness",
             "receipt_operation": "native-windows-os32-before-body",
             "fixture_pid": std::process::id(),
-            "fixture_birth_filetime": windows_witness_self_birth(),
+            "fixture_birth_filetime": windows_witness_self_birth().filter(|birth| *birth > 0).ok_or("missing consumer birth time")?,
             "external_holder": external.is_some(),
-            "holder_handle_label": std::env::var("SECTION32_WITNESS_HANDLE_LABEL").ok(),
+            "holder_handle_label": holder_handle_label,
             "synthetic_target": "out",
-            "reported_source_sha256": result.as_ref().ok().and_then(|report| report.source_sha256),
-            "files_remaining": files_remain.as_ref().ok().map(Vec::len),
+            "reported_source_sha256": format!("{:x}", Sha256::digest(DATA)),
+            "files_remaining": files_remaining,
             "sentinel_preserved": sentinel_intact,
             "sdk_operation_id": operation_id,
             "first_staging_id": first_staging_id,
@@ -532,21 +560,6 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
         serde_json::to_writer(&mut file, &observation)?;
         file.sync_data()?;
     }
-    assert_eq!(requests, 4);
-    assert_eq!(files_remain?.len(), 1);
-    assert!(sentinel_intact);
-    assert_eq!(row["source_digest_ready"], true);
-    assert_eq!(row["error"]["sdk_variant"], "LocalIo");
-    assert_eq!(
-        row["error"]["stage_or_reason"],
-        "register the private download before receiving data"
-    );
-    assert_eq!(row["sdk_body_attempts"], 0);
-    assert_eq!(row["service_body_arrivals"], 0);
-    assert_eq!(row["staged_bytes"], 0);
-    assert!(row["remaining_ms"].as_u64().unwrap_or(0) > 0);
-    assert_eq!(row["error"]["chain"][0]["os_code"], 32);
-    assert!(!output.exists());
     Ok(())
 }
 
@@ -642,13 +655,9 @@ async fn download_receipt_public_download_succeeds_with_diagnostics_disabled() -
     Ok(())
 }
 
-#[cfg(windows)]
 fn first_rolled_back_os32(
-    snapshot: &verysync_sidecar::OperationDiagnosticSnapshot,
-) -> Option<(
-    verysync_sidecar::OperationDiagnosticEvent,
-    verysync_sidecar::DownloadStagingToken,
-)> {
+    snapshot: &OperationDiagnosticSnapshot,
+) -> Option<(OperationDiagnosticEvent, DownloadStagingToken)> {
     snapshot.events.iter().find_map(|event| match event.kind {
         OperationDiagnosticEventKind::DownloadStagingSetupFailed {
             attempt: 1,
@@ -662,10 +671,9 @@ fn first_rolled_back_os32(
     })
 }
 
-#[cfg(windows)]
 fn rolled_back_attempts(
-    snapshot: &verysync_sidecar::OperationDiagnosticSnapshot,
-) -> TestResult<Vec<(verysync_sidecar::DownloadStagingToken, bool)>> {
+    snapshot: &OperationDiagnosticSnapshot,
+) -> TestResult<Vec<(DownloadStagingToken, bool)>> {
     let mut failures = Vec::new();
     let mut ids = std::collections::HashSet::new();
     assert_eq!(snapshot.omitted_events, 0);
@@ -692,73 +700,154 @@ fn rolled_back_attempts(
     Ok(failures)
 }
 
-#[derive(Clone, Copy)]
-struct RecoveryPrefix<'a> {
-    operation_id: Option<u64>,
-    staging_id: Option<&'a str>,
-    cause: OperationDiagnosticCause,
-    os_code: Option<i32>,
-    rollback_complete: bool,
-    will_retry: bool,
-    remaining_millis: u64,
-}
-
-impl RecoveryPrefix<'_> {
-    fn eligible(self, expected_operation: u64) -> bool {
-        expected_operation > 0
-            && self.operation_id == Some(expected_operation)
-            && self
-                .staging_id
-                .is_some_and(|id| DownloadStagingId::parse(id).is_ok())
-            && self.cause == OperationDiagnosticCause::LocalIo
-            && self.os_code == Some(32)
-            && self.rollback_complete
-            && self.will_retry
-            && self.remaining_millis > 0
+fn extract_recovery_prefix(
+    snapshot: &OperationDiagnosticSnapshot,
+    expected_operation: u64,
+    wall_remaining_millis: u64,
+) -> Option<(u64, DownloadStagingToken, u64)> {
+    if expected_operation == 0
+        || snapshot.operation_id != Some(expected_operation)
+        || snapshot.completion.is_some()
+        || snapshot.events.iter().any(|event| {
+            matches!(
+                event.kind,
+                OperationDiagnosticEventKind::DownloadStagingReady { .. }
+            )
+        })
+    {
+        return None;
     }
+    let (first, staging_id) = first_rolled_back_os32(snapshot)?;
+    let remaining_millis = first.remaining_millis.min(wall_remaining_millis);
+    (remaining_millis > 0
+        && matches!(
+            first.kind,
+            OperationDiagnosticEventKind::DownloadStagingSetupFailed {
+                will_retry: true,
+                ..
+            }
+        ))
+    .then_some((first.sequence, staging_id, remaining_millis))
 }
 
-#[test]
-fn download_receipt_recovery_prefix_requires_the_same_rolled_back_operation() {
-    let valid = RecoveryPrefix {
-        operation_id: Some(1),
-        staging_id: Some("0123456789abcdef0123456789abcdef"),
-        cause: OperationDiagnosticCause::LocalIo,
-        os_code: Some(32),
-        rollback_complete: true,
-        will_retry: true,
-        remaining_millis: 1,
+#[tokio::test]
+async fn download_receipt_recovery_prefix_reads_the_same_rolled_back_operation() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let output = root.path().join("out");
+    let server = ScriptedServer::start(replies(DATA, true)).await?;
+    let client = Client::connect(server.options()?).await?;
+    let diagnostics = OperationDiagnostics::new();
+    let report = client
+        .download_file_and_verify(
+            &remote()?,
+            &output,
+            limits(Duration::from_secs(8), &diagnostics),
+        )
+        .await?;
+    server.finish().await?;
+    assert!(report.completed.is_some());
+    let original = diagnostics.snapshot();
+    let operation = original.operation_id.ok_or("missing real operation ID")?;
+    let (ready, token) = original
+        .events
+        .iter()
+        .find_map(|event| match event.kind {
+            OperationDiagnosticEventKind::DownloadStagingReady { staging_id, .. } => {
+                Some((*event, staging_id))
+            }
+            _ => None,
+        })
+        .ok_or("missing real staging token")?;
+
+    let failure = |attempt, staging_id, cause, raw_os_error, rollback_complete, will_retry| {
+        OperationDiagnosticEventKind::DownloadStagingSetupFailed {
+            attempt,
+            staging_id,
+            cause,
+            raw_os_error,
+            rollback_complete,
+            will_retry,
+        }
     };
-    assert!(valid.eligible(1));
-    assert!(!valid.eligible(2));
-    for invalid in [
-        RecoveryPrefix {
-            operation_id: None,
-            ..valid
-        },
-        RecoveryPrefix {
-            staging_id: None,
-            ..valid
-        },
-        RecoveryPrefix {
-            os_code: Some(5),
-            ..valid
-        },
-        RecoveryPrefix {
-            rollback_complete: false,
-            ..valid
-        },
-        RecoveryPrefix {
-            will_retry: false,
-            ..valid
-        },
-        RecoveryPrefix {
-            remaining_millis: 0,
-            ..valid
-        },
+    let local = OperationDiagnosticCause::LocalIo;
+    let mut event = ready;
+    event.sequence = 3;
+    event.remaining_millis = 200;
+    event.kind = failure(1, Some(token), local, Some(32), true, true);
+    let mut valid = original.clone();
+    valid.completion = None;
+    valid.events = vec![event];
+    assert_eq!(
+        extract_recovery_prefix(&valid, operation, 100),
+        Some((3, token, 100))
+    );
+    assert_eq!(
+        extract_recovery_prefix(&valid, operation, 300),
+        Some((3, token, 200))
+    );
+    assert_eq!(rolled_back_attempts(&valid)?, vec![(token, true)]);
+    assert!(extract_recovery_prefix(&valid, operation + 1, 100).is_none());
+    assert!(extract_recovery_prefix(&valid, 0, 100).is_none());
+    assert!(extract_recovery_prefix(&valid, operation, 0).is_none());
+
+    for (name, kind) in [
+        (
+            "missing staging ID",
+            failure(1, None, local, Some(32), true, true),
+        ),
+        (
+            "wrong attempt",
+            failure(2, Some(token), local, Some(32), true, true),
+        ),
+        (
+            "wrong cause",
+            failure(
+                1,
+                Some(token),
+                OperationDiagnosticCause::Transport,
+                Some(32),
+                true,
+                true,
+            ),
+        ),
+        (
+            "missing OS code",
+            failure(1, Some(token), local, None, true, true),
+        ),
+        (
+            "wrong OS code",
+            failure(1, Some(token), local, Some(5), true, true),
+        ),
+        (
+            "rollback incomplete",
+            failure(1, Some(token), local, Some(32), false, true),
+        ),
+        (
+            "no retry",
+            failure(1, Some(token), local, Some(32), true, false),
+        ),
     ] {
-        assert!(!invalid.eligible(1));
+        let mut invalid = valid.clone();
+        invalid.events[0].kind = kind;
+        assert!(
+            extract_recovery_prefix(&invalid, operation, 100).is_none(),
+            "{name}"
+        );
     }
+    let mut invalid = valid.clone();
+    invalid.events[0].remaining_millis = 0;
+    assert!(extract_recovery_prefix(&invalid, operation, 100).is_none());
+    let mut invalid = valid.clone();
+    invalid.operation_id = None;
+    assert!(extract_recovery_prefix(&invalid, operation, 100).is_none());
+    let mut invalid = valid.clone();
+    invalid.completion = Some(report.completion());
+    assert!(extract_recovery_prefix(&invalid, operation, 100).is_none());
+    let mut invalid = valid;
+    invalid.events.push(ready);
+    assert!(extract_recovery_prefix(&invalid, operation, 100).is_none());
+    root.close()?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -803,46 +892,21 @@ async fn download_receipt_windows_same_call_recovery_after_rollback() -> TestRes
     tokio::pin!(download);
 
     let observe = async {
-        let mut operation = None;
+        // This exact isolated test claims diagnostics once in a fresh consumer.
+        const EXPECTED_OPERATION: u64 = 1;
         let mut stream = None;
         loop {
             let snapshot = diagnostics.snapshot();
-            if operation.is_none() {
-                operation = snapshot.operation_id.filter(|id| *id > 0);
+            if let Some(operation) = snapshot.operation_id {
+                assert_eq!(operation, EXPECTED_OPERATION);
             }
-            if let (Some(expected), Some((event, staging_id))) =
-                (operation, first_rolled_back_os32(&snapshot))
+            let wall_remaining_millis = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            if let Some((sequence, staging_id, remaining_millis)) =
+                extract_recovery_prefix(&snapshot, EXPECTED_OPERATION, wall_remaining_millis)
             {
-                let staging_id = staging_id.to_string();
-                let remaining_millis = event.remaining_millis.min(
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis() as u64,
-                );
-                let prefix = RecoveryPrefix {
-                    operation_id: snapshot.operation_id,
-                    staging_id: Some(&staging_id),
-                    cause: OperationDiagnosticCause::LocalIo,
-                    os_code: Some(32),
-                    rollback_complete: true,
-                    will_retry: matches!(
-                        event.kind,
-                        OperationDiagnosticEventKind::DownloadStagingSetupFailed {
-                            will_retry: true,
-                            ..
-                        }
-                    ),
-                    remaining_millis,
-                };
-                if prefix.eligible(expected)
-                    && snapshot.completion.is_none()
-                    && !snapshot.events.iter().any(|event| {
-                        matches!(
-                            event.kind,
-                            OperationDiagnosticEventKind::DownloadStagingReady { .. }
-                        )
-                    })
-                    && wire.snapshot().bodies.is_empty()
+                if wire.snapshot().bodies.is_empty()
                     && !output.exists()
                     && fs::read(&sentinel).is_ok_and(|bytes| bytes == SENTINEL)
                 {
@@ -858,9 +922,9 @@ async fn download_receipt_windows_same_call_recovery_after_rollback() -> TestRes
                     let mut connection = stream.take().ok_or("missing coordinator connection")?;
                     let mut request = serde_json::to_vec(&json!({
                         "nonce": nonce, "pid": pid, "birth_filetime": birth,
-                        "operation_id": expected, "handle_label": label,
+                        "operation_id": EXPECTED_OPERATION, "handle_label": label,
                         "attempt": 1, "staging_id": staging_id, "cause": "local_io", "os_code": 32,
-                        "rollback_complete": true, "will_retry": true, "sequence": event.sequence,
+                        "rollback_complete": true, "will_retry": true, "sequence": sequence,
                         "remaining_millis": remaining_millis, "sdk_body_attempts": 0,
                         "service_body_arrivals": 0,
                     }))?;
@@ -889,8 +953,8 @@ async fn download_receipt_windows_same_call_recovery_after_rollback() -> TestRes
                         return Err("coordinator did not confirm timely release".into());
                     }
                     return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
-                        expected,
-                        event.sequence,
+                        EXPECTED_OPERATION,
+                        sequence,
                         staging_id,
                     ));
                 }
@@ -927,7 +991,7 @@ async fn download_receipt_windows_same_call_recovery_after_rollback() -> TestRes
     let (first, first_staging_id) =
         first_rolled_back_os32(&snapshot).ok_or("missing initial rollback")?;
     assert_eq!(first.sequence, first_sequence);
-    assert_eq!(first_staging_id.to_string(), first_id);
+    assert_eq!(first_staging_id, first_id);
     let failures = rolled_back_attempts(&snapshot)?;
     assert!(failures.iter().all(|(_, retry)| *retry));
     let mut ready = snapshot.events.iter().filter_map(|event| match event.kind {

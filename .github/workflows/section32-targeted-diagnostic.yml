@@ -264,7 +264,7 @@ jobs:
               "$RUNNER_TEMP/section32-a/private-witness" \
               "$RUNNER_TEMP/section32-a/evidence" "$TOOLCHAIN"
           ) || code=$?
-          printf '{"stage":"windows-witness","exit":%d}\n' "$code" >"$RUNNER_TEMP/section32-a/evidence/exit-windows-witness.json"
+          printf '{"stage":"windows-witness","exit":%s}\n' "$code" >"$RUNNER_TEMP/section32-a/evidence/exit-windows-witness.json"
           exit "$code"
       - name: Seal one bounded diagnostic payload
         id: seal_artifact

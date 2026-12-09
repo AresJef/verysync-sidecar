@@ -49,6 +49,40 @@ ACTIONS = {
 ARTIFACT_PREFIX = "k5-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-"
 
 
+WITNESS_COMMAND = "scripts/section32-windows-witness-probe.py"
+WITNESS_RUN = r'''mkdir -p "$RUNNER_TEMP/section32-a/evidence"
+code=0
+(
+  rustup toolchain install "$TOOLCHAIN" --profile minimal &&
+  cargo +"$TOOLCHAIN" fetch --locked &&
+  python -B scripts/section32-windows-witness-probe.py \
+    "$RUNNER_TEMP/k3-package/verysync-sidecar-0.1.2.crate" \
+    "$RUNNER_TEMP/section32-a/private-witness" \
+    "$RUNNER_TEMP/section32-a/evidence" "$TOOLCHAIN"
+) || code=$?
+printf '{"stage":"windows-witness","exit":%s}\n' "$code" >"$RUNNER_TEMP/section32-a/evidence/exit-windows-witness.json"
+exit "$code"
+'''
+
+
+def witness_route_controls(job):
+    steps = job["steps"]
+    index, = [index for index, step in enumerate(steps) if WITNESS_COMMAND in step.get("run", "")]
+    consumer = steps[index]
+    variants = {
+        "probe_skipped_by_if": {**consumer, "if": "${{ false }}"},
+        "probe_exit_hardcoded": {**consumer, "run": consumer["run"].replace(
+            '"$code" >', '0 >', 1)},
+    }
+    for name, variant in variants.items():
+        try:
+            audit_artifact_step("windows_witness", {**job, "steps": [*steps[:index], variant, *steps[index + 1:]]})
+        except ValueError:
+            continue
+        raise ValueError(f"Windows witness route mutation was accepted: {name}")
+    return sorted(variants)
+
+
 def parse(path):
     data = subprocess.check_output([
         "/usr/bin/ruby", "-rpsych", "-rjson", "-e",
@@ -178,14 +212,13 @@ def audit_artifact_step(name, job):
                 or "continue-on-error" in steps_by_id["handshake"]):
             raise ValueError(f"actual step outcomes are not bound in {name}")
     if name == "windows_witness":
-        command = 'python -B scripts/section32-windows-witness-probe.py \\\n'
-        consumers = [step for step in steps[:index - 2] if command in step.get("run", "")]
+        consumers = [(position, step) for position, step in enumerate(steps)
+                     if WITNESS_COMMAND in step.get("run", "")]
         if len(consumers) != 1:
             raise ValueError("the Windows witness must run one owned consumer driver")
-        script = consumers[0]["run"]
-        if ("continue-on-error" in consumers[0] or "shell" in consumers[0]
-                or ') || code=$?\n' not in script or not script.endswith('exit "$code"\n')
-                or '>"$RUNNER_TEMP/section32-a/evidence/exit-windows-witness.json"' not in script):
+        position, consumer = consumers[0]
+        if (position != index - 3 or {"if", "uses", "continue-on-error", "shell"} & consumer.keys()
+                or consumer["run"] != WITNESS_RUN):
             raise ValueError("the Windows witness does not retain its Bash exit status")
     if upload.get("if") != UPLOAD or upload.get("with") != upload_config:
         raise ValueError(f"upload is not limited to one admitted file in {name}")
@@ -210,6 +243,7 @@ def audit_artifact_step(name, job):
 
 def audit(workflows):
     admitted, excluded = {}, {}
+    witness_mutations = []
     files = sorted(list(workflows.glob("*.yml")) + list(workflows.glob("*.yaml")))
     for file in files:
         workflow = parse(file)
@@ -263,11 +297,14 @@ def audit(workflows):
                         or config["if-no-files-found"] != "error"):
                     raise ValueError(f"artifact retention or failure handling differs in {name}")
             audit_artifact_step(name, job)
+            if name == "windows_witness":
+                witness_mutations = witness_route_controls(job)
             admitted[name] = {"runner": runner, "maximum_minutes": minutes, "needs": needs}
     if set(admitted) != set(SLOTS):
         raise ValueError("the diagnostic workflow is missing")
     return {"branch": BRANCH, "parent": PARENT, "admitted": admitted, "excluded": excluded,
-            "scenarios": scenarios(), "reusable_workflow_enrollment": 0}
+            "scenarios": scenarios(), "reusable_workflow_enrollment": 0,
+            "rejected_witness_mutations": witness_mutations}
 
 
 def main():

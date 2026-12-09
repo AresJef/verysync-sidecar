@@ -11,6 +11,8 @@ import socket
 import struct
 import subprocess
 import sys
+import tarfile
+import time
 from unittest.mock import patch
 
 
@@ -34,6 +36,8 @@ raise SystemExit(holder.holder(Path(sys.argv[2]), sys.argv[3], True))
 """
 
 NEGATIVES = {
+    "wrong-birth-first": {"birth_filetime": 1235},
+    "wrong-operation-first": {"operation_id": 101},
     "missing-operation": {"operation_id": None},
     "wrong-pid": {"pid": 0},
     "wrong-handle": {"handle_label": "another-handle"},
@@ -48,7 +52,8 @@ NEGATIVES = {
     "expired": {},
     "journal-failed": {},
 }
-RECOVERY_CASES = {"ok", "duplicate", "foreign-operation", "write-error", *NEGATIVES}
+RECOVERY_CASES = {"ok", "duplicate", "foreign-operation", "wrong-then-correct",
+                  "write-error", "cleanup-error", *NEGATIVES}
 
 
 def emit_fixture_receipts(probe, stage, frame):
@@ -72,8 +77,8 @@ def emit_fixture_receipts(probe, stage, frame):
         "body_gets": body, "fixture_server_cleanup": "joined",
     }))
     if extra:
-        detail = {"kind": "same_call_recovery_witness" if body else "terminal_observation_while_held",
-                  "fixture_pid": os.getpid(), "fixture_birth_filetime": 2,
+        detail = {"kind": "same_call_recovery_witness" if body else "held_terminal_witness",
+                  "fixture_pid": os.getpid(), "fixture_birth_filetime": 1234,
                   "holder_handle_label": os.environ["SECTION32_WITNESS_HANDLE_LABEL"],
                   "sdk_operation_id": frame["operation_id"] if body else 1,
                   "first_staging_id": frame["staging_id"] if body else "0" * 32,
@@ -86,7 +91,8 @@ def emit_fixture_receipts(probe, stage, frame):
                           output_bytes=3, output_sha256=probe.DATA_SHA256)
         else:
             detail.update(initial_registration_observed=True, same_operation_rollback_observed=True,
-                          first_os_code=32)
+                          first_os_code=32, external_holder=True, synthetic_target="out",
+                          receipt_operation=label, reported_source_sha256=probe.DATA_SHA256)
         (evidence / extra).write_text(json.dumps(detail))
 
 
@@ -103,7 +109,7 @@ def consumer(probe, stage, case):
     frame = None
     if stage == "recover":
         frame = {"nonce": os.environ["SECTION32_WITNESS_COORD_NONCE"],
-                 "pid": os.getpid(), "birth_filetime": 2, "operation_id": 1,
+                 "pid": os.getpid(), "birth_filetime": 1234, "operation_id": 100,
                  "handle_label": os.environ["SECTION32_WITNESS_HANDLE_LABEL"],
                  "attempt": 1, "staging_id": "a" * 32, "cause": "local_io", "os_code": 32,
                  "rollback_complete": True, "will_retry": True, "sequence": 3,
@@ -115,12 +121,15 @@ def consumer(probe, stage, case):
             assert exchange(fields) == {"recovery_released": False}
             return 7
         if case in RECOVERY_CASES:
+            if case == "wrong-then-correct":
+                assert exchange(frame | {"birth_filetime": 1235}) == {"recovery_released": False}
+                assert exchange(frame | {"operation_id": 101}) == {"recovery_released": False}
             answer = exchange(frame)
             assert answer["recovery_released"] is True and answer["closed_ns"] < answer["deadline_ns"]
             if case == "duplicate":
                 assert exchange(frame) == {"recovery_released": False}
             if case == "foreign-operation":
-                assert exchange(frame | {"operation_id": 2}) == {"recovery_released": False}
+                assert exchange(frame | {"operation_id": 101}) == {"recovery_released": False}
             (Path(os.environ["SECTION32_WITNESS_LOCK_ROOT"]) / "out").write_bytes(b"abc")
     if case == "seven" and stage == "ordinary":
         return 7
@@ -151,17 +160,32 @@ def fixture(probe, script, root, case):
     if case == "write-error":
         evidence.mkdir()
         (evidence / "windows-witness-hosted.json").mkdir()
+    if case == "existing-private":
+        private.mkdir()
+        (private / "external-sentinel").write_bytes(b"keep this existing directory")
+    if case == "build-timeout":
+        with tarfile.open(crate, "w:gz") as archive:
+            archive.add(image, arcname="fixture/owned-fixture.exe")
 
     popen = subprocess.Popen
     launch = probe.launch_test
+    compile_own = probe.compile_own
+    stop_tree = probe.stop_build_tree
+    rmtree = probe.shutil.rmtree
     accept = probe.RecoveryGate.accept
     command = probe.Holder.command
     children = []
+    terminated_descendant = None
     durable = False
     fsync = os.fsync
 
     def start(argv, **kwargs):
-        if "--win32-fixture" in argv:
+        if argv[0] == "cargo":
+            argv = [sys.executable, "-B", "-c",
+                    "import subprocess,sys,time; "
+                    "child=subprocess.Popen([sys.executable,'-B','-c','import time; time.sleep(60)']); "
+                    "print(child.pid,flush=True); time.sleep(60)"]
+        elif "--win32-fixture" in argv:
             argv = [sys.executable, "-B", "-c", HOLDER, probe.live.__file__, argv[-3], argv[-2]]
         elif argv[0] == str(image):
             stage, = [key for key, value in probe.STAGES.items() if value[0] == argv[1]]
@@ -199,15 +223,51 @@ def fixture(probe, script, root, case):
     def accept_frame(gate, frame, process):
         if case == "expired":
             gate.deadline_ns = 0
-        return accept(gate, frame, process)
+        before_claim = gate.claimed
+        before_bytes = (private / "recovery-private.jsonl").stat().st_size
+        before_signals = gate.report["recovery_signals"]
+        result = accept(gate, frame, process)
+        if not result["recovery_released"] and case != "journal-failed":
+            assert gate.claimed is before_claim
+            assert (private / "recovery-private.jsonl").stat().st_size == before_bytes
+            assert gate.report["recovery_signals"] == before_signals
+            if not before_claim:
+                assert before_bytes == 0 and before_signals == 0
+                assert gate.holder.command("probe")["still_held"] is True
+        return result
+
+    def check_build_cleanup(process):
+        nonlocal terminated_descendant
+        descendant = int((private / "build.log").read_text().strip())
+        stop_tree(process)
+        deadline = time.monotonic() + 2
+        while True:
+            state = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(descendant)],
+                                   capture_output=True, text=True, check=False).stdout.strip()
+            if not state or state.startswith("Z"):
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        terminated_descendant = descendant
+
+    def remove_private(path):
+        rmtree(path)
+        if case == "cleanup-error" and path == private:
+            raise OSError("synthetic private cleanup failure")
 
     with ExitStack() as patches:
         for target, key, value in (
-            (probe.platform, "system", lambda: "Windows"),
+            (probe.platform, "system", lambda: "Darwin" if case == "wrong-platform" else "Windows"),
             (probe.platform, "machine", lambda: "ARM64"),
-            (probe, "compile_own", lambda *_: image),
+            (probe.platform, "version", lambda: "10.0.22621"),
+            (probe, "compile_own", compile_own if case == "build-timeout" else lambda *_: image),
+            (probe, "BUILD_TIMEOUT_SECONDS", 1),
+            (probe, "stop_build_tree", check_build_cleanup),
             (probe.subprocess, "Popen", start),
             (probe, "launch_test", exit_override),
+            (probe, "consumer_birth_filetime", lambda process: 1234),
+            (probe, "RECOVERY_OPERATION_ID", 100),
+            (probe.shutil, "rmtree", remove_private),
             (probe.os, "fsync", check_disk),
             (probe.Holder, "command", observe_command),
             (probe.RecoveryGate, "accept", accept_frame),
@@ -215,7 +275,13 @@ def fixture(probe, script, root, case):
             patches.enter_context(patch.object(target, key, value))
         code = probe.hosted(crate, private, evidence, "1.85.0")
     assert all(child.poll() is not None for child in children)
-    assert not (private / "owned-target").exists()
+    if case == "existing-private":
+        assert sorted(path.name for path in private.iterdir()) == ["external-sentinel"]
+        assert (private / "external-sentinel").read_bytes() == b"keep this existing directory"
+    else:
+        assert not private.exists()
+    if case == "build-timeout":
+        assert terminated_descendant is not None
     return code
 
 
@@ -249,6 +315,14 @@ def bash_case(probe_path, script, root, case, expected):
     result = {"case": case, "bash_exit": expected, "raw_failure_exit": summary["raw_failure_exit"],
               "states": [summary[stage] for stage in ("ordinary", "held", "recover")]}
     expected_states = ["passed", "passed", "passed"] if expected == 0 else ["failed", "not_run", "not_run"]
+    early_failures = {"wrong-platform": "windows_arm64_runner_required",
+                      "existing-private": "FileExistsError", "build-timeout": "TimeoutExpired"}
+    if case in early_failures:
+        expected_states = ["not_run"] * 3
+        assert summary["stop_reason"] == early_failures[case]
+    if case == "cleanup-error":
+        expected_states = ["passed"] * 3
+        assert summary["stop_reason"] == "private_cleanup_failed" and summary["private_cleanup_issue"] == "OSError"
     if case.startswith("held-"):
         expected_states = ["passed", "failed", "not_run"]
     if case in NEGATIVES or case == "recover-wide":
@@ -259,9 +333,11 @@ def bash_case(probe_path, script, root, case, expected):
             observation = summary[f"{stage}_observation"]
             assert observation["holder_exit"] == 0 and observation["target_root_removed"], summary
             assert observation["cleanup_release_confirmed"] and observation["consumer_reaped"], summary
-            signals = int(stage == "recover" and case in {"ok", "duplicate", "foreign-operation"})
+            signals = int(stage == "recover" and case in RECOVERY_CASES - NEGATIVES.keys())
             assert observation["recovery_signals"] == signals, summary
             if stage == "recover":
+                if case in NEGATIVES:
+                    assert observation["still_held_after_test"] is True
                 result["recovery_signals"] = signals
     return result
 
@@ -286,6 +362,8 @@ def main():
     cases = {"ok": 0, "seven": 7, "missing-pass": 2, "wide-256": 86, "wide-windows": 86, "signal": 86,
              "bool-true": 2, "bool-false": 2, "held-wide": 86, "held-pipe-wide": 86, "recover-wide": 86,
              "entry-error": 2, "write-error": 2, "duplicate": 0, "foreign-operation": 0,
+             "wrong-then-correct": 0, "wrong-platform": 2, "existing-private": 2,
+             "build-timeout": 2, "cleanup-error": 2,
              **dict.fromkeys(NEGATIVES, 7)}
     print(json.dumps([bash_case(path, here, args.output / name, name, status)
                       for name, status in cases.items()], indent=2, sort_keys=True))

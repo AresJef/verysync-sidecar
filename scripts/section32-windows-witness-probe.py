@@ -11,6 +11,7 @@ import platform
 import re
 import secrets
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -33,6 +34,9 @@ STAGES = {
                 "native-windows-same-call-recovery", True, "windows-recovery-witness.json"),
 }
 ARM64 = 0xAA64
+# The isolated recovery executable claims its first SDK diagnostics capture once.
+RECOVERY_OPERATION_ID = 1
+BUILD_TIMEOUT_SECONDS = 35 * 60
 MSF7_MAGIC = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00"
 CAL_MARK = "SECTION32_CDB_CALIBRATION_BOUNDARY"
 BEFORE_ROLLBACK = "SECTION32_CDB_BEFORE_ROLLBACK"
@@ -218,6 +222,25 @@ def run_logged(args, log, env, timeout):
     return {"tool_exit": child.returncode, "observed_breakpoints": flags}
 
 
+def stop_build_tree(child):
+    try:
+        if os.name == "nt":
+            if child.poll() is None:
+                taskkill = Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"
+                result = subprocess.run([str(taskkill), "/PID", str(child.pid), "/T", "/F"],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                need(result.returncode == 0, "build_tree_cleanup_unconfirmed")
+        else:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+
+
 def compile_own(crate, private, toolchain):
     spec = importlib.util.spec_from_file_location("preparation", HERE / "prepare-production-run.py")
     prep = importlib.util.module_from_spec(spec)
@@ -225,14 +248,22 @@ def compile_own(crate, private, toolchain):
     source = prep.unpack(crate, private / "unpacked")
     build = private / "build"
     with (private / "build.log").open("xb") as log:
-        process = subprocess.run(
+        child = subprocess.Popen(
             ["cargo", f"+{toolchain}", "test", "--release", "--locked", "--offline",
              "--features", "engine-tests,download", "--test", "transport_contract", "--no-run",
              "--message-format=json", "--target-dir", str(build)],
-            cwd=source, stdout=log, stderr=subprocess.STDOUT, timeout=35 * 60,
+            cwd=source, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=os.name != "nt",
         )
-    if process.returncode != 0:
-        raise StageRejected("build", {"consumer_exit": process.returncode, "reason": "cargo_nonzero"})
+        try:
+            code = child.wait(timeout=BUILD_TIMEOUT_SECONDS)
+        except BaseException:
+            stop_build_tree(child)
+            raise
+        if code:
+            if os.name != "nt":
+                stop_build_tree(child)
+            raise StageRejected("build", {"consumer_exit": code, "reason": "cargo_nonzero"})
     executables = set()
     with (private / "build.log").open(errors="replace") as log:
         for line in log:
@@ -271,6 +302,19 @@ def test_outcome(log, code, name):
 
 def positive(value):
     return type(value) is int and value > 0
+
+
+def consumer_birth_filetime(consumer):
+    import ctypes
+    from ctypes import wintypes
+
+    get_times = ctypes.WinDLL("kernel32", use_last_error=True).GetProcessTimes
+    get_times.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    get_times.restype = wintypes.BOOL
+    created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+    need(get_times(int(consumer._handle), ctypes.byref(created), ctypes.byref(exited),
+                   ctypes.byref(kernel), ctypes.byref(user)), "consumer_birth_unconfirmed")
+    return (created.dwHighDateTime << 32) | created.dwLowDateTime
 
 
 def require_unique_fields(pairs):
@@ -328,13 +372,18 @@ class Holder:
 
 
 class RecoveryGate:
-    def __init__(self, nonce, label, deadline_ns, journal, holder, report):
+    def __init__(self, nonce, label, deadline_ns, journal, holder, report,
+                 expected_birth_filetime, expected_operation_id):
+        need(positive(expected_birth_filetime) and positive(expected_operation_id),
+             "consumer_recovery_identity_unconfirmed")
         self.nonce = nonce
         self.label = label
         self.deadline_ns = deadline_ns
         self.journal = journal
         self.holder = holder
         self.report = report
+        self.expected_birth_filetime = expected_birth_filetime
+        self.expected_operation_id = expected_operation_id
         self.claimed = False
 
     def accept(self, frame, consumer):
@@ -345,6 +394,8 @@ class RecoveryGate:
                 or type(frame["pid"]) is not int or frame["pid"] != consumer.pid
                 or not all(positive(frame[key]) for key in ("birth_filetime", "operation_id",
                                                            "sequence", "remaining_millis"))
+                or frame["birth_filetime"] != self.expected_birth_filetime
+                or frame["operation_id"] != self.expected_operation_id
                 or frame["remaining_millis"] > 8000
                 or not isinstance(frame["staging_id"], str)
                 or re.fullmatch(r"[a-f0-9]{32}", frame["staging_id"]) is None
@@ -431,7 +482,10 @@ def launch_test(executable, name, ignored, env, log, report, coordinate=None):
         report["consumer_pid"] = child.pid
         try:
             if coordinate is not None:
-                coordinate(child)
+                birth = consumer_birth_filetime(child)
+                need(positive(birth), "consumer_birth_unconfirmed")
+                report["consumer_birth_filetime"] = birth
+                coordinate(child, birth)
             return child.wait(timeout=20)
         finally:
             if child.poll() is None:
@@ -498,11 +552,13 @@ def holder_stage(stage, executable, private, env, report, log, name, ignored):
             nonce = secrets.token_hex(16)
             journal = cleanup.enter_context((private / "recovery-private.jsonl").open("x", encoding="utf-8"))
             # The eight-second ceiling begins before the consumer starts its SDK budget.
-            gate = RecoveryGate(nonce, label, time.monotonic_ns() + 8_000_000_000, journal, holder, report)
+            deadline_ns = time.monotonic_ns() + 8_000_000_000
             env.update(SECTION32_WITNESS_COORD_PORT=str(listener.getsockname()[1]),
                        SECTION32_WITNESS_COORD_NONCE=nonce)
 
-            def coordinate(consumer):
+            def coordinate(consumer, birth):
+                gate = RecoveryGate(nonce, label, deadline_ns, journal, holder, report,
+                                    birth, RECOVERY_OPERATION_ID)
                 service_recovery(listener, gate, consumer)
 
         code = launch_test(executable, name, ignored, env, log, report, coordinate)
@@ -543,11 +599,22 @@ def holder_stage(stage, executable, private, env, report, log, name, ignored):
 def hosted(crate, private, evidence, toolchain):
     summary = {stage: "not_run" for stage in STAGES}
     summary.update(shell_exit=2, raw_failure_exit=None, shell_exit_mapped=False)
+    private_created = False
+    receipt_written = False
+    receipt = evidence / "windows-witness-hosted.json"
+
+    def write_receipt(mode):
+        row = json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        with receipt.open(mode, encoding="utf-8") as output:
+            output.write(row)
+
     try:
         evidence.mkdir(mode=0o700, exist_ok=True)
-        summary.update(platform=platform.system(), architecture=platform.machine(),
-                       os_release=platform.release(), os_version=platform.version())
+        system = platform.system()
+        summary.update(platform=system, architecture=platform.machine(), os_release=platform.release(),
+                       os_version=platform.version() if system == "Windows" else None)
         private.mkdir(mode=0o700)
+        private_created = True
         need(summary["platform"] == "Windows" and summary["architecture"].lower() in ("arm64", "aarch64"),
              "windows_arm64_runner_required")
         executable = compile_own(crate.resolve(strict=True), private, toolchain)
@@ -572,13 +639,27 @@ def hosted(crate, private, evidence, toolchain):
         print(f"Section 32 Windows witness stopped: {code}.", file=sys.stderr)
     finally:
         try:
-            row = json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n"
-            with (evidence / "windows-witness-hosted.json").open("x", encoding="utf-8") as output:
-                output.write(row)
+            write_receipt("x")
+            receipt_written = True
         except (OSError, TypeError, ValueError) as error:
             print(f"Section 32 Windows witness could not write its receipt: {type(error).__name__}.",
                   file=sys.stderr)
             summary["shell_exit"] = 2
+        finally:
+            if private_created:
+                try:
+                    shutil.rmtree(private)
+                except Exception as error:
+                    summary["private_cleanup_issue"] = type(error).__name__
+                    print(f"Section 32 Windows witness could not remove its private workspace: "
+                          f"{type(error).__name__}.", file=sys.stderr)
+                    if summary["shell_exit"] == 0:
+                        summary.update(shell_exit=2, stop_reason="private_cleanup_failed")
+                    if receipt_written:
+                        try:
+                            write_receipt("w")
+                        except (OSError, TypeError, ValueError):
+                            print("Section 32 Windows witness could not update its receipt.", file=sys.stderr)
     return summary["shell_exit"]
 
 

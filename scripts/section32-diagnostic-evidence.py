@@ -34,7 +34,7 @@ NATIVE_FILES = {"identity.json": "engine-and-package",
                 "execution.json": "execution", "processes.json": "owned-processes"}
 NATIVE_RECEIPT = re.compile(r"download-(warmup|active)-[0-9]{2}-(empty|small|medium|large)\.jsonl")
 PRIVATE_KEY = re.compile(r"^(?:auth|authorization|cookie|setcookie|apikey|(?:access|refresh|session)?token|"
-                         r"password|passwd|secret|credentials?|privatekey|rawrequest|rawresponse)$")
+                         r"password|passwd|secret|credentials?|privatekey|rawrequest|rawresponse|[a-z]*nonce|[a-z]*(?:coordinator|coord)port)$")
 PRIVATE_TEXT = re.compile(r"https?://|[A-Za-z]:[\\/]|(?:^|\s)/(?:Users|home|private|tmp|runner)/|"
                           r"-----BEGIN |(?:Bearer|Basic)\s+\S+|gh[pousr]_[a-z0-9]{16,}|github_pat_[a-z0-9_]{16,}|"
                           r"(?:password|token|api[_-]?key)\s*[:=]", re.I)
@@ -235,8 +235,253 @@ TERMINAL = START | {
 SAFE_VARIANT = {"typed_cause", "sdk_variant", "stage_or_reason", "chain", "chain_truncated"}
 
 
+HELD_WITNESS = "windows-held-terminal.json"
+RECOVERY_WITNESS = "windows-recovery-witness.json"
+HOSTED_WITNESS = "windows-witness-hosted.json"
+SAMPLE_SHA256 = digest(b"abc")
+WITNESS_TESTS = {
+    "ordinary": "download_receipt_controls::download_receipt_witness_ordinary_baseline",
+    "held": "download_receipt_controls::download_receipt_windows_real_handle_refusal_before_body",
+    "recover": "download_receipt_controls::download_receipt_windows_same_call_recovery_after_rollback",
+}
+
+
+def bounded(value, minimum, maximum):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def uint64(value):
+    return bounded(value, 1, 2**64 - 1)
+
+
+def pid(value):
+    return bounded(value, 1, 2**32 - 1)
+
+
+def process_status(value):
+    return bounded(value, -(2**31), 2**32 - 1)
+
+
+def boolean(value):
+    return type(value) is bool
+
+
+def fixed(expected):
+    return lambda value: type(value) is type(expected) and value == expected
+
+
+def hex_of(length):
+    return lambda value: isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is not None
+
+
+def safe_code(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", value) is not None
+
+
+def platform_text(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9 ._+()-]{1,96}", value) is not None
+
+
+def matches_fields(row, required, optional=None):
+    optional = optional or {}
+    checks = required | optional
+    return (isinstance(row, dict) and required.keys() <= row.keys() <= checks.keys()
+            and all(checks[key](value) for key, value in row.items()))
+
+
+def witnessed_download(row, recover):
+    body = int(recover)
+    common = {
+        "fixture_pid": pid, "fixture_birth_filetime": uint64, "sdk_operation_id": uint64,
+        "first_staging_id": hex_of(32), "first_failure_sequence": uint64,
+        "failed_attempts": lambda value: bounded(value, 1, 8 if recover else 9),
+        "sdk_body_attempts": fixed(body), "service_body_arrivals": fixed(body),
+        "published": fixed(recover), "files_remaining": fixed(1 + body), "sentinel_preserved": fixed(True),
+    }
+    if recover:
+        specific = {
+            "kind": fixed("same_call_recovery_witness"), "holder_handle_label": hex_of(32),
+            "final_staging_id": hex_of(32), "ready_sequence": uint64,
+            "ready_attempt": lambda value: bounded(value, 2, 9),
+            "all_failed_rolled_back": fixed(True), "recovery_signal_sent": fixed(True),
+            "recovery_released": fixed(True), "output_bytes": fixed(3),
+            "output_sha256": fixed(SAMPLE_SHA256),
+        }
+        return (matches_fields(row, common | specific) and row["first_staging_id"] != row["final_staging_id"]
+                and row["first_failure_sequence"] < row["ready_sequence"]
+                and row["ready_attempt"] == row["failed_attempts"] + 1)
+    specific = {
+        "kind": fixed("held_terminal_witness"), "receipt_operation": fixed("native-windows-os32-before-body"),
+        "holder_handle_label": lambda value: value is None or hex_of(32)(value),
+        "external_holder": boolean, "synthetic_target": fixed("out"),
+        "reported_source_sha256": fixed(SAMPLE_SHA256), "initial_registration_observed": fixed(True),
+        "same_operation_rollback_observed": fixed(True), "first_os_code": fixed(32),
+    }
+    return (matches_fields(row, common | specific)
+            and row["external_holder"] is (row["holder_handle_label"] is not None))
+
+
+def witness_outcome(row, stage):
+    if not matches_fields(row, {
+        "test": fixed(WITNESS_TESTS[stage]), "expected_test_passed": boolean,
+        "consumer_exit": lambda value: value is None or process_status(value),
+        "admitted": boolean, "reason": lambda value: value is None or safe_code(value),
+    }):
+        return False
+    code = row["consumer_exit"]
+    if code is None:
+        reason = "consumer_exit_unconfirmed"
+    elif code != 0:
+        reason = "consumer_exit_nonzero"
+    elif not row["expected_test_passed"]:
+        reason = "expected_test_pass_missing"
+    else:
+        reason = None
+    return row["reason"] == reason and row["admitted"] is (reason is None)
+
+
+def recovery_prefix(row):
+    return matches_fields(row, {
+        "pid": pid, "birth_filetime": uint64, "operation_id": uint64, "handle_label": hex_of(32),
+        "attempt": fixed(1), "staging_id": hex_of(32), "cause": fixed("local_io"),
+        "os_code": fixed(32), "rollback_complete": fixed(True), "will_retry": fixed(True),
+        "sequence": uint64, "remaining_millis": lambda value: bounded(value, 1, 8000),
+        "sdk_body_attempts": fixed(0), "service_body_arrivals": fixed(0),
+    })
+
+
+def release_order(row):
+    return (matches_fields(row, dict.fromkeys(("observed_before_close_ns", "closed_ns", "deadline_ns"), uint64))
+            and row["observed_before_close_ns"] <= row["closed_ns"] < row["deadline_ns"])
+
+
+def witness_observation(row, stage, passed):
+    common = {"consumer_pid": pid, "consumer_reaped": boolean,
+              "outcome": lambda value: witness_outcome(value, stage)}
+    checks = common.copy()
+    if stage != "ordinary":
+        checks.update(holder_pid=pid, holder_birth_filetime=uint64, holder_handle_label=hex_of(32),
+                      cleanup_release_confirmed=boolean, holder_exit=process_status,
+                      still_held_after_test=lambda value: value is None or boolean(value),
+                      destination_absent=boolean, sentinel_preserved=boolean,
+                      owned_entries_before_cleanup=lambda value: bounded(value, 0, 2**32 - 1),
+                      target_root_removed=boolean, cleanup_issue=safe_code,
+                      recovery_signals=lambda value: bounded(value, 0, int(stage == "recover")))
+    if stage == "recover":
+        checks.update(consumer_birth_filetime=uint64, recovery_journal_issue=safe_code,
+                      release_order=release_order, recovery_prefix=recovery_prefix,
+                      output_bytes=fixed(3), output_sha256=hex_of(64))
+    if not matches_fields(row, {}, checks):
+        return False
+    if ("release_order" in row) != ("recovery_prefix" in row):
+        return False
+    if "recovery_prefix" in row:
+        prefix = row["recovery_prefix"]
+        if (row.get("recovery_signals") != 1 or prefix["pid"] != row.get("consumer_pid")
+                or prefix["birth_filetime"] != row.get("consumer_birth_filetime")
+                or prefix["handle_label"] != row.get("holder_handle_label")):
+            return False
+    if not passed:
+        return True
+    required = {"consumer_pid", "consumer_reaped", "outcome"}
+    if not required <= row.keys() or not row["consumer_reaped"] or not row["outcome"]["admitted"]:
+        return False
+    if stage == "ordinary":
+        return True
+    recover = stage == "recover"
+    required = {"holder_pid", "holder_birth_filetime", "holder_handle_label"}
+    return (required <= row.keys() and row.get("cleanup_release_confirmed") is True
+            and row.get("holder_exit") == 0 and row.get("still_held_after_test") is (not recover)
+            and row.get("destination_absent") is (not recover) and row.get("sentinel_preserved") is True
+            and row.get("owned_entries_before_cleanup") == (2 if recover else 1)
+            and row.get("target_root_removed") is True and row.get("recovery_signals") == int(recover)
+            and "cleanup_issue" not in row
+            and (not recover or ("recovery_prefix" in row and row.get("output_bytes") == 3
+                                 and row.get("output_sha256") == SAMPLE_SHA256
+                                 and "recovery_journal_issue" not in row)))
+
+
+def hosted_witness(row):
+    stages = tuple(WITNESS_TESTS)
+    required = {stage: lambda value: value in ("not_run", "failed", "passed") for stage in stages}
+    required.update(shell_exit=lambda value: bounded(value, 0, 255),
+                    raw_failure_exit=lambda value: value is None or process_status(value) and value != 0,
+                    shell_exit_mapped=boolean)
+    optional = dict.fromkeys(("platform", "architecture", "os_release"), platform_text)
+    optional.update(os_version=lambda value: value is None or platform_text(value),
+                    stop_reason=safe_code, private_cleanup_issue=safe_code,
+                    consumer_image_preflight=lambda value: matches_fields(value, {
+                        "exe_sha256": hex_of(64), "machine": lambda item: bounded(item, 0, 65535),
+                    }))
+    if not isinstance(row, dict):
+        return False
+    for stage in stages:
+        optional[f"{stage}_observation"] = lambda value, name=stage: witness_observation(
+            value, name, row.get(name) == "passed")
+    if not matches_fields(row, required, optional):
+        return False
+
+    states = tuple(row[stage] for stage in stages)
+    active = tuple(state for state in states if state != "not_run")
+    if states[:len(active)] != active or "failed" in active[:-1]:
+        return False
+    if any((f"{stage}_observation" in row) != (row[stage] != "not_run") for stage in stages):
+        return False
+    platform_keys = {"platform", "architecture", "os_release", "os_version"}
+    if platform_keys & row.keys() and not platform_keys <= row.keys():
+        return False
+    if "consumer_image_preflight" in row or active:
+        if row.get("platform") != "Windows" or row.get("architecture", "").lower() not in ("arm64", "aarch64"):
+            return False
+    if active and row.get("consumer_image_preflight", {}).get("machine") != 0xAA64:
+        return False
+    code, raw, mapped = row["shell_exit"], row["raw_failure_exit"], row["shell_exit_mapped"]
+    complete = states == ("passed", "passed", "passed")
+    if code == 0:
+        return complete and raw is None and not mapped and not {"stop_reason", "private_cleanup_issue"} & row.keys()
+    if "stop_reason" not in row or complete and "private_cleanup_issue" not in row:
+        return False
+    last = row[f"{stages[len(active) - 1]}_observation"] if active else {}
+    consumer_exit = last.get("outcome", {}).get("consumer_exit")
+    if consumer_exit and consumer_exit != raw:
+        return False
+    if raw is None:
+        return code == 2 and not mapped
+    in_range = 1 <= raw <= 255
+    if (code, mapped) != (raw if in_range else 86, not in_range):
+        return False
+    return not active or consumer_exit == raw
+
+
+def crosscheck_windows_witness(files, exits):
+    if HOSTED_WITNESS not in files:
+        return
+    hosted = decoded(files[HOSTED_WITNESS])
+    if "exit-windows-witness.json" in files:
+        require(hosted["shell_exit"] == exits["windows-witness"], "invalid_schema")
+    for stage, name in (("held", HELD_WITNESS), ("recover", RECOVERY_WITNESS)):
+        if name not in files:
+            continue
+        witness = decoded(files[name])
+        observation = hosted.get(f"{stage}_observation", {})
+        for source, target in (("consumer_pid", "fixture_pid"), ("consumer_birth_filetime", "fixture_birth_filetime"),
+                               ("holder_handle_label", "holder_handle_label")):
+            if source in observation:
+                require(observation[source] == witness[target], "invalid_schema")
+        if "recovery_prefix" in observation:
+            prefix = observation["recovery_prefix"]
+            for source, target in (("pid", "fixture_pid"), ("birth_filetime", "fixture_birth_filetime"),
+                                   ("handle_label", "holder_handle_label"), ("operation_id", "sdk_operation_id"),
+                                   ("staging_id", "first_staging_id"), ("sequence", "first_failure_sequence")):
+                require(prefix[source] == witness[target], "invalid_schema")
+
+
 def shape_specialty(lane, name, rows):
-    if name.startswith("wire-"):
+    if name in (HELD_WITNESS, RECOVERY_WITNESS):
+        require(len(rows) == 1 and witnessed_download(rows[0], name == RECOVERY_WITNESS), "invalid_schema")
+    elif name == HOSTED_WITNESS:
+        require(len(rows) == 1 and hosted_witness(rows[0]), "invalid_schema")
+    elif name.startswith("wire-"):
         row, = rows
         require(set(row) == {"operation", "all_requests", "non_body_requests", "body_gets",
                             "fixture_server_cleanup"}
@@ -278,7 +523,10 @@ def check_normal(lane, files):
             if lane in CHILD_STAGES:
                 shape_specialty(lane, name, rows)
     if lane in CHILD_STAGES:
-        return child_summary(lane, files)
+        exits = child_summary(lane, files)
+        if lane == "windows":
+            crosscheck_windows_witness(files, exits)
+        return exits
     if lane.endswith("_handshake"):
         row = decoded(files["handshake.json"])
         identity = event(lane)
