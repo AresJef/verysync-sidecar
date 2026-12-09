@@ -296,7 +296,7 @@ def witnessed_download(row, recover):
         "first_staging_id": hex_of(32), "first_failure_sequence": uint64,
         "failed_attempts": lambda value: bounded(value, 1, 8 if recover else 9),
         "sdk_body_attempts": fixed(body), "service_body_arrivals": fixed(body),
-        "published": fixed(recover), "files_remaining": fixed(1 + body), "sentinel_preserved": fixed(True),
+        "published": fixed(recover), "sentinel_preserved": fixed(True),
     }
     if recover:
         specific = {
@@ -307,6 +307,7 @@ def witnessed_download(row, recover):
             "all_failed_rolled_back": fixed(True), "recovery_signal_sent": fixed(True),
             "recovery_released": fixed(True), "output_bytes": fixed(3),
             "output_sha256": fixed(SAMPLE_SHA256),
+            "files_remaining": fixed(2),
         }
         return (matches_fields(row, common | specific) and row["first_staging_id"] != row["final_staging_id"]
                 and row["first_failure_sequence"] < row["ready_sequence"]
@@ -317,9 +318,13 @@ def witnessed_download(row, recover):
         "external_holder": boolean, "synthetic_target": fixed("out"),
         "reported_source_sha256": fixed(SAMPLE_SHA256), "initial_registration_observed": fixed(True),
         "same_operation_rollback_observed": fixed(True), "first_os_code": fixed(32),
+        "files_remaining": lambda value: value is None or fixed(1)(value),
+        "directory_read_blocked_os_code": lambda value: value is None or fixed(32)(value),
     }
     return (matches_fields(row, common | specific)
-            and row["external_holder"] is (row["holder_handle_label"] is not None))
+            and row["external_holder"] is (row["holder_handle_label"] is not None)
+            and (row["files_remaining"], row["directory_read_blocked_os_code"])
+            == ((None, 32) if row["external_holder"] else (1, None)))
 
 
 def witness_outcome(row, stage):

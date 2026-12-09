@@ -21,7 +21,7 @@ jobs:
       github.repository == 'AresJef/verysync-sidecar' &&
       github.ref == 'refs/heads/ci/section32-diag-20261208' &&
       github.run_attempt == 1 && !github.event.created && !github.event.deleted &&
-      !github.event.forced && github.event.before == 'd3d394d699c2941acce43cb28204576bbcf9a9cb'
+      !github.event.forced && github.event.before == '857f25096465b7e3f84b220aa1d5228ca96d9a21'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:

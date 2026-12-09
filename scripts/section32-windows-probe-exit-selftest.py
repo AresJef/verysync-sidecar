@@ -55,7 +55,7 @@ NEGATIVES = {
     "journal-failed": {},
 }
 RECOVERY_CASES = {"ok", "duplicate", "foreign-operation", "wrong-then-correct",
-                  "write-error", "cleanup-error", *NEGATIVES}
+                  "write-error", "cleanup-error", "directory-read-blocked", *NEGATIVES}
 
 
 def diagnostic_snapshot(stage, first_id, first_sequence):
@@ -114,6 +114,7 @@ def emit_fixture_receipts(probe, stage, frame):
         else:
             detail.update(initial_registration_observed=True, same_operation_rollback_observed=True,
                           first_os_code=32, external_holder=True, synthetic_target="out",
+                          files_remaining=None, directory_read_blocked_os_code=32,
                           receipt_operation=label, reported_source_sha256=probe.DATA_SHA256)
         (evidence / extra).write_text(json.dumps(detail))
 
@@ -197,18 +198,22 @@ def fixture(probe, script, root, case):
     accept = probe.RecoveryGate.accept
     command = probe.Holder.command
     children = []
+    holders = []
+    held_enumerations = 0
+    iterdir = Path.iterdir
     terminated_descendant = None
     durable = False
     fsync = os.fsync
 
     def start(argv, **kwargs):
+        is_holder = "--win32-fixture" in argv
         if argv[0] == "cargo":
             argv = [sys.executable, "-B", "-c",
                     "import subprocess,sys,time; "
                     "child=subprocess.Popen([sys.executable,'-B','-c','import time; time.sleep(60)']); "
                     "print('descendant:',child.pid,flush=True); time.sleep(float(sys.argv[1]))",
                     "0" if case == "build-root-first" else "60"]
-        elif "--win32-fixture" in argv:
+        elif is_holder:
             argv = [sys.executable, "-B", "-c", HOLDER, probe.live.__file__, argv[-3], argv[-2]]
         elif argv[0] == str(image):
             stage, = [key for key, value in probe.STAGES.items() if value[0] == argv[1]]
@@ -216,7 +221,17 @@ def fixture(probe, script, root, case):
                     "--consumer", stage, "--case", case]
         child = popen(argv, **kwargs)
         children.append(child)
+        if is_holder:
+            holders.append(child)
         return child
+
+    def windows_iterdir(path):
+        nonlocal held_enumerations
+        if path == private / "owned-target" and len(holders) == 1:
+            if holders[0].poll() is None:
+                raise PermissionError(32, "directory read blocked by the held fixture")
+            held_enumerations += 1
+        return iterdir(path)
 
     def exit_override(executable, name, *args, **kwargs):
         code = launch(executable, name, *args, **kwargs)
@@ -301,7 +316,11 @@ def fixture(probe, script, root, case):
             (probe.RecoveryGate, "accept", accept_frame),
         ):
             patches.enter_context(patch.object(target, key, value))
+        if case == "directory-read-blocked":
+            patches.enter_context(patch.object(Path, "iterdir", windows_iterdir))
         code = probe.hosted(crate, private, evidence, "1.85.0")
+    if case == "directory-read-blocked" and code == 0:
+        assert held_enumerations == 1
     assert all(child.poll() is not None for child in children)
     if case == "existing-private":
         assert sorted(path.name for path in private.iterdir()) == ["external-sentinel"]
@@ -366,6 +385,13 @@ def bash_case(probe_path, script, root, case, expected):
     if case in NEGATIVES or case == "recover-wide":
         expected_states = ["passed", "passed", "failed"]
     assert result["states"] == expected_states, summary
+    if case == "directory-read-blocked":
+        held = summary["held_observation"]
+        assert held["still_held_after_test"] is True
+        assert held["cleanup_release_confirmed"] is True
+        assert held["owned_entries_before_cleanup"] == 1
+        assert held["target_root_removed"] is True
+        result["held_directory_entries_after_release"] = held["owned_entries_before_cleanup"]
     for stage in ("held", "recover"):
         if summary[stage] != "not_run":
             observation = summary[f"{stage}_observation"]
@@ -583,7 +609,8 @@ def main():
     assert all(probe.strict_exit_code(value) is None for value in (True, False, "7", 7.0))
     args.output.mkdir(exist_ok=True)
     assert not list(args.output.iterdir())
-    cases = {"ok": 0, "seven": 7, "missing-pass": 2, "wide-256": 86, "wide-windows": 86, "signal": 86,
+    cases = {"ok": 0, "directory-read-blocked": 0, "seven": 7, "missing-pass": 2,
+             "wide-256": 86, "wide-windows": 86, "signal": 86,
              "bool-true": 2, "bool-false": 2, "held-wide": 86, "held-pipe-wide": 86, "recover-wide": 86,
              "entry-error": 2, "write-error": 2, "duplicate": 0, "foreign-operation": 0,
              "wrong-then-correct": 0, "wrong-platform": 2, "existing-private": 2,

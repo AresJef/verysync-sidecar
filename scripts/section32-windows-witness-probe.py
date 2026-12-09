@@ -502,6 +502,7 @@ class Holder:
         self.secret = secret
         self.report = report
         self.reader = None
+        self.closed = False
 
     def start(self):
         self.reader = live.Stream(self.child.stdout)
@@ -520,6 +521,9 @@ class Holder:
         return response
 
     def close(self):
+        if self.closed:
+            return
+        self.closed = True
         self.report["cleanup_release_confirmed"] = False
         try:
             if self.child.poll() is None and self.reader is not None:
@@ -742,8 +746,16 @@ def holder_stage(stage, executable, private, env, report, log, name, ignored):
             output = root / "out"
             report["destination_absent"] = not output.exists()
             report["sentinel_preserved"] = (root / "ordinary.bin").read_bytes() == SENTINEL
+            if stage == "held":
+                # The holder denies FILE_SHARE_READ, so enumerate only after it exits.
+                holder.close()
             report["owned_entries_before_cleanup"] = len(list(root.iterdir()))
-            if stage == "recover" and output.is_file() and output.stat().st_size == 3:
+            if stage == "held":
+                destination_still_absent = not output.exists()
+                sentinel_still_preserved = (root / "ordinary.bin").read_bytes() == SENTINEL
+                report["destination_absent"] = report["destination_absent"] and destination_still_absent
+                report["sentinel_preserved"] = report["sentinel_preserved"] and sentinel_still_preserved
+            elif output.is_file() and output.stat().st_size == 3:
                 report.update(output_bytes=3, output_sha256=hashed(output))
         except Exception:
             if report["outcome"]["admitted"]:

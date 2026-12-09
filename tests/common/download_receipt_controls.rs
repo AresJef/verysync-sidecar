@@ -481,8 +481,6 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
     let result = client
         .download_file_and_verify(&remote()?, &output, limits(budget, &diagnostics))
         .await;
-    let files_remain =
-        fs::read_dir(root).and_then(|entries| entries.collect::<Result<Vec<_>, _>>());
     let sentinel_intact = fs::read(&sentinel)
         .ok()
         .is_some_and(|bytes| bytes == SENTINEL);
@@ -504,8 +502,15 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
         OperationDiagnosticEventKind::DownloadStagingReady { .. }
     )));
     assert_eq!(requests, 4);
-    let files_remaining = files_remain?.len();
-    assert_eq!(files_remaining, 1);
+    let (files_remaining, directory_read_blocked_os_code) = if external.is_some() {
+        let error = fs::read_dir(root).expect_err("the sibling holder must block directory reads");
+        assert_eq!(error.raw_os_error(), Some(32));
+        (None, error.raw_os_error())
+    } else {
+        let count = fs::read_dir(root)?.collect::<Result<Vec<_>, _>>()?.len();
+        assert_eq!(count, 1);
+        (Some(count), None)
+    };
     assert!(sentinel_intact);
     assert_eq!(row["source_digest_ready"], true);
     assert_eq!(row["error"]["sdk_variant"], "LocalIo");
@@ -541,6 +546,7 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
             "synthetic_target": "out",
             "reported_source_sha256": format!("{:x}", Sha256::digest(DATA)),
             "files_remaining": files_remaining,
+            "directory_read_blocked_os_code": directory_read_blocked_os_code,
             "sentinel_preserved": sentinel_intact,
             "sdk_operation_id": operation_id,
             "first_staging_id": first_staging_id,

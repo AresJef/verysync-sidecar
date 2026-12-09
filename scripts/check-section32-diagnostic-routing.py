@@ -8,7 +8,7 @@ import subprocess
 
 BRANCH = "ci/section32-diag-20261208"
 WORKFLOW = "section32-targeted-diagnostic.yml"
-PARENT = "d3d394d699c2941acce43cb28204576bbcf9a9cb"
+PARENT = "857f25096465b7e3f84b220aa1d5228ca96d9a21"
 REPO = "AresJef/verysync-sidecar"
 REF = f"refs/heads/{BRANCH}"
 SLOTS = {
