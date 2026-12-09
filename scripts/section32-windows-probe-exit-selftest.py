@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise hosted exit handling through isolated children and Bash."""
 import argparse
+from contextlib import ExitStack
 import importlib.util
 import json
 from pathlib import Path
@@ -16,46 +17,99 @@ def load_probe(path):
     return probe
 
 
-def run(probe, root, code, printed, calibration_exit=0):
+def held_with_pipe_error(probe, survey, args):
+    holder = """
+import json, os, sys
+
+handle = sys.argv[1]
+print(json.dumps({"owner_pid": os.getpid(), "owner_birth_filetime": 1,
+                  "handle": handle, "status": "holding", "source": "win32_directory"}), flush=True)
+request = json.loads(sys.stdin.readline())
+assert request == {"command": "cleanup", "handle": handle}
+print(json.dumps({"handle": handle, "cleanup_released": True}), flush=True)
+"""
+    popen = subprocess.Popen
+    pipewrite = probe.live.pipewrite
+
+    def launch(argv, **kwargs):
+        return popen([sys.executable, "-B", "-c", holder, argv[-2]], **kwargs)
+
+    def fail_probe(stream, request):
+        if request["command"] == "probe":
+            raise OSError("synthetic pipe failure")
+        pipewrite(stream, request)
+
+    with (patch.object(subprocess, "Popen", side_effect=launch),
+          patch.object(probe.live, "pipewrite", side_effect=fail_probe)):
+        return survey(*args)
+
+
+def run(probe, root, code, printed, calibration_exit=0, scenario=None):
     root.mkdir()
     executable = root / "owned.exe"
     executable.write_bytes(b"test double")
     entries = []
 
+    evidence = root / "evidence"
+    if scenario == "receipt-is-directory":
+        (evidence / "windows-witness-hosted.json").mkdir(parents=True)
+
     def observe(args, log, environment, timeout):
-        calibrating = "calibration" in args
-        test_name = probe.CALIBRATION if calibrating else printed
-        raw_exit = calibration_exit if calibrating else code
-        child_code = raw_exit if 0 <= raw_exit <= 255 else 0
+        if scenario == "unhandled-runtime-error":
+            raise RuntimeError(str(root / "private-observer"))
+        phase = args[0]
+        if phase == "held":
+            test_name = probe.HELD
+            raw_exit = 512 if scenario == "held-wide-then-pipe-error" else 0
+        elif phase == "calibration":
+            test_name = probe.CALIBRATION
+            raw_exit = calibration_exit
+        else:
+            test_name = printed
+            raw_exit = code
+        child_code = raw_exit if type(raw_exit) is int and 0 <= raw_exit <= 255 else 0
         prefix = "SECTION32_CDB_CONSUMER_START\nEvaluate expression: 42 = 00000000\x600000002a\n"
         suffix = "\nSECTION32_CDB_PROCESS_EXIT\nLast event: 2a.1: Exit process 0:2a, code 0\n"
         output = f"test {test_name} ... ok\ntest result: ok. 1 passed; 0 failed;"
+        if phase in ("calibration", "held"):
+            output = prefix + output + suffix
+        if phase == "held":
+            # The holder is the real child for this fixture. Supply a synthetic debugger log.
+            log.write_text(output)
+            return {"tool_exit": raw_exit, "observed_breakpoints": []}
         argv = [sys.executable, "-c", "import sys; print(sys.argv[1]); sys.exit(int(sys.argv[2]))",
-                prefix + output + suffix if calibrating else output, str(child_code)]
+                output, str(child_code)]
         observation = real_observe(argv, log, environment, timeout)
         # Inject raw Windows statuses at the observation boundary when a local
         # child cannot return the same integer through POSIX process status.
-        if raw_exit != child_code:
+        if type(raw_exit) is not int or raw_exit != child_code:
             assert observation["tool_exit"] == child_code
             observation["tool_exit"] = raw_exit
         return observation
 
-    def downstream(*_):
+    real_survey = probe.survey_held
+
+    def downstream(*args):
         entries.append(True)
+        if scenario in ("held-wide-then-pipe-error", "held-success-then-pipe-error"):
+            return held_with_pipe_error(probe, real_survey, args)
         return {"held_test_reported_success": True, "local_values": {"same_operation_and_holder_confirmed": True}}
 
     real_observe = probe.run_logged
-    with (patch.object(probe.platform, "system", return_value="Windows"),
+    with (ExitStack() as stack,
+          patch.object(probe.platform, "system", return_value="Windows"),
           patch.object(probe.platform, "machine", return_value="ARM64"),
           patch.object(probe, "compile_own", return_value=(executable, root)),
           patch.object(probe, "pe_metadata", return_value=probe.ARM64),
           patch.object(probe, "find_cdb", return_value=executable),
           patch.object(probe, "matching_symbols", return_value=(executable, {})),
-          patch.object(probe, "debugger_args", return_value=["calibration"]),
+          patch.object(probe, "debugger_args", side_effect=lambda *args: [args[-1]]),
           patch.object(probe, "calibration_values", return_value=[]),
           patch.object(probe, "run_logged", side_effect=observe),
           patch.object(probe, "survey_held", side_effect=downstream)):
-        actual = probe.hosted(executable, root / "observation", root / "evidence", "1.85.0")
+        if scenario == "bool-consumer-masks-valid-tool":
+            stack.enter_context(patch.object(probe, "debugger_consumer_exit", return_value=True))
+        actual = probe.hosted(executable, root / "observation", evidence, "1.85.0")
     return actual, len(entries)
 
 
@@ -71,33 +125,49 @@ def frozen_case(probe, root, expected, code, printed):
             "ordinary_process_exit": result["ordinary_observer"]["tool_exit"]}
 
 
-def bash_case(probe_path, root, code, printed, calibration_exit):
-    child = (
-        "import json, runpy, sys; from pathlib import Path; "
-        "test = runpy.run_path(sys.argv[1]); probe = test['load_probe'](Path(sys.argv[2])); "
-        "status, downstream = test['run'](probe, Path(sys.argv[3]), int(sys.argv[4]), "
-        "sys.argv[5], int(sys.argv[6])); "
-        "print(json.dumps([status, downstream])); raise SystemExit(status)"
-    )
-    shell = r'''
+BASH = r'''
 root=$1
 shift
 code=0
 "$@" || code=$?
-printf '{"stage":"windows-witness","exit":%d}\n' "$code" >"$root/evidence/exit-windows-witness.json" || exit 1
+if [ -d "$root/evidence" ]; then
+    printf '{"stage":"windows-witness","exit":%d}\n' "$code" >"$root/evidence/exit-windows-witness.json" || exit 1
+fi
 exit "$code"
 '''
-    completed = subprocess.run(
-        ["/bin/bash", "-c", shell, "witness", str(root), sys.executable, "-B", "-c", child,
-         str(Path(__file__).resolve()), str(probe_path), str(root), str(code), printed, str(calibration_exit)],
+
+
+def run_bash(root, *argv):
+    return subprocess.run(
+        ["/bin/bash", "-c", BASH, "witness", str(root), *argv],
         capture_output=True, text=True, timeout=30,
     )
+
+
+def run_fixture(probe_path, root, code, printed, calibration_exit, scenario=None):
+    child = (
+        "import json, runpy, sys; from pathlib import Path; "
+        "test = runpy.run_path(sys.argv[1]); probe = test['load_probe'](Path(sys.argv[2])); "
+        "status, downstream = test['run'](probe, Path(sys.argv[3]), *json.loads(sys.argv[4])); "
+        "print(json.dumps([status, downstream])); raise SystemExit(status)"
+    )
+    return run_bash(
+        root, sys.executable, "-B", "-c", child, str(Path(__file__).resolve()), str(probe_path), str(root),
+        json.dumps([code, printed, calibration_exit, scenario]),
+    )
+
+
+def bash_case(probe_path, root, code, printed, calibration_exit, scenario=None):
+    completed = run_fixture(probe_path, root, code, printed, calibration_exit, scenario)
     assert completed.stdout, completed.stderr
     driver_exit, downstream = json.loads(completed.stdout)
     phase = "calibration" if calibration_exit else "ordinary"
     result = receipt(root)
     outcome = result[f"{phase}_outcome"]
     assert outcome["tool_exit"] == result[f"{phase}_observer"]["tool_exit"]
+    for value in (outcome["tool_exit"], outcome["consumer_exit"], result["raw_failure_exit"],
+                  result[f"{phase}_observer"]["tool_exit"]):
+        assert value is None or type(value) is int, result
     exit_receipt = json.loads((root / "evidence/exit-windows-witness.json").read_text())
     assert exit_receipt == {"stage": "windows-witness", "exit": completed.returncode}
     assert driver_exit == completed.returncode == result["shell_exit"]
@@ -110,6 +180,76 @@ exit "$code"
             "shell_exit_mapped": result["shell_exit_mapped"], "reason": result.get("stop_reason"),
             "status": result["ordinary"], "held": result["held"],
             "ordinary_process_exit": result.get("ordinary_observer", {}).get("tool_exit")}
+
+
+def failure_controls(probe, probe_path, output):
+    rows = []
+    for name, ordinary, calibration, expected in (
+        ("bool-true-observer", 0, True, (None, 0, None, 2)),
+        ("bool-consumer-masks-valid-tool", 0, 7, (7, None, 7, 7)),
+        ("bool-false-ordinary", False, 0, (None, None, None, 2)),
+    ):
+        row = bash_case(probe_path, output / name, ordinary, probe.BASELINE, calibration, name)
+        assert (row["tool_exit"], row["consumer_exit"], row["raw_failure_exit"], row["exit"]) == expected, row
+        assert row["downstream_entries"] == 0 and row["shell_exit_mapped"] is False, row
+        rows.append(row)
+
+    for name, raw, expected in (
+        ("held-wide-then-pipe-error", 512, 86),
+        ("held-success-then-pipe-error", 0, 2),
+    ):
+        root = output / name
+        completed = run_fixture(probe_path, root, 0, probe.BASELINE, 0, name)
+        assert completed.stdout, completed.stderr
+        driver_exit, downstream = json.loads(completed.stdout)
+        result = receipt(root)
+        held = result["held_survey"]
+        assert driver_exit == completed.returncode == result["shell_exit"] == expected, result
+        assert downstream == 1 and result["held"] != "not_run", result
+        assert held["tool_exit"] == held["held_outcome"]["tool_exit"] == raw, held
+        assert held["held_outcome"]["consumer_exit"] == 0 and held["stop_reason"] == "OSError", held
+        assert held["local_values"]["source_hits"] == [], held
+        assert held["cleanup_release_confirmed"] is True and held["holder_exit"] == 0, held
+        assert result["raw_failure_exit"] == (raw or None) and result["shell_exit_mapped"] is bool(raw), result
+        assert result["stop_reason"] == ("held_observer_exit_nonzero" if raw else "OSError"), result
+        rows.append({"requested_case": name, "exit": driver_exit, "bash_exit": completed.returncode,
+                     "downstream_entries": downstream, "tool_exit": raw, "consumer_exit": 0,
+                     "raw_failure_exit": result["raw_failure_exit"], "shell_exit_mapped": bool(raw),
+                     "held": result["held"], "held_stop_reason": held["stop_reason"],
+                     "cleanup_release_confirmed": held["cleanup_release_confirmed"], "holder_exit": held["holder_exit"],
+                     "reason": result["stop_reason"]})
+
+    for name in ("direct-evidence-is-file", "receipt-is-directory", "unhandled-runtime-error"):
+        root = output / name
+        if name == "direct-evidence-is-file":
+            root.mkdir()
+            (root / "evidence").touch()
+            completed = run_bash(root, sys.executable, "-B", str(probe_path),
+                                 str(root / "unused.crate"), str(root / "observation"), str(root / "evidence"), "1.85.0")
+            driver_exit, downstream = None, 0
+        else:
+            completed = run_fixture(probe_path, root, 0, probe.BASELINE, 0, name)
+            assert completed.stdout, completed.stderr
+            driver_exit, downstream = json.loads(completed.stdout)
+            assert driver_exit == 2
+        assert completed.returncode == 2, completed.stderr
+        assert "Traceback" not in completed.stderr and str(root) not in completed.stderr, completed.stderr
+        recorded = (root / "evidence/windows-witness-hosted.json").is_file()
+        assert recorded is (name == "unhandled-runtime-error")
+        if recorded:
+            result = receipt(root)
+            assert result["shell_exit"] == completed.returncode
+            assert result["raw_failure_exit"] is None and result["shell_exit_mapped"] is False
+            assert result["stop_reason"] == "RuntimeError"
+        rows.append({"requested_case": name, "exit": driver_exit, "bash_exit": completed.returncode,
+                     "downstream_entries": downstream, "receipt_written": recorded})
+
+    for invalid in (None, False, True, 0, "7", 7.0):
+        assert probe.shell_failure_exit(invalid) == (2, False), invalid
+    rejection = probe.StageRejected("held", {"reason": "observer_exit_nonzero", "tool_exit": 7,
+                                             "consumer_exit": True})
+    assert rejection.raw_failure_exit == 7
+    return rows
 
 
 def main():
@@ -155,6 +295,7 @@ def main():
             assert (row["exit"], row["downstream_entries"]) == (86, 0), row
             assert row["reason"] == "ordinary_consumer_exit_nonzero", row
             rows.append(row)
+        rows.extend(failure_controls(probe, args.probe, args.output))
     print(json.dumps(rows, indent=2, sort_keys=True))
 
 

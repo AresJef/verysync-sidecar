@@ -40,13 +40,20 @@ class Unavailable(RuntimeError):
 class StageRejected(Unavailable):
     def __init__(self, stage, observation):
         super().__init__(f"{stage}_{observation['reason']}")
-        self.raw_failure_exit = observation["consumer_exit"] or observation["tool_exit"] or None
+        consumer = confirmed_exit(observation["consumer_exit"])
+        tool = confirmed_exit(observation["tool_exit"])
+        self.raw_failure_exit = consumer or tool or None
+
+
+def confirmed_exit(value):
+    # Booleans compare equal to 0 or 1, but are not process statuses.
+    return value if type(value) is int else None
 
 
 def shell_failure_exit(raw_code):
-    if raw_code is None:
+    if not confirmed_exit(raw_code):
         return 2, False
-    if type(raw_code) is int and 1 <= raw_code <= 255:
+    if 1 <= raw_code <= 255:
         return raw_code, False
     # Bash keeps only the low eight bits of the process status.
     return OUT_OF_RANGE_FAILURE_EXIT, True
@@ -246,15 +253,18 @@ def debugger_consumer_exit(output):
 
 
 def test_outcome(log, observer, name, *, debugged=False):
+    tool_exit = confirmed_exit(observer.get("tool_exit"))
+    observer["tool_exit"] = tool_exit
     output = log.read_text(errors="replace")
     test_lines = re.findall(r"(?m)^test (\S+) \.\.\. ok[ \r]*$", output)
     totals = re.findall(r"(?m)^test result: ([^\n]+)", output)
     passed = (test_lines == [name] and len(totals) == 1
               and totals[0].startswith("ok. 1 passed; 0 failed;"))
-    tool_exit = observer["tool_exit"]
-    consumer_exit = debugger_consumer_exit(output) if debugged else tool_exit
+    consumer_exit = confirmed_exit(debugger_consumer_exit(output)) if debugged else tool_exit
     reason = None
-    if tool_exit != 0:
+    if tool_exit is None:
+        reason = "observer_exit_unconfirmed" if debugged else "consumer_exit_unconfirmed"
+    elif tool_exit != 0:
         reason = "observer_exit_nonzero" if debugged else "consumer_exit_nonzero"
     elif consumer_exit is None:
         reason = "consumer_exit_unconfirmed"
@@ -354,8 +364,8 @@ def survey_held(executable, pdb, cdb, source, env, private):
         report["destination_absent"] = not (target / "out").exists()
         report["sentinel_preserved"] = (target / "ordinary.bin").read_bytes() == b"ordinary synthetic file"
         report["owned_entries_before_cleanup"] = len(list(target.iterdir()))
-    except Unavailable as issue:
-        report["stop_reason"] = str(issue)
+    except (Unavailable, subprocess.SubprocessError, OSError, ValueError) as issue:
+        report["stop_reason"] = str(issue) if isinstance(issue, Unavailable) else type(issue).__name__
     finally:
         if locker.poll() is None:
             try:
@@ -363,10 +373,15 @@ def survey_held(executable, pdb, cdb, source, env, private):
                 report["cleanup_release_confirmed"] = reader.next(2) == ("event",
                                                                        {"handle": nonce, "cleanup_released": True})
                 locker.stdin.close()
-            except (BrokenPipeError, OSError):
-                pass
-        report["holder_exit"] = live.wait_owned(locker)
-        reader.close()
+            except (Unavailable, subprocess.SubprocessError, OSError, ValueError) as issue:
+                report["cleanup_issue"] = type(issue).__name__
+        try:
+            report["holder_exit"] = live.wait_owned(locker)
+        except (subprocess.SubprocessError, OSError, ValueError) as issue:
+            report["holder_exit"] = None
+            report["cleanup_issue"] = type(issue).__name__
+        finally:
+            reader.close()
         report["target_root_removed"] = False
         if (report.get("held_test_reported_success") and report["cleanup_release_confirmed"]
                 and report["holder_exit"] == 0 and report.get("sentinel_preserved")
@@ -383,13 +398,13 @@ def survey_held(executable, pdb, cdb, source, env, private):
 
 
 def hosted(crate, private, evidence, toolchain):
-    summary = {"platform": platform.system(), "architecture": platform.machine(),
-               "os_release": platform.release(), "os_version": platform.version(),
-               "calibration": "not_run", "ordinary": "not_run", "held": "not_run",
+    summary = {"calibration": "not_run", "ordinary": "not_run", "held": "not_run",
                "recovery": "not_run", "native_decoder_calibrated": False,
                "shell_exit": 2, "raw_failure_exit": None, "shell_exit_mapped": False}
-    evidence.mkdir(mode=0o700, exist_ok=True)
     try:
+        evidence.mkdir(mode=0o700, exist_ok=True)
+        summary.update(platform=platform.system(), architecture=platform.machine(),
+                       os_release=platform.release(), os_version=platform.version())
         private.mkdir(mode=0o700)
         need(summary["platform"] == "Windows" and summary["architecture"].lower() in ("arm64", "aarch64"),
              "windows_arm64_runner_required")
@@ -428,20 +443,19 @@ def hosted(crate, private, evidence, toolchain):
             summary["ordinary"] = "baseline_failed"
             raise StageRejected("ordinary", summary["ordinary_outcome"])
         summary["ordinary"] = "owned_baseline_observed"
-        summary["held_survey"] = survey_held(executable, pdb, cdb, source, env, private)
-        summary["held"] = ("terminal_fixture_observed" if summary["held_survey"].get("held_test_reported_success")
-                           else "held_survey_incomplete")
-        held = summary["held_survey"]
+        summary["held"] = "held_survey_incomplete"
+        held = summary["held_survey"] = survey_held(executable, pdb, cdb, source, env, private)
         outcome = held.get("held_outcome")
         if outcome is not None and not outcome["admitted"]:
             raise StageRejected("held", outcome)
-        if not held.get("held_test_reported_success"):
+        if "stop_reason" in held or not held.get("held_test_reported_success"):
             raise Unavailable(held.get("stop_reason", "held_terminal_unconfirmed"))
+        summary["held"] = "terminal_fixture_observed"
         locals_report = held.get("local_values")
         if not locals_report or not locals_report["same_operation_and_holder_confirmed"]:
             raise Unavailable("held_same_operation_values_unconfirmed")
         summary["shell_exit"] = 0
-    except (Unavailable, subprocess.SubprocessError, OSError, ValueError) as error:
+    except Exception as error:
         code = str(error) if isinstance(error, Unavailable) else type(error).__name__
         summary["stop_reason"] = code
         if isinstance(error, StageRejected):
@@ -449,8 +463,13 @@ def hosted(crate, private, evidence, toolchain):
             summary["shell_exit"], summary["shell_exit_mapped"] = shell_failure_exit(error.raw_failure_exit)
         print(f"Section 32 Windows witness stopped: {code}.", file=sys.stderr)
     finally:
-        (evidence / "windows-witness-hosted.json").write_text(
-            json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n")
+        try:
+            (evidence / "windows-witness-hosted.json").write_text(
+                json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n")
+        except (OSError, TypeError, ValueError) as error:
+            print(f"Section 32 Windows witness could not write its receipt: {type(error).__name__}.",
+                  file=sys.stderr)
+            summary["shell_exit"] = 2
     return summary["shell_exit"]
 
 
@@ -461,7 +480,11 @@ def main():
     parser.add_argument("evidence", type=Path)
     parser.add_argument("toolchain")
     args = parser.parse_args()
-    return hosted(args.crate, args.private.resolve(), args.evidence.resolve(), args.toolchain)
+    try:
+        return hosted(args.crate, args.private.resolve(), args.evidence.resolve(), args.toolchain)
+    except Exception as error:
+        print(f"Section 32 Windows witness stopped: {type(error).__name__}.", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
