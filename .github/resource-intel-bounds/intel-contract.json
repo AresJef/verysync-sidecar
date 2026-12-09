@@ -1,7 +1,7 @@
 {
   "id": "VS045-intel-rss-bounds-production-32",
   "scope": "macos-amd64-standard on native Intel macOS 15",
-  "resource_protocol_sha256": "feae188b25abd602ebb2e0848ef72221e482527a28daf0a9d516f075fd2c9eae",
+  "resource_protocol_sha256": "2a56ec44f14b842743b559ff1d0bdbd842b6ade33a00cadb84be440015a445b3",
   "engine_sha256": "531b6df93546b591080025007a141be51a4c63be94900bf86b50555db149c182",
   "observer_inputs": {
     "calibrate.py": "0022b2beabd5dc07c6aedb2239e0efcc38f294e14d65737e2976b9752dfa4119",

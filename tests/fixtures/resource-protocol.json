@@ -6,8 +6,8 @@
   "rust_release": "1.85.0",
   "interval_ms": 10,
   "source_inputs": {
-    "rust_sources_sha256": "f47a1bac16e38b2f449297409cbe83f5cc9c67f473e743812a63ad1070cb8bd8",
-    "cargo_lock_sha256": "4279285db955c48ec64481187873358e52936b8c9ed984e3a24ba33a68d899d9",
+    "rust_sources_sha256": "61f767eb4602dab10d247acc1b6b51396d9414768133d0fa4ae6913d3cea7b0d",
+    "cargo_lock_sha256": "c1939f17964d231f493254c3a8a583a1ba543b3571333d74680d15f7cbf4cf16",
     "sampler_sha256": "7e5d83edfcf064ac57656089997fae5e8456dce8a47c2cb1992b20872deccd25",
     "wrapper_sha256": "0055950610d662ed884a9968a28c7999ed8d66aca7a6f2a83d04e73611fa4b1f",
     "observer_activity_sha256": "f8ca7901ddf906b7ae640c9489ab7a643c32cc5b107f1898ccffb45aec3ef172",
