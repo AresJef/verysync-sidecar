@@ -17,7 +17,16 @@ def load_probe(path):
     return probe
 
 
-def held_with_pipe_error(probe, survey, args):
+HELD_FAILURES = {
+    "held-wide-then-pipe-error": (512, OSError, None),
+    "held-success-then-pipe-error": (0, OSError, None),
+    "held-wide-then-runtime-error": (512, RuntimeError, None),
+    "held-success-then-runtime-error": (0, RuntimeError, None),
+    "held-wide-cleanup-runtime-error": (512, None, RuntimeError),
+}
+
+
+def held_with_pipe_error(probe, survey, args, probe_error, cleanup_error):
     holder = """
 import json, os, sys
 
@@ -25,23 +34,50 @@ handle = sys.argv[1]
 print(json.dumps({"owner_pid": os.getpid(), "owner_birth_filetime": 1,
                   "handle": handle, "status": "holding", "source": "win32_directory"}), flush=True)
 request = json.loads(sys.stdin.readline())
+if request == {"command": "probe", "handle": handle}:
+    print(json.dumps({"handle": handle, "still_held": True}), flush=True)
+    request = json.loads(sys.stdin.readline())
 assert request == {"command": "cleanup", "handle": handle}
 print(json.dumps({"handle": handle, "cleanup_released": True}), flush=True)
 """
     popen = subprocess.Popen
     pipewrite = probe.live.pipewrite
+    read_frame = probe.live.Stream.next
+    wait_owned = probe.live.wait_owned
+    children = []
+    cleanup_sent = False
 
     def launch(argv, **kwargs):
-        return popen([sys.executable, "-B", "-c", holder, argv[-2]], **kwargs)
+        child = popen([sys.executable, "-B", "-c", holder, argv[-2]], **kwargs)
+        children.append(child)
+        return child
 
-    def fail_probe(stream, request):
-        if request["command"] == "probe":
-            raise OSError("synthetic pipe failure")
+    def send_frame(stream, request):
+        nonlocal cleanup_sent
+        if request["command"] == "probe" and probe_error:
+            raise probe_error(str(args[-1] / "synthetic-pipe"))
         pipewrite(stream, request)
+        cleanup_sent = request["command"] == "cleanup"
+
+    def receive_frame(reader, timeout):
+        if cleanup_sent and cleanup_error:
+            raise cleanup_error(str(args[-1] / "synthetic-cleanup"))
+        return read_frame(reader, timeout)
 
     with (patch.object(subprocess, "Popen", side_effect=launch),
-          patch.object(probe.live, "pipewrite", side_effect=fail_probe)):
-        return survey(*args)
+          patch.object(probe.live, "pipewrite", side_effect=send_frame),
+          patch.object(probe.live.Stream, "next", receive_frame),
+          patch.object(probe.live, "wait_owned", wraps=wait_owned) as wait):
+        try:
+            report = survey(*args)
+            wait.assert_called_once_with(children[0])
+            assert children[0].returncode == 0
+            return report
+        finally:
+            # Keep a failed test from leaving its own fixture child behind.
+            for child in children:
+                if child.returncode is None:
+                    wait_owned(child)
 
 
 def run(probe, root, code, printed, calibration_exit=0, scenario=None):
@@ -60,7 +96,7 @@ def run(probe, root, code, printed, calibration_exit=0, scenario=None):
         phase = args[0]
         if phase == "held":
             test_name = probe.HELD
-            raw_exit = 512 if scenario == "held-wide-then-pipe-error" else 0
+            raw_exit, _, _ = HELD_FAILURES[scenario]
         elif phase == "calibration":
             test_name = probe.CALIBRATION
             raw_exit = calibration_exit
@@ -91,8 +127,9 @@ def run(probe, root, code, printed, calibration_exit=0, scenario=None):
 
     def downstream(*args):
         entries.append(True)
-        if scenario in ("held-wide-then-pipe-error", "held-success-then-pipe-error"):
-            return held_with_pipe_error(probe, real_survey, args)
+        if scenario in HELD_FAILURES:
+            _, probe_error, cleanup_error = HELD_FAILURES[scenario]
+            return held_with_pipe_error(probe, real_survey, args, probe_error, cleanup_error)
         return {"held_test_reported_success": True, "local_values": {"same_operation_and_holder_confirmed": True}}
 
     real_observe = probe.run_logged
@@ -194,28 +231,31 @@ def failure_controls(probe, probe_path, output):
         assert row["downstream_entries"] == 0 and row["shell_exit_mapped"] is False, row
         rows.append(row)
 
-    for name, raw, expected in (
-        ("held-wide-then-pipe-error", 512, 86),
-        ("held-success-then-pipe-error", 0, 2),
-    ):
+    for name, (raw, probe_error, cleanup_error) in HELD_FAILURES.items():
+        expected = 86 if raw else 2
+        held_stop = probe_error.__name__ if probe_error else None
+        cleanup_issue = cleanup_error.__name__ if cleanup_error else None
         root = output / name
         completed = run_fixture(probe_path, root, 0, probe.BASELINE, 0, name)
         assert completed.stdout, completed.stderr
         driver_exit, downstream = json.loads(completed.stdout)
         result = receipt(root)
+        assert "held_survey" in result, result
         held = result["held_survey"]
         assert driver_exit == completed.returncode == result["shell_exit"] == expected, result
-        assert downstream == 1 and result["held"] != "not_run", result
+        assert downstream == 1 and result["held"] == "held_survey_incomplete", result
         assert held["tool_exit"] == held["held_outcome"]["tool_exit"] == raw, held
-        assert held["held_outcome"]["consumer_exit"] == 0 and held["stop_reason"] == "OSError", held
+        assert held["held_outcome"]["consumer_exit"] == 0 and held.get("stop_reason") == held_stop, held
+        assert held.get("cleanup_issue") == cleanup_issue, held
         assert held["local_values"]["source_hits"] == [], held
-        assert held["cleanup_release_confirmed"] is True and held["holder_exit"] == 0, held
+        assert held["cleanup_release_confirmed"] is (cleanup_error is None) and held["holder_exit"] == 0, held
         assert result["raw_failure_exit"] == (raw or None) and result["shell_exit_mapped"] is bool(raw), result
-        assert result["stop_reason"] == ("held_observer_exit_nonzero" if raw else "OSError"), result
+        assert result["stop_reason"] == ("held_observer_exit_nonzero" if raw else held_stop), result
+        assert str(root) not in json.dumps(result) + completed.stderr, completed.stderr
         rows.append({"requested_case": name, "exit": driver_exit, "bash_exit": completed.returncode,
                      "downstream_entries": downstream, "tool_exit": raw, "consumer_exit": 0,
                      "raw_failure_exit": result["raw_failure_exit"], "shell_exit_mapped": bool(raw),
-                     "held": result["held"], "held_stop_reason": held["stop_reason"],
+                     "held": result["held"], "held_stop_reason": held_stop, "cleanup_issue": cleanup_issue,
                      "cleanup_release_confirmed": held["cleanup_release_confirmed"], "holder_exit": held["holder_exit"],
                      "reason": result["stop_reason"]})
 
@@ -236,6 +276,12 @@ def failure_controls(probe, probe_path, output):
         assert "Traceback" not in completed.stderr and str(root) not in completed.stderr, completed.stderr
         recorded = (root / "evidence/windows-witness-hosted.json").is_file()
         assert recorded is (name == "unhandled-runtime-error")
+        if name == "receipt-is-directory":
+            assert downstream == 1 and (root / "evidence/windows-witness-hosted.json").is_dir()
+            # The success fixture reaches the write before the receipt error decides the exit.
+            assert completed.stderr.splitlines() == [
+                "Section 32 Windows witness could not write its receipt: IsADirectoryError."
+            ], completed.stderr
         if recorded:
             result = receipt(root)
             assert result["shell_exit"] == completed.returncode

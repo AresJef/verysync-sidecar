@@ -337,12 +337,13 @@ def survey_held(executable, pdb, cdb, source, env, private):
     target.mkdir()
     (target / "ordinary.bin").write_bytes(b"ordinary synthetic file")
     nonce = os.urandom(12).hex()
+    reader = None
+    report = {"recovery_signals": 0, "cleanup_release_confirmed": False}
     locker = subprocess.Popen([sys.executable, "-B", live.__file__, "holder", str(target), nonce,
                                "--win32-fixture"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL)
-    reader = live.Stream(locker.stdout)
-    report = {"recovery_signals": 0, "cleanup_release_confirmed": False}
     try:
+        reader = live.Stream(locker.stdout)
         status, hello = reader.next(4)
         need(status == "event" and isinstance(hello, dict)
              and hello.get("owner_pid") == locker.pid and hello.get("handle") == nonce
@@ -364,24 +365,31 @@ def survey_held(executable, pdb, cdb, source, env, private):
         report["destination_absent"] = not (target / "out").exists()
         report["sentinel_preserved"] = (target / "ordinary.bin").read_bytes() == b"ordinary synthetic file"
         report["owned_entries_before_cleanup"] = len(list(target.iterdir()))
-    except (Unavailable, subprocess.SubprocessError, OSError, ValueError) as issue:
+    except Exception as issue:
         report["stop_reason"] = str(issue) if isinstance(issue, Unavailable) else type(issue).__name__
     finally:
-        if locker.poll() is None:
-            try:
-                live.pipewrite(locker.stdin, {"command": "cleanup", "handle": nonce})
-                report["cleanup_release_confirmed"] = reader.next(2) == ("event",
-                                                                       {"handle": nonce, "cleanup_released": True})
-                locker.stdin.close()
-            except (Unavailable, subprocess.SubprocessError, OSError, ValueError) as issue:
-                report["cleanup_issue"] = type(issue).__name__
+        try:
+            if locker.poll() is None:
+                try:
+                    live.pipewrite(locker.stdin, {"command": "cleanup", "handle": nonce})
+                    if reader is not None:
+                        report["cleanup_release_confirmed"] = reader.next(2) == (
+                            "event", {"handle": nonce, "cleanup_released": True})
+                finally:
+                    locker.stdin.close()
+        except Exception as issue:
+            report["cleanup_issue"] = type(issue).__name__
         try:
             report["holder_exit"] = live.wait_owned(locker)
-        except (subprocess.SubprocessError, OSError, ValueError) as issue:
+        except Exception as issue:
             report["holder_exit"] = None
             report["cleanup_issue"] = type(issue).__name__
         finally:
-            reader.close()
+            if reader is not None:
+                try:
+                    reader.close()
+                except Exception as issue:
+                    report["cleanup_issue"] = type(issue).__name__
         report["target_root_removed"] = False
         if (report.get("held_test_reported_success") and report["cleanup_release_confirmed"]
                 and report["holder_exit"] == 0 and report.get("sentinel_preserved")
@@ -390,7 +398,7 @@ def survey_held(executable, pdb, cdb, source, env, private):
                 (target / "ordinary.bin").unlink()
                 target.rmdir()
                 report["target_root_removed"] = True
-            except OSError:
+            except Exception:
                 report["cleanup_issue"] = "owned_target_removal_failed"
     # Keep the private raw directory until the runner owns cleanup. Only the
     # allowlisted terminal/exit rows and this structural summary are sealed.
@@ -450,6 +458,8 @@ def hosted(crate, private, evidence, toolchain):
             raise StageRejected("held", outcome)
         if "stop_reason" in held or not held.get("held_test_reported_success"):
             raise Unavailable(held.get("stop_reason", "held_terminal_unconfirmed"))
+        if "cleanup_issue" in held:
+            raise Unavailable(held["cleanup_issue"])
         summary["held"] = "terminal_fixture_observed"
         locals_report = held.get("local_values")
         if not locals_report or not locals_report["same_operation_and_holder_confirmed"]:
