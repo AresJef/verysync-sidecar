@@ -301,6 +301,7 @@ def witnessed_download(row, recover):
     if recover:
         specific = {
             "kind": fixed("same_call_recovery_witness"), "holder_handle_label": hex_of(32),
+            "sdk_operation_id": fixed(1),
             "final_staging_id": hex_of(32), "ready_sequence": uint64,
             "ready_attempt": lambda value: bounded(value, 2, 9),
             "all_failed_rolled_back": fixed(True), "recovery_signal_sent": fixed(True),
@@ -342,7 +343,7 @@ def witness_outcome(row, stage):
 
 def recovery_prefix(row):
     return matches_fields(row, {
-        "pid": pid, "birth_filetime": uint64, "operation_id": uint64, "handle_label": hex_of(32),
+        "pid": pid, "birth_filetime": uint64, "operation_id": fixed(1), "handle_label": hex_of(32),
         "attempt": fixed(1), "staging_id": hex_of(32), "cause": fixed("local_io"),
         "os_code": fixed(32), "rollback_complete": fixed(True), "will_retry": fixed(True),
         "sequence": uint64, "remaining_millis": lambda value: bounded(value, 1, 8000),
@@ -361,6 +362,7 @@ def witness_observation(row, stage, passed):
     checks = common.copy()
     if stage != "ordinary":
         checks.update(holder_pid=pid, holder_birth_filetime=uint64, holder_handle_label=hex_of(32),
+                      consumer_birth_filetime=uint64,
                       cleanup_release_confirmed=boolean, holder_exit=process_status,
                       still_held_after_test=lambda value: value is None or boolean(value),
                       destination_absent=boolean, sentinel_preserved=boolean,
@@ -368,7 +370,7 @@ def witness_observation(row, stage, passed):
                       target_root_removed=boolean, cleanup_issue=safe_code,
                       recovery_signals=lambda value: bounded(value, 0, int(stage == "recover")))
     if stage == "recover":
-        checks.update(consumer_birth_filetime=uint64, recovery_journal_issue=safe_code,
+        checks.update(recovery_journal_issue=safe_code,
                       release_order=release_order, recovery_prefix=recovery_prefix,
                       output_bytes=fixed(3), output_sha256=hex_of(64))
     if not matches_fields(row, {}, checks):
@@ -389,7 +391,7 @@ def witness_observation(row, stage, passed):
     if stage == "ordinary":
         return True
     recover = stage == "recover"
-    required = {"holder_pid", "holder_birth_filetime", "holder_handle_label"}
+    required = {"holder_pid", "holder_birth_filetime", "holder_handle_label", "consumer_birth_filetime"}
     return (required <= row.keys() and row.get("cleanup_release_confirmed") is True
             and row.get("holder_exit") == 0 and row.get("still_held_after_test") is (not recover)
             and row.get("destination_absent") is (not recover) and row.get("sentinel_preserved") is True
@@ -453,27 +455,86 @@ def hosted_witness(row):
     return not active or consumer_exit == raw
 
 
+def download_trace_matches_witness(end, witness, recover):
+    diagnostics = end.get("sdk_diagnostics")
+    require(isinstance(diagnostics, dict) and fixed(1)(diagnostics.get("schema"))
+            and fixed(witness["sdk_operation_id"])(diagnostics.get("operation_id")), "invalid_schema")
+    events = diagnostics.get("events")
+    require(isinstance(events, list) and 0 < len(events) <= 32, "invalid_schema")
+
+    def staging_events(name):
+        for event in events:
+            require(isinstance(event, dict) and isinstance(event.get("kind"), dict), "invalid_schema")
+            kind = event["kind"]
+            if kind.get("event") == name:
+                detail = kind.get("detail")
+                require(isinstance(detail, dict), "invalid_schema")
+                yield event.get("sequence"), detail
+
+    first = next((item for item in staging_events("download_staging_setup_failed")
+                  if fixed(1)(item[1].get("attempt"))), None)
+    require(first is not None, "invalid_schema")
+    sequence, detail = first
+    require(fixed(witness["first_failure_sequence"])(sequence)
+            and detail.get("staging_id") == witness["first_staging_id"]
+            and fixed(32 if recover else witness["first_os_code"])(detail.get("raw_os_error"))
+            and detail.get("cause") == {"cause": "local_io"}
+            and detail.get("rollback_complete") is True, "invalid_schema")
+    if recover:
+        require(detail.get("will_retry") is True, "invalid_schema")
+        ready = list(staging_events("download_staging_ready"))
+        require(len(ready) == 1, "invalid_schema")
+        sequence, detail = ready[0]
+        require(fixed(witness["ready_sequence"])(sequence)
+                and fixed(witness["ready_attempt"])(detail.get("attempt"))
+                and detail.get("staging_id") == witness["final_staging_id"], "invalid_schema")
+
+
 def crosscheck_windows_witness(files, exits):
-    if HOSTED_WITNESS not in files:
-        return
-    hosted = decoded(files[HOSTED_WITNESS])
-    if "exit-windows-witness.json" in files:
-        require(hosted["shell_exit"] == exits["windows-witness"], "invalid_schema")
-    for stage, name in (("held", HELD_WITNESS), ("recover", RECOVERY_WITNESS)):
+    exit_present = "exit-windows-witness.json" in files
+    hosted = decoded(files[HOSTED_WITNESS]) if HOSTED_WITNESS in files else None
+    code = exits["windows-witness"]
+    if hosted is not None:
+        require(exit_present and hosted["shell_exit"] == code, "invalid_schema")
+    elif exit_present or HELD_WITNESS in files or RECOVERY_WITNESS in files:
+        require(exit_present and bounded(code, 1, 255), "invalid_schema")
+    else:
+        return  # Legacy or ordinary-only evidence without a hosted driver.
+
+    for stage, label, name in (
+        ("ordinary", "windows-witness-ordinary", None),
+        ("held", "native-windows-os32-before-body", HELD_WITNESS),
+        ("recover", "native-windows-same-call-recovery", RECOVERY_WITNESS),
+    ):
+        journal = f"download-{label}.jsonl"
+        stage_files = {journal, f"wire-{label}.json"}
+        if name is not None:
+            stage_files.add(name)
+        rows = json_records(journal, files[journal]) if journal in files else []
+        if hosted is not None:
+            state = hosted[stage]
+            if state == "passed":
+                require(stage_files <= files.keys() and len(rows) == 2, "invalid_schema")
+            elif state == "not_run":
+                require(not stage_files & files.keys(), "invalid_schema")
+
         if name not in files:
             continue
         witness = decoded(files[name])
-        observation = hosted.get(f"{stage}_observation", {})
-        for source, target in (("consumer_pid", "fixture_pid"), ("consumer_birth_filetime", "fixture_birth_filetime"),
-                               ("holder_handle_label", "holder_handle_label")):
-            if source in observation:
-                require(observation[source] == witness[target], "invalid_schema")
-        if "recovery_prefix" in observation:
-            prefix = observation["recovery_prefix"]
-            for source, target in (("pid", "fixture_pid"), ("birth_filetime", "fixture_birth_filetime"),
-                                   ("handle_label", "holder_handle_label"), ("operation_id", "sdk_operation_id"),
-                                   ("staging_id", "first_staging_id"), ("sequence", "first_failure_sequence")):
-                require(prefix[source] == witness[target], "invalid_schema")
+        if hosted is not None:
+            observation = hosted[f"{stage}_observation"]
+            for source, target in (("consumer_pid", "fixture_pid"), ("consumer_birth_filetime", "fixture_birth_filetime"),
+                                   ("holder_handle_label", "holder_handle_label")):
+                require(source in observation and observation[source] == witness[target], "invalid_schema")
+            if stage == "recover":
+                prefix = observation.get("recovery_prefix")
+                require(prefix is not None, "invalid_schema")
+                for source, target in (("pid", "fixture_pid"), ("birth_filetime", "fixture_birth_filetime"),
+                                       ("handle_label", "holder_handle_label"), ("operation_id", "sdk_operation_id"),
+                                       ("staging_id", "first_staging_id"), ("sequence", "first_failure_sequence")):
+                    require(prefix[source] == witness[target], "invalid_schema")
+        if len(rows) == 2:
+            download_trace_matches_witness(rows[1], witness, stage == "recover")
 
 
 def shape_specialty(lane, name, rows):

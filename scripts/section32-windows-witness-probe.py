@@ -2,6 +2,7 @@
 """Run the three owned Windows ARM64 download witnesses in order."""
 import argparse
 from contextlib import ExitStack
+import ctypes
 import hashlib
 import importlib.util
 import json
@@ -37,6 +38,7 @@ ARM64 = 0xAA64
 # The isolated recovery executable claims its first SDK diagnostics capture once.
 RECOVERY_OPERATION_ID = 1
 BUILD_TIMEOUT_SECONDS = 35 * 60
+BUILD_CLEANUP_TIMEOUT_SECONDS = 5
 MSF7_MAGIC = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00"
 CAL_MARK = "SECTION32_CDB_CALIBRATION_BOUNDARY"
 BEFORE_ROLLBACK = "SECTION32_CDB_BEFORE_ROLLBACK"
@@ -222,23 +224,183 @@ def run_logged(args, log, env, timeout):
     return {"tool_exit": child.returncode, "observed_breakpoints": flags}
 
 
+# Use fixed-width Win32 scalars even when checking the layout on a POSIX host.
+DWORD = ctypes.c_uint32
+
+
+class JobBasicLimits(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", DWORD),
+        ("Affinity", ctypes.c_size_t), ("PriorityClass", DWORD), ("SchedulingClass", DWORD),
+    ]
+
+
+class JobIoCounters(ctypes.Structure):
+    _fields_ = [(field, ctypes.c_uint64) for field in (
+        "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+        "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+    )]
+
+
+class JobExtendedLimits(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", JobBasicLimits), ("IoInfo", JobIoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class JobBasicAccounting(ctypes.Structure):
+    _fields_ = [(field, ctypes.c_int64) for field in (
+        "TotalUserTime", "TotalKernelTime", "ThisPeriodTotalUserTime", "ThisPeriodTotalKernelTime",
+    )] + [(field, DWORD) for field in ("TotalPageFaultCount", "TotalProcesses",
+                                      "ActiveProcesses", "TotalTerminatedProcesses")]
+
+
+class BuildTreeCleanupUnconfirmed(Unavailable):
+    def __init__(self):
+        super().__init__("build_tree_cleanup_unconfirmed")
+
+
+def require_build_cleanup(condition):
+    if not condition:
+        raise BuildTreeCleanupUnconfirmed()
+
+
+class WindowsBuildJob:
+    BASIC_ACCOUNTING = 1
+    EXTENDED_LIMITS = 9
+    KILL_ON_JOB_CLOSE = 0x2000
+
+    def __init__(self, kernel=None):
+        require_build_cleanup(
+            ctypes.sizeof(ctypes.c_void_p) == 8
+            and ctypes.sizeof(JobExtendedLimits) == 144
+            and ctypes.sizeof(JobBasicAccounting) == 48
+            and JobExtendedLimits.IoInfo.offset == 64
+            and JobBasicAccounting.ActiveProcesses.offset == 40
+        )
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True) if kernel is None else kernel
+        handle = ctypes.c_void_p
+        info_args = (handle, ctypes.c_int32, ctypes.c_void_p, DWORD)
+        for name, result, arguments in (
+            ("CreateJobObjectW", handle, (ctypes.c_void_p, ctypes.c_wchar_p)),
+            ("SetInformationJobObject", ctypes.c_int32, info_args),
+            ("AssignProcessToJobObject", ctypes.c_int32, (handle, handle)),
+            ("TerminateJobObject", ctypes.c_int32, (handle, DWORD)),
+            ("QueryInformationJobObject", ctypes.c_int32, (*info_args, ctypes.POINTER(DWORD))),
+            ("CloseHandle", ctypes.c_int32, (handle,)),
+        ):
+            function = getattr(self.kernel, name)
+            function.restype = result
+            function.argtypes = arguments
+
+        self.handle = self.kernel.CreateJobObjectW(None, None)
+        require_build_cleanup(self.handle)
+        try:
+            limits = JobExtendedLimits()
+            limits.BasicLimitInformation.LimitFlags = self.KILL_ON_JOB_CLOSE
+            require_build_cleanup(self.kernel.SetInformationJobObject(
+                self.handle, self.EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)))
+        except BaseException:
+            self.close()
+            raise
+
+    def assign(self, child):
+        require_build_cleanup(self.kernel.AssignProcessToJobObject(self.handle, int(child._handle)))
+
+    def terminate_and_confirm(self):
+        require_build_cleanup(self.kernel.TerminateJobObject(self.handle, 1))
+        deadline = time.monotonic() + BUILD_CLEANUP_TIMEOUT_SECONDS
+        accounting = JobBasicAccounting()
+        while True:
+            require_build_cleanup(self.kernel.QueryInformationJobObject(
+                self.handle, self.BASIC_ACCOUNTING, ctypes.byref(accounting), ctypes.sizeof(accounting), None))
+            if accounting.ActiveProcesses == 0:
+                return
+            require_build_cleanup(time.monotonic() < deadline)
+            time.sleep(0.02)
+
+    def close(self):
+        require_build_cleanup(self.kernel.CloseHandle(self.handle))
+
+
+def run_windows_build(argv, source, log, *, job_factory=None):
+    job = (job_factory or WindowsBuildJob)()
+    child = None
+    assigned = False
+    try:
+        # Isolated Python blocks on the pipe before Cargo can create any descendants.
+        # Forward the signed spelling of the full 32-bit Windows exit code.
+        trampoline = ("import json,subprocess,sys; "
+                      "code=subprocess.call(json.loads(sys.stdin.readline()),stdin=subprocess.DEVNULL); "
+                      "raise SystemExit(code if code < 2**31 else code - 2**32)")
+        child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", trampoline],
+                                 cwd=source, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
+        job.assign(child)
+        assigned = True
+        with child.stdin:
+            live.pipewrite(child.stdin, argv)
+        return child.wait(timeout=BUILD_TIMEOUT_SECONDS)
+    finally:
+        try:
+            try:
+                try:
+                    job.terminate_and_confirm()
+                finally:
+                    job.close()
+            except Exception as error:
+                raise BuildTreeCleanupUnconfirmed() from error
+        finally:
+            if child is not None:
+                # Without assignment, the pipe has received no command and only the trampoline exists.
+                try:
+                    try:
+                        if not assigned and child.poll() is None:
+                            child.kill()
+                        child.wait(timeout=BUILD_CLEANUP_TIMEOUT_SECONDS)
+                    finally:
+                        try:
+                            child.stdin.close()
+                        finally:
+                            child._handle.Close()
+                except Exception as error:
+                    raise BuildTreeCleanupUnconfirmed() from error
+
+
 def stop_build_tree(child):
     try:
-        if os.name == "nt":
-            if child.poll() is None:
-                taskkill = Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"
-                result = subprocess.run([str(taskkill), "/PID", str(child.pid), "/T", "/F"],
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-                need(result.returncode == 0, "build_tree_cleanup_unconfirmed")
-        else:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait(timeout=BUILD_CLEANUP_TIMEOUT_SECONDS)
+        deadline = time.monotonic() + BUILD_CLEANUP_TIMEOUT_SECONDS
+        while True:
             try:
-                os.killpg(child.pid, signal.SIGKILL)
+                os.killpg(child.pid, 0)
             except ProcessLookupError:
-                pass
+                return
+            # An orphan may already be dead and awaiting reaping by the system.
+            groups = subprocess.check_output(["/bin/ps", "-Ao", "pgid=,stat="], text=True, timeout=2)
+            if not any(group == str(child.pid) and not state.startswith("Z")
+                       for group, state in (row.split() for row in groups.splitlines() if row.strip())):
+                return
+            require_build_cleanup(time.monotonic() < deadline)
+            time.sleep(0.02)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise BuildTreeCleanupUnconfirmed() from error
+
+
+def run_posix_build(argv, source, log):
+    child = subprocess.Popen(argv, cwd=source, stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        return child.wait(timeout=BUILD_TIMEOUT_SECONDS)
     finally:
-        if child.poll() is None:
-            child.kill()
-        child.wait(timeout=5)
+        stop_build_tree(child)
 
 
 def compile_own(crate, private, toolchain):
@@ -247,23 +409,14 @@ def compile_own(crate, private, toolchain):
     spec.loader.exec_module(prep)
     source = prep.unpack(crate, private / "unpacked")
     build = private / "build"
+    argv = ["cargo", f"+{toolchain}", "test", "--release", "--locked", "--offline",
+            "--features", "engine-tests,download", "--test", "transport_contract", "--no-run",
+            "--message-format=json", "--target-dir", str(build)]
     with (private / "build.log").open("xb") as log:
-        child = subprocess.Popen(
-            ["cargo", f"+{toolchain}", "test", "--release", "--locked", "--offline",
-             "--features", "engine-tests,download", "--test", "transport_contract", "--no-run",
-             "--message-format=json", "--target-dir", str(build)],
-            cwd=source, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=os.name != "nt",
-        )
-        try:
-            code = child.wait(timeout=BUILD_TIMEOUT_SECONDS)
-        except BaseException:
-            stop_build_tree(child)
-            raise
-        if code:
-            if os.name != "nt":
-                stop_build_tree(child)
-            raise StageRejected("build", {"consumer_exit": code, "reason": "cargo_nonzero"})
+        run_build = run_windows_build if os.name == "nt" else run_posix_build
+        code = run_build(argv, source, log)
+    if code:
+        raise StageRejected("build", {"consumer_exit": code, "reason": "cargo_nonzero"})
     executables = set()
     with (private / "build.log").open(errors="replace") as log:
         for line in log:
@@ -472,7 +625,7 @@ def service_recovery(listener, gate, consumer):
                 continue
 
 
-def launch_test(executable, name, ignored, env, log, report, coordinate=None):
+def launch_test(executable, name, ignored, env, log, report, coordinate=None, *, observe_birth=False):
     argv = [str(executable), name, "--exact", "--show-output", "--test-threads=1"]
     if ignored:
         argv.append("--ignored")
@@ -481,11 +634,12 @@ def launch_test(executable, name, ignored, env, log, report, coordinate=None):
                                  stderr=subprocess.STDOUT, env=env)
         report["consumer_pid"] = child.pid
         try:
-            if coordinate is not None:
+            if observe_birth:
                 birth = consumer_birth_filetime(child)
                 need(positive(birth), "consumer_birth_unconfirmed")
                 report["consumer_birth_filetime"] = birth
-                coordinate(child, birth)
+            if coordinate is not None:
+                coordinate(child, report["consumer_birth_filetime"])
             return child.wait(timeout=20)
         finally:
             if child.poll() is None:
@@ -505,7 +659,7 @@ def require_receipts(stage, evidence, report):
     row = json.loads(detail.read_bytes())
     need(row.get("fixture_pid") == report["consumer_pid"]
          and row.get("holder_handle_label") == report["holder_handle_label"]
-         and positive(row.get("fixture_birth_filetime"))
+         and row.get("fixture_birth_filetime") == report["consumer_birth_filetime"]
          and positive(row.get("sdk_operation_id")), f"{stage}_receipt_identity_mismatch")
     if stage == "recover":
         prefix = report.get("recovery_prefix", {})
@@ -561,7 +715,7 @@ def holder_stage(stage, executable, private, env, report, log, name, ignored):
                                     birth, RECOVERY_OPERATION_ID)
                 service_recovery(listener, gate, consumer)
 
-        code = launch_test(executable, name, ignored, env, log, report, coordinate)
+        code = launch_test(executable, name, ignored, env, log, report, coordinate, observe_birth=True)
         report["outcome"] = test_outcome(log, code, name)
         # A failed consumer stays the primary failure even if the subsequent probe fails.
         try:
@@ -601,6 +755,7 @@ def hosted(crate, private, evidence, toolchain):
     summary.update(shell_exit=2, raw_failure_exit=None, shell_exit_mapped=False)
     private_created = False
     receipt_written = False
+    build_tree_confirmed = True
     receipt = evidence / "windows-witness-hosted.json"
 
     def write_receipt(mode):
@@ -633,6 +788,8 @@ def hosted(crate, private, evidence, toolchain):
     except Exception as error:
         code = str(error) if isinstance(error, Unavailable) else type(error).__name__
         summary["stop_reason"] = code
+        if isinstance(error, BuildTreeCleanupUnconfirmed):
+            build_tree_confirmed = False
         if isinstance(error, StageRejected):
             summary["raw_failure_exit"] = error.raw_failure_exit
             summary["shell_exit"], summary["shell_exit_mapped"] = shell_failure_exit(error.raw_failure_exit)
@@ -646,7 +803,7 @@ def hosted(crate, private, evidence, toolchain):
                   file=sys.stderr)
             summary["shell_exit"] = 2
         finally:
-            if private_created:
+            if private_created and build_tree_confirmed:
                 try:
                     shutil.rmtree(private)
                 except Exception as error:

@@ -69,14 +69,19 @@ def witness_route_controls(job):
     steps = job["steps"]
     index, = [index for index, step in enumerate(steps) if WITNESS_COMMAND in step.get("run", "")]
     consumer = steps[index]
-    variants = {
+    step_variants = {
         "probe_skipped_by_if": {**consumer, "if": "${{ false }}"},
         "probe_exit_hardcoded": {**consumer, "run": consumer["run"].replace(
             '"$code" >', '0 >', 1)},
     }
+    variants = {name: {**job, "steps": [*steps[:index], variant, *steps[index + 1:]]}
+                for name, variant in step_variants.items()}
+    variants.update({f"job_default_shell_{shell}": {**job, "defaults": {"run": {"shell": shell}}}
+                     for shell in ("pwsh", "cmd")})
     for name, variant in variants.items():
         try:
-            audit_artifact_step("windows_witness", {**job, "steps": [*steps[:index], variant, *steps[index + 1:]]})
+            audit_job_overrides("windows_witness", variant)
+            audit_artifact_step("windows_witness", variant)
         except ValueError:
             continue
         raise ValueError(f"Windows witness route mutation was accepted: {name}")
@@ -238,8 +243,16 @@ def audit_artifact_step(name, job):
     if admission.get("env") != {
         "SECTION32_SEALED_SHA256": "${{ steps.seal_artifact.outputs.sealed_sha256 }}",
         "SECTION32_SEAL_OUTCOME": "${{ steps.seal_artifact.outcome }}",
-    } or {"continue-on-error", "uses"} & (set(seal_step) | set(admission)):
+    } or {"continue-on-error", "uses", "shell"} & (set(seal_step) | set(admission)):
         raise ValueError(f"admission does not verify its own sealing result in {name}")
+
+
+def audit_job_overrides(name, job):
+    if {"strategy", "uses", "continue-on-error", "defaults"} & job.keys():
+        raise ValueError(f"job {name} has an extra execution route")
+    if any("shell" in step for step in job["steps"]):
+        raise ValueError(f"job {name} overrides the workflow Bash shell")
+
 
 def audit(workflows):
     admitted, excluded = {}, {}
@@ -276,8 +289,7 @@ def audit(workflows):
             if (job["runs-on"], job["timeout-minutes"], tuple(needs), job["if"]) != (
                     runner, minutes, predecessors, condition):
                 raise ValueError(f"runner, cap, dependency or attempt gate differs for {name}")
-            if {"strategy", "uses", "continue-on-error"} & job.keys():
-                raise ValueError(f"job {name} has an extra execution route")
+            audit_job_overrides(name, job)
             for step in job["steps"]:
                 uses = step.get("uses")
                 if not uses:

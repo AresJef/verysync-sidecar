@@ -2,7 +2,9 @@
 """Exercise the hosted witness with real Bash, pipes, sockets and owned fixtures."""
 import argparse
 from contextlib import ExitStack
+import ctypes
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -13,7 +15,7 @@ import subprocess
 import sys
 import tarfile
 import time
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 
 def load(path, name):
@@ -37,7 +39,7 @@ raise SystemExit(holder.holder(Path(sys.argv[2]), sys.argv[3], True))
 
 NEGATIVES = {
     "wrong-birth-first": {"birth_filetime": 1235},
-    "wrong-operation-first": {"operation_id": 101},
+    "wrong-operation-first": {"operation_id": 2},
     "missing-operation": {"operation_id": None},
     "wrong-pid": {"pid": 0},
     "wrong-handle": {"handle_label": "another-handle"},
@@ -56,10 +58,31 @@ RECOVERY_CASES = {"ok", "duplicate", "foreign-operation", "wrong-then-correct",
                   "write-error", "cleanup-error", *NEGATIVES}
 
 
+def diagnostic_snapshot(stage, first_id, first_sequence):
+    def event(sequence, name, detail):
+        return {"sequence": sequence, "elapsed_millis": sequence, "remaining_millis": 8000 - sequence,
+                "phase": "checking", "kind": {"event": name, "detail": detail}}
+
+    events = [event(0, "phase", "checking")]
+    if stage != "ordinary":
+        events.append(event(first_sequence, "download_staging_setup_failed", {
+            "attempt": 1, "staging_id": first_id, "cause": {"cause": "local_io"},
+            "raw_os_error": 32, "rollback_complete": True, "will_retry": stage == "recover",
+        }))
+    if stage != "held":
+        events.append(event(first_sequence + 1, "download_staging_ready", {
+            "attempt": 2 if stage == "recover" else 1, "staging_id": "b" * 32,
+        }))
+    return {"schema": 1, "operation_id": 1, "events": events, "omitted_events": 0,
+            "first_failure": None, "last_verified_read": None, "writes": {}, "completion": None}
+
+
 def emit_fixture_receipts(probe, stage, frame):
     _, label, _, extra = probe.STAGES[stage]
     evidence = Path(os.environ["SECTION32_DOWNLOAD_RECEIPTS"])
     body = int(stage != "held")
+    first_id = frame["staging_id"] if frame else "0" * 32
+    first_sequence = frame["sequence"] if frame else 3
     start = {"kind": "download_start", "operation": label, "phase": "controlled",
              "file": "item", "unix_ns": 1, "budget_ms": 8000}
     terminal = {**start, "kind": "download_end", "elapsed_ms": 2, "remaining_ms": 7998,
@@ -68,7 +91,7 @@ def emit_fixture_receipts(probe, stage, frame):
                 "service_body_arrivals": body, "service_responses": [], "client_body_observation": None,
                 "modifying_reply": None, "staged_bytes": 3 * body, "staging_retained": False,
                 "published": bool(body), "completion": None,
-                "sdk_diagnostics": {"operation_id": 1}, "sentinel_preserved": True,
+                "sdk_diagnostics": diagnostic_snapshot(stage, first_id, first_sequence), "sentinel_preserved": True,
                 "destination": {"sha256": probe.DATA_SHA256} if body else None}
     (evidence / f"download-{label}.jsonl").write_text(
         json.dumps(start) + "\n" + json.dumps(terminal) + "\n")
@@ -81,12 +104,11 @@ def emit_fixture_receipts(probe, stage, frame):
                   "fixture_pid": os.getpid(), "fixture_birth_filetime": 1234,
                   "holder_handle_label": os.environ["SECTION32_WITNESS_HANDLE_LABEL"],
                   "sdk_operation_id": frame["operation_id"] if body else 1,
-                  "first_staging_id": frame["staging_id"] if body else "0" * 32,
-                  "first_failure_sequence": frame["sequence"] if body else 3,
+                  "first_staging_id": first_id, "first_failure_sequence": first_sequence,
                   "failed_attempts": 1, "sdk_body_attempts": body, "service_body_arrivals": body,
                   "published": bool(body), "sentinel_preserved": True, "files_remaining": 1 + body}
         if body:
-            detail.update(final_staging_id="b" * 32, ready_sequence=4, ready_attempt=2,
+            detail.update(final_staging_id="b" * 32, ready_sequence=first_sequence + 1, ready_attempt=2,
                           all_failed_rolled_back=True, recovery_signal_sent=True, recovery_released=True,
                           output_bytes=3, output_sha256=probe.DATA_SHA256)
         else:
@@ -109,7 +131,7 @@ def consumer(probe, stage, case):
     frame = None
     if stage == "recover":
         frame = {"nonce": os.environ["SECTION32_WITNESS_COORD_NONCE"],
-                 "pid": os.getpid(), "birth_filetime": 1234, "operation_id": 100,
+                 "pid": os.getpid(), "birth_filetime": 1234, "operation_id": 1,
                  "handle_label": os.environ["SECTION32_WITNESS_HANDLE_LABEL"],
                  "attempt": 1, "staging_id": "a" * 32, "cause": "local_io", "os_code": 32,
                  "rollback_complete": True, "will_retry": True, "sequence": 3,
@@ -123,13 +145,13 @@ def consumer(probe, stage, case):
         if case in RECOVERY_CASES:
             if case == "wrong-then-correct":
                 assert exchange(frame | {"birth_filetime": 1235}) == {"recovery_released": False}
-                assert exchange(frame | {"operation_id": 101}) == {"recovery_released": False}
+                assert exchange(frame | {"operation_id": 2}) == {"recovery_released": False}
             answer = exchange(frame)
             assert answer["recovery_released"] is True and answer["closed_ns"] < answer["deadline_ns"]
             if case == "duplicate":
                 assert exchange(frame) == {"recovery_released": False}
             if case == "foreign-operation":
-                assert exchange(frame | {"operation_id": 101}) == {"recovery_released": False}
+                assert exchange(frame | {"operation_id": 2}) == {"recovery_released": False}
             (Path(os.environ["SECTION32_WITNESS_LOCK_ROOT"]) / "out").write_bytes(b"abc")
     if case == "seven" and stage == "ordinary":
         return 7
@@ -163,7 +185,7 @@ def fixture(probe, script, root, case):
     if case == "existing-private":
         private.mkdir()
         (private / "external-sentinel").write_bytes(b"keep this existing directory")
-    if case == "build-timeout":
+    if case in {"build-timeout", "build-root-first"}:
         with tarfile.open(crate, "w:gz") as archive:
             archive.add(image, arcname="fixture/owned-fixture.exe")
 
@@ -184,7 +206,8 @@ def fixture(probe, script, root, case):
             argv = [sys.executable, "-B", "-c",
                     "import subprocess,sys,time; "
                     "child=subprocess.Popen([sys.executable,'-B','-c','import time; time.sleep(60)']); "
-                    "print(child.pid,flush=True); time.sleep(60)"]
+                    "print('descendant:',child.pid,flush=True); time.sleep(float(sys.argv[1]))",
+                    "0" if case == "build-root-first" else "60"]
         elif "--win32-fixture" in argv:
             argv = [sys.executable, "-B", "-c", HOLDER, probe.live.__file__, argv[-3], argv[-2]]
         elif argv[0] == str(image):
@@ -238,7 +261,12 @@ def fixture(probe, script, root, case):
 
     def check_build_cleanup(process):
         nonlocal terminated_descendant
-        descendant = int((private / "build.log").read_text().strip())
+        label, raw_pid = (private / "build.log").read_text().split()
+        assert label == "descendant:"
+        descendant = int(raw_pid)
+        if case == "build-root-first":
+            assert process.poll() == 0
+            os.kill(descendant, 0)  # The ordinary root exit left a live process group member.
         stop_tree(process)
         deadline = time.monotonic() + 2
         while True:
@@ -260,13 +288,12 @@ def fixture(probe, script, root, case):
             (probe.platform, "system", lambda: "Darwin" if case == "wrong-platform" else "Windows"),
             (probe.platform, "machine", lambda: "ARM64"),
             (probe.platform, "version", lambda: "10.0.22621"),
-            (probe, "compile_own", compile_own if case == "build-timeout" else lambda *_: image),
+            (probe, "compile_own", compile_own if case in {"build-timeout", "build-root-first"} else lambda *_: image),
             (probe, "BUILD_TIMEOUT_SECONDS", 1),
             (probe, "stop_build_tree", check_build_cleanup),
             (probe.subprocess, "Popen", start),
             (probe, "launch_test", exit_override),
             (probe, "consumer_birth_filetime", lambda process: 1234),
-            (probe, "RECOVERY_OPERATION_ID", 100),
             (probe.shutil, "rmtree", remove_private),
             (probe.os, "fsync", check_disk),
             (probe.Holder, "command", observe_command),
@@ -280,7 +307,7 @@ def fixture(probe, script, root, case):
         assert (private / "external-sentinel").read_bytes() == b"keep this existing directory"
     else:
         assert not private.exists()
-    if case == "build-timeout":
+    if case in {"build-timeout", "build-root-first"}:
         assert terminated_descendant is not None
     return code
 
@@ -291,6 +318,9 @@ def bash_case(probe_path, script, root, case, expected):
         (root / "evidence").touch()
         argv = [sys.executable, "-B", str(probe_path), str(root / "fixture.crate"),
                 str(root / "private"), str(root / "evidence"), "1.85.0"]
+    elif case == "probe-not-started":
+        (root / "evidence").mkdir()
+        argv = ["/bin/bash", "-c", "exit 7"]
     else:
         argv = [sys.executable, "-B", str(script), str(probe_path), str(root), "--case", case]
     completed = subprocess.run(
@@ -300,8 +330,14 @@ def bash_case(probe_path, script, root, case, expected):
     assert completed.returncode == expected and completed.stdout.strip() == str(expected), completed
     assert str(root) not in completed.stderr and "Traceback" not in completed.stderr, completed
     path = root / "evidence/windows-witness-hosted.json"
-    if case in {"entry-error", "write-error"}:
+    if case != "entry-error":
+        (root / "evidence/exit-windows-witness.json").write_text(json.dumps({
+            "stage": "windows-witness", "exit": expected,
+        }))
+    if case in {"entry-error", "write-error", "probe-not-started"}:
         assert not path.is_file()
+        if case == "write-error":
+            path.rmdir()  # Keep the real Bash receipt and files written before the hosted write failed.
         return {"case": case, "bash_exit": expected, "receipt_written": False}
     summary = json.loads(path.read_bytes())
     assert summary["shell_exit"] == expected, summary
@@ -309,14 +345,12 @@ def bash_case(probe_path, script, root, case, expected):
            "held-wide": 2147942430, "held-pipe-wide": 512, "recover-wide": 256}
     assert summary["raw_failure_exit"] == (7 if case in NEGATIVES else raw.get(case)), summary
     assert summary["shell_exit_mapped"] is (expected == 86), summary
-    (root / "evidence/exit-windows-witness.json").write_text(json.dumps({
-        "stage": "windows-witness", "exit": expected,
-    }))
     result = {"case": case, "bash_exit": expected, "raw_failure_exit": summary["raw_failure_exit"],
               "states": [summary[stage] for stage in ("ordinary", "held", "recover")]}
     expected_states = ["passed", "passed", "passed"] if expected == 0 else ["failed", "not_run", "not_run"]
     early_failures = {"wrong-platform": "windows_arm64_runner_required",
-                      "existing-private": "FileExistsError", "build-timeout": "TimeoutExpired"}
+                      "existing-private": "FileExistsError", "build-timeout": "TimeoutExpired",
+                      "build-root-first": "exactly_one_own_consumer_required"}
     if case in early_failures:
         expected_states = ["not_run"] * 3
         assert summary["stop_reason"] == early_failures[case]
@@ -342,6 +376,172 @@ def bash_case(probe_path, script, root, case, expected):
     return result
 
 
+def windows_job_control(probe, root, scenario):
+    root.mkdir()
+    evidence, private, crate = (root / name for name in ("evidence", "private", "fixture.crate"))
+    crate.touch()
+    argv = ["cargo", "+1.85.0", "test"]
+    events = []
+    build_code = None
+    configured = False
+    assigned = False
+    remaining = iter([2, 0] if scenario == "root-first" else [1] if scenario == "active-timeout" else [0])
+
+    class CommandPipe(io.BytesIO):
+        def write(self, data):
+            assert assigned and events[-1] == "assign"
+            assert json.loads(data) == argv and data.endswith(b"\n")
+            events.append("command")
+            return super().write(data)
+
+    child = Mock(pid=123)
+    child.stdin = CommandPipe()
+    child._handle = MagicMock()
+    child._handle.__int__.return_value = 303
+    child._handle.Close.side_effect = lambda: events.append("close-process")
+    child.poll.return_value = None
+    child.kill.side_effect = lambda: events.append("kill-unassigned")
+
+    def wait(timeout):
+        assert timeout > 0 or scenario == "active-timeout"
+        if "terminate" in events:
+            events.append("reap")
+            return 0
+        assert child.stdin.closed
+        events.append("wait")
+        if scenario == "timeout":
+            raise subprocess.TimeoutExpired("owned trampoline", timeout)
+        if scenario == "wait-exception":
+            raise RuntimeError("synthetic wait exception")
+        if scenario == "root-first":
+            child.poll.return_value = 0
+        return 7 if scenario == "nonzero" else 0
+
+    child.wait.side_effect = wait
+    kernel = Mock()
+
+    def create(security, name):
+        assert (security, name) == (None, None)
+        events.append("create")
+        return 404
+
+    def configure(handle, info, buf, size):
+        nonlocal configured
+        assert (handle, info, size) == (404, 9, 144)
+        assert ctypes.sizeof(probe.JobExtendedLimits) == 144
+        limits = ctypes.cast(buf, ctypes.POINTER(probe.JobExtendedLimits)).contents
+        assert limits.BasicLimitInformation.LimitFlags == 0x2000
+        events.append("configure")
+        configured = True
+        return 1
+
+    def launch(command, **kwargs):
+        assert configured and not assigned and not events.count("command")
+        assert command[:6] == [sys.executable, "-I", "-S", "-B", "-c", command[-1]]
+        assert "json.loads(sys.stdin.readline())" in command[-1]
+        assert kwargs["stdin"] == subprocess.PIPE and "creationflags" not in kwargs
+        events.append("launch")
+        return child
+
+    def assign(job, process_handle):
+        nonlocal assigned
+        assert (job, process_handle) == (404, 303)
+        assert events[-1] == "launch" and child.stdin.getvalue() == b""
+        events.append("assign")
+        assigned = scenario != "assign-failed"
+        return int(assigned)
+
+    def terminate(handle, exit_code):
+        assert (handle, exit_code) == (404, 1)
+        if scenario == "root-first":
+            assert child.poll() == 0 and "wait" in events
+        events.append("terminate")
+        return int(scenario != "terminate-failed")
+
+    def query(handle, info, buf, size, returned):
+        assert (handle, info, size, returned) == (404, 1, 48, None)
+        assert ctypes.sizeof(probe.JobBasicAccounting) == 48
+        assert "terminate" in events
+        if scenario == "query-failed":
+            events.append("query-failed")
+            return 0
+        active = next(remaining)
+        ctypes.cast(buf, ctypes.POINTER(probe.JobBasicAccounting)).contents.ActiveProcesses = active
+        events.append(f"active={active}")
+        return 1
+
+    def close(handle):
+        assert handle == 404
+        events.append("close-job")
+        return int(scenario != "close-failed")
+
+    kernel.CreateJobObjectW.side_effect = create
+    kernel.SetInformationJobObject.side_effect = configure
+    kernel.AssignProcessToJobObject.side_effect = assign
+    kernel.TerminateJobObject.side_effect = terminate
+    kernel.QueryInformationJobObject.side_effect = query
+    kernel.CloseHandle.side_effect = close
+
+    def compile_model(_crate, workspace, _toolchain):
+        nonlocal build_code
+        with (workspace / "build.log").open("xb") as log:
+            build_code = probe.run_windows_build(argv, workspace, log,
+                                                 job_factory=lambda: probe.WindowsBuildJob(kernel))
+        if build_code:
+            raise probe.StageRejected("build", {"consumer_exit": build_code, "reason": "cargo_nonzero"})
+        raise probe.Unavailable("exactly_one_own_consumer_required")
+
+    cleanup_failed = scenario in {"assign-failed", "terminate-failed", "query-failed",
+                                  "active-timeout", "close-failed"}
+    expected = {"timeout": "TimeoutExpired", "wait-exception": "RuntimeError",
+                "nonzero": "build_cargo_nonzero"}.get(scenario, "exactly_one_own_consumer_required")
+    if cleanup_failed:
+        expected = "build_tree_cleanup_unconfirmed"
+    remove = probe.shutil.rmtree
+
+    def remove_after_accounting(path):
+        assert not cleanup_failed
+        assert events.index("active=0") < events.index("close-process")
+        events.append("remove-private")
+        remove(path)
+
+    with ExitStack() as patches:
+        for target, key, value in (
+            (probe.platform, "system", lambda: "Windows"),
+            (probe.platform, "machine", lambda: "ARM64"),
+            (probe.platform, "version", lambda: "10.0.22621"),
+            (probe, "compile_own", compile_model),
+            (probe, "BUILD_CLEANUP_TIMEOUT_SECONDS", 0 if scenario == "active-timeout" else 5),
+            (probe.subprocess, "Popen", launch),
+            (probe.shutil, "rmtree", remove_after_accounting),
+        ):
+            patches.enter_context(patch.object(target, key, value))
+        exit_code = probe.hosted(crate, private, evidence, "1.85.0")
+
+    assert exit_code == (7 if scenario == "nonzero" else 2)
+    receipt = json.loads((evidence / "windows-witness-hosted.json").read_bytes())
+    assert receipt["stop_reason"] == expected and receipt["shell_exit"] == exit_code
+    assert private.exists() is cleanup_failed and ("remove-private" in events) is not cleanup_failed
+    assert events.index("terminate") < events.index("close-job") < events.index("reap")
+    assert events.index("reap") < events.index("close-process")
+    if scenario == "root-first":
+        assert events.index("active=2") < events.index("active=0")
+    if scenario == "assign-failed":
+        assert "command" not in events and "kill-unassigned" in events
+    else:
+        assert events.index("assign") < events.index("command") < events.index("terminate")
+    if scenario in ("normal", "root-first"):
+        assert build_code == 0
+    if cleanup_failed:
+        # The model has no real Windows processes. The retained directory was observed above.
+        remove(private)
+    (evidence / "exit-windows-witness.json").write_text(json.dumps({
+        "stage": "windows-witness", "exit": exit_code,
+    }))
+    return {"case": f"windows-job-{scenario}", "driver_exit": exit_code, "build_exit": build_code,
+            "reason": expected, "retained_when_unconfirmed": cleanup_failed, "events": events}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("probe", type=Path)
@@ -363,10 +563,14 @@ def main():
              "bool-true": 2, "bool-false": 2, "held-wide": 86, "held-pipe-wide": 86, "recover-wide": 86,
              "entry-error": 2, "write-error": 2, "duplicate": 0, "foreign-operation": 0,
              "wrong-then-correct": 0, "wrong-platform": 2, "existing-private": 2,
-             "build-timeout": 2, "cleanup-error": 2,
+             "build-timeout": 2, "build-root-first": 2, "cleanup-error": 2, "probe-not-started": 7,
              **dict.fromkeys(NEGATIVES, 7)}
-    print(json.dumps([bash_case(path, here, args.output / name, name, status)
-                      for name, status in cases.items()], indent=2, sort_keys=True))
+    results = [bash_case(path, here, args.output / name, name, status) for name, status in cases.items()]
+    results.extend(windows_job_control(probe, args.output / f"windows-job-{scenario}", scenario)
+                   for scenario in ("normal", "nonzero", "root-first", "timeout", "wait-exception",
+                                    "assign-failed", "terminate-failed", "query-failed",
+                                    "active-timeout", "close-failed"))
+    print(json.dumps(results, indent=2, sort_keys=True))
     return 0
 
 
