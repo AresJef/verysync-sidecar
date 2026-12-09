@@ -288,7 +288,8 @@ def fixture(probe, script, root, case):
             (probe.platform, "system", lambda: "Darwin" if case == "wrong-platform" else "Windows"),
             (probe.platform, "machine", lambda: "ARM64"),
             (probe.platform, "version", lambda: "10.0.22621"),
-            (probe, "compile_own", compile_own if case in {"build-timeout", "build-root-first"} else lambda *_: image),
+            (probe, "compile_own", compile_own if case in {"build-timeout", "build-root-first", "build-invalid-package"}
+             else lambda *_: image),
             (probe, "BUILD_TIMEOUT_SECONDS", 1),
             (probe, "stop_build_tree", check_build_cleanup),
             (probe.subprocess, "Popen", start),
@@ -309,6 +310,8 @@ def fixture(probe, script, root, case):
         assert not private.exists()
     if case in {"build-timeout", "build-root-first"}:
         assert terminated_descendant is not None
+    if case == "build-invalid-package":
+        assert not children
     return code
 
 
@@ -350,7 +353,8 @@ def bash_case(probe_path, script, root, case, expected):
     expected_states = ["passed", "passed", "passed"] if expected == 0 else ["failed", "not_run", "not_run"]
     early_failures = {"wrong-platform": "windows_arm64_runner_required",
                       "existing-private": "FileExistsError", "build-timeout": "TimeoutExpired",
-                      "build-root-first": "exactly_one_own_consumer_required"}
+                      "build-root-first": "exactly_one_own_consumer_required",
+                      "build-invalid-package": "ReadError"}
     if case in early_failures:
         expected_states = ["not_run"] * 3
         assert summary["stop_reason"] == early_failures[case]
@@ -385,7 +389,8 @@ def windows_job_control(probe, root, scenario):
     build_code = None
     configured = False
     assigned = False
-    remaining = iter([2, 0] if scenario == "root-first" else [1] if scenario == "active-timeout" else [0])
+    remaining = iter([2, 0] if scenario in {"root-first", "interrupt-sleep"}
+                     else [1] if scenario == "active-timeout" else [0])
 
     class CommandPipe(io.BytesIO):
         def write(self, data):
@@ -406,6 +411,8 @@ def windows_job_control(probe, root, scenario):
         assert timeout > 0 or scenario == "active-timeout"
         if "terminate" in events:
             events.append("reap")
+            if scenario == "interrupt-reap":
+                raise KeyboardInterrupt
             return 0
         assert child.stdin.closed
         events.append("wait")
@@ -462,6 +469,9 @@ def windows_job_control(probe, root, scenario):
         assert (handle, info, size, returned) == (404, 1, 48, None)
         assert ctypes.sizeof(probe.JobBasicAccounting) == 48
         assert "terminate" in events
+        if scenario == "interrupt-query":
+            events.append("interrupt-query")
+            raise KeyboardInterrupt
         if scenario == "query-failed":
             events.append("query-failed")
             return 0
@@ -473,7 +483,14 @@ def windows_job_control(probe, root, scenario):
     def close(handle):
         assert handle == 404
         events.append("close-job")
+        if scenario == "interrupt-close":
+            raise KeyboardInterrupt
         return int(scenario != "close-failed")
+
+    def interrupt_sleep(_seconds):
+        assert events[-1] == "active=2"
+        events.append("interrupt-sleep")
+        raise KeyboardInterrupt
 
     kernel.CreateJobObjectW.side_effect = create
     kernel.SetInformationJobObject.side_effect = configure
@@ -482,17 +499,19 @@ def windows_job_control(probe, root, scenario):
     kernel.QueryInformationJobObject.side_effect = query
     kernel.CloseHandle.side_effect = close
 
-    def compile_model(_crate, workspace, _toolchain):
+    def compile_model(_crate, workspace, _toolchain, build_tree):
         nonlocal build_code
         with (workspace / "build.log").open("xb") as log:
-            build_code = probe.run_windows_build(argv, workspace, log,
+            log.write(b"owned modeled build output\n")
+            build_code = probe.run_windows_build(argv, workspace, log, build_tree,
                                                  job_factory=lambda: probe.WindowsBuildJob(kernel))
         if build_code:
             raise probe.StageRejected("build", {"consumer_exit": build_code, "reason": "cargo_nonzero"})
         raise probe.Unavailable("exactly_one_own_consumer_required")
 
-    cleanup_failed = scenario in {"assign-failed", "terminate-failed", "query-failed",
-                                  "active-timeout", "close-failed"}
+    cleanup_failed = (scenario.startswith("interrupt-")
+                      or scenario in {"assign-failed", "terminate-failed", "query-failed",
+                                      "active-timeout", "close-failed"})
     expected = {"timeout": "TimeoutExpired", "wait-exception": "RuntimeError",
                 "nonzero": "build_cargo_nonzero"}.get(scenario, "exactly_one_own_consumer_required")
     if cleanup_failed:
@@ -500,7 +519,6 @@ def windows_job_control(probe, root, scenario):
     remove = probe.shutil.rmtree
 
     def remove_after_accounting(path):
-        assert not cleanup_failed
         assert events.index("active=0") < events.index("close-process")
         events.append("remove-private")
         remove(path)
@@ -516,6 +534,8 @@ def windows_job_control(probe, root, scenario):
             (probe.shutil, "rmtree", remove_after_accounting),
         ):
             patches.enter_context(patch.object(target, key, value))
+        if scenario == "interrupt-sleep":
+            patches.enter_context(patch.object(probe.time, "sleep", interrupt_sleep))
         exit_code = probe.hosted(crate, private, evidence, "1.85.0")
 
     assert exit_code == (7 if scenario == "nonzero" else 2)
@@ -526,6 +546,10 @@ def windows_job_control(probe, root, scenario):
     assert events.index("reap") < events.index("close-process")
     if scenario == "root-first":
         assert events.index("active=2") < events.index("active=0")
+    if scenario.startswith("interrupt-"):
+        point = {"interrupt-close": "close-job", "interrupt-reap": "reap"}.get(scenario, scenario)
+        assert point in events
+        assert (private / "build.log").read_bytes() == b"owned modeled build output\n"
     if scenario == "assign-failed":
         assert "command" not in events and "kill-unassigned" in events
     else:
@@ -563,13 +587,15 @@ def main():
              "bool-true": 2, "bool-false": 2, "held-wide": 86, "held-pipe-wide": 86, "recover-wide": 86,
              "entry-error": 2, "write-error": 2, "duplicate": 0, "foreign-operation": 0,
              "wrong-then-correct": 0, "wrong-platform": 2, "existing-private": 2,
-             "build-timeout": 2, "build-root-first": 2, "cleanup-error": 2, "probe-not-started": 7,
+             "build-timeout": 2, "build-root-first": 2, "build-invalid-package": 2,
+             "cleanup-error": 2, "probe-not-started": 7,
              **dict.fromkeys(NEGATIVES, 7)}
     results = [bash_case(path, here, args.output / name, name, status) for name, status in cases.items()]
     results.extend(windows_job_control(probe, args.output / f"windows-job-{scenario}", scenario)
                    for scenario in ("normal", "nonzero", "root-first", "timeout", "wait-exception",
                                     "assign-failed", "terminate-failed", "query-failed",
-                                    "active-timeout", "close-failed"))
+                                    "active-timeout", "close-failed", "interrupt-sleep",
+                                    "interrupt-query", "interrupt-close", "interrupt-reap"))
     print(json.dumps(results, indent=2, sort_keys=True))
     return 0
 

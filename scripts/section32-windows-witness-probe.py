@@ -264,6 +264,11 @@ class BuildTreeCleanupUnconfirmed(Unavailable):
         super().__init__("build_tree_cleanup_unconfirmed")
 
 
+class BuildTreeState:
+    def __init__(self):
+        self.confirmed = True  # No build has started.
+
+
 def require_build_cleanup(condition):
     if not condition:
         raise BuildTreeCleanupUnconfirmed()
@@ -327,10 +332,12 @@ class WindowsBuildJob:
         require_build_cleanup(self.kernel.CloseHandle(self.handle))
 
 
-def run_windows_build(argv, source, log, *, job_factory=None):
+def run_windows_build(argv, source, log, build_tree, *, job_factory=None):
+    build_tree.confirmed = False
     job = (job_factory or WindowsBuildJob)()
     child = None
     assigned = False
+    interrupted = False
     try:
         # Isolated Python blocks on the pipe before Cargo can create any descendants.
         # Forward the signed spelling of the full 32-bit Windows exit code.
@@ -344,6 +351,9 @@ def run_windows_build(argv, source, log, *, job_factory=None):
         with child.stdin:
             live.pipewrite(child.stdin, argv)
         return child.wait(timeout=BUILD_TIMEOUT_SECONDS)
+    except BaseException as error:
+        interrupted = not isinstance(error, Exception)
+        raise
     finally:
         try:
             try:
@@ -368,6 +378,8 @@ def run_windows_build(argv, source, log, *, job_factory=None):
                             child._handle.Close()
                 except Exception as error:
                     raise BuildTreeCleanupUnconfirmed() from error
+        if assigned and not interrupted:
+            build_tree.confirmed = True
 
 
 def stop_build_tree(child):
@@ -394,16 +406,23 @@ def stop_build_tree(child):
         raise BuildTreeCleanupUnconfirmed() from error
 
 
-def run_posix_build(argv, source, log):
+def run_posix_build(argv, source, log, build_tree):
+    build_tree.confirmed = False
     child = subprocess.Popen(argv, cwd=source, stdin=subprocess.DEVNULL, stdout=log,
                              stderr=subprocess.STDOUT, start_new_session=True)
+    interrupted = False
     try:
         return child.wait(timeout=BUILD_TIMEOUT_SECONDS)
+    except BaseException as error:
+        interrupted = not isinstance(error, Exception)
+        raise
     finally:
         stop_build_tree(child)
+        if not interrupted:
+            build_tree.confirmed = True
 
 
-def compile_own(crate, private, toolchain):
+def compile_own(crate, private, toolchain, build_tree):
     spec = importlib.util.spec_from_file_location("preparation", HERE / "prepare-production-run.py")
     prep = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(prep)
@@ -414,7 +433,7 @@ def compile_own(crate, private, toolchain):
             "--message-format=json", "--target-dir", str(build)]
     with (private / "build.log").open("xb") as log:
         run_build = run_windows_build if os.name == "nt" else run_posix_build
-        code = run_build(argv, source, log)
+        code = run_build(argv, source, log, build_tree)
     if code:
         raise StageRejected("build", {"consumer_exit": code, "reason": "cargo_nonzero"})
     executables = set()
@@ -755,7 +774,7 @@ def hosted(crate, private, evidence, toolchain):
     summary.update(shell_exit=2, raw_failure_exit=None, shell_exit_mapped=False)
     private_created = False
     receipt_written = False
-    build_tree_confirmed = True
+    build_tree = BuildTreeState()
     receipt = evidence / "windows-witness-hosted.json"
 
     def write_receipt(mode):
@@ -772,7 +791,7 @@ def hosted(crate, private, evidence, toolchain):
         private_created = True
         need(summary["platform"] == "Windows" and summary["architecture"].lower() in ("arm64", "aarch64"),
              "windows_arm64_runner_required")
-        executable = compile_own(crate.resolve(strict=True), private, toolchain)
+        executable = compile_own(crate.resolve(strict=True), private, toolchain, build_tree)
         machine = pe_metadata(executable, False)
         summary["consumer_image_preflight"] = {"exe_sha256": hashed(executable), "machine": machine}
         need(machine == ARM64, "consumer_image_not_arm64")
@@ -785,12 +804,16 @@ def hosted(crate, private, evidence, toolchain):
             stage_run(stage, executable, private, evidence, env, report)
             summary[stage] = "passed"
         summary["shell_exit"] = 0
-    except Exception as error:
-        code = str(error) if isinstance(error, Unavailable) else type(error).__name__
+    except BaseException as error:
+        if not build_tree.confirmed:
+            code = "build_tree_cleanup_unconfirmed"
+            summary["shell_exit"] = 2
+        elif not isinstance(error, Exception):
+            raise
+        else:
+            code = str(error) if isinstance(error, Unavailable) else type(error).__name__
         summary["stop_reason"] = code
-        if isinstance(error, BuildTreeCleanupUnconfirmed):
-            build_tree_confirmed = False
-        if isinstance(error, StageRejected):
+        if build_tree.confirmed and isinstance(error, StageRejected):
             summary["raw_failure_exit"] = error.raw_failure_exit
             summary["shell_exit"], summary["shell_exit_mapped"] = shell_failure_exit(error.raw_failure_exit)
         print(f"Section 32 Windows witness stopped: {code}.", file=sys.stderr)
@@ -803,7 +826,7 @@ def hosted(crate, private, evidence, toolchain):
                   file=sys.stderr)
             summary["shell_exit"] = 2
         finally:
-            if private_created and build_tree_confirmed:
+            if private_created and build_tree.confirmed:
                 try:
                     shutil.rmtree(private)
                 except Exception as error:

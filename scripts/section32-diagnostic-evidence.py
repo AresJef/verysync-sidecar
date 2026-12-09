@@ -494,33 +494,49 @@ def crosscheck_windows_witness(files, exits):
     exit_present = "exit-windows-witness.json" in files
     hosted = decoded(files[HOSTED_WITNESS]) if HOSTED_WITNESS in files else None
     code = exits["windows-witness"]
+    recovery_label = "native-windows-same-call-recovery"
+    hosted_markers = {HELD_WITNESS, RECOVERY_WITNESS, f"download-{recovery_label}.jsonl",
+                      f"wire-{recovery_label}.json"}
     if hosted is not None:
         require(exit_present and hosted["shell_exit"] == code, "invalid_schema")
-    elif exit_present or HELD_WITNESS in files or RECOVERY_WITNESS in files:
+    elif exit_present or hosted_markers & files.keys():
         require(exit_present and bounded(code, 1, 255), "invalid_schema")
     else:
         return  # Legacy or ordinary-only evidence without a hosted driver.
 
-    for stage, label, name in (
-        ("ordinary", "windows-witness-ordinary", None),
-        ("held", "native-windows-os32-before-body", HELD_WITNESS),
-        ("recover", "native-windows-same-call-recovery", RECOVERY_WITNESS),
+    for stage, label, name, expected_body in (
+        ("ordinary", "windows-witness-ordinary", None, 1),
+        ("held", "native-windows-os32-before-body", HELD_WITNESS, 0),
+        ("recover", recovery_label, RECOVERY_WITNESS, 1),
     ):
         journal = f"download-{label}.jsonl"
-        stage_files = {journal, f"wire-{label}.json"}
+        wire_name = f"wire-{label}.json"
+        stage_files = {journal, wire_name}
         if name is not None:
             stage_files.add(name)
         rows = json_records(journal, files[journal]) if journal in files else []
-        if hosted is not None:
-            state = hosted[stage]
-            if state == "passed":
-                require(stage_files <= files.keys() and len(rows) == 2, "invalid_schema")
-            elif state == "not_run":
-                require(not stage_files & files.keys(), "invalid_schema")
+        end = rows[1] if len(rows) == 2 else None
+        wire = decoded(files[wire_name]) if wire_name in files else None
+        witness = decoded(files[name]) if name in files else None
+        state = hosted[stage] if hosted is not None else None
+        if state == "passed":
+            require(stage_files <= files.keys() and end is not None, "invalid_schema")
+            body_count = fixed(expected_body)
+            require(body_count(wire["body_gets"]), "invalid_schema")
+            for row in (end,) if witness is None else (end, witness):
+                require(body_count(row["sdk_body_attempts"])
+                        and body_count(row["service_body_arrivals"])
+                        and row["published"] is bool(expected_body)
+                        and row["sentinel_preserved"] is True, "invalid_schema")
+        elif state == "not_run":
+            require(not stage_files & files.keys(), "invalid_schema")
+        elif end is not None and wire is not None:
+            arrivals, gets = end["service_body_arrivals"], wire["body_gets"]
+            if arrivals is not None and gets is not None:
+                require(type(arrivals) is int and arrivals >= 0 and fixed(arrivals)(gets), "invalid_schema")
 
-        if name not in files:
+        if witness is None:
             continue
-        witness = decoded(files[name])
         if hosted is not None:
             observation = hosted[f"{stage}_observation"]
             for source, target in (("consumer_pid", "fixture_pid"), ("consumer_birth_filetime", "fixture_birth_filetime"),
@@ -533,8 +549,8 @@ def crosscheck_windows_witness(files, exits):
                                        ("handle_label", "holder_handle_label"), ("operation_id", "sdk_operation_id"),
                                        ("staging_id", "first_staging_id"), ("sequence", "first_failure_sequence")):
                     require(prefix[source] == witness[target], "invalid_schema")
-        if len(rows) == 2:
-            download_trace_matches_witness(rows[1], witness, stage == "recover")
+        if end is not None:
+            download_trace_matches_witness(end, witness, stage == "recover")
 
 
 def shape_specialty(lane, name, rows):
