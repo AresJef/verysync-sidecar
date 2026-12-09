@@ -101,7 +101,7 @@ impl Client {
             if options.expected_sha256.is_some_and(|expected| expected != version.sha256) {
                 return Err(rejected("the source SHA-256 differs from the expected version"));
             }
-            let (staging, file) = prepare_staging(&context, || {
+            let (staging, file) = prepare_staging(&context, windows_sharing_retry_delay, || {
                 let output_path = destination.to_path_buf();
                 async move {
                     tokio::task::spawn_blocking(move || DownloadStaging::allocate(&output_path))
@@ -310,12 +310,13 @@ impl Client {
 
 async fn prepare_staging<F>(
     context: &OperationContext,
+    retry_delay: impl Fn(&Error, usize) -> Option<Duration>,
     mut prepare: impl FnMut() -> F,
 ) -> Result<(DownloadStaging, File)>
 where
     F: Future<Output = std::result::Result<(DownloadStaging, File), StagingSetupFailure>>,
 {
-    let mut retries = 0;
+    let mut attempt = 0_u16;
     loop {
         if tokio::time::Instant::now() >= context.deadline {
             return Err(Error::Timeout {
@@ -330,17 +331,27 @@ where
                 operation: DOWNLOAD,
             });
         }
+        attempt = attempt.saturating_add(1);
         let failure = match prepare().await {
-            Ok(prepared) => return Ok(prepared),
+            Ok((staging, file)) => {
+                context.note_download_staging_ready(attempt, staging.token());
+                return Ok((staging, file));
+            }
             Err(failure) => failure,
         };
-        let Some(delay) = windows_sharing_retry_delay(&failure.error, retries) else {
+        let delay = retry_delay(&failure.error, usize::from(attempt - 1)).filter(|delay| {
+            failure.rollback_complete && tokio::time::Instant::now() + *delay < context.deadline
+        });
+        context.note_download_staging_setup_failed(
+            attempt,
+            failure.staging_id,
+            &failure.error,
+            failure.rollback_complete,
+            delay.is_some(),
+        );
+        let Some(delay) = delay else {
             return Err(failure.error);
         };
-        if !failure.rollback_complete || tokio::time::Instant::now() + delay >= context.deadline {
-            return Err(failure.error);
-        }
-        retries += 1;
         tokio::time::sleep(delay).await;
     }
 }
@@ -348,17 +359,24 @@ where
 fn windows_sharing_retry_delay(error: &Error, retries: usize) -> Option<Duration> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
-
-        const DELAYS_MS: [u64; 8] = [10, 20, 40, 80, 160, 320, 640, 1000];
-        if matches!(error, Error::LocalIo { source, .. }
-            if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
-        {
-            return DELAYS_MS.get(retries).copied().map(Duration::from_millis);
-        }
+        sharing_retry_delay(error, retries)
     }
     #[cfg(not(windows))]
-    let _ = (error, retries);
+    {
+        let _ = (error, retries);
+        None
+    }
+}
+
+#[cfg(any(windows, test))]
+fn sharing_retry_delay(error: &Error, retries: usize) -> Option<Duration> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const DELAYS_MS: [u64; 8] = [10, 20, 40, 80, 160, 320, 640, 1000];
+    if matches!(error, Error::LocalIo { source, .. }
+        if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+    {
+        return DELAYS_MS.get(retries).copied().map(Duration::from_millis);
+    }
     None
 }
 
@@ -481,7 +499,257 @@ fn local(operation: &'static str, source: io::Error) -> Error {
 #[cfg(test)]
 mod publication_tests {
     use super::*;
-    use crate::OperationOptions;
+    use crate::{
+        DownloadStagingToken, OperationDiagnosticCause, OperationDiagnosticEvent,
+        OperationDiagnosticEventKind, OperationDiagnosticSnapshot, OperationDiagnostics,
+        OperationOptions,
+    };
+    use tokio::time::Instant;
+
+    fn can_release_staging_lock(
+        snapshot: &OperationDiagnosticSnapshot,
+        operation_id: u64,
+        token: DownloadStagingToken,
+        deadline: Instant,
+        observed_at: Instant,
+    ) -> bool {
+        operation_id != 0
+            && snapshot.operation_id == Some(operation_id)
+            && observed_at < deadline
+            && snapshot
+                .events
+                .windows(2)
+                .all(|pair| pair[0].sequence < pair[1].sequence)
+            && matches!(
+                snapshot.events.iter().find(|event| matches!(
+                    event.kind, OperationDiagnosticEventKind::DownloadStagingSetupFailed { .. }
+                )),
+                Some(OperationDiagnosticEvent {
+                    remaining_millis: 1..,
+                    kind: OperationDiagnosticEventKind::DownloadStagingSetupFailed {
+                        attempt: 1,
+                        staging_id: Some(observed),
+                        cause: OperationDiagnosticCause::LocalIo,
+                        raw_os_error: Some(32),
+                        rollback_complete: true,
+                        will_retry: true,
+                    },
+                    ..
+                }) if *observed == token
+            )
+    }
+
+    // This synthetic coordination test exercises the SDK contract on macOS.
+    // The owned gate stands in for the original Windows handle.
+    #[tokio::test(flavor = "current_thread")]
+    async fn staging_failure_can_be_observed_before_releasing_the_same_operation() -> Result<()> {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("selected.bin");
+        let diagnostics = OperationDiagnostics::new();
+        let context = OperationOptions::new(Duration::from_secs(8))
+            .with_diagnostics(diagnostics.clone())
+            .start()?;
+        let initial = diagnostics.snapshot();
+        let operation_id = initial.operation_id.unwrap();
+        assert!(initial.events.is_empty());
+        let token = DownloadStagingToken::from_bytes([0x42; 16]);
+        let (first_attempt, observe_failure) = tokio::sync::oneshot::channel();
+        let mut first_attempt = Some(first_attempt);
+        let (release, released) = tokio::sync::oneshot::channel();
+        let mut released = Some(released);
+        let mut attempts = 0;
+        let download = prepare_staging(&context, sharing_retry_delay, || {
+            attempts += 1;
+            let attempt = attempts;
+            if let Some(first_attempt) = first_attempt.take() {
+                first_attempt.send(()).unwrap();
+            }
+            let released = (attempt == 2).then(|| released.take().unwrap());
+            let target = &target;
+            async move {
+                if let Some(released) = released {
+                    released
+                        .await
+                        .expect("the matching observer released the gate");
+                    DownloadStaging::allocate(target)
+                } else {
+                    assert_eq!(attempt, 1);
+                    Err(StagingSetupFailure {
+                        error: local(DOWNLOAD, io::Error::from_raw_os_error(32)),
+                        staging_id: Some(token),
+                        rollback_complete: true,
+                    })
+                }
+            }
+        });
+        let observer_trace = diagnostics.clone();
+        let deadline = context.deadline;
+        let observer = tokio::spawn(async move {
+            observe_failure.await.unwrap();
+            let live = observer_trace.snapshot();
+            let now = Instant::now();
+            let [failure] = live.events.as_slice() else {
+                panic!("the first backoff must expose exactly the staging failure");
+            };
+            assert!(can_release_staging_lock(
+                &live,
+                operation_id,
+                token,
+                deadline,
+                now
+            ));
+            assert!(!can_release_staging_lock(
+                &live,
+                operation_id + 1,
+                token,
+                deadline,
+                now
+            ));
+            assert!(!can_release_staging_lock(
+                &live,
+                operation_id,
+                DownloadStagingToken::from_bytes([0; 16]),
+                deadline,
+                now,
+            ));
+            assert!(!can_release_staging_lock(
+                &live,
+                operation_id,
+                token,
+                deadline,
+                deadline
+            ));
+            let mut missing_token = live.clone();
+            let OperationDiagnosticEventKind::DownloadStagingSetupFailed { staging_id, .. } =
+                &mut missing_token.events[0].kind
+            else {
+                unreachable!();
+            };
+            *staging_id = None;
+            assert!(!can_release_staging_lock(
+                &missing_token,
+                operation_id,
+                token,
+                deadline,
+                now
+            ));
+            release.send(()).unwrap();
+            failure.sequence
+        });
+        // The current-thread runtime lets the first attempt record its
+        // failure before yielding at backoff. The next attempt waits for
+        // the observer to release the gate.
+        let (staging, file) = download.await?;
+        let failed_at = observer.await.unwrap();
+        assert_eq!(attempts, 2);
+        assert_ne!(staging.token(), token);
+        let done = diagnostics.snapshot();
+        assert_eq!(done.operation_id, Some(operation_id));
+        let [failure, ready] = done.events.as_slice() else {
+            panic!("expected the first failure and the next successful staging");
+        };
+        assert_eq!(failure.sequence, failed_at);
+        assert!(ready.sequence > failed_at);
+        assert_eq!(
+            ready.kind,
+            OperationDiagnosticEventKind::DownloadStagingReady {
+                attempt: 2,
+                staging_id: staging.token(),
+            }
+        );
+        drop(file);
+        staging.remove_file()?;
+        staging.remove_directory()?;
+        assert!(!target.exists());
+        Ok(())
+    }
+
+    // Use the same OS 32 policy with synthetic errors on macOS.
+    #[tokio::test]
+    async fn staging_setup_diagnostics_record_refused_retries() -> Result<()> {
+        let token = DownloadStagingToken::from_bytes([0x42; 16]);
+        for (error, raw_os_error, cause, rollback_complete, exceeds_deadline) in [
+            (
+                local(DOWNLOAD, io::Error::from_raw_os_error(32)),
+                Some(32),
+                OperationDiagnosticCause::LocalIo,
+                false,
+                false,
+            ),
+            (
+                local(DOWNLOAD, io::Error::from_raw_os_error(5)),
+                Some(5),
+                OperationDiagnosticCause::LocalIo,
+                true,
+                false,
+            ),
+            (
+                local(DOWNLOAD, io::Error::other("synthetic I/O failure")),
+                None,
+                OperationDiagnosticCause::LocalIo,
+                true,
+                false,
+            ),
+            (
+                rejected("synthetic validation failure"),
+                None,
+                OperationDiagnosticCause::Other,
+                true,
+                false,
+            ),
+            (
+                local(DOWNLOAD, io::Error::from_raw_os_error(32)),
+                Some(32),
+                OperationDiagnosticCause::LocalIo,
+                true,
+                true,
+            ),
+        ] {
+            let diagnostics = OperationDiagnostics::new();
+            let budget = Duration::from_secs(8);
+            let context = OperationOptions::new(budget)
+                .with_diagnostics(diagnostics.clone())
+                .start()?;
+            let mut error = Some(error);
+            let result = prepare_staging(
+                &context,
+                |error, retries| {
+                    sharing_retry_delay(error, retries).map(|delay| {
+                        if exceeds_deadline {
+                            budget
+                        } else {
+                            delay
+                        }
+                    })
+                },
+                || {
+                    std::future::ready(Err(StagingSetupFailure {
+                        error: error.take().expect("staging must be attempted only once"),
+                        staging_id: Some(token),
+                        rollback_complete,
+                    }))
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            let snapshot = diagnostics.snapshot();
+            let [failure] = snapshot.events.as_slice() else {
+                panic!("expected exactly one staging attempt and no ready event");
+            };
+            assert_eq!(
+                failure.kind,
+                OperationDiagnosticEventKind::DownloadStagingSetupFailed {
+                    attempt: 1,
+                    staging_id: Some(token),
+                    cause,
+                    raw_os_error,
+                    rollback_complete,
+                    will_retry: false,
+                }
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn download_staging_retries_only_a_sharing_conflict_after_rollback() -> Result<()> {
@@ -490,7 +758,7 @@ mod publication_tests {
             let target = root.path().join("selected.bin");
             let context = OperationOptions::new(Duration::from_secs(2)).start()?;
             let mut attempts = 0;
-            let result = prepare_staging(&context, || {
+            let result = prepare_staging(&context, windows_sharing_retry_delay, || {
                 attempts += 1;
                 std::future::ready(if attempts == 1 {
                     Err(StagingSetupFailure {
@@ -498,6 +766,7 @@ mod publication_tests {
                             "register the private download before receiving data",
                             io::Error::from_raw_os_error(raw_error),
                         ),
+                        staging_id: None,
                         rollback_complete,
                     })
                 } else {
@@ -528,7 +797,7 @@ mod publication_tests {
         let mut context = OperationOptions::new(Duration::from_secs(2)).start()?;
         context.deadline = tokio::time::Instant::now();
         let mut attempts = 0;
-        let result = prepare_staging(&context, || {
+        let result = prepare_staging(&context, windows_sharing_retry_delay, || {
             attempts += 1;
             std::future::ready(Err(rejected("unexpected staging attempt").into()))
         })
@@ -551,7 +820,7 @@ mod publication_tests {
             .cancel_wait_on(receiver)
             .start()?;
         let mut attempts = 0;
-        let result = prepare_staging(&context, || {
+        let result = prepare_staging(&context, windows_sharing_retry_delay, || {
             attempts += 1;
             cancel.send_replace(true);
             std::future::ready(Err(StagingSetupFailure {
@@ -559,6 +828,7 @@ mod publication_tests {
                     "register the private download before receiving data",
                     io::Error::from_raw_os_error(32),
                 ),
+                staging_id: None,
                 rollback_complete: true,
             }))
         })
@@ -596,7 +866,7 @@ mod publication_tests {
         );
         let context = OperationOptions::new(Duration::from_secs(10)).start()?;
         let mut attempts = 0;
-        let (staging, file) = prepare_staging(&context, || {
+        let (staging, file) = prepare_staging(&context, windows_sharing_retry_delay, || {
             attempts += 1;
             let outcome = DownloadStaging::allocate(&target);
             if attempts == 1 {

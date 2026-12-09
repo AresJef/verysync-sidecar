@@ -13,7 +13,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 use super::native;
-use crate::{Error, Result};
+use crate::{DownloadStagingToken, Error, Result};
 
 const PREFIX: &str = ".verysync-download-";
 const PART: &str = "download.part";
@@ -114,12 +114,14 @@ pub(crate) struct DownloadStaging {
     directory_handle: File,
     lease: Arc<File>,
     registration: Registration,
+    token: DownloadStagingToken,
 }
 
 pub(crate) struct StagedFileStamp(native::FileStamp);
 
 pub(crate) struct StagingSetupFailure {
     pub(crate) error: Error,
+    pub(crate) staging_id: Option<DownloadStagingToken>,
     pub(crate) rollback_complete: bool,
 }
 
@@ -127,6 +129,7 @@ impl From<Error> for StagingSetupFailure {
     fn from(error: Error) -> Self {
         Self {
             error,
+            staging_id: None,
             rollback_complete: false,
         }
     }
@@ -210,28 +213,33 @@ impl DownloadStaging {
         getrandom::fill(&mut id).map_err(|_| Error::ManagedFailure {
             reason: "could not create a private transfer identifier",
         })?;
-        use std::fmt::Write as _;
-        let mut name = String::with_capacity(32);
-        for byte in id {
-            write!(name, "{byte:02x}").expect("writing to a String is infallible");
-        }
-        let id = DownloadStagingId(name);
+        let token = DownloadStagingToken::from_bytes(id);
+        let id = DownloadStagingId(token.to_string());
         let directory = id.directory(parent);
-        native::create_directory(&directory)
-            .map_err(|source| local("create the private download directory", source))?;
+        native::create_directory(&directory).map_err(|source| StagingSetupFailure {
+            error: local("create the private download directory", source),
+            staging_id: Some(token),
+            rollback_complete: false,
+        })?;
         // A failed registration precedes the body request.
-        Self::register(directory, id, output)
+        Self::register(directory, id, token, output)
     }
 
     fn register(
         directory: PathBuf,
         id: DownloadStagingId,
+        token: DownloadStagingToken,
         output: &OsStr,
     ) -> std::result::Result<(Self, File), StagingSetupFailure> {
         const REGISTER: &str = "register the private download before receiving data";
         let mut owned = UnsealedStaging {
-            directory: native::retain_private_directory(&directory)
-                .map_err(|source| local(REGISTER, source))?,
+            directory: native::retain_private_directory(&directory).map_err(|source| {
+                StagingSetupFailure {
+                    error: local(REGISTER, source),
+                    staging_id: Some(token),
+                    rollback_complete: false,
+                }
+            })?,
             marker: None,
             payload: None,
             anchor: false,
@@ -244,6 +252,7 @@ impl DownloadStaging {
                 let rollback_complete = owned.discard(&directory).is_ok();
                 return Err(StagingSetupFailure {
                     error: local(REGISTER, error),
+                    staging_id: Some(token),
                     rollback_complete,
                 });
             }
@@ -255,9 +264,14 @@ impl DownloadStaging {
                 directory_handle: owned.directory,
                 lease: Arc::new(lease),
                 registration,
+                token,
             },
             file,
         ))
+    }
+
+    pub(crate) fn token(&self) -> DownloadStagingToken {
+        self.token
     }
 
     fn seal(
@@ -661,11 +675,14 @@ mod tests {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(root.path())
             .unwrap();
-        let id = DownloadStagingId("00112233445566778899aabbccddeeff".into());
-        let Err(failure) = DownloadStaging::register(directory.clone(), id, OsStr::new("selected"))
+        let token = DownloadStagingToken::from_bytes([0x42; 16]);
+        let id = DownloadStagingId(token.to_string());
+        let Err(failure) =
+            DownloadStaging::register(directory.clone(), id, token, OsStr::new("selected"))
         else {
             panic!("the held directory must reject a new shared reader");
         };
+        assert_eq!(failure.staging_id, Some(token));
         let Error::LocalIo { operation, source } = failure.error else {
             panic!("Windows sharing refusal must preserve its original I/O cause");
         };

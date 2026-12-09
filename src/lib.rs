@@ -320,8 +320,9 @@ pub use official_account::{
     OfficialAccountWorkflowOutcome, OfficialAccountWorkflowReport,
 };
 pub use operation_diagnostics::{
-    OperationDiagnosticCause, OperationDiagnosticEvent, OperationDiagnosticEventKind,
-    OperationDiagnosticSnapshot, OperationDiagnosticWrite, OperationDiagnostics,
+    DownloadStagingToken, OperationDiagnosticCause, OperationDiagnosticEvent,
+    OperationDiagnosticEventKind, OperationDiagnosticSnapshot, OperationDiagnosticWrite,
+    OperationDiagnostics,
 };
 pub use operation_options::{
     ManagementWriteEvidence, OperationCompletion, OperationOptions, OperationPhase,

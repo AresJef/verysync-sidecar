@@ -2,7 +2,11 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    fmt,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
     time::Duration,
 };
 
@@ -15,6 +19,52 @@ use crate::{
 
 const MAX_EVENTS: usize = 32;
 const MAX_BYTES: usize = 16 * 1024;
+static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Opaque identifier for one private download staging attempt.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub struct DownloadStagingToken([u8; 16]);
+
+impl DownloadStagingToken {
+    pub(crate) fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the bytes of the staging identifier.
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    fn hex<'a>(&self, buffer: &'a mut [u8; 32]) -> &'a str {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for (byte, pair) in self.0.iter().zip(buffer.chunks_exact_mut(2)) {
+            pair[0] = HEX[usize::from(byte >> 4)];
+            pair[1] = HEX[usize::from(byte & 0x0f)];
+        }
+        std::str::from_utf8(buffer).expect("hex digits are ASCII")
+    }
+}
+
+impl fmt::Display for DownloadStagingToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.hex(&mut [0; 32]))
+    }
+}
+
+impl fmt::Debug for DownloadStagingToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, formatter)
+    }
+}
+
+impl Serialize for DownloadStagingToken {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.hex(&mut [0; 32]))
+    }
+}
 
 /// A failure classified without copying error strings or upstream bodies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -104,6 +154,28 @@ pub enum OperationDiagnosticEventKind {
         /// Whether the whole bounded body was obtained.
         complete: bool,
     },
+    /// Private staging setup failed before a download body was requested.
+    DownloadStagingSetupFailed {
+        /// One-based staging attempt number.
+        attempt: u16,
+        /// Identifier generated for this attempt, if setup reached that point.
+        staging_id: Option<DownloadStagingToken>,
+        /// Classified setup error.
+        cause: OperationDiagnosticCause,
+        /// Numeric OS error from a local I/O failure, when available.
+        raw_os_error: Option<i32>,
+        /// Whether the SDK verified removal of the directory it just created.
+        rollback_complete: bool,
+        /// Whether the SDK is about to wait before another setup attempt.
+        will_retry: bool,
+    },
+    /// Private staging setup succeeded before the download body was requested.
+    DownloadStagingReady {
+        /// One-based staging attempt number.
+        attempt: u16,
+        /// Identifier of the private staging directory.
+        staging_id: DownloadStagingToken,
+    },
     /// The SDK established a final completion classification.
     Finished(OperationCompletion),
 }
@@ -129,6 +201,9 @@ pub struct OperationDiagnosticEvent {
 #[non_exhaustive]
 pub struct OperationDiagnosticSnapshot {
     schema: u8,
+    /// Process-local identity of the first operation to claim this capture.
+    /// A capture that has not been claimed has no identity.
+    pub operation_id: Option<u64>,
     /// Retained events in their actual sequence, up to 32.
     pub events: Vec<OperationDiagnosticEvent>,
     /// Number of earlier events dropped to keep the snapshot bounded.
@@ -175,12 +250,13 @@ pub struct OperationDiagnostics(Arc<Mutex<DiagnosticState>>);
 
 #[derive(Debug, Default)]
 struct DiagnosticState {
-    claimed: bool,
+    operation_id: Option<u64>,
     count: u64,
     omitted: u64,
     phase: Option<OperationPhase>,
     events: VecDeque<OperationDiagnosticEvent>,
     first_failure: Option<u64>,
+    first_staging_failure: Option<u64>,
     last_verified_read: Option<u64>,
     writes: BTreeMap<OperationDiagnosticWrite, u64>,
     completion: Option<OperationCompletion>,
@@ -197,6 +273,7 @@ impl OperationDiagnostics {
         let state = self.lock();
         OperationDiagnosticSnapshot {
             schema: 1,
+            operation_id: state.operation_id,
             events: state.events.iter().copied().collect(),
             omitted_events: state.omitted,
             first_failure: state.first_failure,
@@ -212,10 +289,20 @@ impl OperationDiagnostics {
 
     pub(crate) fn begin(&self, started: Instant, deadline: Instant) -> Option<DiagnosticRun> {
         let mut state = self.lock();
-        if state.claimed {
+        if state.operation_id.is_some() {
             return None;
         }
-        state.claimed = true;
+        // Refuse a fresh claim at exhaustion so a process never reuses an ID.
+        let mut id = NEXT_OPERATION_ID.load(Ordering::Relaxed);
+        while let Err(current) = NEXT_OPERATION_ID.compare_exchange_weak(
+            id,
+            id.checked_add(1)?,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            id = current;
+        }
+        state.operation_id = Some(id);
         Some(DiagnosticRun {
             log: self.clone(),
             started,
@@ -241,6 +328,9 @@ impl DiagnosticRun {
         match kind {
             Phase(phase) => state.phase = Some(phase),
             Failure(_) if state.first_failure.is_none() => state.first_failure = Some(sequence),
+            DownloadStagingSetupFailed { .. } if state.first_staging_failure.is_none() => {
+                state.first_staging_failure = Some(sequence);
+            }
             VerifiedRead => state.last_verified_read = Some(sequence),
             Write(stage) => {
                 let count = state.writes.entry(stage).or_default();
@@ -252,6 +342,7 @@ impl DiagnosticRun {
         if state.events.len() == MAX_EVENTS {
             if let Some(index) = state.events.iter().position(|event| {
                 Some(event.sequence) != state.first_failure
+                    && Some(event.sequence) != state.first_staging_failure
                     && Some(event.sequence) != state.last_verified_read
             }) {
                 state.events.remove(index);
@@ -271,4 +362,134 @@ impl DiagnosticRun {
 
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::OperationOptions;
+    use std::io;
+
+    #[test]
+    fn a_capture_keeps_the_identity_and_events_of_its_first_operation() {
+        let trace = OperationDiagnostics::new();
+        let other = OperationDiagnostics::new();
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(8);
+        assert_eq!(trace.snapshot().operation_id, None);
+
+        let first = trace.begin(started, deadline).unwrap();
+        first.record(OperationDiagnosticEventKind::VerifiedRead);
+        let snapshot = trace.snapshot();
+        let id = snapshot.operation_id.unwrap();
+        assert_ne!(id, 0);
+        let second = other.begin(started, deadline).unwrap();
+        second.record(OperationDiagnosticEventKind::Failure(
+            OperationDiagnosticCause::LocalIo,
+        ));
+        assert!(other.snapshot().operation_id.unwrap() > id);
+        assert!(trace.begin(started, deadline).is_none());
+        assert_eq!(
+            trace.snapshot().encode().unwrap(),
+            snapshot.encode().unwrap()
+        );
+    }
+
+    #[test]
+    fn staging_token_uses_the_same_lowercase_hex_in_all_formats() {
+        let bytes = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        let token = DownloadStagingToken::from_bytes(bytes);
+        let expected = "00112233445566778899aabbccddeeff";
+        assert_eq!(token.as_bytes(), &bytes);
+        assert_eq!(token.to_string(), expected);
+        assert_eq!(format!("{token:?}"), expected);
+        assert_eq!(serde_json::to_value(token).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn staging_overflow_retains_first_setup_failure_without_error_text() -> Result<()> {
+        let trace = OperationDiagnostics::new();
+        let context = OperationOptions::new(Duration::from_secs(8))
+            .with_diagnostics(trace.clone())
+            .start()?;
+        let token = DownloadStagingToken::from_bytes([0xfe; 16]);
+        let raw_error = io::Error::from_raw_os_error(i32::MIN);
+        let raw_text = raw_error.to_string();
+        let error = Error::LocalIo {
+            operation: "/private/staging-fixture",
+            source: raw_error,
+        };
+        context.note_download_staging_setup_failed(1, Some(token), &error, true, true);
+        let first = trace.snapshot().events[0];
+        let private_error = Error::LocalIo {
+            operation: "/private/staging-fixture",
+            source: io::Error::other("synthetic credential and original I/O message"),
+        };
+        for attempt in 2..=40 {
+            context.note_download_staging_setup_failed(
+                attempt,
+                Some(token),
+                &private_error,
+                false,
+                false,
+            );
+        }
+        let staging_only = trace.snapshot();
+        assert_eq!(staging_only.events.len(), MAX_EVENTS);
+        assert_eq!(staging_only.omitted_events, 8);
+        assert_eq!(staging_only.events[0], first);
+        assert_eq!(staging_only.first_failure, None);
+        assert_eq!(staging_only.last_verified_read, None);
+        let staging_json = staging_only.encode()?;
+        assert!(staging_json.len() <= MAX_BYTES);
+        let staging_json = String::from_utf8(staging_json).unwrap();
+        let staging_debug = format!("{trace:?} {staging_only:?}");
+
+        context.note_diagnostic_failure(&private_error);
+        context.note_verified_read();
+        context.note_verified_read();
+        for _ in 0..40 {
+            context.note_download_staging_ready(u16::MAX, token);
+        }
+        let snapshot = trace.snapshot();
+        assert_eq!(snapshot.events.len(), MAX_EVENTS);
+        assert_eq!(snapshot.events[0], first);
+        assert_eq!(
+            snapshot.events[1].kind,
+            OperationDiagnosticEventKind::Failure(OperationDiagnosticCause::LocalIo)
+        );
+        assert_eq!(snapshot.first_failure, Some(snapshot.events[1].sequence));
+        assert_eq!(
+            snapshot.events[2].kind,
+            OperationDiagnosticEventKind::VerifiedRead
+        );
+        assert_eq!(snapshot.last_verified_read, Some(42));
+        assert_eq!(
+            snapshot.last_verified_read,
+            Some(snapshot.events[2].sequence)
+        );
+        assert!(snapshot
+            .events
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence));
+        let json = snapshot.encode()?;
+        assert!(json.len() <= MAX_BYTES);
+        let json = String::from_utf8(json).unwrap();
+        let debug = format!("{trace:?} {snapshot:?}");
+        for private in [
+            "/private/staging-fixture",
+            "synthetic credential",
+            "original I/O message",
+            &raw_text,
+        ] {
+            assert!(!staging_json.contains(private));
+            assert!(!staging_debug.contains(private));
+            assert!(!json.contains(private));
+            assert!(!debug.contains(private));
+        }
+        Ok(())
+    }
 }

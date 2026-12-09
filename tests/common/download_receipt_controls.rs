@@ -9,8 +9,8 @@ use std::{
 };
 use tokio::sync::oneshot;
 use verysync_sidecar::{
-    Client, Error, OperationDiagnostics, OperationOptions, PathStyle, ResourcePath,
-    ResourceVolumeId, VerifiedDownloadOptions,
+    Client, DownloadStagingId, Error, OperationDiagnosticEventKind, OperationDiagnostics,
+    OperationOptions, PathStyle, ResourcePath, ResourceVolumeId, VerifiedDownloadOptions,
 };
 
 const DATA: &[u8] = b"abc";
@@ -173,6 +173,18 @@ async fn download_receipt_retains_a_real_error_before_the_body_assertion() -> Te
     assert_eq!(row["sdk_body_attempts"], 0);
     assert_eq!(row["service_body_arrivals"], 0);
     assert_eq!(row["error"]["typed_cause"]["cause"], "local_io");
+    let trace = diagnostics.snapshot();
+    assert!(trace.events.iter().any(|event| matches!(
+        event.kind,
+        OperationDiagnosticEventKind::DownloadStagingSetupFailed {
+            attempt: 1,
+            staging_id: Some(_),
+            raw_os_error: Some(_),
+            rollback_complete: false,
+            will_retry: false,
+            ..
+        }
+    )));
     assert_eq!(row["published"], false);
     assert_eq!(row["staged_bytes"], 0);
     assert_eq!(row["destination"]["exists"], false);
@@ -310,6 +322,25 @@ async fn download_receipt_retains_success_and_cleanup_failure_separately() -> Te
                         .starts_with(".verysync-download-")
                 })
                 .ok_or("missing task-owned stage")?;
+            let token = diagnostics
+                .snapshot()
+                .events
+                .into_iter()
+                .find_map(|event| match event.kind {
+                    OperationDiagnosticEventKind::DownloadStagingReady {
+                        attempt: 1,
+                        staging_id,
+                    } => Some(staging_id),
+                    _ => None,
+                })
+                .ok_or("missing staging ready event")?;
+            assert_eq!(
+                stage
+                    .file_name()
+                    .to_string_lossy()
+                    .strip_prefix(".verysync-download-"),
+                Some(DownloadStagingId::parse(&token.to_string())?.as_str())
+            );
             let file = stage.path().join("fixture-obstruction");
             fs::write(&file, b"only owned fixture writes here")?;
             let _ = release.send(());
@@ -514,6 +545,8 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
 #[tokio::test]
 #[ignore = "run the single-call witness baseline explicitly"]
 async fn download_receipt_witness_ordinary_baseline() -> TestResult {
+    // This loopback baseline checks the public SDK and receipt format on the
+    // host platform. It does not induce a Windows sharing violation.
     let root = tempfile::tempdir()?;
     let target = root.path().join("out");
     fs::write(root.path().join("ordinary.bin"), SENTINEL)?;
@@ -532,6 +565,32 @@ async fn download_receipt_witness_ordinary_baseline() -> TestResult {
     assert_eq!(row["sdk_body_attempts"], 1);
     assert_eq!(row["service_body_arrivals"], 1);
     assert_eq!(row["published"], true);
+    let snapshot = diagnostics.snapshot();
+    let operation_id = snapshot
+        .operation_id
+        .filter(|id| *id > 0)
+        .ok_or("missing operation ID")?;
+    let mut ready = snapshot.events.iter().filter_map(|event| match event.kind {
+        OperationDiagnosticEventKind::DownloadStagingReady {
+            attempt: 1,
+            staging_id,
+        } => Some(staging_id),
+        _ => None,
+    });
+    let staging_id = ready
+        .next()
+        .ok_or("missing the initial staging-ready event")?;
+    assert!(ready.next().is_none());
+    let exported = &row["sdk_diagnostics"];
+    assert_eq!(exported["operation_id"], operation_id);
+    assert_eq!(exported["schema"], 1);
+    assert!(exported["events"].as_array().unwrap().iter().any(|event| {
+        event["kind"]
+            == json!({
+                "event": "download_staging_ready",
+                "detail": { "attempt": 1, "staging_id": staging_id.to_string() }
+            })
+    }));
     assert_eq!(
         row["destination"]["sha256"],
         format!("{:x}", Sha256::digest(DATA))
@@ -539,6 +598,33 @@ async fn download_receipt_witness_ordinary_baseline() -> TestResult {
     assert!(result?.cleanup_error.is_none());
     assert_eq!(fs::read(target)?, DATA);
     assert_eq!(fs::read_dir(root.path())?.count(), 2);
+    root.close()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_receipt_public_download_succeeds_with_diagnostics_disabled() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let target = root.path().join("out");
+    let server = ScriptedServer::start(replies(DATA, true)).await?;
+    let client = Client::connect(server.options()?).await?;
+    let report = client
+        .download_file_and_verify(
+            &remote()?,
+            &target,
+            VerifiedDownloadOptions::new(1024, OperationOptions::new(Duration::from_secs(8))),
+        )
+        .await?;
+    let wire = server.wire.clone();
+    server.finish().await?;
+    let observed = wire.snapshot();
+    assert_eq!(observed.requests, 8);
+    assert_eq!(observed.bodies.len(), 1);
+    assert_eq!(report.data_requests, 1);
+    assert!(report.error.is_none() && report.cleanup_error.is_none());
+    assert!(report.completed.is_some());
+    assert_eq!(fs::read(target)?, DATA);
+    assert_eq!(fs::read_dir(root.path())?.count(), 1);
     root.close()?;
     Ok(())
 }

@@ -14,9 +14,9 @@ use tokio::{
 };
 
 use crate::{
-    operation_diagnostics::DiagnosticRun, DeviceId, Error, LocalSyncRunReceipt,
-    OperationDiagnosticCause, OperationDiagnosticEventKind, OperationDiagnosticWrite,
-    OperationDiagnostics, Result, UpgradeCheckpoint,
+    operation_diagnostics::DiagnosticRun, DeviceId, DownloadStagingToken, Error,
+    LocalSyncRunReceipt, OperationDiagnosticCause, OperationDiagnosticEventKind,
+    OperationDiagnosticWrite, OperationDiagnostics, Result, UpgradeCheckpoint,
 };
 
 type SaveUpgrade =
@@ -319,6 +319,41 @@ impl OperationContext {
                 OperationDiagnosticCause::from_error(error),
             ));
         }
+    }
+
+    pub(crate) fn note_download_staging_setup_failed(
+        &self,
+        attempt: u16,
+        staging_id: Option<DownloadStagingToken>,
+        error: &Error,
+        rollback_complete: bool,
+        will_retry: bool,
+    ) {
+        if let Some(trace) = &self.diagnostics {
+            let raw_os_error = match error {
+                Error::LocalIo { source, .. } => source.raw_os_error(),
+                _ => None,
+            };
+            trace.record(OperationDiagnosticEventKind::DownloadStagingSetupFailed {
+                attempt,
+                staging_id,
+                cause: OperationDiagnosticCause::from_error(error),
+                raw_os_error,
+                rollback_complete,
+                will_retry,
+            });
+        }
+    }
+
+    pub(crate) fn note_download_staging_ready(
+        &self,
+        attempt: u16,
+        staging_id: DownloadStagingToken,
+    ) {
+        self.note_diagnostic_event(OperationDiagnosticEventKind::DownloadStagingReady {
+            attempt,
+            staging_id,
+        });
     }
 
     pub(crate) fn note_verified_read(&self) {
