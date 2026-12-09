@@ -3,10 +3,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard,
-    },
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -19,7 +16,7 @@ use crate::{
 
 const MAX_EVENTS: usize = 32;
 const MAX_BYTES: usize = 16 * 1024;
-static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_OPERATION_ID: Mutex<Option<u64>> = Mutex::new(Some(1));
 
 /// Opaque identifier for one private download staging attempt.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -292,23 +289,20 @@ impl OperationDiagnostics {
         if state.operation_id.is_some() {
             return None;
         }
-        // Refuse a fresh claim at exhaustion so a process never reuses an ID.
-        let mut id = NEXT_OPERATION_ID.load(Ordering::Relaxed);
-        while let Err(current) = NEXT_OPERATION_ID.compare_exchange_weak(
-            id,
-            id.checked_add(1)?,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            id = current;
-        }
-        state.operation_id = Some(id);
+        state.operation_id = Some(next_operation_id(&NEXT_OPERATION_ID)?);
         Some(DiagnosticRun {
             log: self.clone(),
             started,
             deadline,
         })
     }
+}
+
+fn next_operation_id(counter: &Mutex<Option<u64>>) -> Option<u64> {
+    let mut next = counter.lock().unwrap_or_else(|error| error.into_inner());
+    let id = (*next)?;
+    *next = id.checked_add(1);
+    Some(id)
 }
 
 #[derive(Clone)]
@@ -369,6 +363,14 @@ mod tests {
     use super::*;
     use crate::OperationOptions;
     use std::io;
+
+    #[test]
+    fn operation_id_counter_returns_the_last_id_without_wrapping() {
+        let counter = Mutex::new(Some(u64::MAX));
+        assert_eq!(next_operation_id(&counter), Some(u64::MAX));
+        assert_eq!(next_operation_id(&counter), None);
+        assert_eq!(next_operation_id(&counter), None);
+    }
 
     #[test]
     fn a_capture_keeps_the_identity_and_events_of_its_first_operation() {
