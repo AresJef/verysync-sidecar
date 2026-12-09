@@ -30,6 +30,7 @@ RETRY_DECISION = "SECTION32_CDB_RETRY_DECISION"
 ARM64 = 0xAA64
 MSF7_MAGIC = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00"
 MAX_LOG_BYTES = 256 * 1024
+OUT_OF_RANGE_FAILURE_EXIT = 86
 
 
 class Unavailable(RuntimeError):
@@ -39,7 +40,16 @@ class Unavailable(RuntimeError):
 class StageRejected(Unavailable):
     def __init__(self, stage, observation):
         super().__init__(f"{stage}_{observation['reason']}")
-        self.exit_code = observation["consumer_exit"] or observation["tool_exit"] or 2
+        self.raw_failure_exit = observation["consumer_exit"] or observation["tool_exit"] or None
+
+
+def shell_failure_exit(raw_code):
+    if raw_code is None:
+        return 2, False
+    if type(raw_code) is int and 1 <= raw_code <= 255:
+        return raw_code, False
+    # Bash keeps only the low eight bits of the process status.
+    return OUT_OF_RANGE_FAILURE_EXIT, True
 
 
 def need(condition, reason):
@@ -376,13 +386,14 @@ def hosted(crate, private, evidence, toolchain):
     summary = {"platform": platform.system(), "architecture": platform.machine(),
                "os_release": platform.release(), "os_version": platform.version(),
                "calibration": "not_run", "ordinary": "not_run", "held": "not_run",
-               "recovery": "not_run", "native_decoder_calibrated": False}
-    private.mkdir(mode=0o700)
+               "recovery": "not_run", "native_decoder_calibrated": False,
+               "shell_exit": 2, "raw_failure_exit": None, "shell_exit_mapped": False}
     evidence.mkdir(mode=0o700, exist_ok=True)
     try:
+        private.mkdir(mode=0o700)
         need(summary["platform"] == "Windows" and summary["architecture"].lower() in ("arm64", "aarch64"),
              "windows_arm64_runner_required")
-        executable, source = compile_own(crate, private, toolchain)
+        executable, source = compile_own(crate.resolve(strict=True), private, toolchain)
         summary["original_cargo_profile"] = "release_no_debug_override"
         summary["consumer_image_preflight"] = {"exe_sha256": hashed(executable),
                                                 "machine": pe_metadata(executable, False)}
@@ -429,14 +440,18 @@ def hosted(crate, private, evidence, toolchain):
         locals_report = held.get("local_values")
         if not locals_report or not locals_report["same_operation_and_holder_confirmed"]:
             raise Unavailable("held_same_operation_values_unconfirmed")
-        return 0
+        summary["shell_exit"] = 0
     except (Unavailable, subprocess.SubprocessError, OSError, ValueError) as error:
         code = str(error) if isinstance(error, Unavailable) else type(error).__name__
         summary["stop_reason"] = code
+        if isinstance(error, StageRejected):
+            summary["raw_failure_exit"] = error.raw_failure_exit
+            summary["shell_exit"], summary["shell_exit_mapped"] = shell_failure_exit(error.raw_failure_exit)
         print(f"Section 32 Windows witness stopped: {code}.", file=sys.stderr)
-        return error.exit_code if isinstance(error, StageRejected) else 2
     finally:
-        (evidence / "windows-witness-hosted.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+        (evidence / "windows-witness-hosted.json").write_text(
+            json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    return summary["shell_exit"]
 
 
 def main():
@@ -446,7 +461,7 @@ def main():
     parser.add_argument("evidence", type=Path)
     parser.add_argument("toolchain")
     args = parser.parse_args()
-    return hosted(args.crate.resolve(strict=True), args.private.resolve(), args.evidence.resolve(), args.toolchain)
+    return hosted(args.crate, args.private.resolve(), args.evidence.resolve(), args.toolchain)
 
 
 if __name__ == "__main__":
