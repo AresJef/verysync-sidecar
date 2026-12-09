@@ -27,6 +27,7 @@ DOWNLOADS = frozenset({
     "missing-parent", "deadline-before-body", "deadline-during-body", "truncated-body",
     "normal-empty", "normal-bytes", "published-cleanup-error", "outer-validation",
     "native-windows-os32-before-body", "windows-witness-ordinary",
+    "native-windows-same-call-recovery",
 })
 NATIVE_PREFIX = {"windows": "windows-smoke", "linux": "linux-diagnostic"}
 NATIVE_FILES = {"identity.json": "engine-and-package",
@@ -143,7 +144,8 @@ def accepted_files(lane):
         return {"handshake.json"}
     names = {EXIT_NAME.format(stage) for stage in CHILD_STAGES[lane] | {"engine-cleanup"}}
     if lane == "windows":
-        names.update(("windows-held-terminal.json", "windows-witness-hosted.json"))
+        names.update(("windows-held-terminal.json", "windows-recovery-witness.json",
+                      "windows-witness-hosted.json"))
         names |= {f"download-{label}.jsonl" for label in DOWNLOADS}
         names |= {f"wire-{label}.json" for label in DOWNLOADS}
     else:

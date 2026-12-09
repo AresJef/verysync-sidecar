@@ -8,7 +8,7 @@ import subprocess
 
 BRANCH = "ci/section32-diag-20261208"
 WORKFLOW = "section32-targeted-diagnostic.yml"
-PARENT = "19702374e2c0111d2e3454bcc9bfc10140ab3e22"
+PARENT = "d3d394d699c2941acce43cb28204576bbcf9a9cb"
 REPO = "AresJef/verysync-sidecar"
 REF = f"refs/heads/{BRANCH}"
 SLOTS = {
@@ -17,7 +17,6 @@ SLOTS = {
     "linux_handshake": ("ubuntu-24.04", 10, ("package",)),
     "verify": ("ubuntu-24.04", 10, ("package", "windows_handshake", "linux_handshake")),
     "windows_witness": ("windows-11-arm", 55, ("package", "verify")),
-    "linux": ("ubuntu-24.04", 60, ("package", "verify")),
 }
 ATTEMPT = "github.run_attempt == 1"
 GATE = (
@@ -40,7 +39,7 @@ UPLOAD = ("always() && !cancelled() && steps.admit.outcome == 'success' && "
           "steps.admit.outputs.upload_allowed == 'true'")
 RECHECK = "always() && !cancelled()"
 UPLOAD_NAMES = {"package": "crate", "windows_handshake": "windows-handshake",
-                "linux_handshake": "linux-handshake", "windows_witness": "windows-witness", "linux": "linux-evidence"}
+                "linux_handshake": "linux-handshake", "windows_witness": "windows-witness"}
 ACTIONS = {
     "actions/checkout": "d23441a48e516b6c34aea4fa41551a30e30af803",
     "actions/setup-python": "ece7cb06caefa5fff74198d8649806c4678c61a1",
@@ -110,8 +109,7 @@ def scenarios():
             "verify": "success", "admitted": True, "cancelled": False,
             "windows_step": "failure", "linux_step": "success", "uploads": True}
     cases = {
-        "ordinary_fast_forward": (base, good, 155),
-        "windows_specialty_failed_linux_still_admitted": (base, {**good, "windows_specialty": "failure"}, 155),
+        "ordinary_fast_forward": (base, good, 95),
         "wrong_repo": ({**base, "repo": "example/fork"}, good, 0),
         "wrong_ref": ({**base, "ref": "refs/heads/main"}, good, 0),
         "subsequent_push": ({**base, "before": "0" * 40}, good, 0),
@@ -141,7 +139,7 @@ def scenarios():
                         and observed["uploads"]):
                     jobs.append("verify")
                     if observed["verify"] == "success" and observed["admitted"]:
-                        jobs.extend(("windows_witness", "linux"))
+                        jobs.append("windows_witness")
         minutes = sum(SLOTS[job][1] for job in jobs)
         if minutes != limit:
             raise ValueError(f"incorrect approved runner budget for {name}")
@@ -159,7 +157,7 @@ def audit_artifact_step(name, job):
         if (uploads or job["outputs"] != {"admitted": "${{ steps.receipts.outputs.admitted }}"}
                 or final.get("id") != "receipts"
                 or "section32-diagnostic-package.py verify " not in final.get("run", "")):
-            raise ValueError("independent prerequisite for the two specialty jobs differs")
+            raise ValueError("independent prerequisite for the Windows witness differs")
         return
     if len(uploads) != 1 or uploads[0] < 2:
         raise ValueError(f"expected one bounded upload in {name}")
@@ -179,6 +177,16 @@ def audit_artifact_step(name, job):
                 or "section32-diagnostic-package.py handshake " not in steps_by_id.get("handshake", {}).get("run", "")
                 or "continue-on-error" in steps_by_id["handshake"]):
             raise ValueError(f"actual step outcomes are not bound in {name}")
+    if name == "windows_witness":
+        command = 'python -B scripts/section32-windows-witness-probe.py \\\n'
+        consumers = [step for step in steps[:index - 2] if command in step.get("run", "")]
+        if len(consumers) != 1:
+            raise ValueError("the Windows witness must run one owned consumer driver")
+        script = consumers[0]["run"]
+        if ("continue-on-error" in consumers[0] or "shell" in consumers[0]
+                or ') || code=$?\n' not in script or not script.endswith('exit "$code"\n')
+                or '>"$RUNNER_TEMP/section32-a/evidence/exit-windows-witness.json"' not in script):
+            raise ValueError("the Windows witness does not retain its Bash exit status")
     if upload.get("if") != UPLOAD or upload.get("with") != upload_config:
         raise ValueError(f"upload is not limited to one admitted file in {name}")
     raw_path = ("k3-crate" if name == "package" else
@@ -217,18 +225,20 @@ def audit(workflows):
         if file.name != WORKFLOW:
             raise ValueError(f"unexpected workflow can claim this push: {file.name}")
         if workflow["on"] != {"push": {"branches": [BRANCH]}} or set(jobs) != set(SLOTS):
-            raise ValueError("the dedicated workflow does not have the six-job independent diagnostic route")
+            raise ValueError("the dedicated workflow does not have the five-job independent diagnostic route")
         if workflow.get("concurrency") != {
                 "group": "section32-targeted-diagnostic", "cancel-in-progress": False}:
             raise ValueError("the diagnostic route changes in-progress run cancellation")
         if workflow.get("permissions") != {"contents": "read"}:
             raise ValueError("the dedicated workflow requests unexpected token permissions")
+        if workflow.get("defaults") != {"run": {"shell": "bash"}}:
+            raise ValueError("the diagnostic workflow must retain the Bash shell")
         for name, (runner, minutes, predecessors) in SLOTS.items():
             job = jobs[name]
             needs = job.get("needs", [])
             if isinstance(needs, str):
                 needs = [needs]
-            condition = {"package": GATE, "verify": VERIFY, "windows_witness": WITNESS, "linux": WITNESS}.get(name, ATTEMPT)
+            condition = {"package": GATE, "verify": VERIFY, "windows_witness": WITNESS}.get(name, ATTEMPT)
             if (job["runs-on"], job["timeout-minutes"], tuple(needs), job["if"]) != (
                     runner, minutes, predecessors, condition):
                 raise ValueError(f"runner, cap, dependency or attempt gate differs for {name}")
