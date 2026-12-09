@@ -5,6 +5,8 @@
 - List verified-download staging after a process ends and explicitly reclaim an
   abandoned download. Active writes, caller-retained staging, and published
   files are protected.
+- Opt in to `OperationDiagnostics` for bounded, redacted download staging
+  events. Use `DownloadStagingToken` to identify a staging attempt.
 - Inspect private backup directories and preview count, size, or age limits.
   Verify a replacement by restoring and reading it before removing older
   snapshots through the explicit cleanup call.

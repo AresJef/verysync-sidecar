@@ -34,6 +34,10 @@ impl DownloadAttempt<'_> {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserve the test callers' explicit receipt inputs."
+    )]
     pub fn record_end(
         &self,
         journal: &mut File,

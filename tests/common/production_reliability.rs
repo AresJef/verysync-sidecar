@@ -1,6 +1,9 @@
 //! Fixed-workload driver used by the external production resource observer.
 
-use super::{download_failure_diagnostics::DownloadAttempt, managed_fixture::options, resource_faults, resource_fixture, verified_file_download};
+use super::{
+    download_failure_diagnostics::DownloadAttempt, managed_fixture::options, resource_faults,
+    resource_fixture, verified_file_download,
+};
 #[allow(dead_code)]
 #[path = "private_fixture_directory.rs"]
 mod private_fixture_directory;
@@ -15,8 +18,8 @@ use std::{
 use tokio::time::Instant;
 use verysync_sidecar::{
     apply_state_copy_cleanup, preview_state_copy_cleanup, ApiKey, DeviceId, EventOptions,
-    ManagedInstance, OperationDiagnostics, OperationOptions, RawMethod, RawRequest, RequestEffect, ResourcePath,
-    StateBackup, StateBackupOptions, StateCopyPolicy, VerifiedDownloadOptions,
+    ManagedInstance, OperationDiagnostics, OperationOptions, RawMethod, RawRequest, RequestEffect,
+    ResourcePath, StateBackup, StateBackupOptions, StateCopyPolicy, VerifiedDownloadOptions,
 };
 
 type TestResult<T = ()> = super::TestResult<T>;
@@ -169,7 +172,9 @@ async fn exercise(
     #[cfg(target_os = "linux")]
     if scope == "diagnostic" {
         let touched = crate::section32_heap_observation::control();
-        journal.log(json!({"event":"independent_heap_control","before_touch_and_after_release":touched}))?;
+        journal.log(
+            json!({"event":"independent_heap_control","before_touch_and_after_release":touched}),
+        )?;
     }
     let mut standby = None;
     if scope != "smoke" {
@@ -234,7 +239,15 @@ async fn exercise(
         journal.log(json!({"event":"active","round":round,"elapsed_ms":elapsed(clock)}))?;
         let normal = tokio::time::timeout_at(
             stop,
-            active_work(core, &remote, root, &secret, &sentinel, &fixtures, ("active", round)),
+            active_work(
+                core,
+                &remote,
+                root,
+                &secret,
+                &sentinel,
+                &fixtures,
+                ("active", round),
+            ),
         )
         .await??;
         journal.log(json!({"event":"active_effects","round":round,"result":normal,"elapsed_ms":elapsed(clock)}))?;
@@ -349,7 +362,9 @@ async fn active_work(
         let pattern = pattern.clone();
         let expected = *hash;
         let operation = format!("{phase}-{round:02}-{name}");
-        let receipt = root.join("instruments").join(format!("download-{operation}.jsonl"));
+        let receipt = root
+            .join("instruments")
+            .join(format!("download-{operation}.jsonl"));
         downloads.spawn(async move {
             let budget = Duration::from_secs(25);
             let attempt = DownloadAttempt { operation: &operation, phase, file: name, budget };
@@ -400,7 +415,9 @@ async fn active_work(
     while let Some(result) = downloads.join_next().await {
         match result.map_err(Into::into).and_then(|result| result) {
             Ok(file) => files.push(file),
-            Err(error) => { first_failure.get_or_insert(error); }
+            Err(error) => {
+                first_failure.get_or_insert(error);
+            }
         }
     }
     if let Some(error) = first_failure {
