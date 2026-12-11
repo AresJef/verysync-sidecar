@@ -362,13 +362,13 @@ async fn active_work(
         let pattern = pattern.clone();
         let expected = *hash;
         let operation = format!("{phase}-{round:02}-{name}");
-        let receipt = root
+        let receipt_path = root
             .join("instruments")
             .join(format!("download-{operation}.jsonl"));
         downloads.spawn(async move {
             let budget = Duration::from_secs(25);
             let attempt = DownloadAttempt { operation: &operation, phase, file: name, budget };
-            let mut receipt = File::options().create_new(true).write(true).open(receipt)?;
+            let mut receipt = File::options().create_new(true).write(true).open(&receipt_path)?;
             attempt.record_start(&mut receipt)?;
             let clock = Instant::now();
             let diagnostics = OperationDiagnostics::new();
@@ -384,6 +384,7 @@ async fn active_work(
                 )
                 .await;
             attempt.record_end(&mut receipt, clock.elapsed(), &result, &diagnostics, &output, None, None)?;
+            drop(receipt);
             let report = result?;
             assert!(report.cleanup_error.is_none());
             assert_eq!(report.data_requests, 1);
@@ -407,6 +408,7 @@ async fn active_work(
                 (size, expected)
             );
             fs::remove_file(output)?;
+            fs::remove_file(&receipt_path)?;
             TestResult::Ok(json!({"file":name, "bytes":size, "sha256":expected, "data_requests":1}))
         });
     }
