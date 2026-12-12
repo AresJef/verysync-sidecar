@@ -20,6 +20,7 @@ def read_module(name, filename):
 runner = read_module("production_runner", "run-production-reliability.py")
 sampler = read_module("production_sampler", "sample-production-resources.py")
 NS = 10**9
+ROLES = ("sdk", "engine", "sampler")
 HISTORY_WAL = "c/history/recent.db-wal"
 INDEX_WAL = "c/index-v2/main.db-wal"
 INDEX_PERIOD = 3600 * NS
@@ -99,6 +100,51 @@ def account_storage(point, backups, warm_frames, frame_size, verified_writes, in
             check(value >= 0, "qualified resource parts exceed the original measured total")
             result[f"{name}.{metric}"] = value
     return result
+
+
+def validate_samples(points, cooldown, processes, capacity_floor, limit):
+    # A sample exactly at the boundary belongs to both windows. Validate it once.
+    if cooldown and points[-1] is cooldown[0]:
+        cooldown = cooldown[1:]
+    previous = None
+    first_sampler = None
+    for point in points + cooldown:
+        check(not sampler.clock_discontinuities(previous, point, limit, 10*NS)
+              and not point["clock_findings"], "sampler gap or clock discontinuity")
+        check(point["volume_free_bytes"] >= capacity_floor and "stop_reason" not in point,
+              "disk safety guard reached")
+        previous = point
+        for role in ROLES:
+            observed = point["processes"].get(role, {})
+            check("pid" in observed and observed.get("creation_time") is not None, f"{role} identity missing")
+            seen = (observed["pid"], observed["creation_time"])
+            if role == "sampler":
+                first_sampler = first_sampler or seen
+                check(first_sampler == seen and seen[0] not in [p["pid"] for p in processes.values()],
+                      "sampler identity was reused or shared with the tested workload")
+            else:
+                check(seen == (processes[role]["pid"], processes[role]["creation_time"]),
+                      f"{role} PID or process creation time changed")
+            check(observed.get("rss_bytes", 0) > 0 and ("fds" in observed or "handles" in observed),
+                  f"{role} resource sample missing")
+        for name in runner.BUCKETS:
+            disk = point["disk"].get(name, {})
+            check(disk.get("allocated_bytes") is not None and not disk.get("errors", True),
+                  f"disk accounting missing in {name}")
+
+
+def pre_drop_reference(points, last_effect, first_active):
+    """Use the preceding three samples only for a unique synchronized RSS drop."""
+    quiet = [point["processes"] for point in points if last_effect < point["wall_ns"] < first_active]
+    reference = None
+    for index in range(3, len(quiet)):
+        previous = {role: [row[role]["rss_bytes"] for row in quiet[index-3:index]] for role in ROLES}
+        if all(min(values) - quiet[index][role]["rss_bytes"] > max(4096, max(values) - min(values))
+               for role, values in previous.items()):
+            if reference is not None:
+                return None
+            reference = {role: median(values) for role, values in previous.items()}
+    return reference
 
 
 def run_facts(root):
@@ -232,30 +278,10 @@ def run_facts(root):
           and end_ns - points[-1]["wall_ns"] <= 2*sample_interval,
           "independent sample coverage misses the beginning or end")
     check(all(row["sequence"] == n for n, row in enumerate(raw_samples)), "raw sampler sequence is incomplete")
-    previous = None
-    first_sampler = None
-    for point in points:
-        check(not sampler.clock_discontinuities(previous, point, limit, 10*NS)
-              and not point["clock_findings"], "sampler gap or clock discontinuity")
-        check(point["volume_free_bytes"] >= identity["capacity_floor_bytes"] and "stop_reason" not in point,
-              "disk safety guard reached")
-        previous = point
-        for role in ("sdk", "engine", "sampler"):
-            observed = point["processes"][role]
-            seen = (observed["pid"], observed.get("creation_time"))
-            if role == "sampler":
-                first_sampler = first_sampler or seen
-                check(first_sampler == seen and seen[0] not in [p["pid"] for p in processes.values()],
-                      "sampler identity was reused or shared with the tested workload")
-            else:
-                check(seen == (processes[role]["pid"], processes[role]["creation_time"]),
-                      f"{role} PID or process creation time changed")
-            check(observed.get("rss_bytes", 0) > 0 and ("fds" in observed or "handles" in observed),
-                  f"{role} resource sample missing")
-        for name in runner.BUCKETS:
-            disk = point["disk"][name]
-            check(disk["allocated_bytes"] is not None and not disk["errors"],
-                  f"disk accounting missing in {name}")
+    cooldown = [point for point in raw_samples if end_ns <= point["wall_ns"] < stops[0]["unix_ns"]]
+    validate_samples(points, cooldown, processes, identity["capacity_floor_bytes"], limit)
+    if scope != "smoke":
+        check(len(cooldown) >= 8, "the cooldown did not capture the required final resource observations")
 
     # The formal tail window starts after all scheduled transfers or recovery work.
     idle_windows = []
@@ -266,9 +292,6 @@ def run_facts(root):
         check(len(tail) >= (8 if scope == "smoke" else 9),
               f"insufficient samples in idle tail {row['round']}")
         idle_windows.append(tail)
-    cooldown = [point for point in raw_samples if end_ns <= point["wall_ns"] < stops[0]["unix_ns"]
-                and all("rss_bytes" in info for info in point["processes"].values())
-                and all(not info["errors"] for info in point["disk"].values())]
     if scope != "smoke":
         header_frames = {row["history_wal_frame_bytes"] for row in round_rows["round_complete"]
                          if row["history_wal_frame_bytes"] is not None}
@@ -292,6 +315,7 @@ def run_facts(root):
         check(len(warm_tail) >= 9, "missing the five-minute RSS reference for these same processes")
         warm_rss = {role: median(point["processes"][role]["rss_bytes"] for point in warm_tail)
                     for role in ("sdk", "engine", "sampler")}
+        pre_drop = pre_drop_reference(points, warmup_effects[-1]["unix_ns"], first_active) if warmup_effects else None
         warm_store = [account_storage(point, rotations, warm_frames, frame_size, 0, index_reference)
                       for point in warm_tail]
         warm_storage = {name: median(row[name] for row in warm_store) for name in warm_store[0]}
@@ -299,7 +323,7 @@ def run_facts(root):
                       "index_warm_frames": index_warm_frames, "index_frame_bytes": index_frame_size,
                       "recorded_writes": len(write_events), "quiet_samples": 0,
                       "warm_rss_samples": len(warm_tail), "warm_rss_bytes": warm_rss,
-                      "warm_storage_bytes": warm_storage,
+                      "pre_drop_rss_bytes": pre_drop, "warm_storage_bytes": warm_storage,
                       "largest_quiet_core_parts": {}}
         for point in {row["sequence"]: row for window in idle_windows + [cooldown] for row in window}.values():
             writes = sum(timestamp <= point["wall_ns"] for timestamp in write_events)
@@ -339,24 +363,88 @@ def compare(formal, baseline, comparable):
     runner.verify_calibration_identity(identity, calibration)
     check(len(stable) >= 3,
           "resource comparison requires at least three correct calibration windows")
-    check(len(cold) >= 8, "the cooldown did not capture the required final resource observations")
+    if identity["scope"] != "smoke":
+        check(len(cold) >= 8, "the cooldown did not capture the required final resource observations")
     data = [metrics(window, comparable) for window in stable]
-    finish = [metrics(window, comparable) for window in windows[-3:]]
+    rounds = [metrics(window, comparable) for window in windows]
     cool = metrics(cold, comparable)
     comparisons = {}
     for name in data[0]:
         if name.startswith("instruments."):
-            observed = max(value for row in finish for value in row[name])
+            observed = max(value for row in rounds + [cool] for value in row[name])
             cap = 16 if name.endswith(".files") else 20 * 1024**2
             comparisons[name] = {"classification": "within-baseline" if observed <= cap else "hard-limit",
                                  "observed": observed, "instrument_limit": cap}
             continue
         resolution = 4096 if name.endswith(("rss_bytes", "allocated_bytes")) else 1
+        # The sampler checks the limit across all supplied values before taking the last three medians.
+        finish = rounds if name.endswith(".allocated_bytes") else rounds[-3:]
         comparisons[name] = sampler.assess_tail_windows(
             [row[name] for row in data], [row[name] for row in finish], cool.get(name, []),
             resolution, runner.MAX_GROWTH if name.endswith("allocated_bytes") else 2**63,
         )
     return comparisons
+
+
+def guard_rss(original, raw, rounds, cooldown, warm, pre_drop):
+    classification = original["classification"]
+    for priority in ("hard-limit", "insufficient-windows"):
+        if raw["classification"] == priority:
+            return raw
+        if classification == priority:
+            return original
+
+    baseline = original["baseline"]
+    tolerance = original["tolerance"]
+    raw_limit = raw["baseline"] + tolerance
+    zero_floor_limit = warm + max(0, baseline) + tolerance
+    tail = rounds[-3:]
+    peak = max(tail + [cooldown])
+
+    def guarded(result, reason):
+        return {**original, "classification": result, "original_classification": classification,
+                "rss_guard": reason, "warm_rss_bytes": warm, "raw_upper_bytes": raw_limit,
+                "pre_drop_rss_bytes": pre_drop}
+
+    if len(rounds) >= 8 and all(left < right for left, right in zip(rounds, rounds[1:])):
+        return guarded("persistent-growth", "full-series-monotonic")
+    for split in range(3, len(rounds) - 2):
+        before = rounds[:split]
+        after = rounds[split:] + [cooldown]
+        if min(after) - max(before) > max(4096, max(before) - min(before), max(after) - min(after)):
+            return guarded("persistent-growth", "clean-step-jump")
+
+    climbs = all(left < right for left, right in zip(tail, tail[1:]))
+    if classification == "persistent-growth" and baseline < 0 and not climbs and peak <= raw_limit:
+        if peak <= warm:
+            return guarded("within-baseline", "no-net-growth")
+        if pre_drop is not None and peak <= pre_drop:
+            return guarded("within-baseline", "synchronized-warmup-drop")
+
+    earlier = rounds[:-3]
+    upper = max(raw_limit, zero_floor_limit)
+    if (classification == "within-baseline" and len(rounds) >= 8 and max(tail) > upper
+            and max(earlier) <= upper and max(earlier) - min(earlier) <= 4096
+            and cooldown <= min(raw_limit, zero_floor_limit)):
+        return guarded("recovered", "late-spike-recovered")
+    return original
+
+
+def guarded_comparisons(observed, original, raw):
+    identity, _, windows, cold = observed
+    reference = identity["resource_reference"]
+    pre_drop = reference["pre_drop_rss_bytes"] or {}
+    results = original.copy()
+    for role in ROLES:
+        name = f"{role}.rss_bytes"
+        medians = [median(point["processes"][role]["rss_bytes"] for point in window)
+                   for window in windows + [cold]]
+        results[name] = guard_rss(original[name], raw[name], medians[:-1], medians[-1],
+                                  reference["warm_rss_bytes"][role], pre_drop.get(role))
+    for name, measurement in raw.items():
+        if measurement["classification"] == "hard-limit":
+            results[name] = measurement
+    return results
 
 
 def main():
@@ -371,14 +459,13 @@ def main():
     if scope in {"hosted", "local"} and args.baseline is None:
         raise ValueError("formal verification requires its independent calibration root")
     raw_comparison = {}
+    original = {}
     comparison = {}
     if args.baseline:
         baseline = run_facts(args.baseline)
         raw_comparison = compare(observed, baseline, comparable=False)
-        comparison = compare(observed, baseline, comparable=True)
-        for name, measurement in raw_comparison.items():
-            if measurement["classification"] == "hard-limit":
-                comparison[name] = measurement
+        original = compare(observed, baseline, comparable=True)
+        comparison = guarded_comparisons(observed, original, raw_comparison)
     failures = [name for name, result in comparison.items() if result["classification"] not in
                 {"within-baseline", "recovered"}]
     result = {
@@ -386,6 +473,7 @@ def main():
         "rounds": len(windows), "samples": len(points), "cooldown_samples": len(cooldown),
         "tail_counts": [len(window) for window in windows], "resource_comparisons": comparison,
         "resource_failures": failures, "verdict": "failed" if failures else "verified",
+        "original_resource_comparisons": original,
         "raw_resource_comparisons": raw_comparison, "resource_reference": identity.get("resource_reference"),
     }
     with args.output.open("x", encoding="utf-8") as output:

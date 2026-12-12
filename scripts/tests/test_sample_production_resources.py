@@ -38,6 +38,114 @@ class ResourceControls(unittest.TestCase):
         self.assertEqual(SAMPLER.assess_tail_windows(reference, growing, [60000], 4096, limit)["classification"],
                          "persistent-growth")
 
+    def rss_result(self, rounds, cooldown, pre_drop=None, baseline=-2):
+        # Units are MiB. Calibration is centered at 64 MiB and this process warmed up at 54 MiB.
+        mib = 1024**2
+        warm = 54 * mib
+        values = [value * mib for value in rounds]
+        cold = cooldown * mib
+
+        def assess(center, offset):
+            return SAMPLER.assess_tail_windows([[center * mib]] * 3,
+                                               [[value - offset] for value in values[-3:]],
+                                               [cold - offset], 4096, 2**63)
+
+        original = assess(baseline, warm)
+        raw = assess(64, 0)
+        result = VERIFIER.guard_rss(original, raw, values, cold, warm, pre_drop)
+        if "rss_guard" in result:
+            self.assertEqual(result["original_classification"], original["classification"])
+            for key in ("baseline", "tolerance", "final_medians"):
+                self.assertEqual(result[key], original[key])
+        return result
+
+    def test_negative_baseline_requires_bounded_growth_and_a_flat_tail(self):
+        for value in (53, 54):
+            result = self.rss_result([value] * 8, value)
+            self.assertEqual(result["classification"], "within-baseline")
+            self.assertEqual(result["original_classification"], "persistent-growth")
+        for rounds, cold in (([54] * 5 + [53, 53.5, 54], 54), ([54] * 8, 65)):
+            result = self.rss_result(rounds, cold, pre_drop=70 * 1024**2)
+            self.assertEqual(result["classification"], "persistent-growth")
+
+    def test_only_one_synchronized_warmup_drop_can_explain_a_rebound(self):
+        def point(index, value):
+            return {"wall_ns": index, "processes": {
+                role: {"rss_bytes": value * 1024**2} for role in VERIFIER.ROLES}}
+
+        points = [point(i, value) for i, value in enumerate([60, 61, 60, 54, 54, 54, 48])]
+        reference = VERIFIER.pre_drop_reference(points, -1, 6)
+        self.assertEqual(reference["sdk"], 60 * 1024**2)
+        result = self.rss_result([60] * 8, 60, reference["sdk"])
+        self.assertEqual(result["classification"], "within-baseline")
+        self.assertEqual(result["rss_guard"], "synchronized-warmup-drop")
+        self.assertIsNone(VERIFIER.pre_drop_reference(points, -1, 7))
+        self.assertIsNone(VERIFIER.pre_drop_reference(points, 0, 6))
+        for role in ("engine", "sampler"):
+            points[3]["processes"][role]["rss_bytes"] = 60 * 1024**2
+        self.assertIsNone(VERIFIER.pre_drop_reference(points, -1, 4))
+        self.assertEqual(self.rss_result([60] * 8, 60)["classification"], "persistent-growth")
+
+    def test_full_series_growth_below_the_raw_limit(self):
+        for rounds, reason in (([44 + i / 4 for i in range(8)], "full-series-monotonic"),
+                               ([44] * 3 + [48] * 5, "clean-step-jump"),
+                               ([44] * 9 + [48] * 39, "clean-step-jump")):
+            result = self.rss_result(rounds, rounds[-1])
+            self.assertEqual(result["original_classification"], "within-baseline")
+            self.assertEqual(result["classification"], "persistent-growth")
+            self.assertEqual(result["rss_guard"], reason)
+
+    def test_late_spike_requires_cooldown_recovery(self):
+        rounds = [54] * 7 + [70]
+        result = self.rss_result(rounds, 54, baseline=0)
+        self.assertEqual(result["classification"], "recovered")
+        self.assertEqual(result["rss_guard"], "late-spike-recovered")
+        self.assertNotIn("rss_guard", self.rss_result(rounds, 55, baseline=0))
+
+    def test_bad_cooldown_sample_breaks_the_continuous_observation(self):
+        def sample(time_ns):
+            return {"wall_ns": time_ns, "monotonic_ns": time_ns, "clock_findings": [],
+                    "volume_free_bytes": 100, "processes": {
+                        role: {"pid": pid, "creation_time": 1, "rss_bytes": 100, "fds": 1}
+                        for pid, role in enumerate(VERIFIER.ROLES, 1)},
+                    "disk": {name: {"allocated_bytes": 0, "errors": []} for name in VERIFIER.runner.BUCKETS}}
+
+        first = sample(1)
+        owners = {role: first["processes"][role] for role in ("sdk", "engine")}
+        VERIFIER.validate_samples([first], [sample(2)], owners, 100, 1)
+        for fault in ("pid", "gap", "bucket"):
+            cold = sample(2)
+            if fault == "pid":
+                cold["processes"]["sampler"]["pid"] += 1
+            elif fault == "gap":
+                cold["monotonic_ns"] += 1
+            else:
+                cold["disk"]["cache"]["errors"].append("unreadable")
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                VERIFIER.validate_samples([first], [cold], owners, 100, 1)
+
+    def test_hard_limits_cover_middle_rounds_and_cooldown(self):
+        def sample():
+            return {"processes": {}, "comparable_storage": {}, "disk": {
+                name: {"files": 2, "logical_bytes": 0, "allocated_bytes": 0}
+                for name in ("instruments", "cache")}}
+
+        identity = dict.fromkeys(VERIFIER.runner.MATCHED_IDENTITY_FIELDS, "same")
+        identity["scope"] = "calibration"
+        baseline = (identity, [], [[sample()] for _ in range(3)], [])
+        for index in (3, 8):
+            samples = [sample() for _ in range(16)]
+            disk = samples[index]["disk"]
+            disk["instruments"].update(files=17, logical_bytes=21 * 1024**2, allocated_bytes=21 * 1024**2)
+            disk["cache"]["allocated_bytes"] = VERIFIER.runner.MAX_GROWTH
+            formal = (identity, [], [[row] for row in samples[:8]], samples[8:])
+            for comparable in (False, True):
+                result = VERIFIER.compare(formal, baseline, comparable)
+                for key in ("instruments.files", "instruments.logical_bytes", "instruments.allocated_bytes",
+                            "cache.allocated_bytes"):
+                    self.assertEqual(result[key]["classification"], "hard-limit")
+                self.assertEqual(result["instruments.files"]["observed"], 17)
+
     def test_owned_storage_is_reconciled_without_absorbing_unknown_growth(self):
         facts = {"round": 49, "unix_ns": 10, "result": {"verified_bytes": 8192, "verified_files": 1,
                  "manifest_bytes": 100, "copy_owner_bytes": 34}}
