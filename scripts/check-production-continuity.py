@@ -415,8 +415,8 @@ def guard_rss(original, raw, rounds, cooldown, warm, pre_drop):
             return guarded("persistent-growth", "clean-step-jump")
 
     climbs = all(left < right for left, right in zip(tail, tail[1:]))
-    if classification == "persistent-growth" and baseline < 0 and not climbs and peak <= raw_limit:
-        if peak <= warm:
+    if classification == "persistent-growth" and not climbs and peak <= raw_limit:
+        if baseline < 0 and peak <= warm:
             return guarded("within-baseline", "no-net-growth")
         if pre_drop is not None and peak <= pre_drop:
             return guarded("within-baseline", "synchronized-warmup-drop")

@@ -86,6 +86,31 @@ class ResourceControls(unittest.TestCase):
         self.assertIsNone(VERIFIER.pre_drop_reference(points, -1, 4))
         self.assertEqual(self.rss_result([60] * 8, 60)["classification"], "persistent-growth")
 
+    def test_zero_baseline_allows_only_a_bounded_warmup_rebound(self):
+        def reference(level):
+            points = [
+                {"wall_ns": index, "processes": {
+                    role: {"rss_bytes": value * 1024**2} for role in VERIFIER.ROLES}}
+                for index, value in enumerate([level, level, level, 54])
+            ]
+            return VERIFIER.pre_drop_reference(points, -1, 4)["sdk"]
+
+        result = self.rss_result([60] * 8, 60, reference(60), baseline=0.0)
+        self.assertEqual(result["classification"], "within-baseline")
+        self.assertEqual(result["rss_guard"], "synchronized-warmup-drop")
+
+        for rounds, level, reason in (
+            ([44 + i / 4 for i in range(8)], 60, "full-series-monotonic"),
+            ([44] * 3 + [48] * 5, 60, "clean-step-jump"),
+            ([58] * 6 + [58.5, 59], 60, None),
+            ([61] * 8, 60, None),
+            ([65] * 8, 70, None),
+        ):
+            with self.subTest(rounds=rounds, pre_drop=level):
+                result = self.rss_result(rounds, rounds[-1], reference(level), baseline=0.0)
+                self.assertEqual(result["classification"], "persistent-growth")
+                self.assertEqual(result.get("rss_guard"), reason)
+
     def test_full_series_growth_below_the_raw_limit(self):
         for rounds, reason in (([44 + i / 4 for i in range(8)], "full-series-monotonic"),
                                ([44] * 3 + [48] * 5, "clean-step-jump"),
