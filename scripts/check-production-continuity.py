@@ -547,7 +547,7 @@ def guard_counter(name, original, rounds, cool, raw):
     if (name == "sampler.allocated_blocks" and classification == "persistent-growth"
             and raw["classification"] == "within-baseline" and cool is not None
             and not increasing(tail)
-            and max(tail + [cool]) <= max(4, max(0, original["baseline"]) + original["tolerance"])):
+            and max(tail + [cool]) <= 4):
         return {**original, "classification": "within-baseline", key: "raw-within-baseline-flat"}
     if (classification == "persistent-growth" and original["baseline"] < 0
             and cool is not None and not increasing(tail) and max(tail + [cool]) <= 0):
@@ -555,19 +555,20 @@ def guard_counter(name, original, rounds, cool, raw):
     return original
 
 
-def verify_retention(role, result, results, rounds, cool, warm, platform):
+def verify_retention(role, result, results, rounds, cool, warm, platform, *, is_footprint=False):
     if result["classification"] != "persistent-growth":
         return result
     peak = max(rounds[-3:] + [cool]) - warm
     limit = max(0, result["baseline"]) + result["tolerance"]
+    allocator_limit = 2 * MIB if is_footprint else max(2 * MIB, limit)
     footprint = results.get(f"{role}.phys_footprint_bytes", {}).get("classification")
     structured = result.get("rise_bytes", 0) >= MIB
-    if (platform == "Darwin" and peak <= max(4 * MIB, limit)
+    if (not is_footprint and platform == "Darwin" and peak <= max(4 * MIB, limit)
             and (footprint == "within-baseline" or (footprint == "recovered" and not structured))):
         reason = "darwin-phys-footprint-verified"
     elif structured or (len(rounds) >= 8 and increasing(rounds)):
         return result
-    elif (role == "sdk" and peak <= max(2 * MIB, limit)
+    elif (role == "sdk" and peak <= allocator_limit
           and all(results.get(f"sdk.{key}", {}).get("classification") == "within-baseline"
                   for key in RUST_METRICS)):
         reason = "allocator-verified-os-retention"
@@ -588,8 +589,7 @@ def guarded_comparisons(observed, original, raw, calibration):
     results = original.copy()
     rows = window_metrics(observed, True)
     rss_series = {}
-    calibration_rows = None
-    sdk_footprint = None
+    footprint_series = {}
     for name, result in original.items():
         role, metric = name.split(".", 1)
         if raw[name]["classification"] == "hard-limit":
@@ -607,25 +607,29 @@ def guarded_comparisons(observed, original, raw, calibration):
             if rss:
                 rss_series[role] = rounds, cool, warm
             elif identity["platform"] == "Darwin":
-                if role == "sdk":
-                    sdk_footprint = rounds, cool, warm
-                page = page_size(identity)
-                if (results[name]["classification"] == "persistent-growth" and len(rounds) >= 8
-                        and max(rounds + [cool]) == min(rounds + [cool]) and 0 <= cool - warm <= 4 * page):
-                    # Compare window medians, excluding calibration cooldown as in compare().
-                    if calibration_rows is None:
-                        calibration_rows = window_metrics(calibration, False)[:-1]
-                    calibration_max = max(median(row[name]) for row in calibration_rows)
-                    if cool <= calibration_max + page:
-                        results[name] = {**result, "classification": "within-baseline",
-                                         "original_classification": result["classification"],
-                                         "rss_guard": "stationary-single-page-offset",
-                                         "calibration_max_bytes": calibration_max, "warm_rss_bytes": warm}
-    # Keep allocator-explained footprint from becoming independent evidence for RSS.
+                footprint_series[role] = rounds, cool, warm
+
+    # Neither footprint exception supplies independent evidence for RSS.
     rss_evidence = results.copy()
-    if sdk_footprint is not None:
-        name = "sdk.phys_footprint_bytes"
-        results[name] = verify_retention("sdk", results[name], results, *sdk_footprint, identity["platform"])
+    calibration_rows = None
+    for role, (rounds, cool, warm) in footprint_series.items():
+        name = f"{role}.phys_footprint_bytes"
+        result = results[name]
+        page = page_size(identity)
+        if (result["classification"] == "persistent-growth" and len(rounds) >= 8
+                and max(rounds + [cool]) == min(rounds + [cool]) and 0 <= cool - warm <= 4 * page):
+            # Compare window medians, excluding calibration cooldown as in compare().
+            if calibration_rows is None:
+                calibration_rows = window_metrics(calibration, False)[:-1]
+            calibration_max = max(median(row[name]) for row in calibration_rows)
+            if cool <= calibration_max + page:
+                results[name] = {**result, "classification": "within-baseline",
+                                 "original_classification": result["classification"],
+                                 "rss_guard": "stationary-single-page-offset",
+                                 "calibration_max_bytes": calibration_max, "warm_rss_bytes": warm}
+        if role == "sdk":
+            results[name] = verify_retention(role, results[name], results, rounds, cool, warm,
+                                             identity["platform"], is_footprint=True)
     for role, series in rss_series.items():
         name = f"{role}.rss_bytes"
         results[name] = verify_retention(role, results[name], rss_evidence, *series, identity["platform"])

@@ -117,11 +117,12 @@ class ResourceControls(unittest.TestCase):
                     validate(identity, [point, partial, point])
 
     def resource_run(self, scope, rss, *, handles=119, descriptor_delta=-1, footprint=None,
-                     allocations=None, requested=None, blocks=None, platform="Darwin"):
+                     allocations=None, requested=None, blocks=None, platform="Darwin",
+                     role="sdk", warm_blocks=50000):
         # Last value is cooldown. Exercise both comparison tables and the final guards.
         identity = dict.fromkeys(VERIFIER.runner.MATCHED_IDENTITY_FIELDS, "same")
-        reference = {"warm_rss_bytes": {"sdk": 0}, "pre_drop_rss_bytes": None,
-                     "warm_descriptors": {"sdk": handles}}
+        reference = {"warm_rss_bytes": {role: 0}, "pre_drop_rss_bytes": None,
+                     "warm_descriptors": {role: handles}}
         identity.update(scope=scope, architecture="arm64", platform=platform, resource_reference=reference)
         count = len(rss)
         if allocations is not None:
@@ -130,18 +131,18 @@ class ResourceControls(unittest.TestCase):
                 {"live_rust_allocations": a, "live_rust_requested_bytes": b}
                 for a, b in zip(allocations, requested, strict=True)]
         if footprint is not None:
-            reference["warm_phys_footprint"] = {"sdk": 0}
+            reference["warm_phys_footprint"] = {role: 0}
         if blocks is not None:
-            reference["warm_sampler_allocated_blocks"] = 50000
+            reference["warm_sampler_allocated_blocks"] = warm_blocks
         windows = []
         for index in range(count):
             values = {"rss_bytes": rss[index], "handles": handles + descriptor_delta}
             if footprint is not None:
                 values["phys_footprint_bytes"] = footprint[index]
-            point = {"processes": {"sdk": values}, "reference": reference,
+            point = {"processes": {role: values}, "reference": reference,
                      "warm_rss_bytes": reference["warm_rss_bytes"], "disk": {}}
             if blocks is not None:
-                point["sampler_allocated_blocks"] = 50000 + blocks[index]
+                point["sampler_allocated_blocks"] = warm_blocks + blocks[index]
             windows.append([point] * 10)
         return identity, [], windows[:-1], windows[-1]
 
@@ -223,10 +224,7 @@ class ResourceControls(unittest.TestCase):
             ([0] * 5 + [2, 3, 4, 4], 8, "persistent-growth"),
             (list(range(-3, 5)) + [4], 8, "persistent-growth"), ([2] * 9, 0, "persistent-growth"),
         ):
-            formal = self.resource_run("hosted", [0] * 9, blocks=blocks)
-            formal[0]["resource_reference"]["warm_sampler_allocated_blocks"] -= headroom
-            for window in formal[2] + [formal[3]]:
-                window[0]["sampler_allocated_blocks"] -= headroom
+            formal = self.resource_run("hosted", [0] * 9, blocks=blocks, warm_blocks=50000 - headroom)
             result = self.judge(formal, baseline)["sampler.allocated_blocks"]
             self.assertEqual(result["classification"], expected, blocks)
             if expected == "within-baseline":
@@ -251,6 +249,65 @@ class ResourceControls(unittest.TestCase):
             if expected == "within-baseline":
                 self.assertEqual(result["rss_guard"], "allocator-verified-os-retention")
                 self.assertEqual(results["sdk.rss_bytes"]["classification"], "persistent-growth")
+
+    def test_stationary_footprint_cannot_clear_engine_rss_growth(self):
+        page = 16384
+
+        def engine_run(scope, rss_pages, footprint_pages):
+            return self.resource_run(scope, [n * page for n in rss_pages], role="engine",
+                                     footprint=[n * page for n in footprint_pages])
+
+        baseline = engine_run("calibration", [0] * 4, [1, 1, 2, 2])
+        for pages, guard in (([0] * 3 + [128] * 6, "clean-step-jump"),
+                             (list(range(16, 129, 16)) + [128], "full-series-monotonic")):
+            results = self.judge(engine_run("hosted", pages, [3] * 9), baseline)
+            self.assertEqual(results["engine.phys_footprint_bytes"]["rss_guard"],
+                             "stationary-single-page-offset")
+            self.assertEqual(results["engine.rss_bytes"]["classification"], "persistent-growth")
+            self.assertEqual(results["engine.rss_bytes"]["rss_guard"], guard)
+
+    def test_noisy_negative_block_center_cannot_raise_four_block_cap(self):
+        baseline = self.resource_run("calibration", [0] * 4, blocks=[0, -2, -4, -4])
+        for values in ([0, 1, 2, 3, 4, 5, 5, 5, 5], [5] * 9, [4] * 9, [5] * 8 + [6]):
+            with self.subTest(values=values):
+                formal = self.resource_run("hosted", [0] * 9, blocks=values, warm_blocks=49992)
+                name = "sampler.allocated_blocks"
+                raw = VERIFIER.compare(formal, baseline, False)[name]
+                self.assertEqual(raw["classification"], "within-baseline")
+                result = self.judge(formal, baseline)[name]
+                self.assertEqual((result["baseline"], result["tolerance"]), (-2, 6))
+                expected = "within-baseline" if max(values) == 4 else "persistent-growth"
+                self.assertEqual(result["classification"], expected)
+
+    def test_noisy_negative_footprint_center_cannot_raise_two_mib_cap(self):
+        page = 16384
+
+        def sdk_run(scope, pages):
+            values = [(400 + n) * page for n in pages]
+            run = self.resource_run(scope, [0] * len(values), footprint=values,
+                                    allocations=[1] * len(values), requested=[64] * len(values))
+            run[0]["resource_reference"]["warm_phys_footprint"]["sdk"] = 400 * page
+            return run
+
+        baseline = sdk_run("calibration", [0, -48, -96, -96])
+        for pages in ([0, 12, 36, 55, 90, 129, 129, 129, 129], [129] * 9, [128] * 9):
+            with self.subTest(pages=pages):
+                result = self.judge(sdk_run("hosted", pages), baseline)["sdk.phys_footprint_bytes"]
+                self.assertEqual((result["baseline"], result["tolerance"]), (-48 * page, 144 * page))
+                if max(pages) == 128:
+                    self.assertEqual(result["rss_guard"], "allocator-verified-os-retention")
+                    self.assertEqual(result["classification"], "within-baseline")
+                else:
+                    self.assertEqual(result["classification"], "persistent-growth")
+
+        # RSS retains its existing calibration-dependent allowance.
+        baseline = self.resource_run("calibration", [400 * page, 352 * page, 304 * page, 304 * page],
+                                     allocations=[0] * 4, requested=[0] * 4)
+        formal = self.resource_run("hosted", [529 * page] * 9, allocations=[1] * 9, requested=[64] * 9)
+        for run in (baseline, formal):
+            run[0]["resource_reference"]["warm_rss_bytes"]["sdk"] = 400 * page
+        self.assertEqual(self.judge(formal, baseline)["sdk.rss_bytes"]["rss_guard"],
+                         "allocator-verified-os-retention")
 
     def test_stationary_footprint_uses_calibration_max_and_all_nine_windows(self):
         page = 16384
