@@ -13,7 +13,6 @@ mod production_upload_fault;
 mod resource_faults;
 #[path = "common/resource_fixture.rs"]
 mod resource_fixture;
-#[cfg(target_os = "linux")]
 #[path = "common/section32_heap_observation.rs"]
 mod section32_heap_observation;
 #[path = "common/single_file_version_probe.rs"]

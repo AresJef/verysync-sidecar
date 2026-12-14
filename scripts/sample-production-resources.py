@@ -175,6 +175,33 @@ def scan_disk_once(directory, track_parts=False):
     return result, not changed or unreadable
 
 
+if sys.platform == "darwin":
+    import ctypes
+
+    RUSAGE_INFO_V4 = 4
+
+    # sys/resource.h: UUID, seven counters, ri_phys_footprint, then 27 counters.
+    class RusageInfoV4(ctypes.Structure):
+        _fields_ = [("uuid", ctypes.c_uint8 * 16), ("prefix", ctypes.c_uint64 * 7),
+                    ("ri_phys_footprint", ctypes.c_uint64), ("suffix", ctypes.c_uint64 * 27)]
+
+    try:
+        pid_rusage = ctypes.CDLL("/usr/lib/libSystem.B.dylib").proc_pid_rusage
+        pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(RusageInfoV4)]
+        pid_rusage.restype = ctypes.c_int
+    except (AttributeError, OSError):
+        pid_rusage = None
+
+    def physical_footprint(pid):
+        usage = RusageInfoV4()
+        try:
+            if pid_rusage is not None and pid_rusage(pid, RUSAGE_INFO_V4, ctypes.byref(usage)) == 0:
+                return usage.ri_phys_footprint or None
+        except OSError:
+            pass
+        return None
+
+
 def process_sample(process, expected_creation_time):
     try:
         if not process.is_running() or process.create_time() != expected_creation_time:
@@ -182,13 +209,17 @@ def process_sample(process, expected_creation_time):
         with process.oneshot():
             rss = process.memory_info().rss
             count = process.num_handles() if os.name == "nt" else process.num_fds()
+        footprint = physical_footprint(process.pid) if sys.platform == "darwin" else None
+        if not process.is_running() or process.create_time() != expected_creation_time:
+            return {"pid": process.pid, "unavailable": "process identity ended or changed"}
     except psutil.Error as error:
         return {"pid": process.pid, "creation_time": expected_creation_time,
                 "unavailable": type(error).__name__}
-    if not process.is_running():
-        return {"pid": process.pid, "unavailable": "process identity ended or changed"}
-    return {"pid": process.pid, "creation_time": expected_creation_time,
-            "rss_bytes": rss, "handles" if os.name == "nt" else "fds": count}
+    result = {"pid": process.pid, "creation_time": expected_creation_time,
+              "rss_bytes": rss, "handles" if os.name == "nt" else "fds": count}
+    if footprint is not None:
+        result["phys_footprint_bytes"] = footprint
+    return result
 
 
 def clock_discontinuities(previous, current, max_gap_ns, max_skew_ns):

@@ -55,9 +55,9 @@ pub(crate) fn snapshot() -> (usize, usize) {
     (LIVE_BYTES.load(Relaxed), LIVE_ALLOCATIONS.load(Relaxed))
 }
 
+#[cfg(unix)]
 pub(crate) fn monotonic_ns() -> Option<u64> {
     let mut stamp = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    // The Linux clock shares the monotonic time base used by the observer.
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, stamp.as_mut_ptr()) } != 0 {
         return None;
     }
@@ -65,6 +65,11 @@ pub(crate) fn monotonic_ns() -> Option<u64> {
     let seconds = u64::try_from(stamp.tv_sec).ok()?;
     let nanos = u64::try_from(stamp.tv_nsec).ok()?;
     seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn monotonic_ns() -> Option<u64> {
+    None
 }
 
 pub(crate) fn control() -> (usize, usize, usize) {

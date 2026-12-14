@@ -21,6 +21,159 @@ VERIFY_SPEC.loader.exec_module(VERIFIER)
 
 
 class ResourceControls(unittest.TestCase):
+    def test_calibration_identity_allows_only_same_image_linux_kernel_variation(self):
+        verify = VERIFIER.runner.verify_calibration_identity
+        prior = dict.fromkeys(VERIFIER.runner.MATCHED_IDENTITY_FIELDS, "same")
+        prior.update(scope="calibration", platform="Linux", runner_image_version="20261129.29.1",
+                     platform_release="6.8-aws", platform_version="AWS", page_size=4096)
+        current = dict(prior, scope="hosted", platform_release="6.8-azure", platform_version="Azure")
+        verify(current, prior)
+        for change in ({"runner_image_version": "new"}, {"page_size": 16384}, {"tree": "changed"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify(current | change, prior)
+        for change in ({"runner_image_version": None}, {"runner_image_version": ""},
+                       {"platform": "Darwin"}, {"platform": "Windows"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify(current | change, prior | change)
+
+    def resource_run(self, scope, rss, *, handles=119, descriptor_delta=-1, footprint=None,
+                     allocations=None, requested=None, blocks=None, platform="Darwin"):
+        # Last value is cooldown. Exercise both comparison tables and the final guards.
+        identity = dict.fromkeys(VERIFIER.runner.MATCHED_IDENTITY_FIELDS, "same")
+        reference = {"warm_rss_bytes": {"sdk": 0}, "pre_drop_rss_bytes": None,
+                     "warm_descriptors": {"sdk": handles}}
+        identity.update(scope=scope, architecture="arm64", platform=platform, resource_reference=reference)
+        count = len(rss)
+        if allocations is not None:
+            reference["warm_heap"] = dict.fromkeys(VERIFIER.RUST_METRICS, 0)
+            reference["heap_windows"] = [
+                {"live_rust_allocations": a, "live_rust_requested_bytes": b}
+                for a, b in zip(allocations, requested, strict=True)]
+        if footprint is not None:
+            reference["warm_phys_footprint"] = {"sdk": 0}
+        if blocks is not None:
+            reference["warm_sampler_allocated_blocks"] = 50000
+        windows = []
+        for index in range(count):
+            values = {"rss_bytes": rss[index], "handles": handles + descriptor_delta}
+            if footprint is not None:
+                values["phys_footprint_bytes"] = footprint[index]
+            point = {"processes": {"sdk": values}, "reference": reference,
+                     "warm_rss_bytes": reference["warm_rss_bytes"], "disk": {}}
+            if blocks is not None:
+                point["sampler_allocated_blocks"] = 50000 + blocks[index]
+            windows.append([point] * 10)
+        return identity, [], windows[:-1], windows[-1]
+
+    def judge(self, formal, baseline):
+        original = VERIFIER.compare(formal, baseline, True)
+        raw = VERIFIER.compare(formal, baseline, False)
+        return VERIFIER.guarded_comparisons(formal, original, raw)
+
+    def test_page_quantization_and_descriptor_offsets(self):
+        baseline = self.resource_run("calibration", [0] * 4)
+        formal = self.resource_run("hosted", [16384] * 9, handles=125)
+        results = self.judge(formal, baseline)
+        self.assertEqual(results["sdk.rss_bytes"]["classification"], "within-baseline")
+        self.assertEqual(results["sdk.handles"]["classification"], "within-baseline")
+        self.assertEqual(VERIFIER.compare(formal, baseline, False)["sdk.handles"]["final_medians"], [124] * 3)
+        leak = self.resource_run("hosted", [16384 * i for i in range(9)], handles=125, descriptor_delta=2)
+        for result in self.judge(leak, baseline).values():
+            self.assertEqual(result["classification"], "persistent-growth")
+        negative = self.resource_run("calibration", [0] * 4, descriptor_delta=-4)
+        self.assertEqual(self.judge(formal, negative)["sdk.handles"]["descriptor_guard"], "no-net-growth")
+
+    def test_actual_mac_sdk_series_and_structured_rises(self):
+        for page, warm, control, values in (
+            (4096, 7925760, [7954432, 8015872, 8019968],
+             [7950336, 7958528, 7962624, 7962624, 8003584, 8007680, 8011776, 8019968]),
+            (16384, 9666560, [9699328, 9699328, 9781248],
+             [9666560, 9666560, 9666560, 9748480, 9748480, 9764864, 9797632, 9814016]),
+        ):
+            cal_warm = 7942144 if page == 4096 else 9502720
+            original = SAMPLER.assess_tail_windows([[v - cal_warm] for v in control],
+                                                  [[v - warm] for v in values], [values[-1] - warm], page, 2**63)
+            raw = SAMPLER.assess_tail_windows([[v] for v in control], [[v] for v in values],
+                                             [values[-1]], page, 2**63)
+            result = VERIFIER.guard_rss(original, raw, values, values[-1], warm, None, page)
+            self.assertEqual(result["classification"], "within-baseline")
+        for values in ([54 + i / 4 for i in range(8)], [54] * 3 + [55] * 5):
+            result = self.rss_result(values, values[-1], baseline=6)
+            self.assertEqual(result["classification"], "persistent-growth")
+            self.assertGreaterEqual(result["rise_bytes"], VERIFIER.MIB)
+
+    def test_heap_counters_are_independent_gates_and_only_explain_bounded_rss(self):
+        mib = VERIFIER.MIB
+        baseline = self.resource_run("calibration", [0] * 4, allocations=[0] * 4, requested=[0] * 4)
+        for key in VERIFIER.RUST_METRICS:
+            for growth in (list(range(9)), [8192] * 9):
+                formal = self.resource_run("hosted", [0] * 9,
+                                           allocations=growth if key.endswith("allocations") else [0] * 9,
+                                           requested=growth if key.endswith("bytes") else [0] * 9)
+                result = self.judge(formal, baseline)
+                self.assertEqual(result["sdk." + key]["classification"], "persistent-growth")
+                self.assertEqual(result["sdk.rss_bytes"]["classification"], "within-baseline")
+        for rss, expected in (([2 * mib] * 9, "within-baseline"), ([2 * mib + 1] * 9, "persistent-growth"),
+                              ([0] * 3 + [mib] * 6, "persistent-growth"),
+                              ([i * 32768 for i in range(9)], "persistent-growth"),
+                              ([2**63] * 9, "hard-limit")):
+            formal = self.resource_run("hosted", rss, allocations=[0] * 9, requested=[0] * 9)
+            result = self.judge(formal, baseline)["sdk.rss_bytes"]
+            self.assertEqual(result["classification"], expected)
+            if expected == "within-baseline":
+                self.assertEqual(result["rss_guard"], "allocator-verified-os-retention")
+
+    def test_blocks_and_footprint_are_independent_gates(self):
+        mib = VERIFIER.MIB
+        baseline = self.resource_run("calibration", [0] * 4, blocks=[0] * 4, footprint=[0] * 4)
+        formal = self.resource_run("hosted", [0] * 9, blocks=[2] * 9, footprint=[mib] * 9)
+        result = self.judge(formal, baseline)
+        for name in ("sampler.allocated_blocks", "sdk.phys_footprint_bytes"):
+            self.assertEqual(result[name]["classification"], "persistent-growth")
+        for amount, expected in ((4 * mib, "within-baseline"), (4 * mib + 1, "persistent-growth")):
+            formal = self.resource_run("hosted", [amount] * 9, blocks=[1] * 9, footprint=[0] * 9)
+            results = self.judge(formal, baseline)
+            self.assertEqual(results["sdk.rss_bytes"]["classification"], expected)
+            if expected == "within-baseline":
+                self.assertEqual(results["sdk.rss_bytes"]["rss_guard"], "darwin-phys-footprint-verified")
+        growth = {"classification": "persistent-growth", "baseline": 0, "tolerance": 4096}
+        for amount, expected in ((mib, "within-baseline"), (mib + 1, "persistent-growth")):
+            result = VERIFIER.verify_retention("sampler", growth, results, [amount] * 8, amount, 0, "Linux")
+            self.assertEqual(result["classification"], expected)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin reusable pages")
+    def test_real_reusable_pages_distinguish_residency_from_footprint(self):
+        import ctypes
+        import mmap
+
+        process = SAMPLER.psutil.Process()
+        created = process.create_time()
+        with patch.object(SAMPLER, "pid_rusage", return_value=-1):
+            self.assertNotIn("phys_footprint_bytes", SAMPLER.process_sample(process, created))
+        size = 16 * VERIFIER.MIB
+        before = SAMPLER.process_sample(process, created)
+        with mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANON) as memory:
+            for offset in range(0, size, mmap.PAGESIZE):
+                memory[offset] = 1
+            populated = SAMPLER.process_sample(process, created)
+            for key in ("rss_bytes", "phys_footprint_bytes"):
+                self.assertAlmostEqual(populated[key] - before[key], size, delta=VERIFIER.MIB)
+            baseline = self.resource_run("calibration", [0] * 4, footprint=[0] * 4)
+            held = SAMPLER.process_sample(process, created)
+            retained = held["phys_footprint_bytes"] - before["phys_footprint_bytes"]
+            self.assertGreater(retained, 15 * VERIFIER.MIB)
+            formal = self.resource_run("hosted", [size] * 9, footprint=[retained] * 9)
+            self.assertEqual(self.judge(formal, baseline)["sdk.phys_footprint_bytes"]["classification"],
+                             "persistent-growth")
+            address = ctypes.addressof(ctypes.c_char.from_buffer(memory))
+            madv_free_reusable = 7
+            self.assertEqual(ctypes.CDLL(None).madvise(ctypes.c_void_p(address), ctypes.c_size_t(size),
+                                                      madv_free_reusable), 0)
+            freed = SAMPLER.process_sample(process, created)
+            self.assertGreater(freed["rss_bytes"] - before["rss_bytes"], 15 * VERIFIER.MIB)
+            self.assertAlmostEqual(freed["phys_footprint_bytes"], before["phys_footprint_bytes"],
+                                   delta=VERIFIER.MIB)
+
     def test_rss_comparison_uses_each_owned_process_warm_reference(self):
         def windows(warm, observed):
             return [[{"processes": {"sdk": {"rss_bytes": value}}, "disk": {},

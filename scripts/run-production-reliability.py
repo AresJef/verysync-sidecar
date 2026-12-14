@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import platform
@@ -32,7 +33,14 @@ MATCHED_IDENTITY_FIELDS = (
 def verify_calibration_identity(current, prior):
     if prior.get("scope") != "calibration":
         raise ValueError("the comparison must use a calibration receipt")
+    image = current.get("runner_image_version")
+    hosted_linux = (current.get("platform") == prior.get("platform") == "Linux"
+                    and bool(image) and image == prior.get("runner_image_version"))
+    if "page_size" in current and "page_size" in prior and current["page_size"] != prior["page_size"]:
+        raise ValueError("formal/calibration page_size differs")
     for key in MATCHED_IDENTITY_FIELDS:
+        if hosted_linux and key in ("platform_release", "platform_version"):
+            continue
         if not current.get(key) or current[key] != prior.get(key):
             raise ValueError(f"formal/calibration {key} differs")
     if current.get("runner_image_version") != prior.get("runner_image_version"):
@@ -119,7 +127,7 @@ def run(options):
         raise RuntimeError("the volume has less than 20 GiB available")
     config = {
         "scope": scope, "sdk_binary_sha256": binary_hash, "engine_sha256": expected_engine,
-        "platform": platform.system(), "platform_release": platform.release(),
+        "page_size": mmap.PAGESIZE, "platform": platform.system(), "platform_release": platform.release(),
         "platform_version": platform.version(), "runner_image_version": os.environ.get("ImageVersion"),
         "architecture": platform.machine(),
         "commit": build_receipt.get("commit") if build_receipt else None,

@@ -20,12 +20,21 @@ def read_module(name, filename):
 runner = read_module("production_runner", "run-production-reliability.py")
 sampler = read_module("production_sampler", "sample-production-resources.py")
 NS = 10**9
+MIB = 1024**2
+RUST_METRICS = ("live_rust_allocations", "live_rust_requested_bytes")
 ROLES = ("sdk", "engine", "sampler")
 HISTORY_WAL = "c/history/recent.db-wal"
 INDEX_WAL = "c/index-v2/main.db-wal"
 INDEX_PERIOD = 3600 * NS
 CORE_LOGS = ("c/.verysync-sidecar-core.log", "secondary/.verysync-sidecar-core.log")
 SECONDARY_GENERATION = "secondary/.verysync-sidecar-generation"
+
+
+def page_size(identity):
+    apple_arm = identity.get("platform") == "Darwin" and identity.get("architecture") == "arm64"
+    size = identity.get("page_size") or (16384 if apple_arm else 4096)
+    check(isinstance(size, int) and size > 0, "invalid hardware page size")
+    return size
 
 
 def check(condition, description):
@@ -133,13 +142,13 @@ def validate_samples(points, cooldown, processes, capacity_floor, limit):
                   f"disk accounting missing in {name}")
 
 
-def pre_drop_reference(points, last_effect, first_active):
+def pre_drop_reference(points, last_effect, first_active, page=4096):
     """Use the preceding three samples only for a unique synchronized RSS drop."""
     quiet = [point["processes"] for point in points if last_effect < point["wall_ns"] < first_active]
     reference = None
     for index in range(3, len(quiet)):
         previous = {role: [row[role]["rss_bytes"] for row in quiet[index-3:index]] for role in ROLES}
-        if all(min(values) - quiet[index][role]["rss_bytes"] > max(4096, max(values) - min(values))
+        if all(min(values) - quiet[index][role]["rss_bytes"] > max(page, max(values) - min(values))
                for role, values in previous.items()):
             if reference is not None:
                 return None
@@ -315,7 +324,7 @@ def run_facts(root):
         check(len(warm_tail) >= 9, "missing the five-minute RSS reference for these same processes")
         warm_rss = {role: median(point["processes"][role]["rss_bytes"] for point in warm_tail)
                     for role in ("sdk", "engine", "sampler")}
-        pre_drop = pre_drop_reference(points, warmup_effects[-1]["unix_ns"], first_active) if warmup_effects else None
+        pre_drop = pre_drop_reference(points, warmup_effects[-1]["unix_ns"], first_active, page_size(identity))
         warm_store = [account_storage(point, rotations, warm_frames, frame_size, 0, index_reference)
                       for point in warm_tail]
         warm_storage = {name: median(row[name] for row in warm_store) for name in warm_store[0]}
@@ -325,11 +334,32 @@ def run_facts(root):
                       "warm_rss_samples": len(warm_tail), "warm_rss_bytes": warm_rss,
                       "pre_drop_rss_bytes": pre_drop, "warm_storage_bytes": warm_storage,
                       "largest_quiet_core_parts": {}}
+        descriptor = "handles" if identity["platform"] == "Windows" else "fds"
+        attributed["warm_descriptors"] = {
+            role: median(point["processes"][role][descriptor] for point in warm_tail) for role in ROLES}
+        if any("sampler_allocated_blocks" in point for point in raw_samples):
+            attributed["warm_sampler_allocated_blocks"] = median(
+                point["sampler_allocated_blocks"] for point in warm_tail)
+        if any("phys_footprint_bytes" in point["processes"][role]
+               for point in points + cooldown for role in ROLES):
+            check(all(point["processes"][role].get("phys_footprint_bytes", 0) > 0
+                      for window in [warm_tail, *idle_windows, cooldown] for point in window for role in ROLES),
+                  "incomplete physical footprint evidence")
+            attributed["warm_phys_footprint"] = {
+                role: median(point["processes"][role]["phys_footprint_bytes"] for point in warm_tail)
+                for role in ROLES}
+        # An event is one observation per window, independent of sampler cadence.
+        heap_events = [round_rows["active"][0], *round_rows["round_complete"], stops[0]]
+        if any(key in event for event in heap_events for key in RUST_METRICS):
+            attributed["warm_heap"] = {key: heap_events[0][key] for key in RUST_METRICS}
+            attributed["heap_windows"] = [{key: event[key] for key in RUST_METRICS}
+                                          for event in heap_events[1:]]
         for point in {row["sequence"]: row for window in idle_windows + [cooldown] for row in window}.values():
             writes = sum(timestamp <= point["wall_ns"] for timestamp in write_events)
             storage = account_storage(point, rotations, warm_frames, frame_size, writes, index_reference)
             point["comparable_storage"] = {name: size - warm_storage[name] for name, size in storage.items()}
             point["warm_rss_bytes"] = warm_rss
+            point["reference"] = attributed
             attributed["quiet_samples"] += 1
             for name, (logical, allocated) in point["disk"]["coredata"]["file_bytes"].items():
                 limit = attributed["largest_quiet_core_parts"].get(name, [0, 0])
@@ -341,13 +371,27 @@ def run_facts(root):
 def metrics(window, comparable=False):
     result = {}
     for item in window:
+        reference = item.get("reference", {})
         for role, values in item["processes"].items():
-            for name in ("rss_bytes", "fds", "handles"):
-                if name in values:
-                    amount = values[name]
-                    if comparable and name == "rss_bytes":
+            for name in ("rss_bytes", "fds", "handles", "phys_footprint_bytes"):
+                if name == "phys_footprint_bytes" and "warm_phys_footprint" not in reference:
+                    continue
+                if name in ("fds", "handles") and name not in values:
+                    continue
+                amount = values[name]
+                if comparable:
+                    if name == "rss_bytes":
                         amount -= item["warm_rss_bytes"][role]
-                    result.setdefault(f"{role}.{name}", []).append(amount)
+                    elif name == "phys_footprint_bytes":
+                        amount -= reference["warm_phys_footprint"][role]
+                    else:
+                        amount -= reference["warm_descriptors"][role]
+                result.setdefault(f"{role}.{name}", []).append(amount)
+        if "warm_sampler_allocated_blocks" in reference:
+            blocks = item["sampler_allocated_blocks"]
+            if comparable:
+                blocks -= reference["warm_sampler_allocated_blocks"]
+            result.setdefault("sampler.allocated_blocks", []).append(blocks)
         for bucket, values in item["disk"].items():
             for name in ("files", "logical_bytes", "allocated_bytes"):
                 key = f"{bucket}.{name}"
@@ -357,17 +401,29 @@ def metrics(window, comparable=False):
     return result
 
 
+def window_metrics(run, comparable):
+    identity, _, windows, cold = run
+    rows = [metrics(window, comparable) for window in windows + [cold]]
+    reference = identity.get("resource_reference", {})
+    if "heap_windows" in reference:
+        for row, event in zip(rows, reference["heap_windows"], strict=True):
+            for key in RUST_METRICS:
+                offset = reference["warm_heap"][key] if comparable else 0
+                row[f"sdk.{key}"] = [event[key] - offset]
+    return rows
+
+
 def compare(formal, baseline, comparable):
-    identity, _, windows, cold = formal
+    identity, _, _, cold = formal
     calibration, _, stable, _ = baseline
     runner.verify_calibration_identity(identity, calibration)
     check(len(stable) >= 3,
           "resource comparison requires at least three correct calibration windows")
     if identity["scope"] != "smoke":
         check(len(cold) >= 8, "the cooldown did not capture the required final resource observations")
-    data = [metrics(window, comparable) for window in stable]
-    rounds = [metrics(window, comparable) for window in windows]
-    cool = metrics(cold, comparable)
+    data = window_metrics(baseline, comparable)[:-1]
+    *rounds, cool = window_metrics(formal, comparable)
+    check(data[0].keys() == rounds[0].keys(), "calibration and formal resource metrics differ")
     comparisons = {}
     for name in data[0]:
         if name.startswith("instruments."):
@@ -376,17 +432,24 @@ def compare(formal, baseline, comparable):
             comparisons[name] = {"classification": "within-baseline" if observed <= cap else "hard-limit",
                                  "observed": observed, "instrument_limit": cap}
             continue
-        resolution = 4096 if name.endswith(("rss_bytes", "allocated_bytes")) else 1
+        resolution = 1
+        if name.endswith(("rss_bytes", "phys_footprint_bytes")):
+            resolution = page_size(identity)
+        elif name.endswith(("allocated_bytes", "live_rust_requested_bytes")):
+            resolution = 4096
         # The sampler checks the limit across all supplied values before taking the last three medians.
-        finish = rounds if name.endswith(".allocated_bytes") else rounds[-3:]
         comparisons[name] = sampler.assess_tail_windows(
-            [row[name] for row in data], [row[name] for row in finish], cool.get(name, []),
+            [row[name] for row in data], [row[name] for row in rounds], cool.get(name, []),
             resolution, runner.MAX_GROWTH if name.endswith("allocated_bytes") else 2**63,
         )
     return comparisons
 
 
-def guard_rss(original, raw, rounds, cooldown, warm, pre_drop):
+def increasing(values):
+    return all(left < right for left, right in zip(values, values[1:]))
+
+
+def guard_rss(original, raw, rounds, cooldown, warm, pre_drop, page=4096):
     classification = original["classification"]
     for priority in ("hard-limit", "insufficient-windows"):
         if raw["classification"] == priority:
@@ -406,15 +469,20 @@ def guard_rss(original, raw, rounds, cooldown, warm, pre_drop):
                 "rss_guard": reason, "warm_rss_bytes": warm, "raw_upper_bytes": raw_limit,
                 "pre_drop_rss_bytes": pre_drop}
 
-    if len(rounds) >= 8 and all(left < right for left, right in zip(rounds, rounds[1:])):
-        return guarded("persistent-growth", "full-series-monotonic")
+    # A large structured rise is material even under a noisy calibration.
+    # For an existing failure, preserve small trends before considering relief.
+    minimum = 0 if classification == "persistent-growth" else MIB
+    rise = rounds[-1] - rounds[0]
+    if len(rounds) >= 8 and increasing(rounds) and rise >= minimum and rise > page:
+        return {**guarded("persistent-growth", "full-series-monotonic"), "rise_bytes": rise}
     for split in range(3, len(rounds) - 2):
         before = rounds[:split]
         after = rounds[split:] + [cooldown]
-        if min(after) - max(before) > max(4096, max(before) - min(before), max(after) - min(after)):
-            return guarded("persistent-growth", "clean-step-jump")
+        jump = min(after) - max(before)
+        if jump >= minimum and jump > max(page, max(before) - min(before), max(after) - min(after)):
+            return {**guarded("persistent-growth", "clean-step-jump"), "rise_bytes": jump}
 
-    climbs = all(left < right for left, right in zip(tail, tail[1:]))
+    climbs = increasing(tail)
     if classification == "persistent-growth" and not climbs and peak <= raw_limit:
         if baseline < 0 and peak <= warm:
             return guarded("within-baseline", "no-net-growth")
@@ -424,26 +492,78 @@ def guard_rss(original, raw, rounds, cooldown, warm, pre_drop):
     earlier = rounds[:-3]
     upper = max(raw_limit, zero_floor_limit)
     if (classification == "within-baseline" and len(rounds) >= 8 and max(tail) > upper
-            and max(earlier) <= upper and max(earlier) - min(earlier) <= 4096
+            and max(earlier) <= upper and max(earlier) - min(earlier) <= page
             and cooldown <= min(raw_limit, zero_floor_limit)):
         return guarded("recovered", "late-spike-recovered")
     return original
 
 
+def guard_counter(name, original, rounds, cool):
+    classification = original["classification"]
+    if classification in ("hard-limit", "insufficient-windows"):
+        return original
+    descriptor = name.endswith((".handles", ".fds"))
+    tail = rounds[-3:]
+    key = "descriptor_guard" if descriptor else "counter_guard"
+    if not descriptor and len(rounds) >= 8 and increasing(rounds):
+        return {**original, "classification": "persistent-growth", key: "full-series-monotonic"}
+    if (classification == "persistent-growth" and original["baseline"] < 0
+            and not increasing(tail) and max(tail + [cool]) <= 0):
+        return {**original, "classification": "within-baseline", key: "no-net-growth"}
+    return original
+
+
+def verify_retention(role, result, results, rounds, cool, warm, platform):
+    if result["classification"] != "persistent-growth":
+        return result
+    peak = max(rounds[-3:] + [cool]) - warm
+    limit = max(0, result["baseline"]) + result["tolerance"]
+    footprint = results.get(f"{role}.phys_footprint_bytes", {}).get("classification")
+    structured = result.get("rise_bytes", 0) >= MIB
+    if (platform == "Darwin" and peak <= max(4 * MIB, limit)
+            and (footprint == "within-baseline" or (footprint == "recovered" and not structured))):
+        reason = "darwin-phys-footprint-verified"
+    elif structured or (len(rounds) >= 8 and increasing(rounds)):
+        return result
+    elif (role == "sdk" and peak <= max(2 * MIB, limit)
+          and all(results.get(f"sdk.{key}", {}).get("classification") == "within-baseline"
+                  for key in RUST_METRICS)):
+        reason = "allocator-verified-os-retention"
+    elif (role == "sampler" and peak <= max(MIB, limit)
+          and results.get("sampler.allocated_blocks", {}).get("classification") == "within-baseline"):
+        reason = "sampler-blocks-verified-os-retention"
+    else:
+        return result
+    return {**result, "classification": "within-baseline", "rss_guard": reason,
+            "prior_rss_guard": result.get("rss_guard"), "warm_rss_bytes": warm,
+            "original_classification": result.get("original_classification", "persistent-growth")}
+
+
 def guarded_comparisons(observed, original, raw):
-    identity, _, windows, cold = observed
+    identity = observed[0]
     reference = identity["resource_reference"]
     pre_drop = reference["pre_drop_rss_bytes"] or {}
     results = original.copy()
-    for role in ROLES:
+    rows = window_metrics(observed, True)
+    rss_series = {}
+    for name, result in original.items():
+        role, metric = name.split(".", 1)
+        if raw[name]["classification"] == "hard-limit":
+            results[name] = raw[name]
+        elif metric in ("fds", "handles", "allocated_blocks", *RUST_METRICS):
+            *rounds, cool = [median(row[name]) for row in rows]
+            results[name] = guard_counter(name, result, rounds, cool)
+        elif metric in ("rss_bytes", "phys_footprint_bytes"):
+            rss = metric == "rss_bytes"
+            warm = reference["warm_rss_bytes" if rss else "warm_phys_footprint"][role]
+            *rounds, cool = [median(row[name]) + warm for row in rows]
+            results[name] = guard_rss(result, raw[name], rounds, cool, warm,
+                                      pre_drop.get(role) if rss else None, page_size(identity))
+            if rss:
+                rss_series[role] = rounds, cool, warm
+    for role, series in rss_series.items():
         name = f"{role}.rss_bytes"
-        medians = [median(point["processes"][role]["rss_bytes"] for point in window)
-                   for window in windows + [cold]]
-        results[name] = guard_rss(original[name], raw[name], medians[:-1], medians[-1],
-                                  reference["warm_rss_bytes"][role], pre_drop.get(role))
-    for name, measurement in raw.items():
-        if measurement["classification"] == "hard-limit":
-            results[name] = measurement
+        results[name] = verify_retention(role, results[name], results, *series, identity["platform"])
     return results
 
 

@@ -65,12 +65,11 @@ impl Journal {
     fn log(&mut self, mut record: Value) -> TestResult {
         let unix_time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
         record["unix_ns"] = json!(unix_time.as_nanos() as u64);
-        #[cfg(target_os = "linux")]
-        {
-            let (bytes, allocations) = crate::section32_heap_observation::snapshot();
-            record["live_rust_requested_bytes"] = json!(bytes);
-            record["live_rust_allocations"] = json!(allocations);
-            record["monotonic_ns"] = json!(crate::section32_heap_observation::monotonic_ns());
+        let (bytes, allocations) = crate::section32_heap_observation::snapshot();
+        record["live_rust_requested_bytes"] = json!(bytes);
+        record["live_rust_allocations"] = json!(allocations);
+        if let Some(ns) = crate::section32_heap_observation::monotonic_ns() {
+            record["monotonic_ns"] = json!(ns);
         }
         serde_json::to_writer(&mut self.0, &record)?;
         self.0.write_all(b"\n")?;
@@ -169,7 +168,6 @@ async fn exercise(
     }
     let clock = Instant::now();
     journal.log(json!({"event":"warmup", "elapsed_ms":0}))?;
-    #[cfg(target_os = "linux")]
     if scope == "diagnostic" {
         let touched = crate::section32_heap_observation::control();
         journal.log(
