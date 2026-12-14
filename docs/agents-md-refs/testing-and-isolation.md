@@ -1,0 +1,99 @@
+# Testing and isolation
+
+## Worktree and fixture ownership
+
+Keep the main checkout clean. Use a dedicated Orca worktree and its private `target/`
+outside ResilioSync for edits and checks. Record baseline, owner, task, exact paths,
+artifacts and cleanup conditions. Preserve unique work and readable evidence before
+removing only known, inactive paths. Retain anything with uncertain ownership.
+Never create `.worktreeinclude`, share build directories or inject local secrets.
+
+For tasks that merge into or push to `main`, preserve in-flight work first. At handoff,
+record the primary checkout's branch, package version and commit SHA. Compare them
+with the current commit and package version on GitHub's `main` using read-only checks.
+A cached `origin/main` cannot establish the live value. Report differences and anything
+you could not verify separately.
+
+For a read-only review, leave the original workspace unchanged and report the exact
+commit SHA reviewed. Do not sync, switch branches or push.
+
+Never contact, stop or change an active host installation. Use an architecture-matched
+private binary, new persistent state, identity, keys, endpoints and synthetic data
+for each test instance. Verify ownership before any process operation. Never kill by name.
+
+## Engine tests
+
+1. Follow the [fixture instructions](../../CONTRIBUTING.md). Select the exact v2.33.2
+   catalog package. Run `python3 scripts/prepare-test-engine.py prepare --package "$PACKAGE" --parent "$PRIVATE_PARENT"`
+   with a private parent. The helper verifies the pinned HTTPS archive size and SHA-256
+   and extracts only the executable. A verified local archive may be supplied with
+   `--archive`. Preparation alone launches nothing.
+2. Explicitly set `VERYSYNC_TEST_BINARY` and `VERYSYNC_TEST_BINARY_SHA256` from the
+   same preparation receipt. Verify path, digest and architecture before launch.
+   Choose a new private absolute evidence directory and fetch locked dependencies.
+3. Run `python3 scripts/run-isolated-engine-tests.py --toolchain 1.85.0 --test-target engine_control --evidence-dir "$EVIDENCE_DIR"`.
+   Select the actual target and mechanism for other cases. Preserve the wrapper's
+   loopback isolation and canary checks. Verify expected test names, counts and effects.
+   Missing prerequisites, zero cases, skips and ignored cases cannot pass a required gate.
+4. Even after failure, run `python3 scripts/prepare-test-engine.py check-cleanup` with
+   the same fixture variables. Check any separate upgrade source with `--upgrade-source`.
+   This reports remaining processes at the exact path. Independently verify tree exit,
+   released state, identity and data retention. Keep failures and retries separate.
+   Publish only redacted receipts. Keep binaries, state and raw traces private.
+
+## Platform and effect evidence
+
+Use local macOS for local development and self-checks. Use GitHub Actions hosted runners
+on each target OS and CPU for cross-platform builds, reproduction, fix verification,
+regressions and native acceptance, including both Mac architectures. Record source,
+tree, job, actual OS build, architecture, engine digest and execution mode. Distinguish
+native, compatibility, emulated and compile-only results. Investigate alternatives
+for nonstandard targets and report gaps. Check MIPS standard library support, ARM ABI,
+LoongArch requirements and Windows legacy dependencies individually.
+
+Verify background UI separately from authenticated management. Test cancellation,
+normal and abnormal exits including macOS forced exit, Linux parent threads and signals,
+and Windows Job ownership. Check event order, cursor loss and recovery across disconnects
+and restarts. Confirm file effects after conflicts, restore, reset and upgrades.
+Preserve original errors and distinguish invocation mistakes from upstream defects.
+
+Test local, SMB, SFTP, FTP and WebDAV success, denial, disconnect, credential change
+and recovery only in prepared environments. Exercise synthetic large, small, numerous,
+changing and offline files. Record workload, CPU, memory, queues, cache, throttling,
+concurrency and outbound bytes without assuming a bandwidth saving or application layout.
+
+Use separately authorized peers for actual network claims. Check two and three nodes,
+share identity and permission, read-only forwarding, offline source and multiple senders
+with digests and per-peer traffic. Verify discovery, NAT, direct paths, relay, loss and
+recovery on the claimed networks. Loopback and hosted internet access prove no WAN route.
+Keep official trackers disabled by default. A dedicated opt-in requires authorization
+for registration metadata and bootstrap traffic, fresh empty identities, bounded
+observation and cleanup. Registration alone proves neither traversal nor relay.
+
+## Private launcher
+
+Agents, builds, ordinary tests and library consumers must never read, copy or commit
+`tools/.env`. Never put it in a worktree, Orca Project Secrets, ordinary agent terminals,
+CI, logs or artifacts. A separately authorized local launcher outside the worktree
+may perform only named operations for the approved target and time window. Return
+redacted results. Check sync and backup exclusions separately from Git ignores.
+
+Require a current-user-owned regular file with mode `0600`. Reject symlinks. Parse
+literal key-value text, including punctuation. Never use `source`, `eval` or export the
+whole environment. Select only required fields and isolate each service. Reject empty,
+duplicate or ambiguous inputs and invalid ports before requests. Report field names and
+reasons only. Keep passwords, tokens, private keys and keyed state private.
+
+For official account checks, verify the isolated device starts signed out. Restrict
+egress to the authorized official service and verify hostname and chain. Diagnose chain
+failures without credentials. Use private input once, then independently read the same
+device's login, license type, trial and expiry. Reconcile ambiguous outcomes before any
+repeat. A response, signed-in state, valid entitlement and actual paid effect each need
+their own proof. Refresh or claim trials only with explicit scope. Sign out, read back,
+check persistence when required and verify cleanup. On interruption stop new work and
+reconcile sessions, connections and processes. Leave unproved server revocation unknown.
+
+For named SSH checks require a trusted host and port match with strict host-key checking.
+Stop on missing or changed trust before authentication. Use only a private prompt on a
+fresh connection without reuse, forwarding or fallback. For connectivity alone verify
+the expected OS and successful exit, then disconnect. Keep network test ports separate.

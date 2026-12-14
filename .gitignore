@@ -7,6 +7,9 @@
 !/LICENSE-MIT
 !/LICENSE-APACHE
 !/README.md
+!/AGENTS.md
+!/CLAUDE.md
+!/orca.yaml
 !/CONTRIBUTING.md
 !/CHANGELOG.md
 !/src/
@@ -20,6 +23,7 @@
 !/docs/capabilities.csv
 !/docs/platforms.csv
 !/docs/public/
+!/docs/agents-md-refs/
 
 # Never track runtime resources or vendored official binaries.
 **/target/
@@ -53,3 +57,9 @@
 **/*.pcap
 **/*.pcapng
 **/owned-native-opener/
+
+# Keep local keys, environment loaders and agent settings private.
+**/id_ecdsa
+**/.envrc
+**/.orca/
+**/.claude/settings.local.json

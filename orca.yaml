@@ -1,0 +1,8 @@
+# Orca Native workspace defaults (stablyai/orca).
+# Each Rust worktree keeps its own isolated target/ directory outside ResilioSync.
+# Never create .worktreeinclude, never add worktree.sharedDirectories, and never declare tools/.env in secrets.
+setupAgentStartupPolicy: start-immediately
+defaultTabs:
+  - title: Agent
+  - title: Checks
+    command: git status --short --branch
