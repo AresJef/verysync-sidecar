@@ -516,10 +516,12 @@ def guard_rss(original, raw, rounds, cooldown, warm, pre_drop, page=4096):
             return {**guarded("persistent-growth", "clean-step-jump"), "rise_bytes": jump}
 
     climbs = increasing(tail)
-    if classification == "persistent-growth" and not climbs and peak <= raw_limit:
-        if baseline < 0 and peak <= warm:
+    if classification == "persistent-growth" and not climbs:
+        # A negative center can put the raw limit below both VMs' warm levels.
+        calibration_warm = raw["baseline"] - baseline
+        if baseline < 0 and peak <= warm and peak <= max(raw_limit, calibration_warm + tolerance):
             return guarded("within-baseline", "no-net-growth")
-        if pre_drop is not None and peak <= pre_drop:
+        if peak <= raw_limit and pre_drop is not None and peak <= pre_drop:
             return guarded("within-baseline", "synchronized-warmup-drop")
 
     earlier = rounds[:-3]
@@ -531,17 +533,22 @@ def guard_rss(original, raw, rounds, cooldown, warm, pre_drop, page=4096):
     return original
 
 
-def guard_counter(name, original, rounds, cool):
+def guard_counter(name, original, rounds, cool, raw):
     classification = original["classification"]
     if classification in ("hard-limit", "insufficient-windows"):
         return original
     descriptor = name.endswith((".handles", ".fds"))
     tail = rounds[-3:]
     key = "descriptor_guard" if descriptor else "counter_guard"
-    if descriptor and original["baseline"] <= 0 and min(tail) >= 2 and cool >= 2:
+    if descriptor and original["baseline"] <= 0 and min(tail) >= 2 and cool is not None and cool >= 2:
         return {**original, "classification": "persistent-growth", key: "sustained-descriptor-growth"}
     if not descriptor and len(rounds) >= 8 and increasing(rounds):
         return {**original, "classification": "persistent-growth", key: "full-series-monotonic"}
+    if (name == "sampler.allocated_blocks" and classification == "persistent-growth"
+            and raw["classification"] == "within-baseline" and cool is not None
+            and not increasing(tail)
+            and max(tail + [cool]) <= max(4, max(0, original["baseline"]) + original["tolerance"])):
+        return {**original, "classification": "within-baseline", key: "raw-within-baseline-flat"}
     if (classification == "persistent-growth" and original["baseline"] < 0
             and cool is not None and not increasing(tail) and max(tail + [cool]) <= 0):
         return {**original, "classification": "within-baseline", key: "no-net-growth"}
@@ -574,13 +581,15 @@ def verify_retention(role, result, results, rounds, cool, warm, platform):
             "original_classification": result.get("original_classification", "persistent-growth")}
 
 
-def guarded_comparisons(observed, original, raw):
+def guarded_comparisons(observed, original, raw, calibration):
     identity = observed[0]
     reference = identity["resource_reference"]
     pre_drop = reference["pre_drop_rss_bytes"] or {}
     results = original.copy()
     rows = window_metrics(observed, True)
     rss_series = {}
+    calibration_rows = None
+    sdk_footprint = None
     for name, result in original.items():
         role, metric = name.split(".", 1)
         if raw[name]["classification"] == "hard-limit":
@@ -588,7 +597,7 @@ def guarded_comparisons(observed, original, raw):
         elif metric in ("fds", "handles", "allocated_blocks", *RUST_METRICS):
             rounds = [median(row[name]) for row in rows[:-1]]
             cool = median(rows[-1][name]) if rows[-1][name] else None
-            results[name] = guard_counter(name, result, rounds, cool)
+            results[name] = guard_counter(name, result, rounds, cool, raw[name])
         elif metric in ("rss_bytes", "phys_footprint_bytes"):
             rss = metric == "rss_bytes"
             warm = reference["warm_rss_bytes" if rss else "warm_phys_footprint"][role]
@@ -597,9 +606,29 @@ def guarded_comparisons(observed, original, raw):
                                       pre_drop.get(role) if rss else None, page_size(identity))
             if rss:
                 rss_series[role] = rounds, cool, warm
+            elif identity["platform"] == "Darwin":
+                if role == "sdk":
+                    sdk_footprint = rounds, cool, warm
+                page = page_size(identity)
+                if (results[name]["classification"] == "persistent-growth" and len(rounds) >= 8
+                        and max(rounds + [cool]) == min(rounds + [cool]) and 0 <= cool - warm <= 4 * page):
+                    # Compare window medians, excluding calibration cooldown as in compare().
+                    if calibration_rows is None:
+                        calibration_rows = window_metrics(calibration, False)[:-1]
+                    calibration_max = max(median(row[name]) for row in calibration_rows)
+                    if cool <= calibration_max + page:
+                        results[name] = {**result, "classification": "within-baseline",
+                                         "original_classification": result["classification"],
+                                         "rss_guard": "stationary-single-page-offset",
+                                         "calibration_max_bytes": calibration_max, "warm_rss_bytes": warm}
+    # Keep allocator-explained footprint from becoming independent evidence for RSS.
+    rss_evidence = results.copy()
+    if sdk_footprint is not None:
+        name = "sdk.phys_footprint_bytes"
+        results[name] = verify_retention("sdk", results[name], results, *sdk_footprint, identity["platform"])
     for role, series in rss_series.items():
         name = f"{role}.rss_bytes"
-        results[name] = verify_retention(role, results[name], results, *series, identity["platform"])
+        results[name] = verify_retention(role, results[name], rss_evidence, *series, identity["platform"])
     return results
 
 
@@ -621,7 +650,7 @@ def main():
         baseline = run_facts(args.baseline)
         raw_comparison = compare(observed, baseline, comparable=False)
         original = compare(observed, baseline, comparable=True)
-        comparison = guarded_comparisons(observed, original, raw_comparison)
+        comparison = guarded_comparisons(observed, original, raw_comparison, baseline)
     failures = [name for name, result in comparison.items() if result["classification"] not in
                 {"within-baseline", "recovered"}]
     result = {

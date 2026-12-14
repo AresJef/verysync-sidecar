@@ -91,11 +91,11 @@ class ResourceControls(unittest.TestCase):
         for field in ("fds", "handles"):
             original = SAMPLER.assess_tail_windows([[0], [2], [0]], [[2]] * 3, [2], 1, 2**63)
             self.assertEqual(original["tolerance"], 2)
-            for cold, expected in ((2, "persistent-growth"), (1, "within-baseline")):
-                result = VERIFIER.guard_counter("sdk." + field, original, [0] * 3 + [2] * 5, cold)
+            for cold, expected in ((2, "persistent-growth"), (1, "within-baseline"), (None, "within-baseline")):
+                result = VERIFIER.guard_counter("sdk." + field, original, [0] * 3 + [2] * 5, cold, original)
                 self.assertEqual(result["classification"], expected)
         negative = SAMPLER.assess_tail_windows([[-97]] * 3, [[-95]] * 3, [-95], 1, 2**63)
-        result = VERIFIER.guard_counter("engine.handles", negative, [-95] * 8, -95)
+        result = VERIFIER.guard_counter("engine.handles", negative, [-95] * 8, -95, negative)
         self.assertEqual(result["descriptor_guard"], "no-net-growth")
 
     def test_new_observation_contract_rejects_missing_and_invalid_samples(self):
@@ -148,7 +148,7 @@ class ResourceControls(unittest.TestCase):
     def judge(self, formal, baseline):
         original = VERIFIER.compare(formal, baseline, True)
         raw = VERIFIER.compare(formal, baseline, False)
-        return VERIFIER.guarded_comparisons(formal, original, raw)
+        return VERIFIER.guarded_comparisons(formal, original, raw, baseline)
 
     def test_page_quantization_and_descriptor_offsets(self):
         baseline = self.resource_run("calibration", [0] * 4)
@@ -202,6 +202,70 @@ class ResourceControls(unittest.TestCase):
             self.assertEqual(result["classification"], expected)
             if expected == "within-baseline":
                 self.assertEqual(result["rss_guard"], "allocator-verified-os-retention")
+
+    def test_negative_center_bounds_both_virtual_machine_warm_levels(self):
+        mib = VERIFIER.MIB
+        original = {"classification": "persistent-growth", "baseline": -4 * mib, "tolerance": 4096}
+        raw = dict(original, baseline=60 * mib)
+        for warm, peak, expected in ((63 * mib, 60 * mib + 262144, "within-baseline"),
+                                     (96 * mib, 94 * mib, "persistent-growth"),
+                                     (63 * mib, 63 * mib + 4096, "persistent-growth")):
+            result = VERIFIER.guard_rss(original, raw, [peak] * 8, peak, warm, warm + mib)
+            self.assertEqual(result["classification"], expected)
+            if expected == "within-baseline":
+                self.assertEqual(result["rss_guard"], "no-net-growth")
+
+    def test_sampler_small_offsets_require_raw_headroom_and_no_climb(self):
+        baseline = self.resource_run("calibration", [0] * 4, blocks=[0] * 4)
+        for blocks, headroom, expected in (
+            ([2] * 9, 8, "within-baseline"), ([4] * 9, 8, "within-baseline"),
+            ([5] * 9, 8, "persistent-growth"), ([2] * 8 + [5], 8, "persistent-growth"),
+            ([0] * 5 + [2, 3, 4, 4], 8, "persistent-growth"),
+            (list(range(-3, 5)) + [4], 8, "persistent-growth"), ([2] * 9, 0, "persistent-growth"),
+        ):
+            formal = self.resource_run("hosted", [0] * 9, blocks=blocks)
+            formal[0]["resource_reference"]["warm_sampler_allocated_blocks"] -= headroom
+            for window in formal[2] + [formal[3]]:
+                window[0]["sampler_allocated_blocks"] -= headroom
+            result = self.judge(formal, baseline)["sampler.allocated_blocks"]
+            self.assertEqual(result["classification"], expected, blocks)
+            if expected == "within-baseline":
+                self.assertEqual(result["counter_guard"], "raw-within-baseline-flat")
+
+    def test_sdk_footprint_requires_both_live_counters_and_bounded_retention(self):
+        mib = VERIFIER.MIB
+        baseline = self.resource_run("calibration", [0] * 4, footprint=[0] * 4,
+                                     allocations=[0] * 4, requested=[0] * 4)
+        for footprint, count, size, expected in (
+            ([212992] * 9, 1, 64, "within-baseline"), ([2 * mib] * 9, 1, 64, "within-baseline"),
+            ([212992] * 9, 2, 64, "persistent-growth"), ([212992] * 9, 1, 8192, "persistent-growth"),
+            ([2 * mib + 1] * 9, 1, 64, "persistent-growth"), ([16 * mib] * 9, 1, 64, "persistent-growth"),
+            ([i * 32768 for i in range(9)], 1, 64, "persistent-growth"),
+            ([0] * 3 + [mib] * 6, 1, 64, "persistent-growth"), ([2**63] * 9, 1, 64, "hard-limit"),
+        ):
+            formal = self.resource_run("hosted", [3 * mib] * 9, footprint=footprint,
+                                       allocations=[count] * 9, requested=[size] * 9)
+            results = self.judge(formal, baseline)
+            result = results["sdk.phys_footprint_bytes"]
+            self.assertEqual(result["classification"], expected, footprint)
+            if expected == "within-baseline":
+                self.assertEqual(result["rss_guard"], "allocator-verified-os-retention")
+                self.assertEqual(results["sdk.rss_bytes"]["classification"], "persistent-growth")
+
+    def test_stationary_footprint_uses_calibration_max_and_all_nine_windows(self):
+        page = 16384
+        baseline = self.resource_run("calibration", [0] * 4, footprint=[page, page, 2 * page, 9 * page])
+        for pages, expected in (([3] * 9, "within-baseline"), ([2] + [3] * 8, "persistent-growth"),
+                                ([3] * 8 + [4], "persistent-growth"), ([4] * 9, "persistent-growth")):
+            formal = self.resource_run("hosted", [0] * 9, footprint=[n * page for n in pages])
+            result = self.judge(formal, baseline)["sdk.phys_footprint_bytes"]
+            self.assertEqual(result["classification"], expected, pages)
+            if expected == "within-baseline":
+                self.assertEqual(result["rss_guard"], "stationary-single-page-offset")
+        baseline = self.resource_run("calibration", [0] * 4, footprint=[3 * page, 3 * page, 4 * page, 0])
+        formal = self.resource_run("hosted", [0] * 9, footprint=[5 * page] * 9)
+        self.assertEqual(self.judge(formal, baseline)["sdk.phys_footprint_bytes"]["classification"],
+                         "persistent-growth")
 
     def test_blocks_and_footprint_are_independent_gates(self):
         mib = VERIFIER.MIB
