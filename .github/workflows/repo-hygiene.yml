@@ -1,0 +1,48 @@
+name: Repository Hygiene
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: Optional base commit or ref for the history check
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo-hygiene-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test repository checks
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - name: Check repository and history
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          BASE_REF: ${{ inputs.base_ref }}
+        shell: bash
+        run: |
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            args+=(--range "$PR_BASE..$PR_HEAD")
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$BEFORE" =~ [1-9a-f] ]]; then
+            args+=(--range "$BEFORE..$GITHUB_SHA")
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$BASE_REF" ]]; then
+            args+=("--range=$BASE_REF..$GITHUB_SHA")
+          fi
+          python3 -B .github/scripts/check-repo-hygiene.py "${args[@]}"

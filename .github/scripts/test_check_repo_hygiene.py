@@ -1,0 +1,331 @@
+"""Exercise the hygiene CLI against disposable repositories."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+CHECK = Path(__file__).with_name("check-repo-hygiene.py").resolve()
+CONFIG = """scripts:
+  setup: |
+    echo ready
+    echo done
+setupAgentStartupPolicy: wait-for-setup
+defaultTabs:
+  - name: Editor
+  - name: Shell
+    command: echo ready
+"""
+IGNORE = """tools/
+.worktreeinclude
+docs/internal/
+**/*.log
+"""
+
+
+class HygieneTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.parent = Path(temporary.name).resolve()
+        self.root = self.parent / "repo"
+        self.root.mkdir()
+        self.env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "tests@example.invalid")
+        self.git("config", "user.name", "Tests")
+        self.write(".gitignore", IGNORE)
+        self.write("orca.yaml", CONFIG)
+        self.write("AGENTS.md", "[Guide](docs/agents-md-refs/guide.md#usage)\n")
+        self.write("CLAUDE.md", "See [instructions](AGENTS.md).\n")
+        self.write("docs/agents-md-refs/guide.md", "[Back](../../AGENTS.md) [Web](https://example.com) "
+                   "[Mail](mailto:test@example.invalid) [Here](#usage)\n")
+        self.write("Cargo.toml", '[package]\ninclude = ["/src/**/*.rs", "/docs/public/**/*.md"]\n')
+        self.write("src/lib.rs", "// \u4e2d\n")
+        self.write("tests/example.rs", "// \u6587\n")
+        self.commit()
+        self.base = self.git("rev-parse", "HEAD")
+
+    def write(self, name, content):
+        path = self.root / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(content if isinstance(content, bytes) else content.encode())
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.root, env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-qm", "fixture")
+
+    def check(self, rule=None, *args):
+        result = subprocess.run([sys.executable, "-B", CHECK, "--repo-root", self.root,
+                                 "--json", *args], env=self.env, cwd=self.parent,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, int(rule is not None), result.stdout + result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["ok"], rule is None)
+        if rule:
+            self.assertIn(rule, [e["rule"] for e in data["errors"]], data)
+        return result.stdout + result.stderr
+
+    def test_clean_and_optional_documents(self):
+        self.check()
+        for path in ("AGENTS.md", "CLAUDE.md", "orca.yaml", "docs/agents-md-refs/guide.md"):
+            (self.root / path).unlink()
+        self.commit()
+        self.check(None, "--range", self.base + "..HEAD")
+
+    def test_include_file_and_broken_symlink(self):
+        self.write(".worktreeinclude", "tools/\n")
+        self.check("worktreeinclude")
+        path = self.root / ".worktreeinclude"
+        path.unlink()
+        path.symlink_to("missing")
+        self.check("worktreeinclude")
+
+    def test_boundary_values(self):
+        self.write("AGENTS.md", "Line\n" * 150)
+        self.write("CLAUDE.md", "AGENTS.md\n" * 10)
+        config = "setupAgentStartupPolicy: start-immediately\n#"
+        self.write("orca.yaml", config.ljust(256 * 1024, "a"))
+        self.check()
+
+    def test_yaml_contract(self):
+        for config, rule in [
+            ("worktree:\n  sharedDirectories: [tools]", "forbidden-key"),
+            ("worktree:\n  sharedDirectories: [target]", "forbidden-key"),
+            ("worktree:\n  include: []", "forbidden-key"),
+            ("commands: []", "root"),
+            ("secrets: []", "forbidden-key"),
+            ("scripts: {}\nscripts: {}", "duplicate-key"),
+            ('scripts:\n  setup: a\n  "setup": b', "duplicate-key"),
+            ("defaultTabs:\n  - name: editor\n    command: ls", "first-tab-command"),
+            ("defaultTabs: []", "default-tabs"),
+            ("setupAgentStartupPolicy: later", "startup-policy"),
+            ("scripts: {}\n#" + "a" * 262144, "size"),
+            ("worktree: {include: [tools]}", "syntax"),
+        ]:
+            with self.subTest(rule=rule):
+                self.write("orca.yaml", config + "\n")
+                self.check("yaml-" + rule)
+
+    def test_ignore_each_required_path(self):
+        self.write(".gitignore", "tools/\n")
+        self.check("git check-ignore failed (exit 1)")
+        self.write(".gitignore", IGNORE + "CLAUDE.md\n")
+        self.check("tracked-ignored")
+
+    def add_then_remove(self, path, content):
+        self.write(path, content)
+        self.git("add", "-f", path)
+        self.commit()
+        added = self.git("rev-parse", "HEAD")
+        (self.root / path).unlink()
+        self.commit()
+        return added
+
+    def test_historical_ignore_rules(self):
+        self.add_then_remove("scripts/demo.txt", "ordinary")
+        self.check(None, "--range", self.base + "..HEAD")
+        direct = self.add_then_remove("scripts/demo.log", "ordinary")
+        self.git("switch", "-qc", "side")
+        side = self.add_then_remove("scripts/side.log", "ordinary")
+        self.git("switch", "-q", "main")
+        self.git("merge", "--no-ff", "-qm", "merge", "side")
+        self.check()
+        data = json.loads(self.check("tracked-ignored", "--range", self.base + "..HEAD"))
+        self.assertCountEqual(data["errors"], [
+            {"rule": "tracked-ignored", "path": direct + ":scripts/demo.log"},
+            {"rule": "tracked-ignored", "path": side + ":scripts/side.log"},
+        ])
+
+    def test_history_ignore_command_failure(self):
+        self.add_then_remove("scripts/demo.txt", "ordinary")
+        wrapper = self.parent / "git"
+        wrapper.write_text("""#!/bin/sh
+if [ "$1" = check-ignore ] && [ "$2" = --no-index ]; then
+    exit 128
+fi
+PATH="$ORIGINAL_PATH" exec git "$@"
+""")
+        wrapper.chmod(0o755)
+        self.env["ORIGINAL_PATH"] = self.env["PATH"]
+        self.env["PATH"] = str(self.parent) + os.pathsep + self.env["PATH"]
+        self.check("git check-ignore failed (exit 128)", "--range", self.base + "..HEAD")
+
+    def test_types_references_and_placeholders(self):
+        self.write("src/sample.rs", "struct Sample { password: String }\n")
+        self.write("src/other.rs", "fn f(token: Option<String>, secret_key: impl Display, passwd: &str) {}\n"
+                   "let password = settings.password.clone();\n")
+        self.write("scripts/sample.py", "password: str = supplied\ntoken = os.getenv('TOKEN')\n"
+                   "secret_key = existing_key\n")
+        self.write("schema.json", '{"password": "string", "token": "<redacted>"}')
+        self.write("notes.md", "password: String\nsecret_key: impl Display\n")
+        self.commit()
+        self.check(None, "--range", self.base + "..HEAD")
+
+    def test_literal_forms_and_redaction(self):
+        marker = "Opaque9" * 4
+        cases = {
+            "src/sample.rs": 'let password = "' + marker + '";',
+            "src/typed.rs": 'let password: &str = "' + marker + '";',
+            "scripts/typed.py": 'token: str = "' + marker + '"',
+            "tests/sample.rs": 'Sample { token: "' + marker + '" }',
+            "scripts/sample.py": "secret_key = '" + marker + "'",
+            "data.json": '{"passwd": "' + marker + '"}',
+            "settings.yaml": "tok" + "en: " + marker,
+            "config.yml": "api_" + "key: " + marker + "-7",
+            "run.sh": "PASS" + "WORD=" + marker + "-7",
+            "certificate.txt": "-----BEGIN " + "PRIVATE KEY-----\n" + marker + "\n-----END PRIVATE KEY-----",
+        }
+        for i, prefix in enumerate(("ghp_", "github_pat_", "sk-")):
+            cases[f"notes{i}.txt"] = prefix + marker
+        for path, content in cases.items():
+            self.write(path, content)
+        self.commit()
+        head = self.git("rev-parse", "HEAD")
+        output = self.check("credential", "--range", self.base + "..HEAD")
+        self.assertNotIn(marker, output)
+        self.assertCountEqual(json.loads(output)["errors"], [
+            {"rule": "credential", "path": head + ":" + path} for path in cases
+        ])
+
+    def test_deleted_forced_file(self):
+        self.add_then_remove("docs/internal/leak.md", "private")
+        self.check()
+        self.check("forbidden-path", "--range", self.base + "..HEAD")
+
+    def test_merged_side_branch(self):
+        self.git("switch", "-qc", "side")
+        self.add_then_remove("tasks/local.md", "private")
+        self.git("switch", "-q", "main")
+        self.git("merge", "--no-ff", "-qm", "merge", "side")
+        self.check()
+        self.check("forbidden-path", "--range", self.base + "..HEAD")
+
+    def test_forbidden_index_paths(self):
+        names = [
+            "tasks/draft", "docs/internal/a", "docs/archive/a", ".archify/a",
+            "tools/local", ".cargo/config", ".orca/state", ".env", ".env.test",
+            ".envrc", "a.pem", "a.key", "id_rsa", "id_ed25519", "id_ecdsa",
+            "a.p12", "a.pfx", "setting.dat.old", "a.sock", "verysync", "verysync.exe",
+            "a.crate", "a.bundle", ".DS_Store", "__pycache__/a", "a.pyc", "a.rsls", "a.rslsd",
+        ]
+        for path in names:
+            self.write(path, "fixture")
+        self.git("add", "-f", *names)
+        data = json.loads(self.check("forbidden-path"))
+        found = {e["path"] for e in data["errors"] if e["rule"] == "forbidden-path"}
+        self.assertEqual(found, {"index:" + name for name in names})
+
+    def test_index_and_head_independently(self):
+        self.write("docs/id_ecdsa", "fixture")
+        self.git("add", "docs/id_ecdsa")
+        self.check("forbidden-path")
+        self.commit()
+        self.git("rm", "docs/id_ecdsa")
+        self.check("forbidden-path")
+
+    def test_symlinks(self):
+        link = self.root / "docs/link"
+        link.symlink_to("missing")
+        self.check("dangling-link")
+        self.git("add", "docs/link")
+        self.check("tracked-symlink")
+        self.commit()
+        link.unlink()
+        self.commit()
+        self.check("tracked-symlink", "--range", self.base + "..HEAD")
+
+    def test_private_history_and_redaction(self):
+        marker = "fixture" + "Redacted"
+        self.add_then_remove("example.txt", "api_key" + " = " + marker)
+        self.add_then_remove("notes.txt", "/Us" + "ers/" + marker + "/repo")
+        self.add_then_remove("AGENTS.md", b"binary\0")
+        self.write("AGENTS.md", "Restored\n")
+        self.commit()
+        output = self.check("credential", "--range", self.base + "..HEAD")
+        self.assertIn("machine-path", output)
+        self.assertIn("binary-nul", output)
+        self.assertNotIn(marker, output)
+
+    def test_range_validation(self):
+        self.check("empty-range", "--range", "HEAD..HEAD")
+        self.check(None, "--range", "HEAD..HEAD", "--allow-empty-range")
+        self.check("invalid-range", "--range", "HEAD...HEAD")
+        for arg in ("missing..HEAD", "HEAD..missing"):
+            self.check("git rev-parse failed (exit 128)", "--range", arg)
+
+    def test_text_and_links(self):
+        self.write("untracked.md", "hidden")
+        for path, data, rule in [
+            ("AGENTS.md", "\u4e00", "english-only"),
+            ("AGENTS.md", b"\xff", "utf-8"),
+            ("AGENTS.md", "a\r\n", "lf-only"),
+            ("AGENTS.md", "x\n" * 151, "agents-lines"),
+            ("AGENTS.md", "[bad](missing.md)", "relative-link"),
+            ("AGENTS.md", "[bad](untracked.md)", "relative-link"),
+            ("CLAUDE.md", "AGENTS.md\n" * 11, "claude-lines"),
+            ("CLAUDE.md", "Nothing", "claude-reference"),
+            (".github/scripts/test.py", "\u9fff", "english-only"),
+            (".github/workflows/repo-hygiene.yml", "a\r", "lf-only"),
+            ("docs/agents-md-refs/guide.md", "[bad](../missing)", "relative-link"),
+        ]:
+            with self.subTest(path=path, rule=rule):
+                self.write(path, data)
+                self.check(rule)
+                if self.git("ls-files", path):
+                    self.git("restore", path)
+                else:
+                    (self.root / path).unlink()
+
+    def test_packaging(self):
+        original = (self.root / "Cargo.toml").read_text()
+        self.check()
+        for path in (".gitignore", ".gitattributes"):
+            with self.subTest(path=path):
+                self.write("Cargo.toml", original.rstrip()[:-1] + f', "/{path}"]\n')
+                data = json.loads(self.check("package-include"))
+                self.assertEqual(data["errors"], [{"rule": "package-include", "path": path}])
+        for pattern in ("orca.yaml", ".github/**", "/AGENTS.md", "/CLAUDE.md",
+                        "/docs/agents-md-refs/**/*.md", "/docs/**", "**/*.py"):
+            with self.subTest(pattern=pattern):
+                self.write("Cargo.toml", f'[package]\ninclude = ["{pattern}"]\n')
+                self.check("package-include")
+
+    def test_build_isolation(self):
+        cargo = self.parent / "cargo"
+        cargo.write_text(f"#!{sys.executable}\n" + """
+import json, os, sys
+assert sys.argv[1:] == "metadata --locked --offline --no-deps --format-version 1".split()
+data = {"target_directory": os.environ["TEST_TARGET"]}
+if "CARGO_BUILD_BUILD_DIR" in os.environ:
+    data["build_directory"] = os.environ["CARGO_BUILD_BUILD_DIR"] or None
+print(json.dumps(data))
+""")
+        cargo.chmod(0o755)
+        self.env["PATH"] = str(self.parent) + os.pathsep + self.env["PATH"]
+        self.env.pop("CARGO_BUILD_BUILD_DIR", None)
+        self.env["TEST_TARGET"] = str(self.root / "target")
+        self.check(None, "--check-workspace")
+        self.env["CARGO_BUILD_BUILD_DIR"] = ""
+        self.check(None, "--check-workspace")
+        self.check("primary-workspace", "--check-workspace", "--primary-root", self.root)
+        (self.root / "alias").symlink_to(self.parent)
+        for path in [self.parent / "build", self.root / "alias/new/build", self.root]:
+            self.env["CARGO_BUILD_BUILD_DIR"] = str(path)
+            self.check("build-isolation", "--check-workspace")
+        self.env["CARGO_BUILD_BUILD_DIR"] = str(self.root / "build")
+        self.env["TEST_TARGET"] = str(self.parent / "target")
+        self.check("build-isolation", "--check-workspace")
+        cargo.write_text("#!/bin/sh\nexit 42\n")
+        self.check("cargo metadata failed (exit 42)", "--check-workspace")
+
+
+if __name__ == "__main__":
+    unittest.main()
