@@ -32,9 +32,7 @@ SECONDARY_GENERATION = "secondary/.verysync-sidecar-generation"
 
 def page_size(identity):
     apple_arm = identity.get("platform") == "Darwin" and identity.get("architecture") == "arm64"
-    size = identity.get("page_size") or (16384 if apple_arm else 4096)
-    check(isinstance(size, int) and size > 0, "invalid hardware page size")
-    return size
+    return runner.recorded_page_size(identity) or (16384 if apple_arm else 4096)
 
 
 def check(condition, description):
@@ -156,6 +154,34 @@ def pre_drop_reference(points, last_effect, first_active, page=4096):
     return reference
 
 
+def heap_reference(active, completed, cooled, required):
+    events = active + completed + cooled
+    if not required and not any(key in event for event in events for key in RUST_METRICS):
+        return {}
+    check(len(cooled) == 1 or (not required and not cooled), "missing or duplicate cooldown_complete")
+    check(all(type(event.get(key)) is int and event[key] > 0
+              for event in events for key in RUST_METRICS), "incomplete live Rust allocation evidence")
+    # Shutdown destroys workload state. Legacy runs have no comparable final sample.
+    windows = [{key: event[key] for key in RUST_METRICS} for event in completed + cooled]
+    if not cooled:
+        windows.append(None)
+    return {"warm_heap": {key: active[0][key] for key in RUST_METRICS}, "heap_windows": windows}
+
+
+def validate_observations(identity, points):
+    if runner.recorded_page_size(identity) is None:
+        return
+    if identity["scope"] != "smoke":
+        check(all(type(point.get("sampler_allocated_blocks")) is int
+                  and point["sampler_allocated_blocks"] > 0 for point in points),
+              "incomplete sampler allocation evidence")
+    if identity["platform"] == "Darwin":
+        for point in points:
+            for role in ROLES:
+                value = point["processes"][role].get("phys_footprint_bytes")
+                check(type(value) is int and value > 0, f"incomplete physical footprint evidence for {role}")
+
+
 def run_facts(root):
     identity = read_json(root / "identity.json")
     result = read_json(root / "execution.json")
@@ -163,6 +189,7 @@ def run_facts(root):
     raw_events = read_jsonl(root / "instruments" / "events.jsonl")
     raw_samples = read_jsonl(root / "instruments" / "samples.jsonl")
     scope = identity["scope"]
+    required = runner.recorded_page_size(identity) is not None
     config = runner.MODES[scope]
     rounds, warm, normal, faults, idle, cool = config
     span = normal + faults + idle
@@ -207,6 +234,14 @@ def run_facts(root):
         check([row["round"] for row in rows] == list(range(1, rounds + 1)),
               f"{name} missing, duplicate or out of order")
         round_rows[name] = rows
+
+    cooled = events("cooldown_complete")
+    heap = heap_reference(round_rows["active"], round_rows["round_complete"], cooled, required)
+    if cooled:
+        check(end[0]["unix_ns"] < cooled[0]["unix_ns"] < stops[0]["unix_ns"]
+              and cooled[0]["elapsed_ms"] >= 1000 * (warm + rounds * span + cool),
+              "cooldown_complete outside the pre-shutdown observation interval")
+
     def workload(operations, cases, number):
         actual = operations["files"]
         check(len(actual) == 4 and {row["file"]: (row["bytes"], row["sha256"]) for row in actual} == expected
@@ -289,6 +324,9 @@ def run_facts(root):
     check(all(row["sequence"] == n for n, row in enumerate(raw_samples)), "raw sampler sequence is incomplete")
     cooldown = [point for point in raw_samples if end_ns <= point["wall_ns"] < stops[0]["unix_ns"]]
     validate_samples(points, cooldown, processes, identity["capacity_floor_bytes"], limit)
+    validate_observations(identity, points + cooldown)
+    if required:
+        check(any(point["wall_ns"] < cooled[0]["unix_ns"] for point in cooldown), "no samples during cooldown")
     if scope != "smoke":
         check(len(cooldown) >= 8, "the cooldown did not capture the required final resource observations")
 
@@ -348,12 +386,7 @@ def run_facts(root):
             attributed["warm_phys_footprint"] = {
                 role: median(point["processes"][role]["phys_footprint_bytes"] for point in warm_tail)
                 for role in ROLES}
-        # An event is one observation per window, independent of sampler cadence.
-        heap_events = [round_rows["active"][0], *round_rows["round_complete"], stops[0]]
-        if any(key in event for event in heap_events for key in RUST_METRICS):
-            attributed["warm_heap"] = {key: heap_events[0][key] for key in RUST_METRICS}
-            attributed["heap_windows"] = [{key: event[key] for key in RUST_METRICS}
-                                          for event in heap_events[1:]]
+        attributed.update(heap)
         for point in {row["sequence"]: row for window in idle_windows + [cooldown] for row in window}.values():
             writes = sum(timestamp <= point["wall_ns"] for timestamp in write_events)
             storage = account_storage(point, rotations, warm_frames, frame_size, writes, index_reference)
@@ -409,7 +442,7 @@ def window_metrics(run, comparable):
         for row, event in zip(rows, reference["heap_windows"], strict=True):
             for key in RUST_METRICS:
                 offset = reference["warm_heap"][key] if comparable else 0
-                row[f"sdk.{key}"] = [event[key] - offset]
+                row[f"sdk.{key}"] = [] if event is None else [event[key] - offset]
     return rows
 
 
@@ -505,10 +538,12 @@ def guard_counter(name, original, rounds, cool):
     descriptor = name.endswith((".handles", ".fds"))
     tail = rounds[-3:]
     key = "descriptor_guard" if descriptor else "counter_guard"
+    if descriptor and original["baseline"] <= 0 and min(tail) >= 2 and cool >= 2:
+        return {**original, "classification": "persistent-growth", key: "sustained-descriptor-growth"}
     if not descriptor and len(rounds) >= 8 and increasing(rounds):
         return {**original, "classification": "persistent-growth", key: "full-series-monotonic"}
     if (classification == "persistent-growth" and original["baseline"] < 0
-            and not increasing(tail) and max(tail + [cool]) <= 0):
+            and cool is not None and not increasing(tail) and max(tail + [cool]) <= 0):
         return {**original, "classification": "within-baseline", key: "no-net-growth"}
     return original
 
@@ -551,7 +586,8 @@ def guarded_comparisons(observed, original, raw):
         if raw[name]["classification"] == "hard-limit":
             results[name] = raw[name]
         elif metric in ("fds", "handles", "allocated_blocks", *RUST_METRICS):
-            *rounds, cool = [median(row[name]) for row in rows]
+            rounds = [median(row[name]) for row in rows[:-1]]
+            cool = median(rows[-1][name]) if rows[-1][name] else None
             results[name] = guard_counter(name, result, rounds, cool)
         elif metric in ("rss_bytes", "phys_footprint_bytes"):
             rss = metric == "rss_bytes"

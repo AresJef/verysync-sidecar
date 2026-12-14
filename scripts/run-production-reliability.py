@@ -30,13 +30,23 @@ MATCHED_IDENTITY_FIELDS = (
 )
 
 
+def recorded_page_size(identity):
+    if "page_size" not in identity:
+        return None
+    size = identity["page_size"]
+    if type(size) is not int or size <= 0:
+        raise ValueError("invalid hardware page_size")
+    return size
+
+
 def verify_calibration_identity(current, prior):
     if prior.get("scope") != "calibration":
         raise ValueError("the comparison must use a calibration receipt")
     image = current.get("runner_image_version")
-    hosted_linux = (current.get("platform") == prior.get("platform") == "Linux"
-                    and bool(image) and image == prior.get("runner_image_version"))
-    if "page_size" in current and "page_size" in prior and current["page_size"] != prior["page_size"]:
+    hosted_linux = (current.get("scope") == "hosted"
+                    and current.get("platform") == prior.get("platform") == "Linux"
+                    and isinstance(image, str) and image.strip() and image == prior.get("runner_image_version"))
+    if recorded_page_size(current) != recorded_page_size(prior):
         raise ValueError("formal/calibration page_size differs")
     for key in MATCHED_IDENTITY_FIELDS:
         if hosted_linux and key in ("platform_release", "platform_version"):

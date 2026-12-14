@@ -62,10 +62,12 @@ impl RunMode {
 struct Journal(File);
 
 impl Journal {
-    fn log(&mut self, mut record: Value) -> TestResult {
+    fn log(&mut self, event: impl FnOnce() -> Value) -> TestResult {
+        // Measure the workload before allocating the event-specific JSON.
+        let (bytes, allocations) = crate::section32_heap_observation::snapshot();
+        let mut record = event();
         let unix_time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
         record["unix_ns"] = json!(unix_time.as_nanos() as u64);
-        let (bytes, allocations) = crate::section32_heap_observation::snapshot();
         record["live_rust_requested_bytes"] = json!(bytes);
         record["live_rust_allocations"] = json!(allocations);
         if let Some(ns) = crate::section32_heap_observation::monotonic_ns() {
@@ -112,16 +114,18 @@ async fn production_reliability_continuous() -> TestResult {
     let pid = core.process_id();
     let result = exercise(&core, &root, &scope, mode, &mut journal).await;
     if let Err(error) = &result {
-        journal.log(json!({"event":"first_failure", "description":error.to_string()}))?;
+        journal.log(|| json!({"event":"first_failure", "description":error.to_string()}))?;
     }
     let exit = core.shutdown(Duration::from_secs(20)).await?;
     assert_eq!(core.process_id(), pid);
     assert_eq!(core.client().instance().device_id, checkout);
-    journal.log(json!({
-        "event": "exit", "complete":result.as_ref().ok().copied(),
-        "same_main_pid":core.process_id() == pid,
-        "clean":exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0)
-    }))?;
+    journal.log(|| {
+        json!({
+            "event": "exit", "complete":result.as_ref().ok().copied(),
+            "same_main_pid":core.process_id() == pid,
+            "clean":exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0)
+        })
+    })?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     result.map(|_| ())
 }
@@ -149,7 +153,7 @@ async fn exercise(
     let sdk_image = std::env::current_exe()?;
     let sdk_sha256 = hash_file(&sdk_image)?;
     let hashes = fixtures.iter().map(|(_, hash)| hash).collect::<Vec<_>>();
-    journal.log(json!({"event": "ready", "scope":scope,
+    journal.log(|| json!({"event": "ready", "scope":scope,
         "sdk_pid":std::process::id(), "engine_pid":core.process_id(),
         "sdk_image_sha256":sdk_sha256, "engine_sha256":engine_sha256,
         "files":NAMES, "sizes":SIZES, "sha256":hashes, "rounds":mode.rounds,
@@ -167,11 +171,11 @@ async fn exercise(
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
     let clock = Instant::now();
-    journal.log(json!({"event":"warmup", "elapsed_ms":0}))?;
+    journal.log(|| json!({"event":"warmup", "elapsed_ms":0}))?;
     if scope == "diagnostic" {
         let touched = crate::section32_heap_observation::control();
         journal.log(
-            json!({"event":"independent_heap_control","before_touch_and_after_release":touched}),
+            || json!({"event":"independent_heap_control","before_touch_and_after_release":touched}),
         )?;
     }
     let mut standby = None;
@@ -184,8 +188,10 @@ async fn exercise(
                 backup_round(root, seed, &mut standby),
             )
             .await??;
-            journal.log(json!({"event":"warmup_backup","round":seed,
-                "elapsed_ms":elapsed(clock),"result":result}))?;
+            journal.log(|| {
+                json!({"event":"warmup_backup","round":seed,
+                "elapsed_ms":elapsed(clock),"result":result})
+            })?;
         }
         // Give both processes the same real operation mix before measuring
         // residency. These effects are separate from the scored round count.
@@ -222,8 +228,10 @@ async fn exercise(
             )
             .await??;
             assert_eq!(fs::read_dir(root.join("staging"))?.count(), 0);
-            journal.log(json!({"event":"warmup_effects","round":number + 1,
-                "elapsed_ms":elapsed(clock),"normal":normal,"faults":faults}))?;
+            journal.log(|| {
+                json!({"event":"warmup_effects","round":number + 1,
+                "elapsed_ms":elapsed(clock),"normal":normal,"faults":faults})
+            })?;
         }
     }
     if !hold_until(root, clock + mode.warmup, clock, journal).await? {
@@ -233,8 +241,8 @@ async fn exercise(
         let phase =
             clock + mode.warmup + (mode.active + mode.faults + mode.idle) * u32::from(round - 1);
         let stop = phase + mode.active;
+        journal.log(|| json!({"event":"active","round":round,"elapsed_ms":elapsed(clock)}))?;
         let sentinel = core.client().instance().device_id.clone();
-        journal.log(json!({"event":"active","round":round,"elapsed_ms":elapsed(clock)}))?;
         let normal = tokio::time::timeout_at(
             stop,
             active_work(
@@ -248,29 +256,31 @@ async fn exercise(
             ),
         )
         .await??;
-        journal.log(json!({"event":"active_effects","round":round,"result":normal,"elapsed_ms":elapsed(clock)}))?;
+        journal.log(|| json!({"event":"active_effects","round":round,"result":normal,"elapsed_ms":elapsed(clock)}))?;
+        drop(normal);
         if !hold_until(root, stop, clock, journal).await? {
             return Ok(false);
         }
-        journal.log(json!({"event":"faults","round":round,"elapsed_ms":elapsed(clock)}))?;
+        journal.log(|| json!({"event":"faults","round":round,"elapsed_ms":elapsed(clock)}))?;
         let faults_stop = stop + mode.faults;
         let faults = tokio::time::timeout_at(
             faults_stop,
             fault_work(core, &profile, &remote, &root.join("staging")),
         )
         .await??;
-        journal.log(json!({"event":"fault_effects","round":round,"result":faults,"elapsed_ms":elapsed(clock)}))?;
+        journal.log(|| json!({"event":"fault_effects","round":round,"result":faults,"elapsed_ms":elapsed(clock)}))?;
+        drop(faults);
         if !hold_until(root, faults_stop, clock, journal).await? {
             return Ok(false);
         }
-        journal.log(json!({"event":"idle","round":round,"elapsed_ms":elapsed(clock)}))?;
+        journal.log(|| json!({"event":"idle","round":round,"elapsed_ms":elapsed(clock)}))?;
         if round % mode.backup_every == 0 {
             let backup = tokio::time::timeout_at(
                 faults_stop + mode.idle,
                 backup_round(root, round, &mut standby),
             )
             .await??;
-            journal.log(
+            journal.log(||
                 json!({"event":"backup","round":round,"result":backup,"elapsed_ms":elapsed(clock)}),
             )?;
         }
@@ -279,18 +289,25 @@ async fn exercise(
         }
         assert_eq!(fs::read_dir(root.join("staging"))?.count(), 0);
         assert_eq!(core.client().instance().device_id, sentinel);
-        journal.log(json!({"event":"round_complete","round":round,"elapsed_ms":elapsed(clock),
+        drop(sentinel);
+        let history_frame = wal_frame_bytes(&history_wal)?;
+        let index_frame = wal_frame_bytes(&index_wal)?;
+        journal.log(|| json!({"event":"round_complete","round":round,"elapsed_ms":elapsed(clock),
             "staging_empty":true, "primary_identity_unchanged":true,
-            "history_wal_frame_bytes":wal_frame_bytes(&history_wal)?,
-            "index_wal_frame_bytes":wal_frame_bytes(&index_wal)?,
+            "history_wal_frame_bytes":history_frame,
+            "index_wal_frame_bytes":index_frame,
             "log_health":core.log_health().map(|state| json!({"failed":state.failed_truncations,
                 "successful":state.successful_truncations,"last_attempt_succeeded":state.last_attempt_succeeded})),
         }))?;
     }
     let formal_end =
         clock + mode.warmup + (mode.active + mode.faults + mode.idle) * u32::from(mode.rounds);
-    journal.log(json!({"event":"cooldown","elapsed_ms":elapsed(clock)}))?;
-    hold_until(root, formal_end + mode.cooldown, clock, journal).await
+    journal.log(|| json!({"event":"cooldown","elapsed_ms":elapsed(clock)}))?;
+    if !hold_until(root, formal_end + mode.cooldown, clock, journal).await? {
+        return Ok(false);
+    }
+    journal.log(|| json!({"event":"cooldown_complete","elapsed_ms":elapsed(clock)}))?;
+    Ok(true)
 }
 
 async fn fault_work(
@@ -526,14 +543,14 @@ async fn hold_until(
 ) -> TestResult<bool> {
     loop {
         if root.join("stop").is_file() {
-            journal.log(json!({"event":"stop_requested", "elapsed_ms":elapsed(clock)}))?;
+            journal.log(|| json!({"event":"stop_requested", "elapsed_ms":elapsed(clock)}))?;
             return Ok(false);
         }
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Ok(true);
         }
-        journal.log(json!({"event":"heartbeat", "elapsed_ms":elapsed(clock)}))?;
+        journal.log(|| json!({"event":"heartbeat", "elapsed_ms":elapsed(clock)}))?;
         tokio::time::sleep(left.min(Duration::from_secs(10))).await;
     }
 }

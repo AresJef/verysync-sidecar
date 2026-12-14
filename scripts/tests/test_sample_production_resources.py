@@ -28,6 +28,10 @@ class ResourceControls(unittest.TestCase):
                      platform_release="6.8-aws", platform_version="AWS", page_size=4096)
         current = dict(prior, scope="hosted", platform_release="6.8-azure", platform_version="Azure")
         verify(current, prior)
+        with self.assertRaises(ValueError):
+            verify(dict(current, scope="local", rounds=48), prior)
+        with self.assertRaises(ValueError):
+            verify(current, dict(prior, scope="hosted"))
         for change in ({"runner_image_version": "new"}, {"page_size": 16384}, {"tree": "changed"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify(current | change, prior)
@@ -35,6 +39,82 @@ class ResourceControls(unittest.TestCase):
                        {"platform": "Darwin"}, {"platform": "Windows"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify(current | change, prior | change)
+
+    def test_page_size_requires_matching_positive_integers_or_two_legacy_runs(self):
+        verify = VERIFIER.runner.verify_calibration_identity
+        legacy = dict.fromkeys(VERIFIER.runner.MATCHED_IDENTITY_FIELDS, "same")
+        legacy.update(platform="Darwin", architecture="arm64", scope="calibration")
+        new = dict(legacy, page_size=16384)
+        verify(dict(legacy, scope="local"), legacy)
+        verify(dict(new, scope="local"), new)
+        self.assertEqual(VERIFIER.page_size(legacy), 16384)
+        self.assertEqual(VERIFIER.page_size(dict(legacy, architecture="x86_64")), 4096)
+        for current, prior in ((legacy, new), (new, legacy)):
+            with self.assertRaises(ValueError):
+                verify(dict(current, scope="local"), prior)
+        for invalid in (0, -1, False, True, "16384", 16384.0, None):
+            bad = dict(new, page_size=invalid)
+            with self.subTest(value=invalid):
+                with self.assertRaises(ValueError):
+                    verify(dict(bad, scope="local"), bad)
+                with self.assertRaises(ValueError):
+                    VERIFIER.page_size(bad)
+
+    def test_required_heap_events_and_pre_shutdown_recovery(self):
+        active = {"live_rust_allocations": 459, "live_rust_requested_bytes": 391440}
+        normal = {"live_rust_allocations": 545, "live_rust_requested_bytes": 406956}
+        retained = {"live_rust_allocations": 547, "live_rust_requested_bytes": 439724}
+        for incomplete in (([{}], [normal], [normal]), ([active], [{}], [normal]),
+                           ([active], [normal], [{}]), ([active], [normal], []),
+                           ([active], [normal], [normal, normal])):
+            with self.assertRaises(ValueError):
+                VERIFIER.heap_reference(*incomplete, required=True)
+        self.assertEqual(VERIFIER.heap_reference([{}], [{}], [], required=False), {})
+
+        def run(scope, completed, cooled):
+            result = self.resource_run(scope, [0] * (len(completed) + 1))
+            heap = VERIFIER.heap_reference([active] * len(completed), completed, cooled, required=bool(cooled))
+            result[0]["resource_reference"].update(heap)
+            return result
+
+        for cooled, expected in (([retained], "persistent-growth"), ([normal], "recovered"),
+                                 ([], "needs-cooldown")):
+            baseline = run("calibration", [normal] * 3, [normal] if cooled else [])
+            formal = run("hosted", [normal] * 3 + [retained] * 5, cooled)
+            results = self.judge(formal, baseline)
+            for key in VERIFIER.RUST_METRICS:
+                self.assertEqual(results["sdk." + key]["classification"], expected)
+                if not cooled:
+                    self.assertEqual(VERIFIER.window_metrics(formal, False)[-1]["sdk." + key], [])
+
+    def test_sustained_descriptor_growth_survives_noisy_calibration(self):
+        for field in ("fds", "handles"):
+            original = SAMPLER.assess_tail_windows([[0], [2], [0]], [[2]] * 3, [2], 1, 2**63)
+            self.assertEqual(original["tolerance"], 2)
+            for cold, expected in ((2, "persistent-growth"), (1, "within-baseline")):
+                result = VERIFIER.guard_counter("sdk." + field, original, [0] * 3 + [2] * 5, cold)
+                self.assertEqual(result["classification"], expected)
+        negative = SAMPLER.assess_tail_windows([[-97]] * 3, [[-95]] * 3, [-95], 1, 2**63)
+        result = VERIFIER.guard_counter("engine.handles", negative, [-95] * 8, -95)
+        self.assertEqual(result["descriptor_guard"], "no-net-growth")
+
+    def test_new_observation_contract_rejects_missing_and_invalid_samples(self):
+        validate = VERIFIER.validate_observations
+        identity = dict(platform="Darwin", scope="hosted", page_size=16384)
+        processes = {role: {"phys_footprint_bytes": 65536} for role in VERIFIER.ROLES}
+        point = {"processes": processes, "sampler_allocated_blocks": 50000}
+        validate(identity, [point])
+        validate(dict(identity, scope="smoke"), [{"processes": processes}])
+        validate({"platform": "Darwin"}, [{}])
+        with self.assertRaises(ValueError):
+            validate(identity, [{"processes": processes}])
+        with self.assertRaises(ValueError):
+            validate(identity, [dict(point, processes={role: {} for role in VERIFIER.ROLES})])
+        for role in VERIFIER.ROLES:
+            for bad in ({}, {"phys_footprint_bytes": 0}, {"phys_footprint_bytes": True}):
+                partial = dict(point, processes=processes | {role: bad})
+                with self.subTest(role=role, bad=bad), self.assertRaises(ValueError):
+                    validate(identity, [point, partial, point])
 
     def resource_run(self, scope, rss, *, handles=119, descriptor_delta=-1, footprint=None,
                      allocations=None, requested=None, blocks=None, platform="Darwin"):
