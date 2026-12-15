@@ -52,14 +52,28 @@ class HostTestElevationContracts(unittest.TestCase):
 
     def test_privileged_effect_uses_both_native_linux_architectures(self):
         workflow = SOURCE.parents[1] / ".github/workflows/engine-tests.yml"
-        job = yaml.safe_load(workflow.read_text())["jobs"]["host-watch-limit-positive"]
+        job = yaml.safe_load(workflow.read_text())["jobs"]["linux-host-privileged"]
         self.assertEqual(job["runs-on"], "${{ matrix.runner }}")
         self.assertEqual(job["strategy"]["matrix"]["include"], [
             {"runner": "ubuntu-24.04", "package": "linux-amd64-standard"},
             {"runner": "ubuntu-24.04-arm", "package": "linux-arm64-standard"},
         ])
         self.assertFalse(job["strategy"]["fail-fast"])
-        self.assertEqual(job["env"]["VERYSYNC_TEST_ALLOW_HOST_CONFIGURATION"], HELPER.SCOPE)
+        self.assertEqual(job["env"], {"TEST_TOOLCHAIN": "1.85.0"})
+        steps = job["steps"]
+        prepare = [i for i, step in enumerate(steps) if "host-test-cargo.py prepare" in step.get("run", "")]
+        self.assertEqual(len(prepare), 2)
+        for index, case in zip(prepare, (HELPER.CASE, HELPER.SLEEP_CASE)):
+            self.assertIn("--case " + case + " ", steps[index]["run"])
+            self.assertNotIn("env", steps[index])
+            run = steps[index + 1]
+            scope = {"VERYSYNC_TEST_ALLOW_HOST_CONFIGURATION": HELPER.SCOPE}
+            if case == HELPER.SLEEP_CASE:
+                scope["VERYSYNC_TEST_ALLOW_SLEEP_INHIBITOR"] = HELPER.SCOPE
+            self.assertEqual(run["env"], scope)
+            self.assertIn('--cargo "$VERYSYNC_HOST_TEST_CARGO_SHIM" --test-target host_control_engine '
+                          '--test-filter ' + case + ' ', run["run"])
+        self.assertEqual([s for s in steps if "env" in s], [steps[i + 1] for i in prepare])
         commands = "\n".join(step.get("run", "") for step in job["steps"])
         self.assertIn('--package "${{ matrix.package }}"', commands)
         self.assertIn("host-test-cargo.py prepare", commands)
@@ -87,13 +101,16 @@ class HostTestElevationContracts(unittest.TestCase):
 
     def test_linux_sleep_effect_gate_has_both_native_profiles_and_separate_scope(self):
         workflow = SOURCE.parents[1] / ".github/workflows/engine-tests.yml"
-        job = yaml.safe_load(workflow.read_text())["jobs"]["linux-sleep-inhibitor-positive"]
+        job = yaml.safe_load(workflow.read_text())["jobs"]["linux-host-privileged"]
         self.assertEqual(job["runs-on"], "$"+"{{ matrix.runner }}")
         self.assertEqual(job["strategy"]["matrix"]["include"], [
             {"runner": "ubuntu-24.04", "package": "linux-amd64-standard"},
             {"runner": "ubuntu-24.04-arm", "package": "linux-arm64-standard"},
         ])
-        self.assertEqual(job["env"]["VERYSYNC_TEST_ALLOW_SLEEP_INHIBITOR"], HELPER.SCOPE)
+        copy = [s for s in job["steps"] if "run-native-copy-range-test.py" in s.get("run", "")]
+        self.assertEqual(len(copy), 1)
+        self.assertEqual(copy[0]["if"], "matrix.package == 'linux-amd64-standard'")
+        self.assertIn("strace", copy[0]["run"])
         commands = "\n".join(step.get("run", "") for step in job["steps"])
         self.assertIn("--case " + HELPER.SLEEP_CASE, commands)
         self.assertIn("--test-filter " + HELPER.SLEEP_CASE, commands)

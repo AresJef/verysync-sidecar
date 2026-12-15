@@ -1,0 +1,215 @@
+"""Check the native manifest against Actions and exercise failure boundaries."""
+
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+SPEC = importlib.util.spec_from_file_location("native", Path(__file__).with_name("run-native-shard.py"))
+NATIVE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(NATIVE)
+WINDOWS = "windows-amd64-standard"
+LINUX = "linux-amd64-standard"
+
+
+def summary(passed, failed=0, ignored=0, filtered=0):
+    result = "FAILED" if failed else "ok"
+    return (f"test result: {result}. {passed} passed; {failed} failed; {ignored} ignored; "
+            f"0 measured; {filtered} filtered out; finished in 1.00s")
+
+
+class NativeShards(unittest.TestCase):
+    def setUp(self):
+        self.data = json.loads(NATIVE.MANIFEST.read_text())
+
+    def cases(self, package, shard):
+        return NATIVE.select(self.data, package, shard)[1]
+
+    def test_job_inventory_and_cleanup(self):
+        jobs = yaml.safe_load((NATIVE.ROOT / self.data["workflow"]).read_text())["jobs"]
+        self.assertEqual(set(jobs), {"artifact-catalog", "native", "linux-host-privileged",
+                                    "windows-browser-integration"})
+        static = jobs["artifact-catalog"]
+        self.assertEqual(static["runs-on"], self.data["static_job"]["runner"])
+        self.assertEqual(static["outputs"]["matrix"], "${{ steps.plan.outputs.matrix }}")
+        plan = next(s for s in static["steps"] if s.get("id") == "plan")
+        self.assertIn("run-native-shard.py --matrix", plan["run"])
+        native = jobs["native"]
+        self.assertEqual(native["strategy"]["matrix"], "${{ fromJSON(needs.artifact-catalog.outputs.matrix) }}")
+        self.assertEqual(native["timeout-minutes"], "${{ matrix.timeout_minutes }}")
+        rows = NATIVE.matrix(self.data)["include"]
+        self.assertEqual(len(rows), 24)
+        self.assertEqual(sum(r["os"] == "macos" for r in rows), 8)
+        self.assertEqual({r["package"]: r["runner"] for r in rows}, {
+            LINUX: "ubuntu-24.04", "linux-arm64-standard": "ubuntu-24.04-arm",
+            WINDOWS: "windows-2025", "windows-arm64-standard": "windows-11-arm",
+            "macos-amd64-standard": "macos-15-intel", "macos-arm64-standard": "macos-15",
+        })
+        actual = {static["name"]: static}
+        for key, job in jobs.items():
+            if key == "artifact-catalog":
+                continue
+            self.assertFalse(job["strategy"]["fail-fast"])
+            self.assertEqual(job["runs-on"], "${{ matrix.runner }}")
+            self.assertNotIn("if", job)
+            self.assertTrue(all("continue-on-error" not in step for step in job["steps"]))
+            self.assertTrue(any(s.get("if") == "always()" and
+                                s["run"] == "python scripts/prepare-test-engine.py check-cleanup"
+                                for s in job["steps"]))
+            for row in rows if key == "native" else job["strategy"]["matrix"]["include"]:
+                name = job["name"].replace("${{ matrix.package }}", row["package"])
+                name = name.replace("${{ matrix.shard }}", row.get("shard", ""))
+                if key != "native":
+                    host = next(h for h in self.data["host_jobs"] if h["name"] == name)
+                    self.assertEqual((host["key"], host["runner"]), (key, row["runner"]))
+                self.assertNotIn(name, actual)
+                actual[name] = job
+        self.assertEqual(len(actual), 29)
+        expected = NATIVE.expected_jobs(self.data)
+        self.assertEqual(set(actual), set(expected))
+        for name, steps in expected.items():
+            self.assertTrue(set(steps) <= {step.get("name") for step in actual[name]["steps"]})
+        self.assertTrue(any(s.get("if") == "always() && matrix.upgrade_source"
+                            and "check-cleanup --upgrade-source" in s["run"] for s in native["steps"]))
+
+    def test_all_platforms_and_special_drivers(self):
+        for platform in self.data["platforms"]:
+            package = platform["package"]
+            core = self.cases(package, "core-lifecycle")
+            targets = [c["target"] for c in core]
+            self.assertEqual("browser_engine" in targets, platform["os"] != "windows")
+            self.assertEqual("windows_managed_permissions" in targets, platform["os"] == "windows")
+            self.assertEqual(targets.count("authentication_engine"), 2 if package == WINDOWS else 1)
+            controls = [c for c in core if c["target"].startswith("control_")]
+            self.assertEqual(len(controls), 4)
+            for c in controls:
+                self.assertEqual(c["env"].get("VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE"),
+                                 None if platform["os"] == "windows" else "1")
+            files = self.cases(package, "files-storage-p2p")
+            self.assertEqual(sum(c["target"].startswith("local_sync_") for c in files), 8)
+            self.assertEqual([c["expected_passed"] for c in files if c.get("check_cleanup")], [2, 5, 11, 4, 11])
+            self.assertEqual(files[3]["kind"], "bounded_disk_full")
+            self.assertEqual(files[-1]["test_filter"], "probe_pending_device_after_unknown_native_announcement"
+                             if package == LINUX else "actual_")
+            external = self.cases(package, "external-egress")
+            self.assertEqual([c["kind"] for c in external[2:5]],
+                             ["upgrade_http_consumer", "upgrade_recovery_consumer", "upgrade_blocked_cli"])
+            self.assertEqual(external[4]["args"], ["--blocked-upgrade-check"])
+            self.assertEqual([c.get("args", []) for c in external[-3:]],
+                             [[], ["--allow-wallpaper-source"], ["--allow-official-tracker"]])
+
+    def test_unknown_inputs_and_missing_switch(self):
+        for package, shard in [("unknown", "config-sync"), (LINUX, "unknown")]:
+            with self.assertRaises(ValueError):
+                self.cases(package, shard)
+        for field, value in [("target", "unknown"), ("env", {}), ("env", {"VERYSYNC_BANDWIDTH_PHASE": "pilot"})]:
+            case = self.data["shards"][1]["cases"][1]
+            with patch.dict(case, {field: value}), self.assertRaises(ValueError):
+                NATIVE.matrix(self.data)
+        self.data["schema_version"] = 2
+        with self.assertRaises(ValueError):
+            NATIVE.matrix(self.data)
+
+    def test_child_replay_cannot_replace_parent_or_supply_witness(self):
+        child = "running 1 test\ntest inner ... child-marker\nok\n" + summary(1, filtered=10)
+        start = "running 2 tests\ntest first ... \n" + child + "\nok\ntest second ... ok\n"
+        NATIVE.cargo_result(start + summary(2), {"child_summary": [1, 0, 0, 0, 10]})
+        for end in ["", summary(1, failed=1), summary(0), summary(1), summary(2) + "\n" + summary(2)]:
+            with self.assertRaises(ValueError):
+                NATIVE.cargo_result(start + end, {})
+        with self.assertRaises(ValueError):
+            NATIVE.cargo_result(start + summary(2), {"witnesses": ["child-marker"]})
+
+    def test_probe_driver_requires_each_independent_result(self):
+        run = "running 1 test\ntest fixture ... ok\n" + summary(1) + "\n"
+        NATIVE.check_probe_runs(run * 2, 2)
+        with self.assertRaises(ValueError):
+            NATIVE.check_probe_runs(run, 2)
+        with self.assertRaises(ValueError):
+            NATIVE.check_probe_runs(run + run.replace(summary(1), summary(0)), 2)
+
+    def test_terminated_staging_child_has_no_summary(self):
+        text = ("running 1 test\ntest download_staging_contracts::"
+                "staging_reopens_after_the_actual_writer_process_exits ... \nrunning 1 test\nok\n")
+        NATIVE.cargo_result(text + summary(1), {})
+        with self.assertRaises(ValueError):
+            NATIVE.cargo_result(text, {})
+
+    def test_ignored_helpers_require_exact_names_and_count(self):
+        log = "running 2 tests\ntest a ... ok\ntest mod::child ... ignored, subprocess\n" + summary(1, ignored=1)
+        case = {"allowed_ignored_helpers": ["mod::child"]}
+        NATIVE.cargo_result(log, case)
+        for changed in [log.replace("mod::child", "other"), log.replace("1 ignored", "0 ignored")]:
+            with self.assertRaises(ValueError):
+                NATIVE.cargo_result(changed, case)
+        with self.assertRaises(ValueError):
+            NATIVE.cargo_result(log, {})
+
+    def test_windows_sleep_multi_case_and_required_cleanup(self):
+        case = self.cases(WINDOWS, "config-sync")[0]
+        lines = ["running 2 tests", "test unrelated ... ok", f"test {NATIVE.SLEEP} ... "]
+        for enabled in (False, True, False):
+            lines.append("native idle-sleep policy evidence: " + json.dumps({
+                "enabled": enabled, "actual_syncing_observed": True, "actual_file_bytes_transferred": True,
+                "actual_system_idle_sleep_assertion_observed": enabled,
+                "actual_owned_windows_private_image_system_request_observed": enabled,
+                "windows_request_unique_pid_attribution_claimed": False,
+                "native_request_retained_past_original_150s_idle_window": False,
+                "actual_assertion_and_owned_helper_released_after_transfer": True,
+            }))
+        lines.extend([*case["witnesses"], "ok", summary(2)])
+        text = "\n".join(lines)
+        NATIVE.windows_sleep(NATIVE.cargo_result(text, case))
+        for changed in [text.replace(lines[4], ""), text.replace(NATIVE.SLEEP, "wrong"),
+                        text.replace(lines[-1], summary(1, failed=1)),
+                        *(text.replace(w, "") for w in case["witnesses"])]:
+            with self.assertRaises(ValueError):
+                NATIVE.windows_sleep(NATIVE.cargo_result(changed, case))
+
+    def test_lost_reply_and_capture_require_output(self):
+        for package in [LINUX, WINDOWS]:
+            key = "VERYSYNC_TEST_GUI_RESTORE_LOST_REPLY" if package == WINDOWS else "VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE"
+            case = next(c for c in self.cases(package, "core-lifecycle") if key in c["env"] and c["witnesses"])
+            text = "running 1 test\ntest native ... " + " ".join(case["witnesses"]) + "\nok\n" + summary(1)
+            NATIVE.cargo_result(text, case)
+            with self.assertRaises(ValueError):
+                NATIVE.cargo_result(text.replace(case["witnesses"][0], ""), case)
+
+    def test_precompile_once_and_stop_after_first_error(self):
+        platform, cases = NATIVE.select(self.data, LINUX, "files-storage-p2p")
+        with patch.object(NATIVE.subprocess, "run") as command, patch.object(
+                NATIVE, "run_case", side_effect=subprocess.CalledProcessError(3, "fixture")) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                NATIVE.run_shard(platform, cases, "1.85.0", Path("temp"))
+            command.assert_called_once()
+            argv = command.call_args.args[0]
+            self.assertEqual(argv[:6], ["cargo", "+1.85.0", "test", "--no-run", "--locked", "--offline"])
+            self.assertIn("download,engine-tests", argv)
+            self.assertEqual(argv.count("network"), 1)
+            run.assert_called_once()
+
+    def test_upgrade_consumers_keep_separate_scopes(self):
+        platform, cases = NATIVE.select(self.data, LINUX, "external-egress")
+        with tempfile.TemporaryDirectory() as root, patch.object(NATIVE.subprocess, "run") as run:
+            for i, case in enumerate(cases[3:5]):
+                evidence = Path(root) / str(i)
+                evidence.mkdir()
+                n = case["expected_passed"]
+                (evidence / "upgrade-engine.log").write_text(f"running {n} tests\n" + summary(n))
+                NATIVE.run_case(case, platform, "1.85.0", Path(root), evidence)
+            recovery, verify, blocked = [call.args[0] for call in run.call_args_list]
+            self.assertIn("--upgrade-process-trace", recovery)
+            self.assertIn("--verify", verify)
+            self.assertIn("--blocked-upgrade-check", blocked)
+            self.assertNotIn("--allow-upgrade-metadata", blocked)
+            self.assertNotIn("--serve-pinned-upgrade-archive", blocked)
+            self.assertNotEqual(recovery[-1], blocked[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

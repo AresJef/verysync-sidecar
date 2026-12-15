@@ -2,11 +2,13 @@ name: Verify the fixed Windows AMD64 packet boundary
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - 'ci/formal-candidate/**'
-      - '!ci/formal-candidate/production-32-4ac0c188'  # Section 32 uses its same-crate native matrix.
-      - 'verify/r24/windows-amd64-packet-boundary'
+  pull_request:
+    paths:
+      - '.github/workflows/windows-sdk-wire.yml'
+      - 'scripts/prepare-test-engine.py'
+      - '.github/diagnostics/hyperv-wire/**'
+      - 'src/network*.rs'
+      - 'src/network/**'
 
 permissions:
   contents: read

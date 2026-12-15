@@ -2,11 +2,15 @@ name: Observe fixed VerySync file traffic on native Windows ARM64
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - 'ci/formal-candidate/**'
-      - '!ci/formal-candidate/production-32-4ac0c188'  # Section 32 uses its same-crate native matrix.
-      - 'verify/r24/windows-arm64-verysync-wire'
+  pull_request:
+    paths:
+      - '.github/workflows/windows-arm64-sdk-wire.yml'
+      - 'scripts/prepare-test-engine.py'
+      - '.github/diagnostics/hyperv-wire/**'
+      - 'src/network*.rs'
+      - 'src/network/**'
+      - '.github/diagnostics/windows-arm64-*'
+      - '.github/diagnostics/windows-arm64-tun-peer/**'
 
 permissions:
   contents: read
@@ -14,10 +18,6 @@ permissions:
 jobs:
   native-wire:
     name: Observe the socket control and SDK on one owned Windows ARM64 link
-    if: >-
-      github.repository == 'AresJef/verysync-sidecar' && !github.event.deleted &&
-      (startsWith(github.ref, 'refs/heads/ci/formal-candidate/') ||
-      github.ref == 'refs/heads/verify/r24/windows-arm64-verysync-wire')
     runs-on: windows-11-arm
     timeout-minutes: 24
     steps:

@@ -1,8 +1,6 @@
 name: Production reliability continuity
 
 on:
-  push:
-    branches: ['ci/formal-candidate/production-32-4ac0c188']
   workflow_dispatch:
 
 permissions:
@@ -14,7 +12,8 @@ concurrency:
 
 jobs:
   package:
-    if: github.repository == 'AresJef/verysync-sidecar' && github.ref == 'refs/heads/ci/formal-candidate/production-32-4ac0c188' && !github.event.deleted
+    outputs:
+      version: ${{ steps.version.outputs.value }}
     name: Seal the production reliability package
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -22,6 +21,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          echo "value=$version" >> "$GITHUB_OUTPUT"
       - name: Package the exact source twice
         run: |
           set -e -o pipefail
@@ -31,15 +34,15 @@ jobs:
           cargo +1.85.0 fetch --locked
           cargo +1.85.0 package --no-verify --locked --offline --target-dir "$RUNNER_TEMP/pr-package-a"
           cargo +1.85.0 package --no-verify --locked --offline --target-dir "$RUNNER_TEMP/pr-package-b"
-          cmp "$RUNNER_TEMP/pr-package-a/package/verysync-sidecar-0.1.2.crate" \
-            "$RUNNER_TEMP/pr-package-b/package/verysync-sidecar-0.1.2.crate"
+          cmp "$RUNNER_TEMP/pr-package-a/package/verysync-sidecar-${{ steps.version.outputs.value }}.crate" \
+            "$RUNNER_TEMP/pr-package-b/package/verysync-sidecar-${{ steps.version.outputs.value }}.crate"
           cd "$RUNNER_TEMP/pr-package-a/package"
-          sha256sum verysync-sidecar-0.1.2.crate > SHA256SUMS
+          sha256sum verysync-sidecar-${{ steps.version.outputs.value }}.crate > SHA256SUMS
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: production-continuity-package
           path: |
-            ${{ runner.temp }}/pr-package-a/package/verysync-sidecar-0.1.2.crate
+            ${{ runner.temp }}/pr-package-a/package/verysync-sidecar-${{ steps.version.outputs.value }}.crate
             ${{ runner.temp }}/pr-package-a/package/SHA256SUMS
           if-no-files-found: error
           retention-days: 1
@@ -88,9 +91,9 @@ jobs:
           python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}" \
             --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" \
             | tee "$RUNNER_TEMP/production-evidence/engine.json"
-          python -c 'import hashlib,pathlib,sys; root=pathlib.Path(sys.argv[1]); expected=(root/"SHA256SUMS").read_text().split()[0]; assert hashlib.sha256((root/"verysync-sidecar-0.1.2.crate").read_bytes()).hexdigest()==expected' "$RUNNER_TEMP/pr-package"
+          python -c 'import hashlib,pathlib,sys; root=pathlib.Path(sys.argv[1]); expected=(root/"SHA256SUMS").read_text().split()[0]; assert hashlib.sha256((root/"verysync-sidecar-${{ needs.package.outputs.version }}.crate").read_bytes()).hexdigest()==expected' "$RUNNER_TEMP/pr-package"
           python scripts/prepare-production-run.py --commit "$GITHUB_SHA" --toolchain "$TEST_TOOLCHAIN" \
-            --package "$RUNNER_TEMP/pr-package/verysync-sidecar-0.1.2.crate" \
+            --package "$RUNNER_TEMP/pr-package/verysync-sidecar-${{ needs.package.outputs.version }}.crate" \
             --work "$RUNNER_TEMP/pr-build" --export-workload "$RUNNER_TEMP/pr-inputs/driver" \
             | tee "$RUNNER_TEMP/production-evidence/candidate.json"
       - name: Check the packaged workload and backup repository before calibration
@@ -108,7 +111,7 @@ jobs:
               download_publication_retries_only_bounded_windows_sharing_conflicts; do
             log="$RUNNER_TEMP/production-evidence/$case.log"
             cargo +"$TEST_TOOLCHAIN" test --locked --offline --release --features engine-tests,download \
-              --manifest-path "$RUNNER_TEMP/pr-build/unpacked/verysync-sidecar-0.1.2/Cargo.toml" \
+              --manifest-path "$RUNNER_TEMP/pr-build/unpacked/verysync-sidecar-${{ needs.package.outputs.version }}/Cargo.toml" \
               --target-dir "$RUNNER_TEMP/pr-build/target" --lib "$case" -- --test-threads=1 --nocapture \
               2>&1 | tee "$log"
             grep -E 'test result: ok. [1-9][0-9]* passed; 0 failed;' "$log"
@@ -216,7 +219,7 @@ jobs:
           python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}" \
             --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" | tee "$out/engine.json"
           python scripts/prepare-production-run.py --commit "$GITHUB_SHA" --toolchain "$TEST_TOOLCHAIN" \
-            --package "$RUNNER_TEMP/pr-package/verysync-sidecar-0.1.2.crate" \
+            --package "$RUNNER_TEMP/pr-package/verysync-sidecar-${{ needs.package.outputs.version }}.crate" \
             --work "$RUNNER_TEMP/pr-build" --restore-workload "$RUNNER_TEMP/pr-inputs/driver" \
             | tee "$out/candidate.json"
           python scripts/check-production-continuity.py "$baseline/pr-calibration" \

@@ -1,0 +1,606 @@
+{
+  "schema_version": 1,
+  "workflow": ".github/workflows/engine-tests.yml",
+  "static_job": {
+    "key": "artifact-catalog",
+    "name": "Fixed archive catalog (static, no engine execution)",
+    "runner": "ubuntu-24.04",
+    "required_steps": [
+      "Check every in-scope fixed archive through the public Rust API",
+      "Expand the native shard manifest",
+      "Freeze the shared consumer archive"
+    ]
+  },
+  "platforms": [
+    {
+      "package": "macos-amd64-standard",
+      "runner": "macos-15-intel",
+      "rust": "x86_64-apple-darwin",
+      "os": "macos",
+      "arch": "amd64"
+    },
+    {
+      "package": "macos-arm64-standard",
+      "runner": "macos-15",
+      "rust": "aarch64-apple-darwin",
+      "os": "macos",
+      "arch": "arm64"
+    },
+    {
+      "package": "windows-amd64-standard",
+      "runner": "windows-2025",
+      "rust": "x86_64-pc-windows-msvc",
+      "os": "windows",
+      "arch": "amd64"
+    },
+    {
+      "package": "windows-arm64-standard",
+      "runner": "windows-11-arm",
+      "rust": "aarch64-pc-windows-msvc",
+      "os": "windows",
+      "arch": "arm64"
+    },
+    {
+      "package": "linux-amd64-standard",
+      "runner": "ubuntu-24.04",
+      "rust": "x86_64-unknown-linux-gnu",
+      "os": "linux",
+      "arch": "amd64"
+    },
+    {
+      "package": "linux-arm64-standard",
+      "runner": "ubuntu-24.04-arm",
+      "rust": "aarch64-unknown-linux-gnu",
+      "os": "linux",
+      "arch": "arm64"
+    }
+  ],
+  "native_job": {
+    "key": "native",
+    "name": "{package} / {shard}"
+  },
+  "shards": [
+    {
+      "id": "core-lifecycle",
+      "timeout_minutes": 60,
+      "preparation": [
+        "baseline_engine",
+        "storage_peer",
+        "ldap_tls",
+        "test_examples",
+        "control_consumer"
+      ],
+      "required_steps": [
+        "Verify native shard",
+        "Check owned engine cleanup",
+        "Remove private LDAP trust"
+      ],
+      "cleanup": "check-cleanup",
+      "cases": [
+        {
+          "kind": "cargo_contract",
+          "target": "lib",
+          "windows_ignored_helpers": [
+            "managed::native::windows::tests::windows_rejects_the_foreign_owner_before_mutating_directory_or_file"
+          ]
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "client_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "transport_contract",
+          "allowed_ignored_helpers": [
+            "download_receipt_controls::download_receipt_witness_ordinary_baseline",
+            "sdk31_control_process_contracts::sdk31_control_receipt_child",
+            "s301_private_receipt_observer_child"
+          ],
+          "windows_ignored_helpers": [
+            "download_receipt_controls::download_receipt_windows_same_call_recovery_after_rollback"
+          ]
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "managed_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "events_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "devices_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "invitations_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "network_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "sync_observation_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "releases"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "lib",
+          "features": "download",
+          "windows_ignored_helpers": [
+            "managed::native::windows::tests::windows_rejects_the_foreign_owner_before_mutating_directory_or_file",
+            "managed::cache::windows_system_creates_and_reopens_the_real_cache_lease"
+          ]
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "download",
+          "features": "download"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "cache",
+          "features": "download"
+        },
+        {
+          "kind": "windows_managed_permissions",
+          "target": "windows_managed_permissions",
+          "os": [
+            "windows"
+          ],
+          "runs": {
+            "windows": 4
+          }
+        },
+        {
+          "kind": "managed_repair",
+          "target": "managed-repair-regressions"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "managed_instance",
+          "os": [
+            "windows"
+          ],
+          "test_filter": "restart_preserves_identity_folders_settings_and_samples",
+          "expected_passed": 1
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "managed_instance"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "managed_lifetime"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "engine_control"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "example_control"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "authentication_engine",
+          "env": {
+            "VERYSYNC_TEST_EXPLICIT_TUNNEL": "github-actions-isolated-vm"
+          },
+          "witnesses": [
+            "explicit_native_tunnel_probe_positive=true normal_owned_exits=2"
+          ]
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "authentication_engine",
+          "platforms": [
+            "windows-amd64-standard"
+          ],
+          "test_filter": "native_listener_tls_address_and_disable_limit_preserve_explicit_owner_control",
+          "env": {
+            "VERYSYNC_TEST_EXPLICIT_TUNNEL": "github-actions-isolated-vm",
+            "VERYSYNC_TEST_GUI_RESTORE_LOST_REPLY": "isolated-native-case"
+          },
+          "witnesses": [
+            "native_gui_listener_single_reply_omitted=true",
+            "native_gui_listener_stage=http_restore",
+            "native_gui_listener_restore_verified",
+            "exact_readback_and_identity=true"
+          ],
+          "expected_passed": 1
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "ldap_trusted_ca_engine"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "browser_engine",
+          "os": [
+            "linux",
+            "macos"
+          ]
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "events"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "operations"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "cache_engine"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "control_reliability_engine",
+          "unix_env": {
+            "VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE": "1"
+          },
+          "unix_witnesses": [
+            "\"direct_b_packet_witness\":{",
+            "\"normal_capture_exit\":true"
+          ]
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "control_observation_engine",
+          "unix_env": {
+            "VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE": "1"
+          }
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "control_preview_engine",
+          "unix_env": {
+            "VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE": "1"
+          }
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "control_preflight_engine",
+          "unix_env": {
+            "VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE": "1"
+          }
+        },
+        {
+          "kind": "lifetime_probe",
+          "target": "mechanism",
+          "runs": {
+            "linux": 14,
+            "macos": 8,
+            "windows": 7
+          }
+        }
+      ]
+    },
+    {
+      "id": "config-sync",
+      "timeout_minutes": 60,
+      "preparation": [
+        "baseline_engine"
+      ],
+      "required_steps": [
+        "Verify native shard",
+        "Check owned engine cleanup"
+      ],
+      "cleanup": "check-cleanup",
+      "cases": [
+        {
+          "kind": "isolated_cargo_test",
+          "target": "configuration_engine",
+          "windows_witnesses": [
+            "native_sleep_role_cleanup_checked_after_case_outcome=2",
+            "native_sleep_distinct_images_gone=true",
+            "actual_three_transfers_and_source_receiver_bytes_retained=true",
+            "actual_both_normal_owned_tree_and_state_exit=true",
+            "host_power_settings_changed=false host_suspend_attempted=false"
+          ]
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "sync_observation",
+          "env": {
+            "VERYSYNC_BANDWIDTH_PHASE": "acceptance"
+          },
+          "witnesses": [
+            "public bandwidth functional trial: ",
+            "\"phase\":\"acceptance\"",
+            "public bandwidth functional evidence: "
+          ]
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "host_control_engine"
+        }
+      ]
+    },
+    {
+      "id": "files-storage-p2p",
+      "timeout_minutes": 60,
+      "preparation": [
+        "baseline_engine",
+        "storage_peer",
+        "ldap_tls"
+      ],
+      "required_steps": [
+        "Verify native shard",
+        "Check owned engine cleanup",
+        "Remove private LDAP trust"
+      ],
+      "cleanup": "check-cleanup",
+      "cases": [
+        {
+          "kind": "isolated_cargo_test",
+          "target": "files_engine"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "file_mutation_engine"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "file_transfer_engine",
+          "allowed_ignored_helpers": [
+            "production_reliability::production_reliability_continuous"
+          ]
+        },
+        {
+          "kind": "bounded_disk_full",
+          "target": "disk_full_engine"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "file_history_engine"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "maintenance_engine"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "local_sync_engine",
+          "expected_passed": 2,
+          "check_cleanup": true
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "local_sync_advanced_engine",
+          "expected_passed": 5,
+          "check_cleanup": true
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "local_sync_protocol_engine",
+          "expected_passed": 11,
+          "check_cleanup": true,
+          "child_summary": [
+            1,
+            0,
+            0,
+            0,
+            10
+          ]
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "local_sync_protocol_advanced_engine",
+          "expected_passed": 4,
+          "check_cleanup": true
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "local_sync_runtime_engine",
+          "expected_passed": 11,
+          "check_cleanup": true
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "local_sync_automation_engine"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "local_sync_configuration_engine"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "local_sync_repair_engine"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "devices",
+          "witnesses": [
+            "test actual_receipt_disconnect_and_remove_preserves_files ..."
+          ]
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "invitations"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "sharing"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "p2p_isolation"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "p2p_three_nodes"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "network",
+          "args": [
+            "--allow-private-discovery"
+          ],
+          "test_filter": "actual_",
+          "env": {
+            "VERYSYNC_TEST_LOCAL_ANNOUNCEMENT": "github-actions-isolated-vm"
+          },
+          "witnesses": [
+            "public native local announcement evidence: "
+          ]
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "network",
+          "platforms": [
+            "linux-amd64-standard"
+          ],
+          "test_filter": "probe_pending_device_after_unknown_native_announcement",
+          "env": {
+            "VERYSYNC_TEST_LOCAL_ANNOUNCEMENT": "github-actions-isolated-vm"
+          },
+          "witnesses": [
+            "owned unknown announcement probe: "
+          ]
+        }
+      ]
+    },
+    {
+      "id": "external-egress",
+      "timeout_minutes": 35,
+      "preparation": [
+        "baseline_engine",
+        "upgrade_source"
+      ],
+      "required_steps": [
+        "Verify native shard",
+        "Check owned engine cleanup",
+        "Check previous engine cleanup"
+      ],
+      "cleanup": "check-cleanup",
+      "cases": [
+        {
+          "kind": "isolated_cargo_test",
+          "target": "download_engine"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "upgrade_engine",
+          "args": [
+            "--allow-upgrade-metadata",
+            "--serve-pinned-upgrade-archive"
+          ],
+          "allowed_ignored_helpers": [
+            "upgrade_receipt_native::reopen_private_upgrade_receipt_child",
+            "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_upgrade_receipt_child",
+            "upgrade_receipt_native::stopped_cli_blocked_check_preserves_actual_nonzero_exit_with_no_installation"
+          ]
+        },
+        {
+          "kind": "upgrade_http_consumer",
+          "target": "upgrade_receipt_contract"
+        },
+        {
+          "kind": "upgrade_recovery_consumer",
+          "target": "upgrade_engine",
+          "test_filter": "native_same_attempt_observes",
+          "expected_passed": 2
+        },
+        {
+          "kind": "upgrade_blocked_cli",
+          "target": "upgrade_engine",
+          "test_filter": "stopped_cli_blocked_check",
+          "args": [
+            "--blocked-upgrade-check"
+          ],
+          "expected_passed": 1
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "wallpaper_engine"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "wallpaper_engine",
+          "args": [
+            "--allow-wallpaper-source"
+          ]
+        },
+        {
+          "kind": "official_tracker",
+          "target": "network",
+          "args": [
+            "--allow-official-tracker"
+          ]
+        }
+      ]
+    }
+  ],
+  "host_jobs": [
+    {
+      "key": "linux-host-privileged",
+      "package": "linux-amd64-standard",
+      "runner": "ubuntu-24.04",
+      "name": "Linux host effects (linux-amd64-standard)",
+      "required_steps": [
+        "Install native Rust and fetch locked dependencies without elevation",
+        "Explicitly prepare fixed private Linux core",
+        "Compile and identify the exact host test as the normal runner",
+        "Run only the prebuilt pinned privileged case and restore the VM setting",
+        "Prepare a separate sleep inhibitor receipt",
+        "Observe actual owned logind locks during real transfer and release",
+        "Require one actual native case and all original policy phases",
+        "Verify actual copy strategy and data on the isolated Linux receiver",
+        "Require exact owned-core cleanup"
+      ],
+      "cleanup": "check-cleanup"
+    },
+    {
+      "key": "linux-host-privileged",
+      "package": "linux-arm64-standard",
+      "runner": "ubuntu-24.04-arm",
+      "name": "Linux host effects (linux-arm64-standard)",
+      "required_steps": [
+        "Install native Rust and fetch locked dependencies without elevation",
+        "Explicitly prepare fixed private Linux core",
+        "Compile and identify the exact host test as the normal runner",
+        "Run only the prebuilt pinned privileged case and restore the VM setting",
+        "Prepare a separate sleep inhibitor receipt",
+        "Observe actual owned logind locks during real transfer and release",
+        "Require one actual native case and all original policy phases",
+        "Require exact owned-core cleanup"
+      ],
+      "cleanup": "check-cleanup"
+    },
+    {
+      "key": "windows-browser-integration",
+      "package": "windows-amd64-standard",
+      "runner": "windows-2025",
+      "name": "Windows browser integration (windows-amd64-standard)",
+      "required_steps": [
+        "Install Rust and fetch locked fixture dependencies",
+        "Require controlled protocol dispatch and original association restoration",
+        "Prepare the exact fixed private core for the SDK browser case",
+        "Require actual Windows SDK browser effects and native-root cancellation",
+        "Require exact fixed-core cleanup after the Windows browser result"
+      ],
+      "cleanup": "check-cleanup"
+    },
+    {
+      "key": "windows-browser-integration",
+      "package": "windows-arm64-standard",
+      "runner": "windows-11-arm",
+      "name": "Windows browser integration (windows-arm64-standard)",
+      "required_steps": [
+        "Install Rust and fetch locked fixture dependencies",
+        "Require controlled protocol dispatch and original association restoration",
+        "Prepare the exact fixed private core for the SDK browser case",
+        "Require actual Windows SDK browser effects and native-root cancellation",
+        "Require exact fixed-core cleanup after the Windows browser result"
+      ],
+      "cleanup": "check-cleanup"
+    }
+  ]
+}

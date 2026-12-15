@@ -1,0 +1,326 @@
+"""Expand the hosted native matrix and run one shard with fresh case evidence."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[2]
+MANIFEST = ROOT / ".github/native-shards.json"
+PREPARATION = {"baseline_engine", "storage_peer", "ldap_tls", "test_examples",
+               "control_consumer", "upgrade_source"}
+DRIVERS = {
+    "windows_managed_permissions": "windows_managed_permissions",
+    "managed_repair": "managed-repair-regressions",
+    "lifetime_probe": "mechanism",
+    "bounded_disk_full": "disk_full_engine",
+    "official_tracker": "network",
+    "upgrade_http_consumer": "upgrade_receipt_contract",
+    "upgrade_recovery_consumer": "upgrade_engine",
+    "upgrade_blocked_cli": "upgrade_engine",
+}
+SUMMARY = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; "
+                     r"(\d+) ignored; (\d+) measured; (\d+) filtered out;.*")
+SLEEP = "sleep_prevention_cases::native_sleep_prevention_tracks_actual_owned_assertions_during_transfer"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def expected_jobs(data):
+    """Map each Actions display name to its mandatory successful steps."""
+    jobs = [data["static_job"], *data["host_jobs"]]
+    result = {job["name"]: job["required_steps"] for job in jobs}
+    for platform in data["platforms"]:
+        for shard in data["shards"]:
+            name = data["native_job"]["name"].format(package=platform["package"], shard=shard["id"])
+            result[name] = shard["required_steps"]
+    return result
+
+
+def validate_case(case, shard, platforms):
+    target, kind = case["target"], case["kind"]
+    if kind in ("isolated_cargo_test", "cargo_contract"):
+        valid = re.fullmatch(r"\w+", target) and (ROOT / "tests" / (target + ".rs")).is_file()
+        require(valid or (kind == "cargo_contract" and target == "lib"), f"unknown target {target}")
+        require(target != "disk_full_engine", "bounded filesystem driver required")
+    else:
+        require(DRIVERS.get(kind) == target, f"unknown driver or target: {kind} / {target}")
+    require(set(case.get("platforms", [])) <= platforms, "unknown platform selector")
+    require(set(case.get("os", [])) <= {"linux", "macos", "windows"}, "unknown OS selector")
+    args = case.get("args", [])
+    if shard != "external-egress":
+        require(target not in {"download_engine", "upgrade_engine", "wallpaper_engine"}
+                and kind != "official_tracker" and args in ([], ["--allow-private-discovery"]),
+                "external case outside external-egress")
+    if kind == "upgrade_recovery_consumer":
+        require(not args and case["test_filter"] == "native_same_attempt_observes", "invalid recovery selector")
+    if kind == "upgrade_blocked_cli":
+        require(not case.get("env") and args == ["--blocked-upgrade-check"] and case["test_filter"] == "stopped_cli_blocked_check",
+                "blocked upgrade must not allow metadata or archives")
+    env = case.get("env", {})
+    if target == "sync_observation":
+        require(env.get("VERYSYNC_BANDWIDTH_PHASE") == "acceptance", "missing bandwidth switch")
+    if target == "authentication_engine":
+        require(env.get("VERYSYNC_TEST_EXPLICIT_TUNNEL") == "github-actions-isolated-vm", "missing tunnel scope")
+        if case.get("test_filter"):
+            require(env.get("VERYSYNC_TEST_GUI_RESTORE_LOST_REPLY") == "isolated-native-case"
+                    and case.get("witnesses"), "missing lost-reply switch or witness")
+    if target == "network" and kind == "isolated_cargo_test":
+        require(env.get("VERYSYNC_TEST_LOCAL_ANNOUNCEMENT") == "github-actions-isolated-vm",
+                "missing announcement scope")
+    if target.startswith("control_") and target.endswith("_engine"):
+        require(case.get("unix_env", {}).get("VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE") == "1",
+                "missing capture switch")
+        if target == "control_reliability_engine":
+            require(case.get("unix_witnesses"), "missing capture witness")
+
+
+def matrix(data):
+    require(data["schema_version"] == 1 and data["workflow"] == ".github/workflows/engine-tests.yml",
+            "unsupported native manifest")
+    packages = {p["package"] for p in data["platforms"]}
+    require(len(packages) == len(data["platforms"]) == 6 and len(data["host_jobs"]) == 4
+            and len(data["shards"]) == 4 and len(expected_jobs(data)) == 29, "incomplete native matrix")
+    require({s["id"]: s["timeout_minutes"] for s in data["shards"]} == {
+        "core-lifecycle": 60, "config-sync": 60, "files-storage-p2p": 60, "external-egress": 35,
+    }, "invalid shard names or timeouts")
+    rows = []
+    for shard in data["shards"]:
+        flags = set(shard["preparation"])
+        require("baseline_engine" in flags <= PREPARATION and shard["cleanup"] == "check-cleanup"
+                and shard["cases"] and shard["required_steps"], "invalid shard contract")
+        for case in shard["cases"]:
+            validate_case(case, shard["id"], packages)
+        for platform in data["platforms"]:
+            require(platform["package"] == f"{platform['os']}-{platform['arch']}-standard",
+                    "inconsistent platform tags")
+            rows.append({**platform, "shard": shard["id"], "timeout_minutes": shard["timeout_minutes"],
+                         **{key: key in flags for key in sorted(PREPARATION)}})
+    return {"include": rows}
+
+
+def select(data, package, shard_id):
+    rows = matrix(data)["include"]
+    require(any(r["package"] == package and r["shard"] == shard_id for r in rows),
+            "unknown platform or shard")
+    platform = next(p for p in data["platforms"] if p["package"] == package)
+    shard = next(s for s in data["shards"] if s["id"] == shard_id)
+    cases = []
+    prefix = "windows_" if platform["os"] == "windows" else "unix_"
+    for case in shard["cases"]:
+        if package not in case.get("platforms", [package]) or platform["os"] not in case.get("os", [platform["os"]]):
+            continue
+        resolved = dict(case)
+        resolved["env"] = {**case.get("env", {}), **case.get(prefix + "env", {})}
+        resolved["witnesses"] = case.get("witnesses", []) + case.get(prefix + "witnesses", [])
+        resolved["allowed_ignored_helpers"] = (case.get("allowed_ignored_helpers", [])
+                                               + case.get(prefix + "ignored_helpers", []))
+        cases.append(resolved)
+    require(cases, "empty platform shard")
+    return platform, cases
+
+
+def cargo_result(text, case):
+    # One serial libtest invocation per log. A child may replay a complete
+    # nested run. Neither its summary nor its witnesses belong to the parent.
+    depth = 0
+    summary = None
+    outer = []
+    children = []
+    for line in text.splitlines():
+        start = re.fullmatch(r"running (\d+) tests?", line)
+        if start:
+            # The staging contract deliberately kills its writer after the
+            # child prints its header, before it can emit a result.
+            if (depth == 1 and line == "running 1 test" and outer
+                    and outer[-1].startswith("test download_staging_contracts::"
+                                             "staging_reopens_after_the_actual_writer_process_exits ...")):
+                continue
+            require(summary is None, "multiple top-level runs")
+            if depth == 0:
+                count = int(start[1])
+            depth += 1
+            continue
+        match = SUMMARY.fullmatch(line)
+        if match:
+            require(depth > 0, "summary outside libtest run")
+            depth -= 1
+            if depth == 0:
+                summary = match
+            else:
+                children.append([int(value) for value in match.groups()[1:]])
+        elif depth == 1:
+            outer.append(line)
+    require(depth == 0 and summary is not None, "missing top-level Cargo summary")
+    passed, failed, ignored, measured, filtered = map(int, summary.groups()[1:])
+    require(summary[1] == "ok" and passed > 0 and failed == measured == 0
+            and passed + ignored == count, "invalid top-level test result")
+    require(passed == case.get("expected_passed", passed), "unexpected passed count")
+    if "child_summary" in case:
+        require(children == [case["child_summary"]], "missing SFTP worker result")
+    if case.get("check_cleanup"):
+        require(filtered == 0, "partial storage suite")
+    output = "\n".join(outer)
+    names = re.findall(r"^test (\S+) \.\.\. ignored(?:, .*|)$", output, re.M)
+    require(len(names) == ignored and sorted(names) == sorted(case.get("allowed_ignored_helpers", [])),
+            f"unexpected ignored tests: {names}")
+    for marker in case.get("witnesses", []):
+        require(marker in output, f"missing witness: {marker}")
+    return output
+
+
+def check_probe_runs(text, count):
+    # Permission and lifetime drivers each run several single-case binaries.
+    runs = re.split(r"(?m)(?=^running [0-9]+ tests?$)", text)[1:]
+    require(len(runs) == count, "missing or unexpected probe invocation")
+    for run in runs:
+        cargo_result(run, {"expected_passed": 1})
+
+
+def windows_sleep(output):
+    match = re.search(r"^test " + re.escape(SLEEP) + r" \.\.\. (.*?)(?=^test |\Z)", output, re.M | re.S)
+    require(match and match[1].rstrip().endswith("ok"), "Windows sleep test did not pass")
+    marker = "native idle-sleep policy evidence: "
+    phases = [json.loads(line.split(marker, 1)[1]) for line in match[1].splitlines() if marker in line]
+    require([p["enabled"] for p in phases] == [False, True, False], "missing sleep phase")
+    for phase in phases:
+        enabled = phase["enabled"]
+        require(phase["actual_syncing_observed"] and phase["actual_file_bytes_transferred"]
+                and phase["actual_system_idle_sleep_assertion_observed"] is enabled
+                and phase["actual_owned_windows_private_image_system_request_observed"] is enabled
+                and phase["windows_request_unique_pid_attribution_claimed"] is False, "invalid sleep request")
+        released = phase["actual_assertion_and_owned_helper_released_after_transfer"]
+        if phase["native_request_retained_past_original_150s_idle_window"]:
+            require(enabled and not released and phase["actual_explicit_disable_normal_stop_cleared_request"]
+                    and phase["actual_persisted_restart_after_explicit_stop"], "retained request not cleared")
+        else:
+            require(released, "sleep request not released")
+
+
+def precompile(cases, toolchain, system):
+    targets = sorted({c["target"] for c in cases
+                      if c["kind"] in {"isolated_cargo_test", "bounded_disk_full", "official_tracker"}})
+    if any(c["kind"] == "lifetime_probe" for c in cases):
+        targets.append("windows_lifetime_probes" if system == "windows" else "lifetime_probes")
+    features = {"engine-tests"}
+    for target in tomllib.loads((ROOT / "Cargo.toml").read_text())["test"]:
+        if target["name"] in targets:
+            features.update(target.get("required-features", []))
+    command = ["cargo", "+" + toolchain, "test", "--no-run", "--locked", "--offline",
+               "--features", ",".join(sorted(features))]
+    for target in targets:
+        command.extend(["--test", target])
+    if any(c["kind"] == "managed_repair" for c in cases):
+        command.append("--lib")
+    subprocess.run(command, check=True)
+
+
+def run_case(case, platform, toolchain, temp, evidence):
+    kind, target = case["kind"], case["target"]
+    env = os.environ.copy()
+    for key in ("VERYSYNC_TEST_GUI_RESTORE_LOST_REPLY", "VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE",
+                "VERYSYNC_TEST_LOCAL_ANNOUNCEMENT", "VERYSYNC_TEST_EXPLICIT_TUNNEL", "VERYSYNC_BANDWIDTH_PHASE"):
+        env.pop(key, None)
+    env.update(case["env"])
+    consumer = temp / "upgrade-package-consumer" / "consumer"
+    trace = temp / "s29-native-trace"
+    python = sys.executable
+    if kind == "windows_managed_permissions":
+        result = subprocess.run(["pwsh", "-File", "scripts/run-windows-managed-permissions.ps1",
+                                 "-Toolchain", toolchain], env=env, stdout=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace")
+        print(result.stdout, flush=True)
+        result.check_returncode()
+        check_probe_runs(result.stdout, case["runs"]["windows"])
+        return
+    if kind in {"cargo_contract", "upgrade_http_consumer"}:
+        command = ["cargo", "+" + toolchain, "test", "--locked", "--offline"]
+        if kind == "upgrade_http_consumer":
+            command += ["--manifest-path", str(consumer / "Cargo.toml")]
+        if "features" in case:
+            command += ["--features", case["features"]]
+        command += ["--lib"] if target == "lib" else ["--test", target]
+        command += ["--", "--test-threads=1"]
+        evidence.mkdir()
+        log = evidence / "contract.log"
+        with log.open("wb") as output:
+            result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, env=env)
+        print(log.read_text(encoding="utf-8", errors="replace"), flush=True)
+        result.check_returncode()
+    else:
+        script = "run-isolated-engine-tests.py"
+        args = list(case.get("args", []))
+        log = evidence / (target.replace("_", "-") + ".log")
+        if kind == "bounded_disk_full":
+            script = "run-bounded-disk-full-tests.py"
+            args += ["--parent", str(temp)]
+            log = evidence / "native" / log.name
+        elif kind == "official_tracker":
+            script = "run-official-tracker-test.py"
+            log = evidence / "native-tracker.log"
+        elif kind == "managed_repair":
+            args += ["--managed-repair-regressions"]
+        elif kind == "lifetime_probe":
+            args += ["--mechanism", platform["os"]]
+        else:
+            args += ["--test-target", target]
+            if "test_filter" in case:
+                args += ["--test-filter", case["test_filter"]]
+            if kind in {"upgrade_recovery_consumer", "upgrade_blocked_cli"}:
+                args += ["--upgrade-consumer", str(consumer)]
+            if kind == "upgrade_recovery_consumer":
+                args += ["--upgrade-process-trace", str(trace)]
+        subprocess.run([python, "scripts/" + script, "--toolchain", toolchain, *args,
+                        "--evidence-dir", str(evidence)], env=env, check=True)
+        if kind == "lifetime_probe":
+            log = evidence / f"mechanism-{platform['os']}.log"
+            check_probe_runs(log.read_text(encoding="utf-8"), case["runs"][platform["os"]])
+            return
+        if kind == "bounded_disk_full":
+            receipt = json.loads((evidence / "bounded-filesystem-result.json").read_text())
+            require(receipt["cleanup_verified"] is True, "bounded volume cleanup missing")
+        if kind == "upgrade_recovery_consumer":
+            subprocess.run([python, "scripts/trace-upgrade-recovery.py", "--verify",
+                            "--trace", str(trace / "intermediate.json"), "--log", str(log),
+                            "--output", str(evidence / "independent-process-witness.json"),
+                            "--scoped-trace", str(evidence / "owned-process-events.json")], check=True)
+    output = cargo_result(log.read_text(encoding="utf-8", errors="replace"), case)
+    if target == "configuration_engine" and platform["os"] == "windows":
+        windows_sleep(output)
+    if case.get("check_cleanup"):
+        subprocess.run([python, "scripts/prepare-test-engine.py", "check-cleanup"], check=True)
+
+
+def run_shard(platform, cases, toolchain, temp):
+    precompile(cases, toolchain, platform["os"])
+    for index, case in enumerate(cases):
+        print(f"Running {case['target']} {case.get('test_filter', '')}", flush=True)
+        run_case(case, platform, toolchain, temp, temp / f"vs-{index}-{case['target']}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--matrix", action="store_true")
+    parser.add_argument("--platform")
+    parser.add_argument("--shard")
+    args = parser.parse_args()
+    data = json.loads(MANIFEST.read_text())
+    if args.matrix:
+        print("matrix=" + json.dumps(matrix(data), separators=(",", ":")))
+        return
+    platform, cases = select(data, args.platform, args.shard)
+    if args.shard == "core-lifecycle":
+        for name in ("MANAGED", "RECOVERY", "OBSERVATION", "PREVIEW", "PREFLIGHT", "REOPEN_RECEIPT"):
+            require(Path(os.environ[f"VERYSYNC_TEST_{name}_EXAMPLE"]).is_file(), "missing package example")
+    run_shard(platform, cases, os.environ["TEST_TOOLCHAIN"], Path(os.environ["RUNNER_TEMP"]))
+
+
+if __name__ == "__main__":
+    main()
