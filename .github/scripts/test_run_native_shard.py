@@ -122,6 +122,9 @@ class NativeShards(unittest.TestCase):
             package = platform["package"]
             core = self.cases(package, "core-lifecycle")
             targets = [c["target"] for c in core]
+            self.assertNotIn("engine_control", targets)
+            config = self.cases(package, "config-sync")
+            self.assertEqual(sum(c["target"] == "engine_control" for c in config), 1)
             self.assertEqual("browser_engine" in targets, platform["os"] != "windows")
             self.assertEqual("windows_managed_permissions" in targets, platform["os"] == "windows")
             self.assertEqual(targets.count("authentication_engine"), 2 if package == WINDOWS else 1)

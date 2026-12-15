@@ -182,10 +182,6 @@
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "engine_control"
-        },
-        {
-          "kind": "isolated_cargo_test",
           "target": "example_control"
         },
         {
@@ -322,6 +318,10 @@
         {
           "kind": "isolated_cargo_test",
           "target": "host_control_engine"
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "engine_control"
         }
       ]
     },

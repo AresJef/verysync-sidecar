@@ -106,6 +106,10 @@ def matrix(data):
                     "inconsistent platform tags")
             rows.append({**platform, "shard": shard["id"], "timeout_minutes": shard["timeout_minutes"],
                          **{key: key in flags for key in sorted(PREPARATION)}})
+    # Offer the longest macOS shards first. GitHub can still reorder runner assignments.
+    rows.sort(key=lambda row: (row["os"] != "macos",
+                               row["shard"] not in {"core-lifecycle", "files-storage-p2p"},
+                               row["arch"] != "amd64"))
     return {"include": rows}
 
 
