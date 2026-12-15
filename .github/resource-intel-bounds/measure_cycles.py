@@ -38,15 +38,15 @@ def save(path, record):
 
 
 def qualify(original, case, v33, identity):
-    source, tree, protocol, engine = identity
+    source, tree, protocol, engine, checkout = identity
     quality = case["v33_quality"]
     expected = v33["scenarios"][case["scenario"]]
     fields = original["source"]
     if (fields["source_commit"], fields["source_tree"]) != (source, tree):
         raise RuntimeError("actual source differs from the fixed release")
-    if not all(fields.get(key) == value for key, value in v33["source_inputs"].items()):
+    if not all(type(fields.get(key)) is type(value) and fields[key] == value for key, value in checkout.items()):
         raise RuntimeError("a frozen measurement or compilation input differs")
-    if original.get("protocol_sha256", protocol if original.get("stage") == "pilot" else None) != protocol:
+    if original.get("protocol_sha256") != protocol:
         raise RuntimeError("actual resource protocol differs")
     if original["events"][0]["engine_sha256"] != engine:
         raise RuntimeError("actual engine image differs")
@@ -86,6 +86,8 @@ def qualify(original, case, v33, identity):
 
 def read_case(folder, v33, stage, identity, metrics):
     case = reproduce_bounds(folder)
+    if not folder.name.endswith("-" + case["scenario"]):
+        raise RuntimeError("observed workload differs from its ordered slot")
     if case != load(folder / "rss-bounds.json"):
         raise RuntimeError("replaying raw boundaries differs from the observation")
     original = load(folder / "preparation-result.json")
@@ -185,7 +187,8 @@ def collect(args, v33, prep_cases):
     root = args.evidence
     begun = time.monotonic()
     deadline = begun + v33["acquisition_window_s"]
-    state = {"contract_sha256": digest(args.contract), "protocol_sha256": args.identity[2],
+    state = {"resource_input_digest": args.identity[4]["resource_input_digest"],
+             "contract_sha256": digest(args.contract), "protocol_sha256": args.identity[2],
              "run_id": args.run_id, "run_attempt": args.run_attempt,
              "source": args.identity[0], "tree": args.identity[1], "engine_sha256": args.identity[3],
              "started_unix": time.time(), "window_seconds": v33["acquisition_window_s"],
@@ -243,7 +246,13 @@ def collect(args, v33, prep_cases):
             if stable else "INCONCLUSIVE"
         )
         print(json.dumps({"intel_formal": state}, separators=(",", ":")), flush=True)
-        return 0 if state["conservative_resource_verdict"] == "PASS" else 2
+        if state["conservative_resource_verdict"] == "PASS":
+            return 0
+        save(args.report, {
+            **args.metrics.report_identity(args.identity[4], "macos-amd64-standard", state["started_unix"]),
+            "performance": state["conservative_resource_verdict"], "limits": limits,
+        })
+        return 2
     except Exception:
         state["status"] = "ERROR"
         raise
@@ -255,9 +264,11 @@ def collect(args, v33, prep_cases):
 def verify_collection(args, protocol, prep_cases):
     root = args.evidence
     state = load(root / "collection-state.json")
-    source, tree, protocol_hash, engine = args.identity
-    if (state["source"], state["tree"], state["protocol_sha256"], state["engine_sha256"]) != args.identity:
+    source, tree, protocol_hash, engine, checkout = args.identity
+    if (state["source"], state["tree"], state["protocol_sha256"], state["engine_sha256"]) != args.identity[:4]:
         raise RuntimeError("collection source identity differs")
+    if state["resource_input_digest"] != checkout["resource_input_digest"] or type(state["run_attempt"]) is not int:
+        raise RuntimeError("collection digest or attempt differs")
     if (state["run_id"], state["run_attempt"], state["contract_sha256"]) != (
             args.run_id, args.run_attempt, digest(args.contract)):
         raise RuntimeError("collection run, attempt or contract differs")
@@ -317,8 +328,8 @@ def verify_collection(args, protocol, prep_cases):
             or any(row["status"] != "PASS" for row in limits["repetition_stability"].values())):
         raise RuntimeError("the conservative memory limits are not independently proven")
     report = {
-        "performance": "PASS", "profile": "macos-amd64-standard",
-        "source": source, "tree": tree, "protocol_sha256": protocol_hash, "engine_sha256": engine,
+        **args.metrics.report_identity(checkout, "macos-amd64-standard", state["started_unix"]),
+        "performance": "PASS", "protocol_sha256": protocol_hash,
         "contract_sha256": state["contract_sha256"],
         "run_id": args.run_id, "run_attempt": args.run_attempt,
         "accepted_cycles": {phase: len(paths) for phase, paths in accepted_paths.items()},
@@ -331,6 +342,12 @@ def verify_collection(args, protocol, prep_cases):
     save(args.report, report)
     print(json.dumps(report), flush=True)
     return 0
+
+
+def check_attempt(run_id, attempt, checkout):
+    if (type(attempt) is not int or attempt < 1 or attempt != checkout["collected_attempt"]
+            or not run_id or run_id != checkout["run_id"]):
+        raise ValueError("Intel run or attempt differs from the collection environment")
 
 
 def main():
@@ -347,36 +364,31 @@ def main():
     p.add_argument("--report", type=Path)
     args = p.parse_args()
     if args.stage in ("prepare", "collect") and (
-            args.run_attempt != 1 or not all((args.peak_library, args.cargo, args.toolchain))):
-        p.error("live collection needs the initial run attempt, compiled helper and fixed Cargo/toolchain")
-    if args.stage == "verify" and (not args.report or args.report.exists()):
+            not all((args.peak_library, args.cargo, args.toolchain))):
+        p.error("live collection needs a compiled helper and fixed Cargo/toolchain")
+    if args.stage in ("collect", "verify") and (not args.report or args.report.exists()):
         p.error("verification requires a fresh output file")
 
-    def git(*command):
-        return subprocess.check_output(["git", "-C", str(args.source), *command], text=True).strip()
-
-    source, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
-    if source != args.expected_source or git("status", "--porcelain"):
-        raise RuntimeError("clean candidate identity differs")
+    if args.source.resolve() != Path(__file__).resolve().parents[2]:
+        p.error("use the Intel harness from the candidate checkout")
     args.protocol = args.source / "tests/fixtures/resource-protocol.json"
-    protocol_digest = digest(args.protocol)
-    contract = load(args.contract)
-    if contract["resource_protocol_sha256"] != protocol_digest:
-        raise RuntimeError("the frozen periodic resource protocol differs")
-    if any(digest(args.contract.parent / name) != expected
-           for name, expected in contract["observer_inputs"].items()):
-        raise RuntimeError("the frozen observer inputs differ")
-    catalog = load(args.source / "releases/verysync-v2.33.2-standard-binaries.json")
-    image, = (row for row in catalog["packages"] if row["id"] == "macos-amd64-standard")
-    engine = image["binary_sha256"]
-    if engine != contract["engine_sha256"]:
-        raise RuntimeError("the frozen Intel executable differs")
+    if args.contract.resolve() != Path(__file__).with_name("intel-contract.json").resolve():
+        p.error("use the checked-out Intel contract")
+    if load(args.contract)["protocol_version"] != 35:
+        p.error("expected Intel protocol v35")
     metrics_file = args.source / "scripts/measure-native-resources.py"
     sys.path.insert(0, str(metrics_file.parent))
     spec = importlib.util.spec_from_file_location("periodic_resource_metrics", metrics_file)
     args.metrics = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(args.metrics)
-    args.identity = (source, tree, protocol_digest, engine)
+    checkout = args.metrics.checkout_identity(args.source)
+    check_attempt(args.run_id, args.run_attempt, checkout)
+    if checkout["source_commit"] != args.expected_source:
+        p.error("clean candidate identity differs")
+    args.metrics.check_protocol(args.protocol)
+    protocol_digest = digest(args.protocol)
+    engine = args.metrics.engine_digest("macos-amd64-standard")
+    args.identity = (checkout["source_commit"], checkout["source_tree"], protocol_digest, engine, checkout)
     arithmetic_controls()
     protocol = load(args.protocol)
     if args.stage == "prepare":

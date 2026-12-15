@@ -1,6 +1,7 @@
 """Frozen identity binds literal external compilation inputs, not just .rs bytes."""
 import importlib.util
 from pathlib import Path
+import os
 import re
 import subprocess
 import tempfile
@@ -29,71 +30,69 @@ class CompilationInputIdentity(unittest.TestCase):
             self.assertTrue(checked_out == blob,
                             'Windows-style Git checkout changed compiled input bytes: ' + name)
 
-    def fixture(self, root):
-        files = {"Cargo.toml": b"manifest", "Cargo.lock": b"lock",
-                 "src/lib.rs": b'#![doc = include_str!("../docs/guide.md")]\n'
-                               b'const DATA: &str = include_str!("../releases/catalog.json");\n',
-                 "docs/guide.md": b"original guide", "releases/catalog.json": b'{"value":1}',
-                 "tests/resource_usage_engine.rs": b"resource fixture",
-                 "tests/common/managed_fixture.rs": b"managed fixture",
-                 "tests/common/resource_faults.rs": b"fault fixture",
-                 "tests/common/resource_fixture.rs": b"resource fixture helpers",
-                 "scripts/measure-native-resources.py": b"sampler",
-                 "scripts/darwin-owned-sample.c": b"native reader",
-                 "scripts/darwin_owned_reader.py": b"reader binding",
-                 "scripts/macos-observer-activity.py": b"activity",
-                 "scripts/run-isolated-engine-tests.py": b"wrapper"}
-        for name, data in files.items():
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-
-    def identity(self, root):
-        with patch.object(METRICS, "__file__", str(root / "scripts/measure-native-resources.py")), \
-                patch.object(METRICS.subprocess, "check_output", return_value="synthetic-toolchain\n"):
-            return METRICS.source_identity(root / "tools/cargo", "1.85.0")["rust_sources_sha256"]
-
-    def test_runtime_catalog_change_cannot_retain_frozen_source_identity(self):
-        with tempfile.TemporaryDirectory() as temporary:
+    def test_resource_identity_across_clean_commits(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ):
+            os.environ.pop("GITHUB_SHA", None)
             root = Path(temporary)
-            self.fixture(root)
-            before = self.identity(root)
-            (root / "releases/catalog.json").write_bytes(b'{"value":2}')
-            self.assertNotEqual(before, self.identity(root))
+            def git(*args):
+                subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
 
-    def test_rustdoc_compilation_input_change_is_bound_even_when_code_is_identical(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.fixture(root)
-            before = self.identity(root)
-            (root / "docs/guide.md").write_bytes(b"changed guide")
-            self.assertNotEqual(before, self.identity(root))
+            git("init", "-q")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            git("config", "commit.gpgsign", "false")
 
-    def test_input_bytes_must_be_available_in_the_owned_source_tree(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.fixture(root)
-            (root / "releases/catalog.json").unlink()
-            with self.assertRaises(OSError):
-                self.identity(root)
+            def commit(changes):
+                for name, value in changes.items():
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(value)
+                git("add", ".")
+                git("commit", "-qm", "Fixture")
+                return METRICS.checkout_identity(root)["resource_input_digest"]
 
-    def test_dynamic_include_cannot_silently_leave_data_out_of_the_frozen_identity(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.fixture(root)
-            (root / "src/lib.rs").write_text('const DATA: &str = include_str!(concat!("../releases/", "catalog.json"));')
-            with self.assertRaisesRegex(ValueError, "nonliteral compilation input"):
-                self.identity(root)
+            manifest = 'name = "verysync-sidecar"\nversion = "0.1.2"\n'
+            dependency = '[[package]]\nname = "other"\nversion = "1.0.0"\n'
+            base = commit({
+                "Cargo.toml": "[package]\n" + manifest,
+                "Cargo.lock": "[[package]]\n" + manifest + dependency,
+                "src/lib.rs": '#![doc = include_str!("../docs/public/getting-started.md")]',
+                "src/client.rs": 'c.user_agent(concat!("verysync-sidecar/", env!("CARGO_PKG_VERSION")));',
+                "src/capabilities.rs": 'library_version: env!("CARGO_PKG_VERSION"),',
+                "docs/public/getting-started.md": "Guide",
+                "tests/fixtures/resource-protocol.json": "{}",
+                "releases/verysync-v2.33.2-standard-binaries.json": "{}",
+                ".github/workflows/resource-collection.yml": "workflow",
+                ".github/scripts/release_domains.py": "domain",
+            })
+            for name in ["README.md", "CHANGELOG.md", "docs/public/getting-started.md"]:
+                self.assertEqual(base, commit({name: "changed docs"}))
+            manifest = manifest.replace("0.1.2", "0.1.3")
+            lock = "[[package]]\n" + manifest + dependency
+            self.assertEqual(base, commit({"Cargo.toml": "[package]\n" + manifest, "Cargo.lock": lock}))
+            (root / "README.md").write_text("dirty")
+            with self.assertRaisesRegex(ValueError, "clean checkout"):
+                METRICS.checkout_identity(root)
+            git("restore", "README.md")
+            for name in ["src/changed.rs", "Cargo.lock", "releases/verysync-v2.33.2-standard-binaries.json",
+                         "releases/verysync-v2.33.2.json", "scripts/measure-native-resources.py",
+                         ".github/resource-intel-bounds/measure_cycles.py", "scripts/darwin-owned-sample.c",
+                         "scripts/darwin_owned_reader.py", "scripts/macos-observer-activity.py"]:
+                with self.subTest(name=name):
+                    value = lock.replace("1.0.0", "1.0.1") if name == "Cargo.lock" else "changed"
+                    changed = commit({name: value})
+                    self.assertNotEqual(base, changed)
+                    with self.assertRaisesRegex(ValueError, "resource_input_digest"):
+                        METRICS.check_source({"resource_input_digest": changed}, {"resource_input_digest": base})
+                    base = changed
 
-    def test_included_file_outside_owned_source_cannot_be_frozen(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            parent = Path(temporary)
-            root = parent / "owned"
-            self.fixture(root)
-            (parent / "outside.txt").write_text("outside source")
-            (root / "src/lib.rs").write_text('const DATA: &str = include_str!("../../outside.txt");')
-            with self.assertRaisesRegex(ValueError, "escapes the owned source tree"):
-                self.identity(root)
+    def test_unresolved_or_dynamic_compilation_inputs_fail_closed(self):
+        spec = importlib.util.spec_from_file_location("release_domains", METRICS.ROOT / ".github/scripts/release_domains.py")
+        domains = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(domains)
+        for expression in ['"../missing.json"', '"../../outside.txt"', 'concat!("../", "catalog.json")']:
+            with self.subTest(expression=expression), self.assertRaisesRegex(ValueError, "unresolved|single literal"):
+                domains.rust_inputs({"src/lib.rs": (b"100644", f"include_str!({expression})".encode())})
 
 
 if __name__ == "__main__":

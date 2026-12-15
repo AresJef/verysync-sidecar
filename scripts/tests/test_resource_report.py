@@ -41,15 +41,19 @@ def add_darwin_receipts(report, protocol):
 
 
 def dataset(root, *, windows_paths=False, changed_source=False, reused_process=False, readiness=None,
-            rss_change=None):
+            rss_change=None, checkout=None):
     protocol = REPORT.read(PROTOCOL)
     if readiness is False:
         protocol.pop("preparation_readiness", None)
     elif readiness is not None:
         protocol["preparation_readiness"] = readiness
     fingerprint = hashlib.sha256((json.dumps(protocol, indent=2)+"\n").encode()).hexdigest()
-    source = {**protocol["source_inputs"], "profile": "release", "rustc_version": "rustc 1.85.0 (synthetic)",
-              "source_commit": "SYNTHETIC-TEST-ONLY", "source_tree": "SYNTHETIC-TEST-ONLY"}
+    source = {"profile": "release", "rustc_version": "rustc 1.85.0 (synthetic)",
+              "source_commit": "SYNTHETIC-TEST-ONLY", "source_tree": "SYNTHETIC-TEST-ONLY",
+              "resource_input_digest": "f" * 64}
+    if checkout:
+        source.update(checkout)
+    engine = METRICS.engine_digest("linux-amd64-standard")
     next_case = 0
 
     def attempt(folder, stage, scenario, *, changed=False, reused=False):
@@ -57,7 +61,7 @@ def dataset(root, *, windows_paths=False, changed_source=False, reused_process=F
         report, rows = fixture()
         case = 0 if reused else next_case
         next_case += 1
-        report.update(stage=stage, formal_sample=stage != "pilot", scenario=scenario,
+        report.update(stage=stage, interval_ms=protocol["interval_ms"], formal_sample=stage != "pilot", scenario=scenario,
                       repeats=protocol["scenarios"][scenario]["repeats"], source=copy.deepcopy(source),
                       protocol_sha256=fingerprint,
                       calibration={"psutil": "7.2.2", "clock": {"monotonic": True, "adjustable": False},
@@ -69,7 +73,7 @@ def dataset(root, *, windows_paths=False, changed_source=False, reused_process=F
         if "darwin_metric_reader" in protocol:
             report["metric_reader"] = {"kind": "psutil"}
         if changed:
-            report["source"]["sampler_sha256"] = "wrong"
+            report["source"]["resource_input_digest"] = "wrong"
         report["identities"] = copy.deepcopy(report["before"])
         for points in [report["identities"], report["before"], report["after"]] + [[r["controller"], r["engine"]] for r in rows]:
             for index, point in enumerate(points):
@@ -81,7 +85,7 @@ def dataset(root, *, windows_paths=False, changed_source=False, reused_process=F
                     row["controller"]["rss_bytes"] += amount
         config = protocol["scenarios"][scenario]
         report["events"][0].update(scenario=scenario, repeats=config["repeats"], bytes_each=config["bytes_each"], files=config["files"],
-                                   controller_sha256=[1]*32, engine_sha256="a"*64, engine_version="v2.33.2")
+                                   controller_sha256=[1]*32, engine_sha256=engine, engine_version="v2.33.2")
         calls = 0 if scenario == "idle" else config["files"]*config["repeats"]
         report["events"][2].update(completed_calls=calls, transferred_bytes=calls*config["bytes_each"])
         quality = METRICS.summarize(report, rows)
@@ -92,7 +96,7 @@ def dataset(root, *, windows_paths=False, changed_source=False, reused_process=F
 
     for stage in ["formal", "independent"]:
         directory = root / stage; save(directory / "frozen-protocol.json", protocol)
-        state = {"status": "COMPLETE", "protocol_sha256": fingerprint, "accepted": {}}
+        state = {"source": source, "attempts": {}, "deadline_unix": 900, "status": "COMPLETE", "protocol_sha256": fingerprint, "accepted": {}}
         for cycle, order in enumerate(protocol[stage+"_orders"]):
             group = {"cycle": cycle, "attempt": 1, "order": order, "slots": [], "status": "VALID", "start_unix": 0, "end_unix": 120}
             for slot, scenario in enumerate(order):
@@ -105,9 +109,10 @@ def dataset(root, *, windows_paths=False, changed_source=False, reused_process=F
             target = directory / f"cycle-{cycle}-attempt-1/accepted-group.json"
             save(target, group); save(target.with_name("attempt.json"), group)
             relative = target.relative_to(directory).as_posix()
+            state["attempts"][str(cycle)] = 1
             state["accepted"][str(cycle)] = {"manifest": relative.replace("/", "\\") if windows_paths else relative, "sha256": REPORT.digest(target)}
         save(directory / "collection-state.json", state)
-    save(root / "collection-state.json", {"stage": "all", "status": "COMPLETE", "protocol_sha256": fingerprint})
+    save(root / "collection-state.json", {"source": source, "start_unix": 0, "deadline_unix": 900, "stage": "all", "status": "COMPLETE", "protocol_sha256": fingerprint})
     preparation = root / "preparation"
     trials = []
     for cycle, order in enumerate(protocol["formal_orders"][:2]):
@@ -133,18 +138,21 @@ class ResourceReportContracts(unittest.TestCase):
 
     def test_hosted_profile_gate_requires_pass_and_exact_source(self):
         gate = Path(REPORT.__file__).with_name("check-native-resource-profile.py")
-        source = "SYNTHETIC-TEST-ONLY"
+        checkout = METRICS.checkout_identity()
+        source = checkout["source_commit"]
+        actual_tree = checkout["source_tree"]
+        binary = METRICS.engine_digest("linux-amd64-standard")
         for rss_change, tree, engine, expected, diagnostic in [
-            (None, source, "a" * 64, 0, '"performance": "PASS"'),
-            (None, "another-tree", "a" * 64, 1, "source or engine identity differs"),
-            (None, source, "b" * 64, 1, "source or engine identity differs"),
-            ((32 << 20, False), source, "a" * 64, 1, "performance=FAIL"),
-            ((12 << 20, True), source, "a" * 64, 1, "performance=INCONCLUSIVE"),
+            (None, actual_tree, binary, 0, '"performance": "PASS"'),
+            (None, "another-tree", binary, 1, "source or engine identity differs"),
+            (None, actual_tree, "b" * 64, 1, "source or engine identity differs"),
+            ((32 << 20, False), actual_tree, binary, 1, "performance=FAIL"),
+            ((12 << 20, True), actual_tree, binary, 1, "performance=INCONCLUSIVE"),
         ]:
             with self.subTest(rss_change=rss_change, tree=tree, engine=engine), tempfile.TemporaryDirectory() as name:
                 root = Path(name)
                 collection = root / "collection"
-                dataset(collection, rss_change=rss_change)
+                dataset(collection, rss_change=rss_change, checkout=checkout)
                 check = subprocess.run([
                     sys.executable, str(gate), "--profile", "linux-amd64-standard",
                     "--protocol", str(PROTOCOL), "--collection", str(collection),
@@ -153,7 +161,11 @@ class ResourceReportContracts(unittest.TestCase):
                 ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 self.assertIn(diagnostic, check.stdout)
                 self.assertEqual(check.returncode, expected)
-                self.assertTrue((root / "report/resource-report.json").is_file())
+                report = REPORT.read(root / "report/resource-report.json")
+                if expected == 0:
+                    self.assertEqual(report["performance"], "PASS")
+                    for key, value in METRICS.report_identity(checkout, "linux-amd64-standard", 0).items():
+                        self.assertEqual(report[key], value)
 
     def test_windows_text_defaults_do_not_rewrite_synthetic_frozen_identity(self):
         original = Path.write_text
@@ -163,6 +175,23 @@ class ResourceReportContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name, patch.object(Path, "write_text", windows_default):
             root = Path(name); protocol, fingerprint = dataset(root, windows_paths=True)
             self.assertEqual(self.report(root, protocol, fingerprint)["performance"], "PASS")
+
+    def test_replay_rejects_extended_deadline_and_mixed_attempts(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            protocol, fingerprint = dataset(root)
+            path = root / "collection-state.json"
+            whole = REPORT.read(path)
+            save(path, dict(whole, deadline_unix=901))
+            with self.assertRaisesRegex(ValueError, "deadline"):
+                self.report(root, protocol, fingerprint)
+            save(path, whole)
+            path = root / "formal/collection-state.json"
+            phase = REPORT.read(path)
+            phase["attempts"]["0"] = 2
+            save(path, phase)
+            with self.assertRaisesRegex(ValueError, "attempt"):
+                self.report(root, protocol, fingerprint)
 
     def test_changed_raw_bytes_are_never_accepted(self):
         with tempfile.TemporaryDirectory() as name:

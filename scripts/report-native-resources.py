@@ -106,8 +106,6 @@ def check_attempt(folder, protocol, stage, metrics):
         raise ValueError("accepted raw metrics differ or no longer validate")
     if report["stage"] != stage or report["formal_sample"] != (stage != "pilot"):
         raise ValueError("preparation and formal roles must not be mixed")
-    if any(report["source"].get(k) != v for k, v in protocol["source_inputs"].items()):
-        raise ValueError("frozen source dependency differs")
     raw_events = [json.loads(line) for line in (folder / "events.jsonl").read_text().splitlines()]
     observed = [{k: v for k, v in event.items() if k != "observed_ns"} for event in report["events"]]
     if raw_events != observed:
@@ -188,11 +186,15 @@ def profile_report(label, root, protocol, fingerprint, collector, metrics, prepa
     whole = read(directory / "collection-state.json")
     if whole["status"] != "COMPLETE":
         return {"profile": label, "coverage": "INCOMPLETE", "performance": "INCONCLUSIVE"}
+    source = whole["source"]
+    if not 0 < whole["deadline_unix"] - whole["start_unix"] <= protocol["acquisition_window_s"]:
+        raise ValueError("collection deadline exceeds the acquisition window")
     identities, artifacts, engine_hashes, sources, observations = [], set(), set(), [], []
     accepted, attempts = {}, []
     for stage in ["formal", "independent"]:
         phase = directory / stage
         state = read(phase / "collection-state.json")
+        metrics.check_source(state["source"], source)
         expected = protocol[stage+"_orders"]
         if (state["status"] != "COMPLETE" or state["protocol_sha256"] != fingerprint
                 or set(state["accepted"]) != {str(i) for i in range(len(expected))}):
@@ -204,13 +206,18 @@ def profile_report(label, root, protocol, fingerprint, collector, metrics, prepa
             if digest(path) != entry["sha256"]:
                 raise ValueError("immutable group manifest changed")
             manifest = read(path)
+            if (not 1 <= manifest["attempt"] <= protocol["maximum_group_attempts"]
+                    or manifest["attempt"] != state["attempts"][str(i)]):
+                raise ValueError("accepted group attempt differs from the collection state")
             if (manifest["cycle"] != i or manifest["order"] != order
-                    or manifest["end_unix"]-manifest["start_unix"] > protocol["maximum_group_span_s"]):
+                    or not 0 <= manifest["end_unix"]-manifest["start_unix"] <= protocol["maximum_group_span_s"]
+                    or not whole["start_unix"] <= manifest["start_unix"] <= manifest["end_unix"] <= whole["deadline_unix"]
+                    or state["deadline_unix"] != whole["deadline_unix"]):
                 raise ValueError("frozen group order/span differs")
             normalized = copy.deepcopy(manifest)
             for slot in normalized["slots"]:
                 slot["directory"] = record_path(phase, slot["directory"]).relative_to(phase).as_posix()
-            fresh, binaries = collector.verify_group(normalized, phase, fingerprint, stage, metrics)
+            fresh, binaries = collector.verify_group(normalized, phase, fingerprint, stage, metrics, source)
             identities.extend(fresh); artifacts.update(binaries)
             for slot in manifest["slots"]:
                 report, quality = check_attempt(record_path(phase, slot["directory"]), protocol, stage, metrics)
@@ -242,6 +249,9 @@ def profile_report(label, root, protocol, fingerprint, collector, metrics, prepa
         if (trial["status"] == "PREPARATION_COMPLETE") != prep_summary["ready"] or trial.get("readiness", prep_summary) != prep_summary:
             raise ValueError("preparation readiness differs from its complete raw orders")
         for report in reports:
+            metrics.check_source(report["source"], source)
+            if report["protocol_sha256"] != fingerprint:
+                raise ValueError("preparation protocol differs")
             identities.extend((v["pid"], v["creation_time"]) for v in report["identities"])
             if (bytes(report["events"][0]["controller_sha256"]).hex() not in artifacts
                     or report["events"][0]["engine_sha256"] not in engine_hashes):
@@ -274,7 +284,7 @@ def profile_report(label, root, protocol, fingerprint, collector, metrics, prepa
             summaries[name]["latency_ns_per_registered_repeat"]["relative_MAD"] <= protocol["latency"]["relative_MAD_stability_screen"]
             else "INCONCLUSIVE")
     denominator = [slot for attempt in attempts for slot in attempt["slots"]]
-    return {"profile": label, "coverage": "COMPLETE", "quality": "VALID", "accepted_cycles": accepted,
+    return {"profile": label, "start_unix": whole["start_unix"], "coverage": "COMPLETE", "quality": "VALID", "accepted_cycles": accepted,
             "accepted_native_cases": len(observations), "fresh_formal_and_independent_processes": len(observations)*2,
             "preparation": "COMPLETE" if prepared else "INCOMPLETE", "preparation_readiness": prep_summary, "source": sources[0],
             "controller_artifact_sha256": sorted(artifacts), "engine_sha256": sorted(engine_hashes),
@@ -342,10 +352,9 @@ def main():
     args = parser.parse_args()
     protocol, fingerprint = read(args.protocol), digest(args.protocol)
     collector, metrics = module("resource_collector", "collect-native-resources.py"), module("resource_metrics", "measure-native-resources.py")
-    if (digest(Path(collector.__file__)) != protocol["collector_sha256"]
-            or digest(Path(metrics.__file__)) != protocol["source_inputs"]["sampler_sha256"]
-            or ("reporter_sha256" in protocol and digest(__file__) != protocol["reporter_sha256"])):
-        raise ValueError("use the exact frozen offline validation helpers")
+    metrics.check_protocol(args.protocol)
+    checkout = metrics.checkout_identity()
+
     def inputs(values):
         result = {}
         for value in values:
@@ -358,7 +367,12 @@ def main():
     results = []
     for name, root in profiles.items():
         try:
-            results.append(profile_report(name, root, protocol, fingerprint, collector, metrics, preparation.get(name)))
+            result = profile_report(name, root, protocol, fingerprint, collector, metrics, preparation.get(name))
+            if result["coverage"] == "COMPLETE":
+                metrics.check_source(result["source"], checkout)
+                if result["engine_sha256"] != [metrics.engine_digest(name)]:
+                    raise ValueError("official engine identity differs")
+            results.append(result)
         except (ValueError, KeyError, TypeError, OSError) as error:
             results.append({"profile": name, "coverage": "ERROR", "quality": "ERROR",
                             "performance": "ERROR", "errors": [str(error)]})
@@ -372,6 +386,11 @@ def main():
               "quality": "ERROR" if "ERROR" in statuses else ("VALID" if all(p.get("quality") == "VALID" for p in results) else "UNRESOLVED"),
               "stability": "PASS" if not missing and all(p.get("stability") == "PASS" for p in results) else "INCONCLUSIVE",
               "reporter_sha256": digest(__file__), "frozen_criteria": protocol["resource_contract"]}
+    if len(results) == 1 and results[0]["coverage"] == "COMPLETE":
+        platform = results[0]
+        report.update(metrics.report_identity(checkout, platform["profile"], platform["start_unix"]))
+        overall = platform["performance"]
+        report.update(performance=overall, coverage=platform["coverage"], stability=platform["stability"])
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "resource-report.json").write_text(json.dumps(report, indent=2, allow_nan=False)+"\n")
     (args.output / "resource-report.md").write_text(markdown(report))

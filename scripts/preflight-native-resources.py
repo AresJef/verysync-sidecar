@@ -12,10 +12,6 @@ import time
 
 def check_frozen_source(metrics, protocol, cargo, toolchain):
     source = metrics.source_identity(cargo, toolchain)
-    changed = [field for field, expected in protocol["source_inputs"].items()
-               if source.get(field) != expected]
-    if changed:
-        raise ValueError("frozen preparation input differs: " + ", ".join(changed))
     if not source["rustc_version"].startswith(f"rustc {protocol['rust_release']} "):
         raise ValueError("actual compiler differs from frozen release")
     return source
@@ -34,14 +30,11 @@ def main():
     protocol_bytes = args.protocol.read_bytes()
     protocol = json.loads(protocol_bytes)
     protocol_sha256 = hashlib.sha256(protocol_bytes).hexdigest()
-    if hashlib.sha256(Path(__file__).read_bytes()).hexdigest() != protocol["preflight_sha256"]:
-        raise ValueError("preflight source differs from frozen preparation")
     spec = importlib.util.spec_from_file_location("preflight_validator", Path(__file__).with_name("report-native-resources.py"))
     validator = importlib.util.module_from_spec(spec); spec.loader.exec_module(validator)
-    if "reporter_sha256" in protocol and validator.digest(validator.__file__) != protocol["reporter_sha256"]:
-        raise ValueError("preflight validator differs from frozen preparation")
     validator.preparation_policy(protocol)
     metrics = validator.module("preflight_metrics", "measure-native-resources.py")
+    metrics.check_protocol(args.protocol)
     if args.check_source:
         source = check_frozen_source(metrics, protocol, args.cargo, args.toolchain)
         print(json.dumps({"status": "SOURCE_READY", "protocol_sha256": protocol_sha256,
@@ -51,7 +44,7 @@ def main():
     result = {"stage": "pretrial", "formal_sample": False, "start_unix": time.time(),
               "protocol_sha256": protocol_sha256, "attempts": []}
     try:
-        check_frozen_source(metrics, protocol, args.cargo, args.toolchain)
+        source = check_frozen_source(metrics, protocol, args.cargo, args.toolchain)
         for cycle, order in enumerate(protocol["formal_orders"][:2]):
             for slot, scenario in enumerate(order):
                 target = args.evidence_dir / f"cycle-{cycle}-slot-{slot}-{scenario}"
@@ -68,7 +61,8 @@ def main():
                 if code not in {0, 2}:
                     result["status"] = "ERROR"
                     return code
-                _, quality = validator.check_attempt(target, protocol, "pilot", metrics)
+                report, quality = validator.check_attempt(target, protocol, "pilot", metrics)
+                metrics.check_source(report["source"], source)
                 if code != (0 if quality["status"] == "VALID" else 2):
                     raise ValueError("native exit and preparation quality differ")
                 attempt["quality_status"] = quality["status"]

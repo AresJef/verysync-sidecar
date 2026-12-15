@@ -32,13 +32,17 @@ def main():
     if completed.returncode not in (0, 1, 2) or not report_path.is_file():
         sys.exit("Frozen resource reporter did not produce a verdict")
 
-    # The aggregate reports missing platforms when CI checks one matrix job.
-    profile, = json.loads(report_path.read_text(encoding="utf-8"))["profiles"]
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    profile, = report["profiles"]
     performance = profile["performance"]
     if profile["profile"] != args.profile or performance != "PASS" or completed.returncode == 1:
         sys.exit(f"{args.profile}: frozen resource verdict performance={performance}")
+    if report["protocol_version"] != 35 or report["performance"] != performance:
+        sys.exit("Resource report version or verdict differs")
     source = profile["source"]
     if ((source["source_commit"], source["source_tree"]) != (args.source, args.tree)
+            or (report["source"], report["tree"], report["engine_sha256"]) != (args.source, args.tree, args.engine_sha256)
+            or report["resource_input_digest"] != source["resource_input_digest"]
             or profile["engine_sha256"] != [args.engine_sha256]):
         sys.exit(f"{args.profile}: resource source or engine identity differs")
     print(json.dumps({"profile": args.profile, "performance": performance,

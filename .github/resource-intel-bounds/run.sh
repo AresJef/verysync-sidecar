@@ -57,7 +57,7 @@ case "$1" in
             --evidence "$evidence/collection" --contract "$harness/intel-contract.json" \
             --peak-library "$VERYSYNC_INTEL_BOUNDS_BUILD/peak.dylib" \
             --cargo "$(command -v cargo)" --toolchain "$TEST_TOOLCHAIN" \
-            --report "$evidence/verified-formal.json"
+            --report "$evidence/resource-report.json"
         ;;
     *) exit 2 ;;
 esac

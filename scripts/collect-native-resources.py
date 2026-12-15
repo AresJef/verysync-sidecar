@@ -34,7 +34,7 @@ def metrics_module():
     return module
 
 
-def verify_group(manifest, directory, protocol_hash, stage, metrics):
+def verify_group(manifest, directory, protocol_hash, stage, metrics, source):
     protocol_path = directory / "frozen-protocol.json"
     if digest(protocol_path) != protocol_hash:
         raise ValueError("saved frozen protocol changed")
@@ -55,8 +55,11 @@ def verify_group(manifest, directory, protocol_hash, stage, metrics):
         rows = [json.loads(x) for x in (folder / "samples.jsonl").read_text().splitlines()]
         if report["stage"] != stage or report.get("protocol_sha256") != protocol_hash:
             raise ValueError("accepted attempt role/configuration differs")
-        if any(report["source"].get(key) != value for key, value in protocol["source_inputs"].items()):
-            raise ValueError("accepted source dependency differs")
+        metrics.check_source(report["source"], source)
+        if (report["scenario"] != slot["scenario"]
+                or report["repeats"] != protocol["scenarios"][slot["scenario"]]["repeats"]
+                or report["interval_ms"] != protocol["interval_ms"]):
+            raise ValueError("accepted workload differs from frozen slot")
         metrics.check_metric_reader(report, protocol)
         reader_libraries.add(report["source"].get("darwin_reader_library_sha256"))
         if metrics.summarize(report, rows)["status"] != "VALID":
@@ -82,12 +85,9 @@ def main():
     args = parser.parse_args()
     protocol = json.loads(args.protocol.read_text())
     protocol_hash = digest(args.protocol)
-    if digest(__file__) != protocol["collector_sha256"]:
-        raise ValueError("collector differs from frozen source")
     metrics = metrics_module()
+    metrics.check_protocol(args.protocol)
     source = metrics.source_identity(args.cargo, args.toolchain)
-    if any(source.get(key) != value for key, value in protocol["source_inputs"].items()):
-        raise ValueError("measurement source differs; preserve old data and revalidate changed inputs")
     directory = args.evidence_dir
     if not directory.is_absolute():
         raise ValueError("absolute evidence directory required")
@@ -96,13 +96,20 @@ def main():
     state_path = directory / "collection-state.json"
     if args.resume:
         state = json.loads(state_path.read_text())
+        metrics.check_source(state["source"], source)
         if state["protocol_sha256"] != protocol_hash or state["stage"] != args.stage:
             raise ValueError("resume identity differs")
         if args.deadline_unix is not None and args.deadline_unix != state["deadline_unix"]:
             raise ValueError("resume cannot reset the original deadline")
     else:
-        state = {"protocol_sha256": protocol_hash, "stage": args.stage, "start_unix": time.time(),
-                 "deadline_unix": args.deadline_unix or time.time()+protocol["acquisition_window_s"],
+        started = time.time()
+        deadline = started + protocol["acquisition_window_s"]
+        if args.deadline_unix is not None:
+            if not args.deadline_unix <= deadline:
+                raise ValueError("deadline exceeds the acquisition window")
+            deadline = args.deadline_unix
+        state = {"protocol_sha256": protocol_hash, "stage": args.stage, "start_unix": started,
+                 "deadline_unix": deadline,
                  "accepted": {}, "attempts": {}, "status": "INCOMPLETE", "source": source}
         # Preserve the actual frozen bytes, including an explicitly supplied
         # newline convention; JSON reserialization is a different fingerprint.
@@ -192,17 +199,18 @@ def main():
                             state["status"] = "ERROR"; save(state_path, state); return 1
                     candidate["end_unix"] = time.time()
                     valid = (all(x["quality"]["status"] == "VALID" and x["exit_code"] == 0 for x in candidate["slots"])
+                             and candidate["end_unix"] <= state["deadline_unix"]
                              and candidate["end_unix"]-candidate["start_unix"] <= protocol["maximum_group_span_s"])
                     candidate["status"] = "VALID" if valid else "INSUFFICIENT"
                     save(folder / "attempt.json", candidate)
                     if valid:
-                        verify_group(candidate, directory, protocol_hash, args.stage, metrics)
+                        verify_group(candidate, directory, protocol_hash, args.stage, metrics, source)
                         path = folder / "accepted-group.json"; save(path, candidate)
                         state["accepted"][key] = {"manifest": str(path.relative_to(directory)), "sha256": digest(path)}
                         save(state_path, state); manifest = candidate
                         break
                 if manifest is None: return 2
-            identities, artifacts = verify_group(manifest, directory, protocol_hash, args.stage, metrics)
+            identities, artifacts = verify_group(manifest, directory, protocol_hash, args.stage, metrics, source)
             all_identities.extend(identities); all_artifacts.update(artifacts)
         if len(set(all_identities)) != len(all_identities) or len(all_artifacts) != 1:
             raise ValueError("accepted cycles lack fresh identity or artifact consistency")

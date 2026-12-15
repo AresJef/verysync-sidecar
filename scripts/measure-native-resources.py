@@ -6,7 +6,9 @@ not an instantaneous high-water mark. This script never discovers or controls
 other VerySync processes and never runs as part of a Cargo build.
 """
 import argparse
+from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -367,41 +369,65 @@ def calibrate():
             "psutil": psutil.__version__, "python": sys.version, "platform": platform.platform()}
 
 
+ROOT = Path(__file__).resolve().parents[1]
+PROTOCOL = ROOT / "tests/fixtures/resource-protocol.json"
+
+
+def checkout_identity(root=ROOT):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+    if git("status", "--porcelain"):
+        raise ValueError("resource measurement requires a clean checkout")
+    spec = importlib.util.spec_from_file_location("release_domains", ROOT / ".github/scripts/release_domains.py")
+    domains = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(domains)
+    identity = domains.compute_release_digest(root, "HEAD")
+    source, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+    if ((source, tree) != (identity["source"], identity["tree"])
+            or source != os.environ.get("GITHUB_SHA", source)):
+        raise ValueError("resource checkout identity differs")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    if (not re.fullmatch("[1-9][0-9]*", attempt)
+            or (os.environ.get("GITHUB_ACTIONS") and not (run_id and "GITHUB_RUN_ATTEMPT" in os.environ))):
+        raise ValueError("invalid resource run or attempt")
+    return {"source_commit": source, "source_tree": tree,
+            "resource_input_digest": identity["resource_input_digest"],
+            "run_id": run_id, "collected_attempt": int(attempt)}
+
+
+def check_source(actual, expected):
+    for key, value in expected.items():
+        if key not in actual or actual[key] != value or type(actual[key]) is not type(value):
+            raise ValueError("frozen source dependency differs: " + key)
+
+
+def check_protocol(path):
+    raw = path.read_bytes()
+    if raw != PROTOCOL.read_bytes() or json.loads(raw)["version"] != 35:
+        raise ValueError("resource protocol differs from the v35 checkout")
+
+
+def engine_digest(profile):
+    catalog = json.loads((ROOT / "releases/verysync-v2.33.2-standard-binaries.json").read_bytes())
+    image, = (row for row in catalog["packages"] if row["id"] == profile)
+    if catalog["version"] != "v2.33.2" or not re.fullmatch("[0-9a-f]{64}", image["binary_sha256"]):
+        raise ValueError("invalid official engine catalog")
+    return image["binary_sha256"]
+
+
+def report_identity(source, profile, started):
+    return {"protocol_version": 35, "profile": profile,
+            "source": source["source_commit"], "tree": source["source_tree"],
+            "resource_input_digest": source["resource_input_digest"],
+            "engine_sha256": engine_digest(profile), "run_id": source["run_id"],
+            "collected_attempt": source["collected_attempt"],
+            "started_at": datetime.fromtimestamp(started, timezone.utc).isoformat()}
+
+
 def source_identity(cargo, toolchain):
-    root = Path(__file__).resolve().parents[1]
-    paths = [root / "Cargo.toml", root / "Cargo.lock", root / "tests/resource_usage_engine.rs"]
-    paths += sorted((root / "src").rglob("*.rs"))
-    paths += [root / "tests/common" / name for name in
-              ["managed_fixture.rs", "resource_faults.rs", "resource_fixture.rs"]]
-    # Literal include data is a compilation input even when the .rs file does
-    # not change. Bind rustdoc inputs conservatively as well as runtime data.
-    external = set()
-    for path in paths:
-        if path.suffix != ".rs":
-            continue
-        source = path.read_text()
-        includes = re.findall(r'\binclude_(?:str|bytes)!\s*\(\s*"([^"\n]+)"\s*\)', source)
-        if len(includes) != len(re.findall(r'\binclude_(?:str|bytes)!\s*\(', source)):
-            raise ValueError("nonliteral compilation input needs an explicit identity audit")
-        for name in includes:
-            target = (path.parent / name).resolve(strict=True)
-            if not target.is_relative_to(root):
-                raise ValueError("compilation input escapes the owned source tree")
-            external.add(target)
-    paths += sorted(external - set(paths))
-    source_hash = hashlib.sha256()
-    for path in paths:
-        source_hash.update(str(path.relative_to(root)).replace(os.sep, "/").encode() + b"\0")
-        source_hash.update(path.read_bytes())
-    def git(ref):
-        return subprocess.check_output(["git", "rev-parse", ref], cwd=root, text=True).strip()
-    return {"source_commit": git("HEAD"), "source_tree": git("HEAD^{tree}"),
-            "rust_sources_sha256": source_hash.hexdigest(), "cargo_lock_sha256": digest(root / "Cargo.lock"),
-            "sampler_sha256": digest(__file__),
-            "darwin_reader_source_sha256": digest(Path(__file__).with_name("darwin-owned-sample.c")),
-            "darwin_reader_binding_sha256": digest(Path(__file__).with_name("darwin_owned_reader.py")),
-            "observer_activity_sha256": digest(Path(__file__).with_name("macos-observer-activity.py")),
-            "wrapper_sha256": digest(Path(__file__).with_name("run-isolated-engine-tests.py")),
+    return {**checkout_identity(),
             "toolchain": toolchain, "cargo_version": subprocess.check_output(
                 [str(cargo), "+" + toolchain, "--version"], text=True).strip(),
             "rustc_version": subprocess.check_output([str(cargo.parent / "rustc"), "+" + toolchain,
@@ -576,18 +602,18 @@ def main():
     report.update(scenario=args.scenario, repeats=args.repeats, interval_ms=args.interval_ms,
                   events=[], identities=None, source=source_identity(args.cargo, args.toolchain))
     protocol = json.loads(args.protocol.read_text()) if args.protocol else {}
+    if args.protocol:
+        check_protocol(args.protocol)
+        report["protocol_sha256"] = digest(args.protocol)
     if args.stage in {"formal", "independent"}:
         if args.protocol is None:
             raise ValueError("formal attempts require the frozen protocol")
         if (protocol["scenarios"][args.scenario]["repeats"] != args.repeats
                 or protocol["interval_ms"] != args.interval_ms or protocol["quality"] != QUALITY):
             raise ValueError("attempt differs from frozen measurement parameters")
-        for key, value in protocol["source_inputs"].items():
-            if report["source"].get(key) != value:
-                raise ValueError("frozen source input differs: "+key)
         if not report["source"]["rustc_version"].startswith("rustc "+protocol["rust_release"]+" "):
             raise ValueError("actual compiler differs from frozen release")
-        report.update(protocol_sha256=digest(args.protocol), formal_sample=True,
+        report.update(formal_sample=True,
                       acceptance="raw attempt only; requires a complete accepted group manifest")
     metric_reader, reader_library_sha = prepare_metric_reader(protocol)
     read_snapshot = snapshot
@@ -615,6 +641,8 @@ def main():
                             report["events"].append(value)
                             kind = value["kind"]
                             if kind == "ready":
+                                if "RESOURCE_PROFILE" in os.environ and value["engine_sha256"] != engine_digest(os.environ["RESOURCE_PROFILE"]):
+                                    raise ValueError("actual engine differs from the official binary")
                                 if args.stage in {"formal", "independent"} and value["engine_version"].lstrip("v") != protocol["engine_version"].lstrip("v"):
                                     raise ValueError("actual engine version differs from frozen baseline")
                                 processes = owned_processes(value)
