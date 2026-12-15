@@ -122,7 +122,7 @@ jobs:
         run: |
           python scripts/prepare-test-engine.py prepare --upgrade-source --package "${{ matrix.package }}" \
             --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV"
-          python scripts/prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" \
+          python scripts/prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" --sdk-completion \
             --work "$RUNNER_TEMP/upgrade-package-consumer" --identity "$RUNNER_TEMP/frozen-package/package.json" \
             --crate "$RUNNER_TEMP/frozen-package/candidate.crate"
       - name: Prepare Linux process observer
@@ -193,6 +193,10 @@ jobs:
           --cargo "$VERYSYNC_HOST_TEST_CARGO_SHIM" --test-target host_control_engine
           --test-filter privileged_native_watch_limit_is_raised_then_independently_restored
           --evidence-dir "${{ runner.temp }}/vs-host-watch-limit-positive"
+      - name: Verify the kernel watch limit was raised and restored
+        run: >-
+          python -B .github/scripts/run-native-shard.py
+          --watch-limit-log "$RUNNER_TEMP/vs-host-watch-limit-positive/host-control-engine.log"
       - name: Prepare a separate sleep inhibitor receipt
         run: >-
           python scripts/host-test-cargo.py prepare --case linux_sleep_inhibitor_cases::native::privileged_native_linux_sleep_inhibitor_tracks_transfer_and_releases --toolchain "$TEST_TOOLCHAIN"

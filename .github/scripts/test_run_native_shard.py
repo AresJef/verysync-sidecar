@@ -3,12 +3,12 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-import yaml
 
 SPEC = importlib.util.spec_from_file_location("native", Path(__file__).with_name("run-native-shard.py"))
 NATIVE = importlib.util.module_from_spec(SPEC)
@@ -31,17 +31,24 @@ class NativeShards(unittest.TestCase):
         return NATIVE.select(self.data, package, shard)[1]
 
     def test_job_inventory_and_cleanup(self):
-        jobs = yaml.safe_load((NATIVE.ROOT / self.data["workflow"]).read_text())["jobs"]
+        # Check the exact workflow layout without adding a dependency to repo hygiene.
+        workflow = (NATIVE.ROOT / self.data["workflow"]).read_text()
+        sections = re.split(r"^  ([a-z-]+):$", workflow.split("\njobs:\n")[1], flags=re.M)
+        jobs = dict(zip(sections[1::2], sections[2::2]))
         self.assertEqual(set(jobs), {"artifact-catalog", "native", "linux-host-privileged",
                                     "windows-browser-integration"})
         static = jobs["artifact-catalog"]
-        self.assertEqual(static["runs-on"], self.data["static_job"]["runner"])
-        self.assertEqual(static["outputs"]["matrix"], "${{ steps.plan.outputs.matrix }}")
-        plan = next(s for s in static["steps"] if s.get("id") == "plan")
-        self.assertIn("run-native-shard.py --matrix", plan["run"])
+        self.assertIn("    runs-on: " + self.data["static_job"]["runner"] + "\n", static)
+        self.assertIn("      matrix: ${{ steps.plan.outputs.matrix }}", static)
+        self.assertIn('id: plan\n        run: python3 -B .github/scripts/run-native-shard.py --matrix', static)
         native = jobs["native"]
-        self.assertEqual(native["strategy"]["matrix"], "${{ fromJSON(needs.artifact-catalog.outputs.matrix) }}")
-        self.assertEqual(native["timeout-minutes"], "${{ matrix.timeout_minutes }}")
+        self.assertIn("      matrix: ${{ fromJSON(needs.artifact-catalog.outputs.matrix) }}", native)
+        self.assertIn("    timeout-minutes: ${{ matrix.timeout_minutes }}", native)
+        self.assertIn('prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" --sdk-completion', native)
+        self.assertIn('if: always() && matrix.upgrade_source\n'
+                      '        run: python scripts/prepare-test-engine.py check-cleanup --upgrade-source', native)
+        self.assertIn('--watch-limit-log "$RUNNER_TEMP/vs-host-watch-limit-positive/host-control-engine.log"',
+                      jobs["linux-host-privileged"])
         rows = NATIVE.matrix(self.data)["include"]
         self.assertEqual(len(rows), 24)
         self.assertEqual(sum(r["os"] == "macos" for r in rows), 8)
@@ -50,19 +57,27 @@ class NativeShards(unittest.TestCase):
             WINDOWS: "windows-2025", "windows-arm64-standard": "windows-11-arm",
             "macos-amd64-standard": "macos-15-intel", "macos-arm64-standard": "macos-15",
         })
-        actual = {static["name"]: static}
+        actual = {}
         for key, job in jobs.items():
+            template, = re.findall(r"^    name: (.+)$", job, re.M)
             if key == "artifact-catalog":
+                actual[template] = job
                 continue
-            self.assertFalse(job["strategy"]["fail-fast"])
-            self.assertEqual(job["runs-on"], "${{ matrix.runner }}")
-            self.assertNotIn("if", job)
-            self.assertTrue(all("continue-on-error" not in step for step in job["steps"]))
-            self.assertTrue(any(s.get("if") == "always()" and
-                                s["run"] == "python scripts/prepare-test-engine.py check-cleanup"
-                                for s in job["steps"]))
-            for row in rows if key == "native" else job["strategy"]["matrix"]["include"]:
-                name = job["name"].replace("${{ matrix.package }}", row["package"])
+            self.assertIn("      fail-fast: false", job)
+            self.assertIn("    runs-on: ${{ matrix.runner }}", job)
+            self.assertNotIn("\n    if:", job)
+            self.assertNotIn("continue-on-error:", job)
+            self.assertIn("        if: always()\n        run: python scripts/prepare-test-engine.py check-cleanup\n", job)
+            if key == "native":
+                profiles = rows
+            else:
+                profiles = []
+                for entry in job.split("          - runner: ")[1:]:
+                    runner = entry.splitlines()[0]
+                    package, = re.findall(r"^            package: (.+)$", entry, re.M)
+                    profiles.append({"runner": runner, "package": package})
+            for row in profiles:
+                name = template.replace("${{ matrix.package }}", row["package"])
                 name = name.replace("${{ matrix.shard }}", row.get("shard", ""))
                 if key != "native":
                     host = next(h for h in self.data["host_jobs"] if h["name"] == name)
@@ -73,9 +88,29 @@ class NativeShards(unittest.TestCase):
         expected = NATIVE.expected_jobs(self.data)
         self.assertEqual(set(actual), set(expected))
         for name, steps in expected.items():
-            self.assertTrue(set(steps) <= {step.get("name") for step in actual[name]["steps"]})
-        self.assertTrue(any(s.get("if") == "always() && matrix.upgrade_source"
-                            and "check-cleanup --upgrade-source" in s["run"] for s in native["steps"]))
+            self.assertTrue(set(steps) <= set(re.findall(r"^      - name: (.+)$", actual[name], re.M)))
+
+    def test_required_platform_witnesses_are_declared(self):
+        cases = [c for shard in self.data["shards"] for c in self.cases(WINDOWS, shard["id"])]
+        for case in cases:
+            if case["target"] in {"authentication_engine", "configuration_engine", "devices", "sync_observation"}:
+                self.assertTrue(case["witnesses"], case["target"])
+            if case["target"] == "configuration_engine":
+                self.assertIn("native_sleep_distinct_images_gone=true", case["witnesses"])
+                self.assertIn("native_sleep_role_cleanup_checked_after_case_outcome=2", case["witnesses"])
+        for case in self.cases(LINUX, "files-storage-p2p"):
+            if case["target"] == "network":
+                self.assertTrue(case["witnesses"], case["test_filter"])
+
+    def test_watch_limit_requires_one_real_restored_case(self):
+        log = ("running 1 test\ntest privileged_native_watch_limit_is_raised_then_independently_restored ... "
+               "native_host_actual_kernel_raised_by_one=true exact_original_kernel_limit_restored=true\nok\n"
+               + summary(1))
+        NATIVE.check_watch_limit(log)
+        for invalid in ["running 0 tests\n" + summary(0), log.replace("privileged_native", "wrong"),
+                        log.replace("restored=true", "restored=false"), log.replace(summary(1), summary(0, 1))]:
+            with self.assertRaises(ValueError):
+                NATIVE.check_watch_limit(invalid)
 
     def test_all_platforms_and_special_drivers(self):
         for platform in self.data["platforms"]:
@@ -180,17 +215,60 @@ class NativeShards(unittest.TestCase):
             with self.assertRaises(ValueError):
                 NATIVE.cargo_result(text.replace(case["witnesses"][0], ""), case)
 
-    def test_precompile_once_and_stop_after_first_error(self):
-        platform, cases = NATIVE.select(self.data, LINUX, "files-storage-p2p")
-        with patch.object(NATIVE.subprocess, "run") as command, patch.object(
-                NATIVE, "run_case", side_effect=subprocess.CalledProcessError(3, "fixture")) as run:
+    def test_precompile_groups_match_runtime_projects_and_features(self):
+        temp = Path("temp")
+        consumer = temp / "upgrade-package-consumer" / "consumer"
+        for package in (LINUX, WINDOWS, "macos-arm64-standard"):
+            for shard in self.data["shards"]:
+                platform, cases = NATIVE.select(self.data, package, shard["id"])
+                with patch.object(NATIVE.subprocess, "run") as build:
+                    NATIVE.precompile(cases, "1.85.0", platform["os"], temp)
+                groups = {}
+                for call in build.call_args_list:
+                    argv = call.args[0]
+                    self.assertEqual(argv[:6], ["cargo", "+1.85.0", "test", "--no-run", "--locked", "--offline"])
+                    self.assertTrue(call.kwargs["check"])
+                    features = argv[argv.index("--features") + 1] if "--features" in argv else None
+                    key = call.kwargs["cwd"], features
+                    self.assertNotIn(key, groups)
+                    targets = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--test"]
+                    self.assertEqual(len(targets), len(set(targets)))
+                    groups[key] = set(targets)
+                    if "--lib" in argv:
+                        groups[key].add("lib")
+                engines = {c["target"] for c in cases if c["kind"] in
+                           {"isolated_cargo_test", "bounded_disk_full", "official_tracker"}}
+                downloads = engines & {"cache_engine", "disk_full_engine", "file_transfer_engine",
+                                       "maintenance_engine", "download_engine"}
+                expected = {(NATIVE.ROOT, "engine-tests"): engines - downloads}
+                if downloads:
+                    expected[NATIVE.ROOT, "engine-tests,download"] = downloads
+                if shard["id"] == "core-lifecycle":
+                    probe = "windows_lifetime_probes" if package == WINDOWS else "lifetime_probes"
+                    expected[NATIVE.ROOT, "engine-tests"].update({"lib", probe})
+                    expected[NATIVE.ROOT, None] = {c["target"] for c in cases
+                                                   if c["kind"] == "cargo_contract" and "features" not in c}
+                    expected[NATIVE.ROOT, "download"] = {"lib", "download", "cache"}
+                if shard["id"] == "external-egress":
+                    expected[consumer, None] = {"upgrade_receipt_contract"}
+                    expected[consumer, "engine-tests"] = {"upgrade_engine"}
+                self.assertEqual(groups, expected)
+
+    def test_any_failed_build_prevents_execution_and_first_case_failure_stops(self):
+        platform, cases = NATIVE.select(self.data, LINUX, "external-egress")
+        failure = subprocess.CalledProcessError(3, "fixture")
+        for index in range(4):
+            with patch.object(NATIVE.subprocess, "run", side_effect=[None] * index + [failure]) as build, \
+                    patch.object(NATIVE, "run_case") as run:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    NATIVE.run_shard(platform, cases, "1.85.0", Path("temp"))
+                self.assertEqual(build.call_count, index + 1)
+                run.assert_not_called()
+        with patch.object(NATIVE.subprocess, "run") as build, patch.object(
+                NATIVE, "run_case", side_effect=failure) as run:
             with self.assertRaises(subprocess.CalledProcessError):
                 NATIVE.run_shard(platform, cases, "1.85.0", Path("temp"))
-            command.assert_called_once()
-            argv = command.call_args.args[0]
-            self.assertEqual(argv[:6], ["cargo", "+1.85.0", "test", "--no-run", "--locked", "--offline"])
-            self.assertIn("download,engine-tests", argv)
-            self.assertEqual(argv.count("network"), 1)
+            self.assertEqual(build.call_count, 4)
             run.assert_called_once()
 
     def test_upgrade_consumers_keep_separate_scopes(self):

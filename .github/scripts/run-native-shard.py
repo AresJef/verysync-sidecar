@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / ".github/native-shards.json"
@@ -204,22 +203,51 @@ def windows_sleep(output):
             require(released, "sleep request not released")
 
 
-def precompile(cases, toolchain, system):
-    targets = sorted({c["target"] for c in cases
-                      if c["kind"] in {"isolated_cargo_test", "bounded_disk_full", "official_tracker"}})
-    if any(c["kind"] == "lifetime_probe" for c in cases):
-        targets.append("windows_lifetime_probes" if system == "windows" else "lifetime_probes")
-    features = {"engine-tests"}
-    for target in tomllib.loads((ROOT / "Cargo.toml").read_text())["test"]:
-        if target["name"] in targets:
-            features.update(target.get("required-features", []))
-    command = ["cargo", "+" + toolchain, "test", "--no-run", "--locked", "--offline",
-               "--features", ",".join(sorted(features))]
-    for target in targets:
-        command.extend(["--test", target])
-    if any(c["kind"] == "managed_repair" for c in cases):
-        command.append("--lib")
-    subprocess.run(command, check=True)
+def check_watch_limit(text):
+    cargo_result(text, {
+        "expected_passed": 1,
+        "witnesses": [
+            "test privileged_native_watch_limit_is_raised_then_independently_restored ...",
+            "native_host_actual_kernel_raised_by_one=true",
+            "exact_original_kernel_limit_restored=true",
+        ],
+    })
+
+
+def consumer_dir(temp):
+    return temp / "upgrade-package-consumer" / "consumer"
+
+
+def precompile(cases, toolchain, system, temp):
+    # Match each driver's Cargo invocation. A feature union changes the
+    # executable even for targets that do not require the extra feature.
+    groups = {}
+    for case in cases:
+        kind, target = case["kind"], case["target"]
+        directory = ROOT
+        features = "engine-tests"
+        if kind in {"upgrade_http_consumer", "upgrade_recovery_consumer", "upgrade_blocked_cli"}:
+            directory = consumer_dir(temp)
+        if kind in {"cargo_contract", "upgrade_http_consumer"}:
+            features = case.get("features")
+        elif kind == "windows_managed_permissions":
+            target, features = "lib", "download"
+        elif kind == "managed_repair":
+            target = "lib"
+        elif kind == "lifetime_probe":
+            target = "windows_lifetime_probes" if system == "windows" else "lifetime_probes"
+        elif target in {"download_engine", "cache_engine", "file_transfer_engine",
+                        "disk_full_engine", "resource_usage_engine", "maintenance_engine"}:
+            features = "engine-tests,download"
+        groups.setdefault((directory, features), set()).add(target)
+
+    for (directory, features), targets in groups.items():
+        command = ["cargo", "+" + toolchain, "test", "--no-run", "--locked", "--offline"]
+        if features:
+            command += ["--features", features]
+        for target in sorted(targets):
+            command += ["--lib"] if target == "lib" else ["--test", target]
+        subprocess.run(command, cwd=directory, check=True)
 
 
 def run_case(case, platform, toolchain, temp, evidence):
@@ -229,7 +257,7 @@ def run_case(case, platform, toolchain, temp, evidence):
                 "VERYSYNC_TEST_LOCAL_ANNOUNCEMENT", "VERYSYNC_TEST_EXPLICIT_TUNNEL", "VERYSYNC_BANDWIDTH_PHASE"):
         env.pop(key, None)
     env.update(case["env"])
-    consumer = temp / "upgrade-package-consumer" / "consumer"
+    consumer = consumer_dir(temp)
     trace = temp / "s29-native-trace"
     python = sys.executable
     if kind == "windows_managed_permissions":
@@ -299,7 +327,7 @@ def run_case(case, platform, toolchain, temp, evidence):
 
 
 def run_shard(platform, cases, toolchain, temp):
-    precompile(cases, toolchain, platform["os"])
+    precompile(cases, toolchain, platform["os"], temp)
     for index, case in enumerate(cases):
         print(f"Running {case['target']} {case.get('test_filter', '')}", flush=True)
         run_case(case, platform, toolchain, temp, temp / f"vs-{index}-{case['target']}")
@@ -307,10 +335,15 @@ def run_shard(platform, cases, toolchain, temp):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--matrix", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--matrix", action="store_true")
+    mode.add_argument("--watch-limit-log", type=Path)
     parser.add_argument("--platform")
     parser.add_argument("--shard")
     args = parser.parse_args()
+    if args.watch_limit_log:
+        check_watch_limit(args.watch_limit_log.read_text(encoding="utf-8"))
+        return
     data = json.loads(MANIFEST.read_text())
     if args.matrix:
         print("matrix=" + json.dumps(matrix(data), separators=(",", ":")))
