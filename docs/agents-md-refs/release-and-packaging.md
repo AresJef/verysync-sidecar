@@ -27,7 +27,7 @@ licenses, refusals and outstanding checks. Keep the [changelog](../../CHANGELOG.
    `examples/`, catalog metadata in `releases/` and usage guides in `docs/public/`.
    Cargo ships `scripts/**/*.py`. Keep repository-only governance tools under
    `.github/scripts/` and agent references outside packaged guides.
-3. The [release verifier](../../scripts/publish-github-release.py) enforces
+3. The [release verifier](../../.github/scripts/publish-github-release.py) enforces
    `PACKAGE_LIMIT = 2 MiB` (2097152 bytes) and matches `QUALITY_JOBS` exactly to
    `Format, build, lint and docs` and `Minimum Rust 1.85`. Keep repository hygiene
    separate from [Quality](../../.github/workflows/quality.yml).
@@ -55,11 +55,12 @@ Block the push on missing history, unavailable checks or findings.
 Branches under `ci/release/**` run Quality, repository hygiene and
 [package compatibility](../../.github/workflows/package-compatibility.yml).
 
-[Engine tests](../../.github/workflows/engine-tests.yml) and the
-[platform matrix](../../.github/workflows/platform-matrix.yml) have no pull request
-`paths:` filter. Documentation changes can trigger both. Changes to `.gitattributes`
-also match [resource collection](../../.github/workflows/resource-collection.yml).
-Review trigger scope before dispatch and keep the two Quality job names unchanged.
+Eight of twelve workflows provide 58 release jobs. Tier 1 runs every lane
+fresh. Tier 0 keeps those three lanes fresh and permits heavy jobs from one
+verified ancestor with equal release and resource digests and the same major
+and minor version. Require all six v35 profiles. The native shard manifest
+replaces the diagnostic catalog. Historical alpha records and the completion
+table remain in Git history. Supply stable metadata at dispatch.
 
 ## Release evidence
 
@@ -67,6 +68,6 @@ Follow the [release checklist](../public/release-checklist.md). Verify ownership
 publisher access, name, dependencies, licenses, distribution terms and public content.
 Check formatting, lint, builds, English API docs, examples and actual installed package
 behavior in a clean environment. Require applicable native effects and failure paths
-on the same candidate. Revalidate evidence affected by changes. Report missing gates
+on the recorded test commits. Revalidate evidence affected by changes. Report missing gates
 on a prerelease and never count skipped cases as supported. After publication verify
 exact-version consumption from the registry.

@@ -1,39 +1,35 @@
 # CI execution and acceptance
 
-Open the Actions run for the candidate's exact commit. A successful quality or
-compile job means that check passed. Open the six standard engine jobs to see
-whether native tests actually ran, handled files correctly and cleaned up.
-Pushing an authorized `ci/formal-candidate/*` branch also starts the registered
-candidate workflows.
+Eight of the twelve workflows bind release evidence. Check all 58 jobs at
+their recorded commits and final attempts. Pull request results help review
+changes. For release acceptance, dispatch the five heavy workflows manually.
 
-Draft pull requests run quality checks and focused native cases. The full six
-standard native bundles and additional compatibility/emulation matrix run when
-the candidate is ready for review or the corresponding workflow is explicitly
-dispatched. Moving a draft to ready for review triggers those complete matrices.
-Their individual outcomes and exact source identities are still required for
-full acceptance. A skipped, cancelled, queued or incomplete job is never evidence
-that a platform or feature passed. The release verifier requires completed,
-successful jobs for the exact accepted source.
+| Lane | Workflow | Jobs and evidence |
+| --- | --- | --- |
+| quality | quality.yml | 2 compiler, test, lint, docs and RustSec jobs |
+| hygiene | repo-hygiene.yml | 1 repository and history check |
+| package | package-compatibility.yml | 1 archive, SemVer, consumer and 32-bit check |
+| engine | engine-tests.yml | 29 native and catalog jobs |
+| resources | resource-collection.yml | 6 v35 profiles including Intel bounds |
+| platform | platform-matrix.yml | 15 static link, compatibility and QEMU jobs |
+| windows_amd64_packets | windows-sdk-wire.yml | 3 peer, sender and packet jobs |
+| windows_arm64_packets | windows-arm64-sdk-wire.yml | 1 native packet job |
 
-The six native functional profiles remain required for the first stable
-release. Record actual OS, architecture and execution mode for any added
-runtime evidence. The [release checks](release-checklist.md) define evidence
-for available network, minimum-system and formal resource cases and record
-the exact conditions for a deferral. A hosted Intel functional result and
-formal Intel resource measurements have separate acceptance requirements.
-The frozen sample requirements and independent reproduction apply on every
-qualified resource profile.
+The first three lanes always run on the candidate, by dispatch or a push to
+main or `ci/release/**`. Tier 1 runs all eight on that commit. Tier 0 permits
+heavy results from one verified ancestor after both input digests and the
+major and minor versions match. Follow the [release checklist](release-checklist.md)
+for scheduling, ancestry and publication checks. Skipped steps, incomplete
+attempts and unsuccessful cleanup cannot establish acceptance.
 
-An owned draft may retire older draft native or additional-platform runs only
-when their source commits are ancestors of the new candidate. The CI helper
-checks the repository, current pull-request head, draft state, workflow name and
-source ancestry again before requesting cancellation. It preserves ready-for-review,
-release, quality, current-source and unrelated-branch runs. Completed historical
-job logs keep their original source identities; cancellation adds no acceptance.
-The helper uses the repository job's narrowly scoped Actions token and never
-reads a developer credential.
+The native manifest `.github/native-shards.json` expands six platforms across
+four shards (core lifecycle, configuration and sync, files and storage with
+P2P, and external egress), plus one catalog and four host jobs. Check the
+controlled loopback upgrade metadata witness and pinned archive in the
+external egress shard. A manual `probe_live_upgrade_metadata` run observes
+the upstream feed separately and cannot replace that gate.
 
-The Windows native-browser acceptance job is required on ordinary pull requests
+The Windows native-browser acceptance job is required on applicable pull requests
 and manual runs for both AMD64 and ARM64. It first verifies owned protocol
 capture and exact restoration of the current effective per-user association,
 then runs the public Rust SDK browser case against a fixed private core. Both

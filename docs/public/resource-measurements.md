@@ -1,9 +1,26 @@
 # Resource measurement evidence
 
-Each result below belongs to its recorded software version, run and
-measurement protocol. The legacy frozen resource workflow checks these
-inputs before sampling. A new candidate with different inputs needs a new
-recorded preparation and measurement before you can compare its resource use.
+## Protocol v35
+
+The six profiles use `.github/scripts/release_domains.py` to compute
+`resource_input_digest` from immutable Git inputs, including
+`releases/verysync-v2.33.2-standard-binaries.json`. The protocol no longer
+embeds self-referential hashes. Each job verifies preparation, four formal
+and two independent fresh-process cycles in the original orders, frozen
+limits, candidate identity and cleanup. Intel also requires resident peak
+calibration and observer cleanup. All six profiles remain mandatory.
+
+For an Intel failure, use `gh run rerun <run-id> --failed` after reviewing
+the cause. Keep each platform's original `collected_attempt` and artifact
+`native-resources-<profile>-a<attempt>`. A collection can come from attempt
+1 through the final attempt. Verify all six successful job and step records
+on the final attempt, including `Require frozen resource limits and exact candidate identity`.
+Retain raw reports for review while available. Release verification uses
+the hosted job records after artifacts expire.
+
+## Earlier protocols and observations
+
+Each result below retains its original producer, protocol and outcome.
 
 Protocol v27 binds literal external compilation inputs as well as Rust source
 files. This includes the runtime release catalog and, conservatively, rustdoc
@@ -389,7 +406,7 @@ data is otherwise complete. Protocols without this policy retain the old strict
 preparation rule. Old rejected trials and all earlier datasets keep their original
 identities; v18 binds both the changed preflight and offline reporter hashes.
 
-The separate `Mac resource environment check` workflow evaluates the same frozen
+The historical `Mac resource environment check` workflow evaluated the same frozen
 protocol on the explicit standard `macos-26` and `macos-26-intel` images. GitHub
 lists both as generally available standard runners and provides standard runners
 without usage charges for public repositories ([runner reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners),
@@ -401,8 +418,7 @@ preparation orders, then collect all four formal and two independent cycles.
 Old deadlines, attempts and results remain with their original runs; Mac 15
 preparation members are never combined with Mac 26 members. Original observation
 limits, source bindings, native correctness and cleanup gates remain unchanged.
-The existing six-profile collection and native acceptance workflows still run
-their original jobs. Image-specific results do not prove a minimum supported OS
+Image-specific results do not prove a minimum supported OS
 or complete platform coverage.
 
 The [first Mac 26 environment run](https://github.com/AresJef/verysync-sidecar/actions/runs/43945972526)

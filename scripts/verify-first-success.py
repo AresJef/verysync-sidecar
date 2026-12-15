@@ -17,6 +17,7 @@ import sys
 import tempfile
 from threading import Thread
 import time
+import tomllib
 import urllib.parse
 
 
@@ -52,6 +53,8 @@ def call(command, cwd, environment, log, expected=0, private_values=(), timeout=
 
 
 def build_consumers(args, env):
+    with (args.source / "Cargo.toml").open("rb") as source_manifest:
+        crate_version = tomllib.load(source_manifest)["package"]["version"]
     cargo = [args.cargo, f"+{args.toolchain}"]
     names = {}
     for name, source in USE_CASES.items():
@@ -63,7 +66,7 @@ def build_consumers(args, env):
             'edition = "2021"', 'edition = "2021"\nrust-version = "1.85"\nresolver = "3"',
         )
         deps = (
-            f"verysync-sidecar = {{ path = {json.dumps(args.source.as_posix())}, version = \"=0.1.2\" }}\n"
+            f"verysync-sidecar = {{ path = {json.dumps(args.source.as_posix())}, version = \"={crate_version}\" }}\n"
             'tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }\n'
         )
         if name == "first-delivery":

@@ -322,50 +322,19 @@ fixture and its limits. These focused results retain their original source
 identities and do not replace the complete integrated native matrix, resource
 gates, additional-platform or minimum-system acceptance.
 
-The diagnostic catalog in `.github/native-diagnostic-matrix.json` retains the
-explicit profile, compiler target, native test filter and trace selection for
-every helper case. Ready-for-review and manually dispatched Engine workflows
-schedule the complete catalog. The independent six-profile complete native
-matrix, additional-platform acceptance and final outcome/cleanup gates remain
-required.
+The [eight release lanes](ci-acceptance.md) include 29 engine jobs from
+`.github/native-shards.json`. Four shards run on each standard profile.
+The catalog and four host jobs have separate required steps. Check the
+manifest at the tested commit, including any verified Tier 0 baseline.
 
-An owned draft can select current investigation labels in
-`.github/native-diagnostic-selection.json`. The current selection investigates
-actual Windows sleep requests and explicit normal-stop release of retained
-requests on both standard Windows profiles. The
-163-row complete catalog retains all 157 earlier cases, including concurrency,
-failed-producer, Mac/Windows sleep and temporary-index threshold gates, alongside
-six new upgrade-policy cases. Catalog tests
-independently retain the required profile/filter mappings for every earlier
-case; they do not force unrelated investigations into each draft. Missing
-selection uses the whole catalog; empty, duplicate,
-unknown or unsafe selections fail before scheduling. Fork pull requests keep
-complete diagnostic coverage. Selection and cancellation of a superseded draft
-are scheduling decisions, never successful capability acceptance. Completed
-results retain their original producer and test identities.
+The upgrade gate uses controlled loopback metadata and pinned official signed
+archives. Record availability, refusal or request acknowledgement separately
+from observed replacement bytes, restart, identity and data. The manual
+`probe_live_upgrade_metadata` option observes the live upstream feed. The
+2026-11-16 feed lacked a Windows ARM64 asset. The provider refusal and
+separate explicit archive results retain their historical scope.
 
-When an ancestor draft still carries distinct required evidence, the explicit
-boolean in `.github/native-diagnostic-preservation.json` can preserve those runs.
-Without an explicit duplicate list, the retirement step returns before credential
-access or cancellation API calls. A bounded list in
-`.github/exact-native-retirements.json` can identify a specific redundant Engine
-run by exact run/PR/commit identities and the complete changed-path/blob map from
-its equivalent ancestor. Only a fixed set of observer/resource/documentation
-paths is allowed; library, native-case and Engine-workflow differences are
-refused. Every listed proof is checked before mutation, followed by fresh run
-and open-draft checks. Completed, newly ready or otherwise ineligible runs stay
-preserved and unaccepted. All unlisted native runs, resource/clock/quality runs
-and ready candidates remain preserved. The bounded operation uses only its CI
-job's ephemeral Actions token. This scheduling control does not accept any test or reduce the complete
-ready/manual catalog or final native gates. The current concurrency investigation
-preserves the separate priority and Windows sharing observations in PR #183.
-The explicit `ci/exact-native-retirement-control-20261117-01a1ca9b` draft runs
-only this maintenance job within the Engine workflow, allowing distinct pending
-evidence to reach runners before redundant jobs. Its native jobs are skipped,
-not accepted. Converting it to ready for review or manually dispatching the
-workflow restores all ordinary Engine jobs and existing complete gates.
-
-The separate Mac observer-timer workflow compares the existing absolute Mach
+The historical Mac observer-timer workflow compared the existing absolute Mach
 wait with a periodic kqueue timer using the Apple SDK's minimum-coalescing flag.
 It retains four ABBA blocks of 64 waits at a requested 10 ms interval, complete
 wall/thread-CPU readings, timer expiration counts and garbage-collection events.

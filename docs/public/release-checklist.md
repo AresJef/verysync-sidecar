@@ -7,9 +7,8 @@ each message or page against the behavior it describes. Check the stable
 and private diagnostics retain their contracts.
 
 Release claims describe the behavior verified through the public Rust API on
-the exact candidate with the fixed VerySync v2.33.2 engine. The first alpha
-is an intermediate milestone. The first stable release requires every applicable
-gate below and actual consumption of the published package.
+the recorded test commits with the fixed VerySync v2.33.2 engine. Identify
+reused evidence separately. Verify actual consumption of the published package.
 
 ## First stable release coverage
 
@@ -111,40 +110,32 @@ applicable required outcome remains open.
 
 - Select one exact clean candidate and record its source/tree, crate version and
   official fixed-engine archive/executable checksums.
-- Run the complete required native controller/engine matrix on that candidate,
-  including actual control effects, faults, compiled examples and exact cleanup.
-  Native Windows AMD64 also checks one lost HTTPS reply, followed by exact
-  authenticated HTTP readback after the listener change.
-- Push the exact candidate to an owned `ci/formal-candidate/*` branch to run
-  quality, native engine, additional-platform, formal resource and both Windows
-  packet validations on the same commit. You can also dispatch registered workflows on that ref.
-  Record each workflow's numeric run ID and attempt in the private candidate
-  metadata under `candidate_runs` with keys `quality`, `engine`,
-  `platforms`, `resources`, `windows_amd64_packets` and `windows_arm64_packets`. Each entry
-  contains `id` and `attempt`. Run the read-only
-  `python3 scripts/publish-github-release.py --metadata /absolute/private/release.json --check-actions`
-  with GitHub CLI access to workflow metadata. This checks the candidate commit
-  and tree, registered workflow identities, exact run attempts, complete job
-  listings and required acceptance steps. Each native diagnostic in the catalog
-  at the candidate commit must have a matching job with its execution and cleanup steps.
-  Use the historical Intel-deferral procedure only if a future release has
-  an explicit approval for that exception. Push that exact candidate to
-  `ci/formal-candidate/r23-intel-deferred/<candidate>` in this repository.
-  Set the top-level metadata field
-  `"deferred_formal_resource_profile": "macos-amd64-standard"`.
-  The verifier requires the resource planning job to record this deferral
-  and the five other resource jobs to pass. Any full resource run uses all
-  six profiles and omits that metadata field.
-  Each required measurement job replays the frozen raw measurements, requires the
-  registered resource verdict to pass, and verifies the checked-out
-  commit, tree and engine executable digest. Its replay report is saved with the
-  raw evidence.
-- Review the evidence for applicable licensed effects, verified network
-  topologies, minimum operating systems, compatibility and formal resource
-  comparisons against the same candidate. Record each documented case and
-  its resumption requirement before authorizing upload. The automated GitHub publisher is scoped to the
-  first recorded alpha. The stable registry and release checks below use the
-  accepted stable candidate's private metadata.
+- Run `python3 .github/scripts/publish-github-release.py plan --baseline <B>`
+  with the prior commit substituted for `<B>`. The candidate defaults to HEAD.
+  Verify the candidate branch still resolves to that commit before using the
+  printed dispatch commands. Use `--require-fresh all` for full revalidation.
+- Tier 1 requires eight fresh lanes. Start `quality`, `hygiene`, `package` and
+  `engine` together (eight macOS jobs). After that wave, run `resources`
+  (two macOS jobs), `platform`, `windows_amd64_packets` and
+  `windows_arm64_packets`. Keep concurrent macOS jobs within ten. Light lanes
+  can also use pushes to main or `ci/release/**`. Dispatch heavy lanes manually.
+- Tier 0 always runs the three light lanes on the candidate. Record one
+  `reuse_baseline` with its source, tree and stable version. It must be a
+  distinct ancestor in Git and GitHub with the same major and minor versions
+  and matching release and resource input digests. Each heavy lane must run
+  on that exact baseline or freshly on the candidate. Never chain reuse.
+- In private JSON record `repository` (`AresJef/verysync-sidecar`), `crate`
+  (`verysync-sidecar`), `version`, `source`, `tree`, `package_sha256`, `publisher`
+  (`AresJef`) and `publisher_id` (448021). Map all eight lane keys under
+  `candidate_runs` to distinct run IDs (`id`), final successful `attempt` numbers
+  and `origin` (`fresh` by default or `reused`). Omit the baseline in Tier 1.
+  Run `python3 .github/scripts/publish-github-release.py --metadata release.json --check-actions`
+  with GitHub read access. Review the six resource profiles, native effects,
+  cleanup and applicable licensed, minimum-system and network evidence.
+- Keep `probe_live_upgrade_metadata` false for acceptance. Retain the dispatch
+  input and controlled loopback proxy observations with the run. The optional
+  live-upstream probe shares the same step name, so a successful step alone
+  cannot identify its mode. Keep that probe separate from release evidence.
 - Execute current/minimum compiler contracts, doc-tests, feature checks, strict
   lint/docs and dependency advisories. Preserve failures and unverified conditions.
 - Keep actual version/platform/transport/authorization coverage explicit. Raw
@@ -158,7 +149,7 @@ applicable required outcome remains open.
   Official program binaries, credentials, state, raw private logs and internal
   development records stay outside the package.
 - From the clean candidate checkout, run
-  `python3 scripts/publish-github-release.py --metadata /absolute/private/release.json --check-package /absolute/package.crate`.
+  `python3 .github/scripts/publish-github-release.py --metadata /absolute/private/release.json --check-package /absolute/package.crate`.
   Give the metadata the candidate commit, tree and independently obtained
   archive SHA-256. Use the same Cargo toolchain as for the supplied archive.
   The offline check assembles a temporary reference package, checks the exact
@@ -171,7 +162,7 @@ applicable required outcome remains open.
   and GitHub CLI access.
 
   ```sh
-  python3 scripts/publish-github-release.py --metadata /absolute/private/release.json --check-candidate /absolute/package.crate
+  python3 .github/scripts/publish-github-release.py --metadata /absolute/private/release.json --check-candidate /absolute/package.crate
   ```
 
   A successful check reports one source, tree and archive digest together with
@@ -194,7 +185,7 @@ applicable required outcome remains open.
 - Use the configured Cargo credential provider. Do not put a token in command
   arguments, source, environment logs, issue bodies or release notes.
 - Restrict the manifest and command to the intended `crates-io` registry. Confirm
-  that the exact final candidate has passed required same-source gates.
+  that the exact final candidate has passed required source and reuse checks.
 - Upload the real package only after those checks. Record name acquisition only
   after successful registry publication, and check the registry if an upload's
   index-wait result is inconclusive.
@@ -209,18 +200,21 @@ account alongside the existing source, tree, archive digest and workflow attempt
 From the clean candidate checkout, run this read-only check after registry upload.
 
 ```sh
-python3 scripts/publish-github-release.py --metadata /absolute/private/release.json --verify-stable-registry /absolute/package.crate
+python3 .github/scripts/publish-github-release.py --metadata /absolute/private/release.json --verify-stable-registry /absolute/package.crate
 ```
 
 The command repeats the candidate preflight and compares the downloaded registry
 archive, publisher and ownership record with the local candidate. It also checks
 that Cargo's sparse index lists the exact version and checksum as available.
 
-After creating the matching GitHub tag and release for the accepted source, run
+After registry verification, dispatch Release on main with the accepted
+credential-free JSON in `metadata_json`. The publisher checks the checkout,
+runs and registry again before creating an absent tag and release. It never
+moves a tag or edits an existing release. After publication, run
 the complete read-only check from the same checkout.
 
 ```sh
-python3 scripts/publish-github-release.py --metadata /absolute/private/release.json --verify-stable-release /absolute/package.crate
+python3 .github/scripts/publish-github-release.py --metadata /absolute/private/release.json --verify-stable-release /absolute/package.crate
 ```
 
 This also resolves the version tag to the accepted commit and verifies the

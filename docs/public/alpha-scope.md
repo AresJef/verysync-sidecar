@@ -11,8 +11,7 @@ label/pause changes, unregistering without a file-deletion request, bounded
 failure/reconciliation semantics, constrained raw requests and a capability
 snapshot. Three real compiled examples exercise the dedicated-instance workflow.
 
-The [source-linked validation record](../../releases/alpha-0.1.0-alpha.1-validation.json)
-records one complete candidate, each matched compiler/engine target, official
+The retired alpha validation record in Git history describes one complete candidate, each matched compiler/engine target, official
 archive and executable SHA-256, native run and actual effect groups. Individual
 previous commits are not combined to manufacture a final all-pass candidate.
 Final publication metadata receives another same-source regression before upload.

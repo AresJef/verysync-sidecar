@@ -2,92 +2,104 @@
 """Verify an uploaded crate and accepted source before an explicit GitHub release."""
 
 import argparse
-import base64
 import hashlib
 import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import urllib.request
+
+from release_domains import compute_release_digest
 
 NATIVE_TARGETS = frozenset(f"{system}-{arch}-standard" for system in ("macos", "windows", "linux")
                            for arch in ("amd64", "arm64"))
 QUALITY_JOBS = frozenset(("Minimum Rust 1.85", "Format, build, lint and docs"))
 ACTION_WORKFLOWS = {
     "quality": "quality.yml",
+    "hygiene": "repo-hygiene.yml",
+    "package": "package-compatibility.yml",
     "engine": "engine-tests.yml",
-    "platforms": "platform-matrix.yml",
     "resources": "resource-collection.yml",
+    "platform": "platform-matrix.yml",
     "windows_amd64_packets": "windows-sdk-wire.yml",
     "windows_arm64_packets": "windows-arm64-sdk-wire.yml",
 }
-ENGINE_DIAGNOSTIC_MANIFEST = ".github/native-diagnostic-matrix.json"
-ENGINE_DIAGNOSTIC_PLAN = "Plan native diagnostic coverage"
-ENGINE_DIAGNOSTIC_TEST = "Preserve original native effects, strict predicates and deadlines"
-ENGINE_DIAGNOSTIC_CLEANUP = "Require exact owned-executable cleanup after the original result"
-ENGINE_DIAGNOSTIC_TARGET_STEPS = {
-    "disk_full_engine": "Require real native disk-full effects and verified volume cleanup",
-    "upgrade_engine": "Require actual fixed URL and official-provider CLI upgrade effects",
-}
-ENGINE_DIAGNOSTIC_LABEL_STEPS = {
-    "native-official-tracker-registration": "Verify explicitly authorized official tracker registration and controlled disconnect",
-    "native-core-preference-current-contract": "Verify six original core preference cases on the current native source",
-    "native-copy-range-syscalls": "Verify actual copy strategy and data on the isolated Linux receiver",
-}
+LIGHT = ("quality", "hygiene", "package")
+HEAVY = tuple(lane for lane in ACTION_WORKFLOWS if lane not in LIGHT)
+STABLE = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
 PLATFORM_CLEANUP_STEP = "Require exact owned-executable cleanup"
-RESOURCE_PLAN = "Plan frozen resource profiles"
-R23_RESOURCE_BRANCH = "ci/formal-candidate/r23-intel-deferred/"
-R23_RESOURCE_PROFILE = "macos-amd64-standard"
-R23_RESOURCE_RECORD = "Record the R23 Intel formal resource deferral"
 CANDIDATE_ACTION_JOBS = {
     "quality": {
         "Minimum Rust 1.85": ("Install MSRV",),
-        "Format, build, lint and docs": ("Audit locked dependencies against current RustSec advisories",),
+        "Format, build, lint and docs": ("Install Rust", "Audit locked dependencies against current RustSec advisories",),
     },
-    "engine": {
-        **{name: ("Require every applicable native suite and exact cleanup",) for name in NATIVE_TARGETS},
-        "windows-amd64-standard": (
-            "Verify one lost GUI reply and actual HTTP restoration on Windows AMD64",
-            "Require every applicable native suite and exact cleanup",
-        ),
-        "Fixed archive catalog (static, no engine execution)": (),
-        ENGINE_DIAGNOSTIC_PLAN: (
-            "Verify complete coverage and invalid-selection refusals",
-            "Keep complete ready/manual coverage and scope owned draft diagnosis",
+    "hygiene": {"hygiene": ("Test repository checks", "Check repository and history")},
+    "package": {
+        "Package, SemVer, clean consumer and 32-bit guard": (
+            "Freeze and bound the candidate archive",
+            "Prepare and self-test the pinned API checker",
+            "Require detection of controlled API removals",
+            "Compare minimal, default and all features with both pinned releases",
+            "Build clean MSRV consumers and exercise packaged examples",
+            "Verify storage cancellation on the frozen default consumer",
+            "Compile the 32-bit library including native TLS dependencies",
         ),
     },
-    "platforms": {
+    "platform": {
         **{f"Link legacy Windows Rust examples ({target}-win7-windows-msvc)":
-           ("Record the linked architecture and bytes without executing the examples",)
+           ("Link the default TLS managed and attached examples",
+            "Record the linked architecture and bytes without executing the examples",)
            for target in ("i686", "x86_64")},
-        **{name: (PLATFORM_CLEANUP_STEP, "Require every compatibility execution outcome")
+        **{name: (
+            "Compile all public targets and execute synthetic contracts in 32-bit Rust",
+            "Verify real management and synthetic file effects",
+            "Verify actual startup, cancellation, shutdown and state reuse",
+            "Verify real owned-host exit and exact process containment",
+            "Verify actual peer pause, resume and removal effects",
+            "Verify actual synthetic key-based sharing",
+            PLATFORM_CLEANUP_STEP, "Require every compatibility execution outcome",
+        )
            for name in ("linux-386-standard (x86 on x64 Linux)", "windows-386-standard (WOW64)")},
         **{f"linux-{arch}-standard (QEMU user emulation)":
-           (PLATFORM_CLEANUP_STEP, "Require all selected emulated outcomes and positive-inventory cases")
+           (
+               ("Require exact cleanup immediately after version calibration",
+                "Verify real public Rust management and synthetic file effects under emulation",
+                "Verify actual owned startup, cancellation, shutdown and state reuse under emulation",
+                "Require positive owned-core inventory and actual public host-exit effects")
+               if arch.startswith("arm") else
+               ("Verify actual management and synthetic file effects",
+                "Verify actual startup, cancellation, shutdown and state reuse",
+                "Require positive core inventory and actual owned host-exit effects")
+           ) + (PLATFORM_CLEANUP_STEP, "Require all selected emulated outcomes and positive-inventory cases")
            for arch in ("arm", "armv6", "armhf", "loong64", "ppc64le", "riscv64", "s390x",
                         "mips", "mipsle", "mips64", "mips64le")},
-        "Plan complete emulation or the exact owned MIPS diagnosis": (),
     },
     "resources": {
         **{f"Resource coverage ({name})": (
+            "Verify frozen preparation inputs before preparing the engine",
+            "Verify measurement quality and complete-group contracts",
+            "Retain actual counter resolution and balanced timer wakeup calibration",
             "Require complete fresh-process preparation on this actual profile",
             "Collect four formal and two independent original-order cycles",
             "Require frozen resource limits and exact candidate identity",
-            "Require exact owned-program cleanup",
+            "Confirm no exact task-owned test core remains",
             "Preserve sanitized raw measurements and immutable group records",
         ) + ((
             "Calibrate the Intel resident peak bounds against owned synthetic processes",
             "Remove the exact Intel observer build directory",
         ) if name == "macos-amd64-standard" else ()) for name in NATIVE_TARGETS},
-        RESOURCE_PLAN: ("Select the frozen resource profiles",),
     },
     "windows_amd64_packets": {
         "Build exact diskless Linux SDK peer and separate capture": (
+            "Verify the receiver drains queued traffic and rejects kernel drops",
             "Build guest counterpart with Rust 1.85 and the locked SDK tree",
             "Produce the private-test-application-only ISO and record its exact bytes",
         ),
@@ -126,23 +138,14 @@ def require(condition, message):
 def validate_package_binding(metadata):
     require(metadata["repository"] == "AresJef/verysync-sidecar", "unexpected repository")
     require(metadata["crate"] == "verysync-sidecar", "unexpected crate")
-    require(re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", metadata["version"]), "invalid version")
+    require(re.fullmatch(STABLE, metadata["version"]), "invalid version")
     for field, length in (("source", 40), ("tree", 40), ("package_sha256", 64)):
         require(re.fullmatch(f"[0-9a-f]{{{length}}}", metadata[field]), f"invalid {field}")
 
 
-def validate_metadata(metadata):
-    validate_package_binding(metadata)
-    require(metadata["version"] == "0.1.0-alpha.1",
-            "the historical alpha acceptance contract cannot authorize another release")
-    validate_publisher(metadata)
-    for field in ("native_run", "quality_run"):
-        require(type(metadata[field]) is int and metadata[field] > 0, f"invalid {field}")
-    require(isinstance(metadata["notes"], str) and 0 < len(metadata["notes"]) < 8000, "invalid notes")
-
-
 def validate_publisher(metadata):
-    require(metadata.get("publisher") == "AresJef" and metadata.get("publisher_id") == 448021,
+    require(metadata.get("publisher") == "AresJef" and type(metadata.get("publisher_id")) is int
+            and metadata["publisher_id"] == 448021,
             "unexpected publisher")
 
 
@@ -168,7 +171,7 @@ def public_package_member(relative):
     if root == "scripts":
         return relative.suffix == ".py" or name in (
             "scripts/trace-native-folder-opener.ps1", "scripts/storage-test-requirements.txt",
-            "scripts/run-windows-managed-permissions.ps1", "scripts/sdk-completion-cases.tsv",
+            "scripts/run-windows-managed-permissions.ps1",
         )
     if root == "docs":
         return (relative.parts[1] == "public" and len(relative.parts) > 2 and relative.suffix == ".md"
@@ -186,7 +189,7 @@ def validate_package(metadata, content):
     with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
         for member in archive:
             total_size += member.size
-            require(len(files) < 1000 and total_size <= 8 * 1024 * 1024,
+            require(len(files) < 999 and total_size <= 8 * 1024 * 1024,
                     "unpacked archive exceeds limit")
             filename = PurePosixPath(member.name)
             require(member.type in (tarfile.REGTYPE, tarfile.AREGTYPE)
@@ -209,7 +212,8 @@ def validate_package(metadata, content):
             files[raw] = data
     require(PACKAGE_REQUIRED <= files.keys(), "required source, manifest or license is missing from the archive")
     vcs = json.loads(files[".cargo_vcs_info.json"])
-    require(vcs["git"]["sha1"] == metadata["source"] and not vcs["git"].get("dirty", False),
+    require(vcs["git"]["sha1"] == metadata["source"] and vcs["git"].get("dirty", False) is False
+            and vcs.get("path_in_vcs", "") == "",
             "archive source differs or is dirty")
     manifest = tomllib.loads(files["Cargo.toml"].decode())
     require(manifest["package"]["name"] == metadata["crate"]
@@ -221,7 +225,7 @@ def verify_local_package(metadata, path):
     # Cargo rewrites Cargo.toml; Cargo.toml.orig and every other source input
     # retain the exact bytes checked into the candidate tree.
     def git(*arguments):
-        return subprocess.check_output(("git", *arguments), timeout=30)
+        return subprocess.check_output(("git", "--no-replace-objects", *arguments), timeout=30)
 
     root = Path(git("rev-parse", "--show-toplevel").decode().rstrip("\r\n"))
     require(Path.cwd() == root, "verify the local archive from the exact candidate checkout root")
@@ -231,7 +235,8 @@ def verify_local_package(metadata, path):
     with path.open("rb") as local:
         files = validate_package(metadata, local.read(PACKAGE_LIMIT + 1))
     package_name = f'{metadata["crate"]}-{metadata["version"]}'
-    with tempfile.TemporaryDirectory(prefix="verysync-package-reference-") as target:
+    Path("target").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir="target", prefix="verysync-package-reference-") as target:
         subprocess.run(
             ("cargo", "package", "--no-verify", "--locked", "--offline", "--target-dir", target),
             timeout=60, check=True,
@@ -267,80 +272,96 @@ def verify_local_package(metadata, path):
     return len(files)
 
 
-def validate_jobs(jobs, expected):
-    require(len(jobs) == len(expected) and {job["name"] for job in jobs} == expected,
-            "required job matrix differs")
-    require(all(job["status"] == "completed" and job["conclusion"] == "success" for job in jobs),
-            "required job is incomplete or unsuccessful")
-
-
-def validate_candidate_runs(metadata):
+def validate_metadata(metadata, require_fresh="none"):
     validate_package_binding(metadata)
-    require("deferred_formal_resource_profile" not in metadata
-            or metadata["deferred_formal_resource_profile"] == R23_RESOURCE_PROFILE,
-            "only the approved R23 Intel formal resource profile can be deferred")
-    runs = metadata.get("candidate_runs")
-    require(isinstance(runs, dict) and runs.keys() == ACTION_WORKFLOWS.keys(),
-            "candidate requires quality, engine, platform, formal resource and both Windows AMD64 and ARM64 packet runs")
-    for reference in runs.values():
-        require(isinstance(reference, dict) and reference.keys() == {"id", "attempt"}
-                and all(type(value) is int and value > 0 for value in reference.values()),
-                "candidate run requires a positive run ID and attempt number")
-    require(len({reference["id"] for reference in runs.values()}) == len(runs),
-            "candidate workflow run IDs must be distinct")
+    validate_publisher(metadata)
+    fields = {"repository", "crate", "version", "source", "tree", "package_sha256",
+              "publisher", "publisher_id", "candidate_runs", "reuse_baseline"}
+    require(metadata.keys() <= fields, "unexpected release metadata fields")
+    baseline = metadata.get("reuse_baseline")
+    if baseline is not None:
+        require(require_fresh != "all", "fresh runs required for all lanes")
+        require(isinstance(baseline, dict) and baseline.keys() == {"source", "tree", "version"}
+                and all(re.fullmatch("[0-9a-f]{40}", baseline[key]) for key in ("source", "tree"))
+                and re.fullmatch(STABLE, baseline["version"])
+                and baseline["version"].rsplit(".", 1)[0] == metadata["version"].rsplit(".", 1)[0]
+                and baseline["source"] != metadata["source"], "invalid reuse baseline")
+    runs = metadata["candidate_runs"]
+    require(isinstance(runs, dict) and runs.keys() == ACTION_WORKFLOWS.keys(), "expected eight lanes")
+    for lane, ref in runs.items():
+        require(isinstance(ref, dict) and ref.keys() - {"origin"} == {"id", "attempt"}
+                and all(type(ref[k]) is int and ref[k] > 0 for k in ("id", "attempt")),
+                "invalid run reference")
+        origin = ref.get("origin", "fresh")
+        require(origin == "fresh" or (origin == "reused" and lane in HEAVY and baseline is not None),
+                f"invalid origin for {lane}")
+    require(len({ref["id"] for ref in runs.values()}) == len(runs), "duplicate run ID")
     return runs
 
 
-def validate_candidate_run(metadata, workflow_path, workflow, reference, run):
-    repository = metadata["repository"]
-    require(workflow["path"] == workflow_path and run["workflow_id"] == workflow["id"]
-            and run["path"].split("@", 1)[0] == workflow_path,
-            "candidate run does not use the registered workflow")
-    candidate_workflow_paths = {f".github/workflows/{file}" for file in ACTION_WORKFLOWS.values()}
-    candidate_push = (run["event"] == "push" and workflow_path in candidate_workflow_paths
-                      and re.fullmatch(r"ci/formal-candidate/.+", run.get("head_branch") or ""))
-    require(run["id"] == reference["id"] and run["run_attempt"] == reference["attempt"]
-            and run["head_sha"] == metadata["source"]
-            and (run["event"] == "workflow_dispatch" or candidate_push)
-            and (run.get("repository") or {}).get("full_name") == repository
-            and (run.get("head_repository") or {}).get("full_name") == repository,
-            "candidate run source, repository, event or attempt differs")
-    require(run["status"] == "completed" and run["conclusion"] == "success",
-            "candidate workflow did not complete successfully")
-    if workflow_path == ".github/workflows/resource-collection.yml":
-        branch = run.get("head_branch") or ""
-        scoped_push = bool(candidate_push and branch.startswith(R23_RESOURCE_BRANCH)
-                           and branch != R23_RESOURCE_BRANCH)
-        declared = metadata.get("deferred_formal_resource_profile") == R23_RESOURCE_PROFILE
-        require(scoped_push == declared, "resource deferral must match the owned R23 candidate push")
+def plan(repo, baseline, candidate="HEAD", require_fresh="none"):
+    current = compute_release_digest(repo, candidate)
+    prior = compute_release_digest(repo, baseline)
+    result = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), "merge-base",
+                             "--is-ancestor", prior["source"], current["source"]])
+    require(result.returncode in (0, 1), "cannot check ancestry")
+    checks = {
+        "unstable_version": not all(re.fullmatch(STABLE, item["version"]) for item in (current, prior)),
+        "fresh_required": require_fresh == "all",
+        "same_commit": prior["source"] == current["source"],
+        "not_ancestor": result.returncode != 0,
+        "major_minor_changed": prior["version"].rsplit(".", 1)[0] != current["version"].rsplit(".", 1)[0],
+        "input_digest_changed": prior["input_digest"] != current["input_digest"],
+        "resource_input_digest_changed": prior["resource_input_digest"] != current["resource_input_digest"],
+    }
+    reasons = [key for key, failed in checks.items() if failed]
+    waves = [[*LIGHT, "engine"], list(HEAVY[1:])] if reasons else [list(LIGHT)]
+    fresh = [lane for wave in waves for lane in wave]
+    commands = {lane: f"gh workflow run {ACTION_WORKFLOWS[lane]} --repo AresJef/verysync-sidecar --ref <candidate-branch>"
+                for lane in fresh}
+    return {"tier": "tier1" if reasons else "tier0", "reasons": reasons,
+            "candidate": current, "baseline": prior, "fresh_lanes": fresh,
+            "reused_lanes": [] if reasons else list(HEAVY), "waves": waves, "commands": commands}
+
+
+def engine_jobs(repo, source):
+    raw = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "show",
+                                   f"{source}:.github/native-shards.json"])
+    manifest = json.loads(raw)
+    expand = runpy.run_path(str(Path(__file__).with_name("run-native-shard.py")))["expected_jobs"]
+    jobs = expand(manifest)
+    require(manifest["schema_version"] == 1 and manifest["workflow"] == ".github/workflows/engine-tests.yml" and len(jobs) == 29
+            and all(jobs.values()), "invalid native job roster")
+    return jobs
+
+
+def validate_candidate_run(metadata, lane, workflow, reference, run, source):
+    path = ".github/workflows/" + ACTION_WORKFLOWS[lane]
+    require(workflow["path"] == path and run["workflow_id"] == workflow["id"]
+            and run["path"].split("@", 1)[0] == path, "wrong registered workflow")
+    push = (lane in LIGHT and run["event"] == "push"
+            and re.fullmatch("main|ci/release/.+", run.get("head_branch") or ""))
+    require((run["event"] == "workflow_dispatch" or push)
+            and run["id"] == reference["id"] and run["run_attempt"] == reference["attempt"]
+            and run["head_sha"] == source and run["repository"]["full_name"] == metadata["repository"]
+            and (run.get("head_repository") or {}).get("full_name") == metadata["repository"]
+            and run["status"] == "completed" and run["conclusion"] == "success",
+            f"invalid candidate run for {lane}")
 
 
 def candidate_attempt_jobs(run_path, attempt):
-    jobs = []
-    total = None
-    page = 1
-    while total is None or len(jobs) < total:
-        response = github(f"{run_path}/attempts/{attempt}/jobs?per_page=100&page={page}")
-        if total is None:
-            total = response["total_count"]
-            require(type(total) is int and total > 0, "candidate workflow returned no jobs")
-        members = response["jobs"]
-        require(response["total_count"] == total and len(members) == min(100, total - len(jobs)),
-                "candidate workflow job list is incomplete or changed during retrieval")
-        jobs.extend(members)
-        page += 1
+    # The largest release lane has 29 jobs. A second page is never valid.
+    response = github(f"{run_path}/attempts/{attempt}/jobs?per_page=100&page=1")
+    total, jobs = response["total_count"], response["jobs"]
+    require(type(total) is int and isinstance(jobs, list) and 0 < total == len(jobs) <= 29,
+            "incomplete or unexpected job list")
     return jobs
 
 
 def validate_candidate_jobs(source, run_id, attempt, jobs, expected):
     require(len({job["id"] for job in jobs}) == len(jobs), "candidate workflow repeated a job ID")
-    required = {}
-    for job in jobs:
-        name = job["name"]
-        if name in expected:
-            require(name not in required, "candidate workflow repeated a required job")
-            required[name] = job
-    require(required.keys() == expected.keys(), "candidate workflow omitted a required job")
+    required = {job["name"]: job for job in jobs}
+    require(len(jobs) == len(expected) and required.keys() == expected.keys(), "job roster differs")
     for name, job in required.items():
         require(job["status"] == "completed" and job["conclusion"] == "success",
                 f"candidate job did not complete successfully: {name}")
@@ -354,91 +375,49 @@ def validate_candidate_jobs(source, run_id, attempt, jobs, expected):
                     f"candidate job did not complete a required step: {name} / {step}")
 
 
-def candidate_engine_diagnostics(repository, source):
-    """Bind every required diagnostic to the catalog at the candidate commit."""
-    entry = github(f"{repository}/contents/{ENGINE_DIAGNOSTIC_MANIFEST}?ref={source}")
-    require(entry["path"] == ENGINE_DIAGNOSTIC_MANIFEST and entry["type"] == "file"
-            and entry["encoding"] == "base64" and 0 < entry["size"] <= 1024 * 1024,
-            "candidate native diagnostic catalog is not a bounded exact file")
-    content = base64.b64decode("".join(entry["content"].split()), validate=True)
-    header = f"blob {len(content)}\0".encode("ascii")
-    require(len(content) == entry["size"] and hashlib.sha1(header + content).hexdigest() == entry["sha"],
-            "candidate native diagnostic catalog identity differs")
-    rows = json.loads(content)
-    require(isinstance(rows, list) and 0 < len(rows) <= 256,
-            "candidate native diagnostic catalog count is invalid")
-    required = {}
-    profiles = set()
-    for row in rows:
-        package, target = row["package"], row["target"]
-        label = row.get("label") or target
-        require(package in NATIVE_TARGETS | {"windows-386-standard"}
-                and all(isinstance(field, str) and re.fullmatch(r"[a-z0-9_-]+", field)
-                        for field in (target, label))
-                and isinstance(row["filter"], str) and bool(row["filter"]),
-                "candidate native diagnostic catalog has an invalid case")
-        name = f"Native helper diagnosis ({package} / {label})"
-        require(name not in required, f"candidate native diagnostic catalog repeated a case: {name}")
-        execution = ENGINE_DIAGNOSTIC_TARGET_STEPS.get(
-            target, ENGINE_DIAGNOSTIC_LABEL_STEPS.get(label, ENGINE_DIAGNOSTIC_TEST))
-        steps = [
-            "Explicitly prepare the matching fixed private core",
-            execution,
-            ENGINE_DIAGNOSTIC_CLEANUP,
-        ]
-        if target == "upgrade_engine":
-            steps += ["Require exact older owned-executable cleanup"]
-        if target == "ldap_trusted_ca_engine" or label == "trusted-https-identity":
-            steps += ["Remove only the exact prepared private LDAP certificate fixture"]
-        if label == "native-windows-sleep-prevention-policy":
-            steps += ["Require actual Windows requests, release boundary and complete data"]
-        required[name] = tuple(steps)
-        profiles.add(package)
-    require(profiles >= NATIVE_TARGETS, "candidate native diagnostic catalog omitted a standard profile")
-    return required
-
-
-def verify_candidate_actions(metadata):
-    runs = validate_candidate_runs(metadata)
+def verify_candidate_actions(metadata, repo="."):
+    runs = validate_metadata(metadata)
     repository = f'repos/{metadata["repository"]}'
-    commit = github(f'{repository}/git/commits/{metadata["source"]}')
-    require(commit["sha"] == metadata["source"] and commit["tree"]["sha"] == metadata["tree"],
-            "repository source or tree differs")
+    baseline = metadata.get("reuse_baseline")
+    source = metadata["source"]
+    if baseline:
+        proof = plan(repo, baseline["source"], source)
+        require(proof["tier"] == "tier0", f'reuse refused: {proof["reasons"]}')
+        for identity, actual in ((metadata, proof["candidate"]), (baseline, proof["baseline"])):
+            require(all(identity[k] == actual[k] for k in ("source", "tree", "version")),
+                    "local Git identity differs")
+        previous = baseline["source"]
+        compare = github(f"{repository}/compare/{previous}...{source}")
+        require(compare["status"] == "ahead" and compare["behind_by"] == 0
+                and compare["ahead_by"] > 0 and compare["merge_base_commit"]["sha"] == previous,
+                "GitHub ancestry differs")
+    for identity in (metadata, baseline):
+        if identity:
+            commit = github(f'{repository}/git/commits/{identity["source"]}')
+            require(commit["sha"] == identity["source"] and commit["tree"]["sha"] == identity["tree"],
+                    "repository source or tree differs")
     counts = {}
-    deferred = metadata.get("deferred_formal_resource_profile")
     for lane, filename in ACTION_WORKFLOWS.items():
         reference = runs[lane]
+        origin = reference.get("origin", "fresh")
+        tested = baseline["source"] if origin == "reused" else source
         workflow = github(f"{repository}/actions/workflows/{filename}")
         run_path = f'{repository}/actions/runs/{reference["id"]}'
-        workflow_path = f".github/workflows/{filename}"
-        validate_candidate_run(metadata, workflow_path, workflow, reference, github(run_path))
+        run = github(run_path)
+        validate_candidate_run(metadata, lane, workflow, reference, run, tested)
         jobs = candidate_attempt_jobs(run_path, reference["attempt"])
-        required = CANDIDATE_ACTION_JOBS[lane]
-        if lane == "engine":
-            diagnostics = candidate_engine_diagnostics(repository, metadata["source"])
-            require({job["name"] for job in jobs if job["name"].startswith("Native helper diagnosis (")}
-                    == diagnostics.keys(), "candidate native diagnostic job roster differs from its catalog")
-            required = required | diagnostics
-        if lane == "resources":
-            if deferred:
-                required = required.copy()
-                del required[f"Resource coverage ({deferred})"]
-                required[RESOURCE_PLAN] += (R23_RESOURCE_RECORD,)
-            require(len(jobs) == len(required), "resource job roster differs from the declared scope")
-        if lane in ("windows_amd64_packets", "windows_arm64_packets"):
-            require(len(jobs) == len(required), f"{lane} job roster differs from the registered workflow")
-        validate_candidate_jobs(metadata["source"], reference["id"], reference["attempt"], jobs, required)
-        validate_candidate_run(metadata, workflow_path, workflow, reference, github(run_path))
-        counts[lane] = {"id": reference["id"], "attempt": reference["attempt"],
-                        "required_jobs": len(required), "listed_jobs": len(jobs)}
-        if lane == "resources" and deferred:
-            counts[lane]["deferred_formal_resource_profiles"] = [deferred]
+        required = engine_jobs(repo, tested) if lane == "engine" else CANDIDATE_ACTION_JOBS[lane]
+        validate_candidate_jobs(tested, reference["id"], reference["attempt"], jobs, required)
+        validate_candidate_run(metadata, lane, workflow, reference, github(run_path), tested)
+        counts[lane] = {**reference, "origin": origin, "head_sha": tested,
+                        "required_jobs": len(required), "listed_jobs": len(jobs),
+                        "tested_at": run.get("run_started_at")}
     return counts
 
 
 def verify_candidate_preflight(metadata, package):
     """Bind a local Cargo archive and hosted validation to one candidate."""
-    validate_candidate_runs(metadata)
+    validate_metadata(metadata)
     count = verify_local_package(metadata, package)
     checked = verify_candidate_actions(metadata)
     return {
@@ -471,13 +450,18 @@ def github(path, payload=None, optional=False):
     args = ["gh", "api", "--method", "POST" if payload is not None else "GET", path]
     if payload is not None:
         args.extend(("--input", "-"))
-    result = subprocess.run(args, input=json.dumps(payload) if payload is not None else None,
-                            capture_output=True, text=True, timeout=45, check=False)
-    if result.returncode:
+    for delay in (0, 1, 2):
+        if delay:
+            time.sleep(delay)
+        result = subprocess.run(args, input=json.dumps(payload) if payload is not None else None,
+                                capture_output=True, text=True, timeout=45, check=False)
+        if not result.returncode:
+            return json.loads(result.stdout)
         if optional and "HTTP 404" in result.stderr:
             return None
-        raise RuntimeError(f"GitHub API request failed for {path}; no automatic mutation retry")
-    return json.loads(result.stdout)
+        if payload is not None or not re.search(r"HTTP 50[234]\b", result.stderr):
+            break
+    raise RuntimeError(f"GitHub API request failed for {path}")
 
 
 def verify_published_registry(metadata):
@@ -487,7 +471,13 @@ def verify_published_registry(metadata):
     owners = json.loads(public_bytes(f"https://crates.io/api/v1/crates/{crate}/owners"))["users"]
     require(any(owner.get("login") == metadata["publisher"] and owner.get("id") == metadata["publisher_id"]
                 for owner in owners), "intended publisher is not a current crate owner")
-    validate_package(metadata, public_bytes(f"https://static.crates.io/crates/{crate}/{crate}-{version}.crate"))
+    content = public_bytes(f"https://static.crates.io/crates/{crate}/{crate}-{version}.crate")
+    Path("target").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir="target") as folder:
+        package = Path(folder) / "registry.crate"
+        package.write_bytes(content)
+        verify_local_package(metadata, package)
+    require(observed.get("yanked") is False, "registry version unavailable")
     return observed
 
 
@@ -504,32 +494,11 @@ def verify_sparse_index(metadata):
 
 def verify_stable_registry(metadata, package):
     """Check the accepted source, hosted work and actual public registry bytes."""
-    validate_package_binding(metadata)
-    require(re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", metadata["version"]),
-            "a stable version in MAJOR.MINOR.PATCH form is required")
-    validate_publisher(metadata)
     candidate = verify_candidate_preflight(metadata, package)
-    observed = verify_published_registry(metadata)
-    require(observed.get("yanked") is False, "registry version is yanked or its availability is unknown")
+    verify_published_registry(metadata)
     verify_sparse_index(metadata)
     return {**candidate, "registry_verified": True, "sparse_index_verified": True,
             "version": metadata["version"]}
-
-
-def verify(metadata):
-    verify_published_registry(metadata)
-    repository = metadata["repository"]
-    commit = github(f'repos/{repository}/git/commits/{metadata["source"]}')
-    require(commit["tree"]["sha"] == metadata["tree"], "repository tree differs")
-    for field, expected in (("native_run", NATIVE_TARGETS), ("quality_run", QUALITY_JOBS)):
-        path = f'repos/{repository}/actions/runs/{metadata[field]}'
-        run = github(path)
-        require(run["head_sha"] == metadata["source"] and run["status"] == "completed"
-                and run["conclusion"] == "success" and run["repository"]["full_name"] == repository,
-                "accepted workflow source or outcome differs")
-        response = github(path + "/jobs?per_page=100")
-        require(response["total_count"] == len(response["jobs"]), "job list is incomplete")
-        validate_jobs(response["jobs"], expected)
 
 
 def tag_target(repository, tag):
@@ -542,7 +511,8 @@ def tag_target(repository, tag):
             return target["sha"]
         require(target["type"] == "tag", "unexpected tag target type")
         target = github(f'repos/{repository}/git/tags/{target["sha"]}')["object"]
-    raise ValueError("tag nesting exceeds limit")
+    require(target["type"] == "commit", "tag nesting exceeds limit")
+    return target["sha"]
 
 
 def verify_stable_release(metadata, package):
@@ -561,25 +531,39 @@ def verify_stable_release(metadata, package):
 
 
 def publish(metadata):
+    validate_metadata(metadata)
     repository, source = metadata["repository"], metadata["source"]
     require(os.environ.get("GITHUB_REPOSITORY") == repository
             and os.environ.get("GITHUB_REF") == "refs/heads/main"
-            and os.environ.get("GITHUB_EVENT_NAME") in ("push", "workflow_dispatch"),
+            and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch",
             "publication requires the explicit trusted main-branch workflow")
+    checkout = subprocess.check_output(["git", "--no-replace-objects", "rev-parse", "HEAD", "HEAD^{tree}"],
+                                       text=True).splitlines()
+    require(checkout == [source, metadata["tree"]], "checkout differs")
+    runs = verify_candidate_actions(metadata)
+    verify_published_registry(metadata)
+    verify_sparse_index(metadata)
+    lines = [f"Source `{source}`", f'Package SHA-256 `{metadata["package_sha256"]}`', "",
+             f'[crates.io](https://crates.io/crates/{metadata["crate"]}/{metadata["version"]})', ""]
+    for lane, run in runs.items():
+        link = f'https://github.com/{repository}/actions/runs/{run["id"]}/attempts/{run["attempt"]}'
+        lines.append(f'- [{lane}]({link}) {run["origin"]} on `{run["head_sha"]}`')
+        if run["origin"] == "reused" and lane in ("platform", "windows_amd64_packets"):
+            environment = "QEMU" if lane == "platform" else "Alpine"
+            require(run["tested_at"], "missing historical run date")
+            lines.append(f'  {environment} host system packages reflect the baseline '
+                         f'`{run["head_sha"]}` run on {run["tested_at"][:10]}.')
+    notes = "\n".join(lines)
     tag = "v" + metadata["version"]
+    release = github(f"repos/{repository}/releases/tags/{tag}", optional=True)
     target = tag_target(repository, tag)
     require(target in (None, source), "existing tag points to another source; never move it")
     if target is None:
+        require(release is None, "existing release has no matching tag")
         github(f"repos/{repository}/git/refs", {"ref": "refs/tags/" + tag, "sha": source})
     require(tag_target(repository, tag) == source, "tag source verification failed")
-    notes = (metadata["notes"] + f'\n\nSource: `{source}`\n\n'
-             f'Package SHA-256: `{metadata["package_sha256"]}`\n\n'
-             f'[crates.io](https://crates.io/crates/{metadata["crate"]}/{metadata["version"]}) | '
-             f'[Native validation](https://github.com/{repository}/actions/runs/{metadata["native_run"]}) | '
-             f'[Quality validation](https://github.com/{repository}/actions/runs/{metadata["quality_run"]})')
     desired = {"tag_name": tag, "target_commitish": source, "name": tag, "body": notes,
                "draft": False, "prerelease": "-" in metadata["version"], "make_latest": "false"}
-    release = github(f"repos/{repository}/releases/tags/{tag}", optional=True)
     if release is None:
         release = github(f"repos/{repository}/releases", desired)
     require(all(release[key] == desired[key] for key in ("tag_name", "body", "draft", "prerelease")),
@@ -588,9 +572,16 @@ def publish(metadata):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--metadata", type=Path, default=Path("releases/crates-io-release.json"),
-                        help="path to the metadata for the specific package and source")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--repo", type=Path, default=Path("."))
+    parser.add_argument("--require-fresh", choices=("all", "none"), default="none")
+    if sys.argv[1:2] == ["plan"]:
+        parser.add_argument("--baseline", required=True)
+        parser.add_argument("--candidate", default="HEAD")
+        args = parser.parse_args(sys.argv[2:])
+        print(json.dumps(plan(args.repo, args.baseline, args.candidate, args.require_fresh)))
+        return
+    parser.add_argument("--metadata", type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check-metadata", action="store_true", help="check this release metadata locally")
     mode.add_argument("--check-package", type=Path, metavar="LOCAL_CRATE", help="verify the local package contents and checksum")
@@ -601,10 +592,16 @@ def main():
                       help="read the public stable crate, sparse index and bound candidate runs")
     mode.add_argument("--verify-stable-release", type=Path, metavar="LOCAL_CRATE",
                       help="also verify the published stable GitHub tag and release")
-    mode.add_argument("--verify", action="store_true", help="verify the uploaded package and its recorded release information")
     mode.add_argument("--publish", action="store_true", help="create the recorded GitHub release from the authorized main-branch workflow")
     args = parser.parse_args()
-    metadata = json.loads(args.metadata.read_text())
+    if args.metadata:
+        metadata = json.loads(args.metadata.read_text(encoding="utf-8"))
+    elif args.publish:
+        metadata = json.loads(os.environ["RELEASE_METADATA_JSON"])
+    else:
+        parser.error("--metadata is required")
+    if not args.check_package:
+        validate_metadata(metadata, args.require_fresh)
     if args.check_package is not None:
         validate_package_binding(metadata)
         count = verify_local_package(metadata, args.check_package)
@@ -613,7 +610,7 @@ def main():
                           "packaged_files": count}))
         return
     if args.check_actions:
-        checked = verify_candidate_actions(metadata)
+        checked = verify_candidate_actions(metadata, args.repo)
         print(json.dumps({"candidate_actions_verified": True, "source": metadata["source"],
                           "tree": metadata["tree"], "runs": checked}))
         return
@@ -626,16 +623,15 @@ def main():
     if args.verify_stable_release is not None:
         print(json.dumps(verify_stable_release(metadata, args.verify_stable_release)))
         return
-    validate_metadata(metadata)
     if args.check_metadata:
-        print("Release metadata shape checked; registry/effect/publication gates have not run.")
-        return
-    verify(metadata)
-    print(json.dumps({"registry_and_source_verified": True, "source": metadata["source"],
-                      "package_sha256": metadata["package_sha256"]}))
-    if args.publish:
+        print(json.dumps({"metadata_verified": True}))
+    else:
         publish(metadata)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError, tarfile.TarError,
+            subprocess.SubprocessError) as error:
+        sys.exit(f"Release verification failed: {error}")

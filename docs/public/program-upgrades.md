@@ -21,6 +21,15 @@ Select a locally available official archive and its matching catalog entry.
 The archive must stay unchanged while the SDK reads it. Use a dedicated
 managed executable and keep a normal stopped-state backup before upgrading.
 
+For availability, use `query_kernel_upgrade` with a finite operation deadline.
+Enable `Client::with_transient_read_retries` to allow one extra read after an
+eligible timeout or connection failure. Inspect the first failure and final
+attempt in the report. HTTP 500 responses and modifying requests receive no
+automatic retry. Before a write, save the device identity, target digest and
+backup location. Retain the operation receipt. After an interrupted write,
+check the original process, executable digest and authenticated identity
+before deciding whether to resume startup or restore state.
+
 `install_kernel_upgrade` submits at most one upload. It waits for the original
 owner to exit and verifies the executable on disk against the target digest.
 A verified installation can be reported even if the upload reply was lost.
@@ -282,10 +291,17 @@ explicit outcome reconciliation.
 
 Native acceptance uses writable copies of fixed official v2.33.1 programs and
 already SHA-verified v2.33.2 archives, independent identities and synthetic data.
-The upgrade test proxy explicitly permits end-to-end TLS only to the genuine
-official metadata host and serves the exact verified baseline archive locally.
-It reports this external metadata exception accurately. This is not a public
-Internet asset-delivery, WAN, minimum-OS or arbitrary-version compatibility test.
+The required provider test serves controlled metadata on loopback with
+`--serve-controlled-upgrade-metadata` and pinned official signed archives
+with `--serve-pinned-upgrade-archive`. The proxy must record controlled
+requests and zero official metadata connections. Check the actual executable
+and authenticated restart separately from the HTTP or CLI reply.
+
+For a dated observation of the official feed, manually dispatch the engine
+workflow with `probe_live_upgrade_metadata` enabled. This selects
+`--allow-upgrade-metadata` in place of controlled metadata and keeps the
+archive local. Record the feed date, target and refusals separately. This
+probe cannot establish public asset delivery or replace the controlled gate.
 
 ## Keep a receipt for the attempt
 
