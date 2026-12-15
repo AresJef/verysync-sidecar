@@ -31,6 +31,25 @@ class ProxyContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "controlled metadata requires"):
                     HELPER.main()
 
+    def test_tracker_override_counts_as_official_tunnel(self):
+        class TrackerProxy(HELPER.BlockedProxy):
+            def upgrade_metadata_target(self, method, target):
+                if method == "CONNECT" and target == "control.verysync.cn:443":
+                    return ("control.verysync.cn", 443)
+                return None
+
+        with TrackerProxy(upgrade_metadata=True) as proxy:
+            client, request = socket.socketpair()
+            upstream, peer = socket.socketpair()
+            with client, request, upstream, peer:
+                client.sendall(b"CONNECT control.verysync.cn:443 HTTP/1.1\r\n\r\n")
+                client.shutdown(socket.SHUT_WR)
+                with patch.object(socket, "create_connection", return_value=upstream) as connect:
+                    HELPER.BlockRequest(request, ("127.0.0.1", 0), proxy)
+                self.assertEqual(proxy.upgrade_connections, 1)
+                self.assertEqual(proxy.controlled_upgrade_metadata_connections, 0)
+                connect.assert_called_once_with(("control.verysync.cn", 443), timeout=10)
+
     def test_controlled_metadata_loopback_tls_and_cleanup(self):
         with HELPER.BlockedProxy() as proxy:
             worker = threading.Thread(target=proxy.serve_forever, args=(0.01,), daemon=True)
@@ -40,7 +59,10 @@ class ProxyContracts(unittest.TestCase):
                     if HELPER.os.name != "nt":
                         self.assertEqual(cert.parent.stat().st_mode & 0o777, 0o700)
                     target = ("127.0.0.1", proxy.controlled_upgrade_metadata_port)
-                    self.assertEqual(proxy.upgrade_metadata_target("CONNECT", "upgrades.verysync.cn:443"), target)
+                    self.assertEqual(
+                        proxy.controlled_upgrade_metadata_target("CONNECT", "upgrades.verysync.cn:443"), target
+                    )
+                    self.assertIsNone(proxy.upgrade_metadata_target("CONNECT", "upgrades.verysync.cn:443"))
                     context = ssl.create_default_context(cafile=str(cert))
                     for method, path, status in (("GET", "/meta.json", 200), ("GET", "/other", 404),
                                                  ("POST", "/meta.json", 404)):

@@ -405,10 +405,14 @@ class BlockedProxy(socketserver.ThreadingTCPServer):
         except (OSError, ValueError, TypeError, AttributeError):
             return None
 
+    def controlled_upgrade_metadata_target(self, method, target):
+        if (self.controlled_upgrade_metadata_port is not None
+                and method == "CONNECT" and target == "upgrades.verysync.cn:443"):
+            return ("127.0.0.1", self.controlled_upgrade_metadata_port)
+        return None
+
     def upgrade_metadata_target(self, method, target):
         if self.controlled_upgrade_metadata_port is not None:
-            if method == "CONNECT" and target == "upgrades.verysync.cn:443":
-                return ("127.0.0.1", self.controlled_upgrade_metadata_port)
             return None
         if not self.upgrade_metadata or method != "CONNECT":
             return None
@@ -458,8 +462,8 @@ class BlockRequest(socketserver.StreamRequestHandler):
         except ValueError:
             host = None
         port = self.server.private_discovery_port(method, parts[1])
-        metadata = self.server.upgrade_metadata_target(method, parts[1])
-        official = metadata == ("upgrades.verysync.cn", 443)
+        controlled = self.server.controlled_upgrade_metadata_target(method, parts[1])
+        official = None if controlled is not None else self.server.upgrade_metadata_target(method, parts[1])
         pinned = self.server.pinned_archive(method, parts[1])
         if pinned is not None:
             remaining = 16384
@@ -494,7 +498,7 @@ class BlockRequest(socketserver.StreamRequestHandler):
             except (OSError, ValueError):
                 return
             return
-        if port is not None or metadata is not None:
+        if port is not None or controlled is not None or official is not None:
             # Consume bounded CONNECT headers before switching to raw TLS bytes.
             remaining = 16384
             while remaining > 0:
@@ -522,7 +526,7 @@ class BlockRequest(socketserver.StreamRequestHandler):
                     else:
                         self.server.upgrade_tunnels_omitted += 1
             try:
-                target = metadata or ("127.0.0.1", port)
+                target = controlled or official or ("127.0.0.1", port)
                 with socket.create_connection(target, timeout=10 if official else 2) as upstream:
                     if tunnel is not None:
                         with self.server.guard:
@@ -533,7 +537,7 @@ class BlockRequest(socketserver.StreamRequestHandler):
                     with self.server.guard:
                         if official:
                             self.server.upgrade_connections += 1
-                        elif metadata:
+                        elif controlled:
                             self.server.controlled_upgrade_metadata_connections += 1
                         else:
                             self.server.forwarded += 1
