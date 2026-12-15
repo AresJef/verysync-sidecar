@@ -58,6 +58,9 @@ def validate_case(case, shard, platforms):
         require(target not in {"download_engine", "upgrade_engine", "wallpaper_engine"}
                 and kind != "official_tracker" and args in ([], ["--allow-private-discovery"]),
                 "external case outside external-egress")
+    if kind == "isolated_cargo_test" and target == "upgrade_engine":
+        require(args == ["--serve-controlled-upgrade-metadata", "--serve-pinned-upgrade-archive"],
+                "upgrade gate requires controlled metadata and pinned archive")
     if kind == "upgrade_recovery_consumer":
         require(not args and case["test_filter"] == "native_same_attempt_observes", "invalid recovery selector")
     if kind == "upgrade_blocked_cli":
@@ -113,7 +116,7 @@ def matrix(data):
     return {"include": rows}
 
 
-def select(data, package, shard_id):
+def select(data, package, shard_id, live_upgrade_metadata=False):
     rows = matrix(data)["include"]
     require(any(r["package"] == package and r["shard"] == shard_id for r in rows),
             "unknown platform or shard")
@@ -125,6 +128,8 @@ def select(data, package, shard_id):
         if package not in case.get("platforms", [package]) or platform["os"] not in case.get("os", [platform["os"]]):
             continue
         resolved = dict(case)
+        if live_upgrade_metadata and case["kind"] == "isolated_cargo_test" and case["target"] == "upgrade_engine":
+            resolved["args"] = ["--allow-upgrade-metadata", "--serve-pinned-upgrade-archive"]
         resolved["env"] = {**case.get("env", {}), **case.get(prefix + "env", {})}
         resolved["witnesses"] = case.get("witnesses", []) + case.get(prefix + "witnesses", [])
         resolved["allowed_ignored_helpers"] = (case.get("allowed_ignored_helpers", [])
@@ -258,6 +263,16 @@ def precompile(cases, toolchain, system, temp):
         subprocess.run(command, cwd=directory, check=True)
 
 
+def check_controlled_metadata(report):
+    require(report["controlled_upgrade_metadata_enabled"] is True
+            and report["loopback_only"] is True
+            and report["external_forwarding_implemented"] is False
+            and report["official_upgrade_metadata_connections"] == 0
+            and report["controlled_upgrade_metadata_connections"] > 0
+            and report["controlled_upgrade_metadata_served"] > 0,
+            "controlled upgrade metadata witness missing or inconsistent")
+
+
 def run_case(case, platform, toolchain, temp, evidence):
     kind, target = case["kind"], case["target"]
     env = os.environ.copy()
@@ -315,6 +330,8 @@ def run_case(case, platform, toolchain, temp, evidence):
                 args += ["--upgrade-process-trace", str(trace)]
         subprocess.run([python, "scripts/" + script, "--toolchain", toolchain, *args,
                         "--evidence-dir", str(evidence)], env=env, check=True)
+        if "--serve-controlled-upgrade-metadata" in args:
+            check_controlled_metadata(json.loads((evidence / "proxy-observations.json").read_text(encoding="utf-8")))
         if kind == "lifetime_probe":
             log = evidence / f"mechanism-{platform['os']}.log"
             check_probe_runs(log.read_text(encoding="utf-8"), case["runs"][platform["os"]])
@@ -348,6 +365,7 @@ def main():
     mode.add_argument("--watch-limit-log", type=Path)
     parser.add_argument("--platform")
     parser.add_argument("--shard")
+    parser.add_argument("--live-upgrade-metadata", action="store_true")
     args = parser.parse_args()
     if args.watch_limit_log:
         check_watch_limit(args.watch_limit_log.read_text(encoding="utf-8"))
@@ -356,7 +374,7 @@ def main():
     if args.matrix:
         print("matrix=" + json.dumps(matrix(data), separators=(",", ":")))
         return
-    platform, cases = select(data, args.platform, args.shard)
+    platform, cases = select(data, args.platform, args.shard, args.live_upgrade_metadata)
     if args.shard == "core-lifecycle":
         for name in ("MANAGED", "RECOVERY", "OBSERVATION", "PREVIEW", "PREFLIGHT", "REOPEN_RECEIPT"):
             require(Path(os.environ[f"VERYSYNC_TEST_{name}_EXAMPLE"]).is_file(), "missing package example")

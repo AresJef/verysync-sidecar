@@ -1,9 +1,11 @@
 """Real loopback safety/credential controls for the explicit test-only proxy."""
+import http.client
 import importlib.util
 import io
 import json
 from pathlib import Path
 import socket
+import ssl
 import struct
 import sys
 import tempfile
@@ -20,6 +22,64 @@ SPEC.loader.exec_module(HELPER)
 
 
 class ProxyContracts(unittest.TestCase):
+    def test_controlled_metadata_requires_exclusive_pinned_mode(self):
+        argv = [str(SOURCE), "--toolchain", "synthetic", "--test-target", "upgrade_engine",
+                "--evidence-dir", "unused", "--serve-controlled-upgrade-metadata"]
+        for flags in ([], ["--serve-pinned-upgrade-archive", "--allow-upgrade-metadata"],
+                      ["--serve-pinned-upgrade-archive", "--blocked-upgrade-check"]):
+            with self.subTest(flags=flags), patch.object(sys, "argv", argv + flags):
+                with self.assertRaisesRegex(ValueError, "controlled metadata requires"):
+                    HELPER.main()
+
+    def test_controlled_metadata_loopback_tls_and_cleanup(self):
+        with HELPER.BlockedProxy() as proxy:
+            worker = threading.Thread(target=proxy.serve_forever, args=(0.01,), daemon=True)
+            worker.start()
+            try:
+                with HELPER.controlled_metadata(proxy) as cert:
+                    if HELPER.os.name != "nt":
+                        self.assertEqual(cert.parent.stat().st_mode & 0o777, 0o700)
+                    target = ("127.0.0.1", proxy.controlled_upgrade_metadata_port)
+                    self.assertEqual(proxy.upgrade_metadata_target("CONNECT", "upgrades.verysync.cn:443"), target)
+                    context = ssl.create_default_context(cafile=str(cert))
+                    for method, path, status in (("GET", "/meta.json", 200), ("GET", "/other", 404),
+                                                 ("POST", "/meta.json", 404)):
+                        client = http.client.HTTPSConnection(*proxy.server_address, context=context, timeout=5)
+                        client.set_tunnel("upgrades.verysync.cn", 443)
+                        try:
+                            client.request(method, path)
+                            response = client.getresponse()
+                            self.assertEqual(response.status, status)
+                            body = response.read()
+                            if status == 200:
+                                self.assertEqual(response.getheader("Content-Type"), "application/json")
+                                feed = json.loads(body)
+                        finally:
+                            client.close()
+                    assets = []
+                    for platform in ("linux-amd64", "linux-arm64", "macos-amd64", "macos-arm64", "windows-amd64"):
+                        extension = "tar.gz" if platform.startswith("linux") else "zip"
+                        name = f"verysync-{platform}-v2.33.2.{extension}"
+                        url = f"http://dl-cn.verysync.com/releases/v2.33.2/{name}"
+                        assets.append({"name": name, "url": url, "browser_download_url": url})
+                    self.assertEqual(feed, [{"tag_name": "v2.33.2", "prerelease": False, "assets": assets}])
+                    for host in ("cdn.jsdelivr.net", "raw.githubusercontent.com", "unexpected.invalid"):
+                        with socket.create_connection(proxy.server_address, timeout=2) as client:
+                            client.sendall(f"CONNECT {host}:443 HTTP/1.1\r\n\r\n".encode())
+                            self.assertTrue(client.recv(4096).startswith(b"HTTP/1.1 501"))
+                        self.assertEqual(proxy.observed["CONNECT", host], 1)
+                    self.assertEqual(proxy.upgrade_connections, 0)
+                    self.assertEqual(proxy.upgrade_tunnels, [])
+                    self.assertEqual(proxy.forwarded, 0)
+                    self.assertEqual(proxy.controlled_upgrade_metadata_connections, 3)
+                    self.assertEqual(proxy.controlled_upgrade_metadata_served, 1)
+                self.assertFalse(cert.parent.exists())
+                with self.assertRaises(OSError):
+                    socket.create_connection(target, timeout=1)
+            finally:
+                proxy.shutdown()
+                worker.join()
+
     def test_unicode_output_survives_legacy_console_and_preserves_failed_exit(self):
         # Only the subprocess is synthetic. The real wrapper, UTF-8 log file,
         # console forwarding, private proxy and failure report all execute.

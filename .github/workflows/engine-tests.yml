@@ -2,6 +2,11 @@ name: Engine fixture
 
 on:
   workflow_dispatch:
+    inputs:
+      probe_live_upgrade_metadata:
+        description: 'Run on-demand live upgrades.verysync.cn probe instead of controlled loopback metadata'
+        type: boolean
+        default: false
   pull_request:
     paths-ignore: ['docs/**', '**/*.md']
 
@@ -141,7 +146,9 @@ jobs:
             printf '%s\n' "$strace_dir/unpacked/usr/bin" >> "$GITHUB_PATH"
           fi
       - name: Verify native shard
-        run: python -B .github/scripts/run-native-shard.py --platform "${{ matrix.package }}" --shard "${{ matrix.shard }}"
+        run: >-
+          python -B .github/scripts/run-native-shard.py --platform "${{ matrix.package }}" --shard "${{ matrix.shard }}"
+          ${{ github.event_name == 'workflow_dispatch' && inputs.probe_live_upgrade_metadata && matrix.shard == 'external-egress' && '--live-upgrade-metadata' || '' }}
       - name: Check owned engine cleanup
         if: always()
         run: python scripts/prepare-test-engine.py check-cleanup

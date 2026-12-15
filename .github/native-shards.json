@@ -492,7 +492,7 @@
           "kind": "isolated_cargo_test",
           "target": "upgrade_engine",
           "args": [
-            "--allow-upgrade-metadata",
+            "--serve-controlled-upgrade-metadata",
             "--serve-pinned-upgrade-archive"
           ],
           "allowed_ignored_helpers": [

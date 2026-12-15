@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, nullcontext
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
@@ -12,9 +14,11 @@ import select
 import shutil
 import socket
 import socketserver
+import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
@@ -277,6 +281,84 @@ def finish_browser_actors(directory):
             "detached_pid_alive_before_outer_cleanup": detached_alive,
             "every_actor_native_exit_observed": True, "observer_outside_browser_sandbox": True}
 
+def controlled_metadata_payload():
+    releases = Path(__file__).resolve().parents[1] / "releases"
+    binaries = json.loads((releases / "verysync-v2.33.2-standard-binaries.json").read_text(encoding="utf-8"))
+    catalog = json.loads((releases / "verysync-v2.33.2.json").read_text(encoding="utf-8"))
+    packages = {p["id"]: p for p in catalog["packages"]}
+    assets = []
+    # The Windows ARM64 binary exists, but the upgrade feed lacks its asset.
+    hashes = {p["id"]: p["archive_sha256"] for p in binaries["packages"]}
+    for platform in ("linux-amd64", "linux-arm64", "macos-amd64", "macos-arm64", "windows-amd64"):
+        package = packages[platform + "-standard"]
+        if package["sha256"] != hashes[package["id"]]:
+            raise ValueError("upgrade catalog archive mismatch")
+        name = package["filename"]
+        url = f"http://dl-cn.verysync.com/releases/v2.33.2/{name}"
+        assets.append({"name": name, "url": url, "browser_download_url": url})
+    return json.dumps([{"tag_name": "v2.33.2", "prerelease": False, "assets": assets}]).encode()
+
+
+class MetadataRequest(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send_error(self, code, *args):
+        # BaseHTTPRequestHandler dispatches unsupported methods to 501.
+        super().send_error(404 if code == 501 else code)
+
+    def do_GET(self):
+        if self.path != "/meta.json":
+            self.send_error(404)
+            return
+        payload = self.server.payload
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+        with self.server.proxy.guard:
+            self.server.proxy.controlled_upgrade_metadata_served += 1
+
+
+@contextmanager
+def controlled_metadata(proxy):
+    openssl = shutil.which("openssl")
+    if not openssl and os.name == "nt":
+        for candidate in (r"C:\Program Files\Git\usr\bin\openssl.exe", "/usr/bin/openssl"):
+            if Path(candidate).is_file():
+                openssl = candidate
+                break
+    if not openssl:
+        raise ValueError("OpenSSL is required for controlled upgrade metadata")
+    with tempfile.TemporaryDirectory(prefix="upgrade-metadata-") as directory:
+        root = Path(directory)
+        cert, key = root / "cert.pem", root / "key.pem"
+        config = root / "openssl.cnf"
+        config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=extensions\n"
+                          "[dn]\n[extensions]\nsubjectAltName=DNS:upgrades.verysync.cn,"
+                          "DNS:localhost,IP:127.0.0.1\n", encoding="ascii")
+        subprocess.run([openssl, "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-days", "1", "-config", str(config), "-subj", "/CN=upgrades.verysync.cn",
+                        "-keyout", str(key), "-out", str(cert)], check=True, timeout=30,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), MetadataRequest) as server:
+            server.payload = controlled_metadata_payload()
+            server.proxy = proxy
+            server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+            proxy.controlled_upgrade_metadata_port = server.server_port
+            thread = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
+            thread.start()
+            try:
+                yield cert
+            finally:
+                server.shutdown()
+                thread.join()
+                proxy.controlled_upgrade_metadata_port = None
+
+
 class BlockedProxy(socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = False
@@ -290,6 +372,9 @@ class BlockedProxy(socketserver.ThreadingTCPServer):
         self.discovery_token = discovery_token
         self.forwarded = 0
         self.upgrade_metadata = upgrade_metadata
+        self.controlled_upgrade_metadata_port = None
+        self.controlled_upgrade_metadata_connections = 0
+        self.controlled_upgrade_metadata_served = 0
         self.upgrade_connections = 0
         self.upgrade_tunnels = []
         self.upgrade_tunnels_omitted = 0
@@ -321,6 +406,10 @@ class BlockedProxy(socketserver.ThreadingTCPServer):
             return None
 
     def upgrade_metadata_target(self, method, target):
+        if self.controlled_upgrade_metadata_port is not None:
+            if method == "CONNECT" and target == "upgrades.verysync.cn:443":
+                return ("127.0.0.1", self.controlled_upgrade_metadata_port)
+            return None
         if not self.upgrade_metadata or method != "CONNECT":
             return None
         try:
@@ -369,7 +458,8 @@ class BlockRequest(socketserver.StreamRequestHandler):
         except ValueError:
             host = None
         port = self.server.private_discovery_port(method, parts[1])
-        official = self.server.upgrade_metadata_target(method, parts[1])
+        metadata = self.server.upgrade_metadata_target(method, parts[1])
+        official = metadata == ("upgrades.verysync.cn", 443)
         pinned = self.server.pinned_archive(method, parts[1])
         if pinned is not None:
             remaining = 16384
@@ -404,7 +494,7 @@ class BlockRequest(socketserver.StreamRequestHandler):
             except (OSError, ValueError):
                 return
             return
-        if port is not None or official is not None:
+        if port is not None or metadata is not None:
             # Consume bounded CONNECT headers before switching to raw TLS bytes.
             remaining = 16384
             while remaining > 0:
@@ -416,9 +506,7 @@ class BlockRequest(socketserver.StreamRequestHandler):
                     return
             else:
                 return
-            # Discovery is routed only to its owned fixture. Upgrade metadata
-            # is an explicit exception to one genuine TLS host; TLS stays end to
-            # end and every other external host remains blocked.
+            # Only the live probe records provider tunnel timings.
             started = time.monotonic()
             tunnel = None
             outcome = "relay_deadline"
@@ -434,7 +522,7 @@ class BlockRequest(socketserver.StreamRequestHandler):
                     else:
                         self.server.upgrade_tunnels_omitted += 1
             try:
-                target = official or ("127.0.0.1", port)
+                target = metadata or ("127.0.0.1", port)
                 with socket.create_connection(target, timeout=10 if official else 2) as upstream:
                     if tunnel is not None:
                         with self.server.guard:
@@ -445,6 +533,8 @@ class BlockRequest(socketserver.StreamRequestHandler):
                     with self.server.guard:
                         if official:
                             self.server.upgrade_connections += 1
+                        elif metadata:
+                            self.server.controlled_upgrade_metadata_connections += 1
                         else:
                             self.server.forwarded += 1
                     deadline = time.monotonic() + 30
@@ -479,6 +569,9 @@ class BlockRequest(socketserver.StreamRequestHandler):
             if key not in self.server.observed and len(self.server.observed) >= 63:
                 key = ("other", "overflow")
             self.server.observed[key] = self.server.observed.get(key, 0) + 1
+        if self.server.controlled_upgrade_metadata_port is not None:
+            self.wfile.write(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return
         self.wfile.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 
 
@@ -523,6 +616,8 @@ def main():
                          help="run this exact Cargo test name; repeat to select multiple cases")
     parser.add_argument("--allow-private-discovery", action="store_true",
                         help="route only allowlisted discovery CONNECTs to a nonce-selected loopback fixture")
+    parser.add_argument("--serve-controlled-upgrade-metadata", action="store_true",
+                        help="serve the pinned upgrade feed over loopback TLS")
     parser.add_argument("--allow-upgrade-metadata", action="store_true",
                         help="allow genuine end-to-end TLS only to upgrades.verysync.cn:443")
     parser.add_argument("--serve-pinned-upgrade-archive", action="store_true",
@@ -538,6 +633,10 @@ def main():
         raise ValueError("a test filter requires an explicit Cargo test target")
     if args.allow_private_discovery and args.test_target != "network":
         raise ValueError("private discovery routing is restricted to the explicit network suite")
+    if args.serve_controlled_upgrade_metadata and (
+        args.allow_upgrade_metadata or args.blocked_upgrade_check or not args.serve_pinned_upgrade_archive
+    ):
+        raise ValueError("controlled metadata requires the pinned archive and excludes live or blocked checks")
     if args.blocked_upgrade_check and (
         args.test_target != "upgrade_engine"
         or args.test_filter != "stopped_cli_blocked_check"
@@ -600,7 +699,9 @@ def main():
             raise ValueError("pinned upgrade archive differs before testing")
         upgrade_archive = archive, package
     with BlockedProxy(discovery_file, discovery_token, args.allow_upgrade_metadata,
-                      upgrade_archive) as proxy:
+                      upgrade_archive) as proxy, (
+        controlled_metadata(proxy) if args.serve_controlled_upgrade_metadata else nullcontext()
+    ):
         server = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         server.start()
         env = os.environ.copy()
@@ -716,7 +817,11 @@ def main():
             upgrade_tunnels_omitted = proxy.upgrade_tunnels_omitted
         report = {"scope": "test-only HTTP proxy observations; not an OS-wide no-egress proof",
                   "loopback_only": not args.allow_upgrade_metadata, "listener_loopback_only": True,
-                  "forwarding_implemented": args.allow_private_discovery or args.allow_upgrade_metadata,
+                  "forwarding_implemented": (args.allow_private_discovery or args.allow_upgrade_metadata
+                                             or args.serve_controlled_upgrade_metadata),
+                  "controlled_upgrade_metadata_enabled": args.serve_controlled_upgrade_metadata,
+                  "controlled_upgrade_metadata_connections": proxy.controlled_upgrade_metadata_connections,
+                  "controlled_upgrade_metadata_served": proxy.controlled_upgrade_metadata_served,
                   "external_forwarding_implemented": args.allow_upgrade_metadata,
                   "official_upgrade_metadata_host": "upgrades.verysync.cn:443" if args.allow_upgrade_metadata else None,
                   "official_upgrade_metadata_connections": proxy.upgrade_connections,

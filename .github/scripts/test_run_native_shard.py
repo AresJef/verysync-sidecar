@@ -30,6 +30,32 @@ class NativeShards(unittest.TestCase):
     def cases(self, package, shard):
         return NATIVE.select(self.data, package, shard)[1]
 
+    def test_live_upgrade_feed_requires_manual_override(self):
+        workflow = (NATIVE.ROOT / self.data["workflow"]).read_text()
+        self.assertIn("  workflow_dispatch:\n    inputs:\n      probe_live_upgrade_metadata:\n"
+                      "        description: 'Run on-demand live upgrades.verysync.cn probe instead of controlled loopback metadata'\n"
+                      "        type: boolean\n        default: false\n", workflow)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.probe_live_upgrade_metadata "
+                      "&& matrix.shard == 'external-egress' && '--live-upgrade-metadata' || ''", workflow)
+        self.assertEqual(workflow.count("--live-upgrade-metadata"), 1)
+        for platform in self.data["platforms"]:
+            package = platform["package"]
+            live = NATIVE.select(self.data, package, "external-egress", live_upgrade_metadata=True)[1]
+            default = self.cases(package, "external-egress")
+            self.assertEqual(default[1]["args"], ["--serve-controlled-upgrade-metadata",
+                                                  "--serve-pinned-upgrade-archive"])
+            self.assertEqual(live[1]["args"], ["--allow-upgrade-metadata", "--serve-pinned-upgrade-archive"])
+            self.assertEqual(live[:1] + live[2:], default[:1] + default[2:])
+
+    def test_controlled_upgrade_witness_is_mandatory(self):
+        report = dict(controlled_upgrade_metadata_enabled=True, loopback_only=True,
+                      external_forwarding_implemented=False, official_upgrade_metadata_connections=0,
+                      controlled_upgrade_metadata_connections=1, controlled_upgrade_metadata_served=1)
+        NATIVE.check_controlled_metadata(report)
+        for field, value in report.items():
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                NATIVE.check_controlled_metadata({**report, field: not value})
+
     def test_job_inventory_and_cleanup(self):
         # Check the exact workflow layout without adding a dependency to repo hygiene.
         workflow = (NATIVE.ROOT / self.data["workflow"]).read_text()
