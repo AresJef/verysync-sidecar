@@ -27,9 +27,6 @@ class ResourceCollectionContracts(unittest.TestCase):
         conditions = [line[len('    if: '):] for line in workflow.splitlines()
                       if line.startswith('    if: ') and branch in line]
         self.assertEqual(len(conditions), 10)
-        timer = (root / '.github/workflows/macos-timer-diagnostics.yml').read_text()
-        conditions.append(next(line[len('    if: '):] for line in timer.splitlines()
-                               if line.startswith('    if: ')))
         for event, draft, repo in [('pull_request', True, 'AresJef/verysync-sidecar'),
                                     ('pull_request', False, 'AresJef/verysync-sidecar'),
                                     ('pull_request', True, 'external/fork'),

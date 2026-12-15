@@ -1,0 +1,160 @@
+"""Exercise release identities with real Git trees and an unrelated worktree state."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from release_domains import compute_release_digest
+
+MANIFEST = '[package]\nname = "verysync-sidecar"\nversion = "0.1.0"\n'
+ROOT = '[[package]]\nname = "verysync-sidecar"\nversion = "0.1.0"\n'
+LOCK = ROOT + '[[package]]\nname = "other"\nversion = "1.0.0"\n'
+DOC = '#![doc = include_str!("../docs/public/getting-started.md")]\n'
+ENV = 'env!("CARGO_PKG_VERSION")'
+BINARY = "releases/verysync-v2.33.2-standard-binaries.json"
+PROTOCOL = "tests/fixtures/resource-protocol.json"
+DOMAIN = ".github/scripts/release_domains.py"
+
+
+class ReleaseDomains(unittest.TestCase):
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", self.repo, *args], text=True).strip()
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.repo = Path(directory.name)
+        self.git("init", "-q")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.git("config", "commit.gpgsign", "false")
+        self.base = self.commit({
+            "Cargo.toml": MANIFEST, "Cargo.lock": LOCK, "src/lib.rs": DOC,
+            "src/client.rs": f'client.user_agent(concat!("verysync-sidecar/", {ENV}));',
+            "src/capabilities.rs": f"library_version: {ENV},",
+            "docs/public/getting-started.md": "Guide", "README.md": "Intro",
+            "CHANGELOG.md": "History", PROTOCOL: "{}", BINARY: "{}",
+            ".github/workflows/resource-collection.yml": "workflow", DOMAIN: "domain",
+        })
+        self.original = compute_release_digest(self.repo, self.base)
+
+    def commit(self, changes):
+        if hasattr(self, "base"):
+            self.git("reset", "--hard", self.base)
+        for path, content in changes.items():
+            file = self.repo / path
+            file.parent.mkdir(exist_ok=True, parents=True)
+            if content is None:
+                file.unlink()
+            else:
+                file.write_text(content)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "Synthetic release")
+        return self.git("rev-parse", "HEAD")
+
+    def test_docs_and_version(self):
+        for changes in [
+            {"README.md": "new", "CHANGELOG.md": "new", "docs/public/getting-started.md": "new"},
+            {"Cargo.toml": MANIFEST.replace("0.1.0", "0.1.1"),
+             "Cargo.lock": LOCK.replace("0.1.0", "0.1.1")},
+            {"Cargo.toml": MANIFEST + 'description = "Display only"\n'},
+        ]:
+            with self.subTest(changes=changes):
+                result = compute_release_digest(self.repo, self.commit(changes))
+                self.assertNotEqual(result["tree"], self.original["tree"])
+                for key in ("input_digest", "resource_input_digest",
+                            "canonical_cargo_sha256", "canonical_lock_sha256"):
+                    self.assertEqual(result[key], self.original[key])
+
+    def test_commit_is_independent_of_checkout(self):
+        self.commit({"src/lib.rs": DOC + "fn changed() {}"})
+        (self.repo / "Cargo.toml").write_text("invalid")
+        (self.repo / "build.rs").touch()
+        self.assertEqual(compute_release_digest(self.repo, self.base), self.original)
+
+    def test_domain_membership(self):
+        changes = {
+            "src/lib.rs": DOC + "fn changed() {}",
+            "Cargo.toml": MANIFEST + '[dependencies]\nother = "1"\n',
+            "Cargo.lock": LOCK.replace("1.0.0", "1.0.1"),
+            BINARY: "new", PROTOCOL: "new", DOMAIN: "new",
+            "tests/resource_usage_engine.rs": "new", "tests/common/helper.rs": "new",
+            "scripts/measure-native-resources.py": "new", ".github/resource-intel-bounds/x": "new",
+        }
+        full_only = {"docs/capabilities.csv", ".github/workflows/quality.yml",
+                     "docs/public/unreferenced.md", "scripts/another.py", "LICENSE-MIT"}
+        for path, content in (changes | dict.fromkeys(full_only, "new")).items():
+            with self.subTest(path=path):
+                result = compute_release_digest(self.repo, self.commit({path: content}))
+                self.assertNotEqual(result["input_digest"], self.original["input_digest"])
+                same = result["resource_input_digest"] == self.original["resource_input_digest"]
+                self.assertEqual(same, path in full_only)
+
+    def test_guide_used_as_runtime_fixture(self):
+        loader = {"tests/reader.rs": 'std::fs::read_to_string("docs/public/getting-started.md");'}
+        before = compute_release_digest(self.repo, self.commit(loader))
+        after = compute_release_digest(self.repo, self.commit({
+            **loader, "docs/public/getting-started.md": "changed",
+        }))
+        self.assertNotEqual(before["input_digest"], after["input_digest"])
+        self.assertEqual(before["resource_input_digest"], after["resource_input_digest"])
+
+    def test_invalid_inputs(self):
+        for path, content in [
+            ("build.rs", ""), ("src/build.rs", ""), (".cargo/config.toml", ""),
+            ("Cargo.toml", MANIFEST + 'build = "custom.rs"'), ("Cargo.toml", "invalid"),
+            ("Cargo.toml", MANIFEST.replace("verysync-sidecar", "wrong")),
+            ("Cargo.lock", LOCK + ROOT), ("Cargo.lock", LOCK.replace("verysync-sidecar", "wrong")),
+            (PROTOCOL, None), (DOMAIN, None), (BINARY, None),
+            ("src/client.rs", ENV), ("src/capabilities.rs", ""),
+        ]:
+            with self.subTest(path=path, content=content):
+                ref = self.commit({path: content})
+                with self.assertRaises(ValueError):
+                    compute_release_digest(self.repo, ref)
+
+    def test_macro_guards(self):
+        for rust in [
+            'include_str!(concat!("..", "/README.md"))',
+            'macro_rules! hidden { () => { include_bytes! /* hi */ [path] } }',
+            'include!{name}', 'include_str!("../docs/public/getting-started.md")',
+            'include_bytes!(r#"../README.md"#)', ENV, 'env!("CARGO_PKG_NAME")',
+            'option_env!("CARGO_PKG_VERSION")', 'env!(concat!("CARGO_", "PKG_VERSION"))',
+        ]:
+            with self.subTest(rust=rust):
+                ref = self.commit({"src/extra.rs": rust})
+                with self.assertRaises(ValueError):
+                    compute_release_digest(self.repo, ref)
+        for folder in ("tests", "examples"):
+            ref = self.commit({folder + "/extra.rs": 'include_str!("../README.md")'})
+            with self.assertRaises(ValueError):
+                compute_release_digest(self.repo, ref)
+
+    def test_literals_and_nested_comments(self):
+        self.commit({"src/extra.rs": '''
+            /* /* inner */ include!(variable) */
+            // env!("CARGO_PKG_NAME")
+            const TEXT: &str = r###"include_str!(concat!("x")) // "###;
+            const OTHER: &str = "include!(name)";
+        '''})
+        compute_release_digest(self.repo)
+
+    def test_nonregular_entries(self):
+        for mode, oid in [("120000", self.git("rev-parse", "HEAD:README.md")), ("160000", self.base)]:
+            self.git("reset", "--hard", self.base)
+            self.git("update-index", "--add", "--cacheinfo", f"{mode},{oid},link")
+            self.git("commit", "-qm", "Nonregular input")
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                compute_release_digest(self.repo)
+
+
+class LiveRelease(unittest.TestCase):
+    def test_cli_matches_head(self):
+        root = Path(__file__).resolve().parents[2]
+        result = compute_release_digest(root)
+        self.assertEqual(result["source"], subprocess.check_output(
+            ["git", "-C", root, "rev-parse", "HEAD"], text=True).strip())
+        self.assertEqual(result, json.loads(subprocess.check_output(
+            [sys.executable, "-B", root / DOMAIN, "--repo", root, "--ref", "HEAD"])))

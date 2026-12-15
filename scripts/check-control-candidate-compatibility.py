@@ -41,6 +41,11 @@ def unpack(archive, dest, version, commit):
 
 def check(args):
     baseline_version, baseline_commit, baseline_sha = {
+        "0.1.0": (
+            "0.1.0",
+            "99ee1036b70b9b115df26ca76c57559e7dc038a3",
+            "1d1e7d0d3ef4ac4dcf063b8e4d3ac336bd823fd056e5aae84c5dbaaf24d6cbfe",
+        ),
         "0.1.1": (BASELINE_VERSION, BASELINE_COMMIT, BASELINE_SHA),
         "0.1.2-development": (
             "0.1.2",
@@ -108,6 +113,6 @@ if __name__ == "__main__":
     for name in ("identity", "baseline", "candidate", "checker", "cargo", "parent", "evidence"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--baseline-identity",
-                        choices=["0.1.1", "0.1.2-development", "sdk-completion-rc10", "sdk-completion-rc20"],
+                        choices=["0.1.0", "0.1.1", "0.1.2-development", "sdk-completion-rc10", "sdk-completion-rc20"],
                         default="0.1.1")
     check(parser.parse_args())

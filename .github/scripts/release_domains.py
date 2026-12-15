@@ -1,0 +1,238 @@
+"""Compute release and measurement identities from one immutable Git commit."""
+import argparse
+from hashlib import sha256
+import json
+from pathlib import Path
+import posixpath
+import re
+import subprocess
+import tomllib
+
+PACKAGE = "verysync-sidecar"
+HUMAN = {"README.md", "CHANGELOG.md", "CONTRIBUTING.md", "AGENTS.md", "CLAUDE.md"}
+REQUIRED = {
+    "Cargo.toml", "Cargo.lock", "src/lib.rs", "tests/fixtures/resource-protocol.json",
+    "releases/verysync-v2.33.2-standard-binaries.json",
+    ".github/workflows/resource-collection.yml", ".github/scripts/release_domains.py",
+}
+# Legacy measurement helpers are included whenever present in the selected tree.
+RESOURCE = REQUIRED | {
+    "tests/resource_usage_engine.rs",
+    "scripts/measure-native-resources.py", "scripts/collect-native-resources.py",
+    "scripts/preflight-native-resources.py", "scripts/report-native-resources.py",
+    "scripts/check-native-resource-profile.py", "scripts/darwin-owned-sample.c",
+    "scripts/darwin_owned_reader.py", "scripts/macos-observer-activity.py",
+    "scripts/prepare-test-engine.py", "scripts/run-isolated-engine-tests.py",
+    "scripts/resource-test-requirements.txt",
+}
+RESOURCE_PREFIXES = ("src/", "tests/common/", ".github/resource-intel-bounds/")
+
+
+def snapshot(root, ref):
+    def git(*args, data=None):
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(root), *args],
+            input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        if result.returncode:
+            raise ValueError(f"Git {args[0]} failed: {result.stderr.decode(errors='replace')}")
+        return result.stdout
+
+    def resolve(spec):
+        oid = git("rev-parse", "--verify", "--end-of-options", spec).strip()
+        if not re.fullmatch(b"[0-9a-f]{40}", oid):
+            raise ValueError("Expected a SHA-1 Git object")
+        return oid.decode()
+
+    source = resolve(ref + "^{commit}")
+    tree = resolve(source + "^{tree}")
+    entries = []
+    for row in git("ls-tree", "-r", "-z", tree).split(b"\0"):
+        if not row:
+            continue
+        header, raw = row.split(b"\t", 1)
+        mode, kind, oid = header.split()
+        path = raw.decode()
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            raise ValueError(f"Expected a regular file at {path}")
+        if posixpath.basename(path) == "build.rs" or ".cargo" in path.split("/"):
+            raise ValueError(f"Unsupported build input: {path}")
+        entries.append((path, mode, oid))
+
+    batch = git("cat-file", "--batch", data=b"".join(oid + b"\n" for _, _, oid in entries))
+    files = {}
+    offset = 0
+    for path, mode, oid in entries:
+        end = batch.index(b"\n", offset)
+        fields = batch[offset:end].split()
+        if len(fields) != 3 or fields[:2] != [oid, b"blob"] or path in files:
+            raise ValueError(f"Invalid or duplicate blob: {path}")
+        offset = end + 1 + int(fields[2])
+        if batch[offset:offset + 1] != b"\n":
+            raise ValueError(f"Truncated blob: {path}")
+        files[path] = mode, batch[end + 1:offset]
+        offset += 1
+    missing = REQUIRED.difference(files)
+    if missing:
+        raise ValueError(f"Missing release inputs: {sorted(missing)}")
+    return source, tree, files
+
+
+def canonical(value):
+    try:
+        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except TypeError as error:
+        raise ValueError("Unsupported Cargo metadata type") from error
+    return sha256(encoded.encode()).hexdigest()
+
+
+def manifests(files):
+    cargo = tomllib.loads(files["Cargo.toml"][1].decode())
+    package = cargo.get("package")
+    if not isinstance(package, dict) or package.get("name") != PACKAGE:
+        raise ValueError("Expected package verysync-sidecar")
+    if package.get("build", False) is not False:
+        raise ValueError("Custom package build is forbidden")
+    version = package.pop("version", None)
+    if not isinstance(version, str) or not version:
+        raise ValueError("Missing package version")
+    for key in ("description", "documentation", "readme", "keywords", "categories", "homepage"):
+        package.pop(key, None)
+
+    lock = tomllib.loads(files["Cargo.lock"][1].decode())
+    packages = lock.get("package")
+    if not isinstance(packages, list) or not all(isinstance(p, dict) for p in packages):
+        raise ValueError("Invalid lockfile package list")
+    roots = [p for p in packages if p.get("name") == PACKAGE and "source" not in p]
+    if len(roots) != 1 or roots[0].pop("version", None) != version:
+        raise ValueError("Expected one matching root package version in Cargo.lock")
+    return version, canonical(cargo), canonical(lock)
+
+
+# Keep macro bodies visible. Consume strings and characters before interpreting
+# comment delimiters, and handle arbitrarily nested Rust block comments.
+TOKEN = re.compile(
+    r'\s+|//[^\n]*|/\*|(?:b|c)?r(?P<hashes>\#*)".*?"(?P=hashes)'
+    r'|[bc]?"(?:\\.|[^"\\])*"|b?\'(?:\\(?:u\{[\da-fA-F_]+\}|x\w\w|.)|[^\'\\])\''
+    r'|(?:r#)?\w+|.', re.DOTALL
+)
+BLOCK = re.compile(r"/\*|\*/")
+
+
+def tokens(text):
+    offset = 0
+    while offset < len(text):
+        match = TOKEN.match(text, offset)
+        item = match[0]
+        offset = match.end()
+        if item == "/*":
+            depth = 1
+            while depth:
+                marker = BLOCK.search(text, offset)
+                if not marker:
+                    raise ValueError("Unterminated Rust block comment")
+                depth += 1 if marker[0] == "/*" else -1
+                offset = marker.end()
+        elif not item.isspace() and not item.startswith("//"):
+            yield item.removeprefix("r#") if '"' not in item else item
+
+
+def literal(token):
+    raw = re.fullmatch(r'r(#*)"(.*)"\1', token, re.DOTALL)
+    if raw:
+        return raw[2]
+    if token.startswith('"') and token.endswith('"') and "\\" not in token:
+        return token[1:-1]
+    raise ValueError("Expected a single unescaped Rust string literal")
+
+
+SITES = {
+    "src/client.rs": ['.', 'user_agent', '(', 'concat', '!', '(', '"verysync-sidecar/"', ','],
+    "src/capabilities.rs": ['library_version', ':'],
+}
+CLOSE = {"(": ")", "[": "]", "{": "}"}
+
+
+def stripped_paths(files):
+    docs = HUMAN.intersection(files)
+    docs.update(p for p in files if p.startswith("docs/agents-md-refs/") and p.endswith(".md"))
+    included = set()
+    test_filenames = set()
+    sites = set()
+    for path, (_, blob) in files.items():
+        if not path.startswith(("src/", "tests/", "examples/")) or not path.endswith(".rs"):
+            continue
+        items = list(tokens(blob.decode()))
+        if path.startswith("tests/"):
+            # Also retain fixtures assembled with Path::join across several literals.
+            for item in items:
+                if ".md" in item:
+                    test_filenames.update(re.findall(r'[^/\\"]+\.md', item))
+        for i, name in enumerate(items):
+            if name not in ("include", "include_str", "include_bytes", "env", "option_env"):
+                continue
+            if items[i + 1:i + 2] != ["!"]:
+                continue
+            environment = name in ("env", "option_env")
+            if environment and not path.startswith("src/"):
+                continue
+            args = items[i + 2:i + 5]
+            if len(args) != 3 or args[0] not in CLOSE or CLOSE[args[0]] != args[2]:
+                raise ValueError(f"{path}: {name}! requires a single literal")
+            value = literal(args[1])
+            if environment:
+                if value.startswith("CARGO_PKG_"):
+                    prefix = SITES.get(path)
+                    if (not prefix or path in sites or name != "env" or value != "CARGO_PKG_VERSION"
+                            or items[i - len(prefix):i] != prefix):
+                        raise ValueError(f"{path}: unaudited package environment macro")
+                    sites.add(path)
+                continue
+
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(path), value))
+            if target not in files or "\\" in value:
+                raise ValueError(f"{path}: unresolved include target {value}")
+            if (path == "src/lib.rs" and name == "include_str"
+                    and re.fullmatch(r"\.\./docs/public/[^/]+\.md", value)
+                    and (items[i-5:i] == ["#", "!", "[", "doc", "="]
+                         or items[i-4:i] == ["#", "[", "doc", "="])
+                    and items[i+5:i+6] == ["]"]):
+                docs.add(target)
+            else:
+                included.add(target)
+    if sites != SITES.keys():
+        raise ValueError("Expected both audited CARGO_PKG_VERSION sites")
+    if docs & included:
+        raise ValueError(f"Non-documentation includes reference stripped files: {sorted(docs & included)}")
+    return {path for path in docs if posixpath.basename(path) not in test_filenames}
+
+
+def compute_release_digest(repo_root: str | Path, ref: str = "HEAD") -> dict[str, str]:
+    source, tree, files = snapshot(repo_root, ref)
+    version, cargo, lock = manifests(files)
+    stripped = stripped_paths(files)
+    normalized = {"Cargo.toml": cargo, "Cargo.lock": lock}
+    full = sha256()
+    resource = sha256()
+    for path in sorted(files, key=str.encode):
+        if path in stripped:
+            continue
+        mode, blob = files[path]
+        digest = normalized.get(path) or sha256(blob).hexdigest()
+        record = b"\0".join((path.encode(), mode, digest.encode())) + b"\n"
+        full.update(record)
+        if path in RESOURCE or path.startswith(RESOURCE_PREFIXES):
+            resource.update(record)
+    return {
+        "source": source, "tree": tree, "version": version,
+        "canonical_cargo_sha256": cargo, "canonical_lock_sha256": lock,
+        "input_digest": full.hexdigest(), "resource_input_digest": resource.hexdigest(),
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", default=".")
+    parser.add_argument("--ref", default="HEAD")
+    args = parser.parse_args()
+    print(json.dumps(compute_release_digest(args.repo, args.ref), sort_keys=True))

@@ -52,11 +52,13 @@ outgoing commits with `python3 .github/scripts/check-repo-hygiene.py --range <ve
 after replacing the placeholder. A clean tip can conceal removed private content.
 Block the push on missing history, unavailable checks or findings.
 
+Branches under `ci/release/**` run Quality, repository hygiene and
+[package compatibility](../../.github/workflows/package-compatibility.yml).
+
 [Engine tests](../../.github/workflows/engine-tests.yml) and the
 [platform matrix](../../.github/workflows/platform-matrix.yml) have no pull request
 `paths:` filter. Documentation changes can trigger both. Changes to `.gitattributes`
-also match [control reliability](../../.github/workflows/control-reliability.yml)
-and [resource collection](../../.github/workflows/resource-collection.yml).
+also match [resource collection](../../.github/workflows/resource-collection.yml).
 Review trigger scope before dispatch and keep the two Quality job names unchanged.
 
 ## Release evidence

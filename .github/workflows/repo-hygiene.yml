@@ -2,7 +2,7 @@ name: Repository Hygiene
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/release/**']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -15,8 +15,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: repo-hygiene-${{ github.ref }}
-  cancel-in-progress: true
+  group: repo-hygiene-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   hygiene:
