@@ -303,17 +303,60 @@ async fn one_case(
     Ok(outcome)
 }
 
+fn is_allowed_wire_ref(git_ref: &str) -> bool {
+    git_ref == "refs/heads/main"
+        || git_ref
+            .strip_prefix("refs/heads/ci/release/")
+            .is_some_and(|name| !name.is_empty() && !name.starts_with('/'))
+        || git_ref
+            .strip_prefix("refs/pull/")
+            .and_then(|rest| rest.strip_suffix("/merge"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+#[cfg(test)]
+mod wire_ref_tests {
+    use super::is_allowed_wire_ref;
+
+    #[test]
+    fn allows_only_main_release_branches_and_numeric_pull_merges() {
+        for git_ref in [
+            "refs/heads/main",
+            "refs/heads/ci/release/0.1.2-v21-acceptance",
+            "refs/heads/ci/release/a/b",
+            "refs/pull/1/merge",
+            "refs/pull/00123/merge",
+        ] {
+            assert!(is_allowed_wire_ref(git_ref), "{git_ref:?}");
+        }
+        for git_ref in [
+            "",
+            "refs/heads/Main",
+            "refs/heads/main/extra",
+            "refs/heads/feature",
+            "refs/heads/ci/release/",
+            "refs/heads/ci/release//foo",
+            "refs/tags/v1",
+            "refs/pull//merge",
+            "refs/pull/abc/merge",
+            "refs/pull/\u{0661}/merge",
+            "refs/pull/1/2/merge",
+            "refs/pull/42/head",
+            "refs/pull/42/merge/extra",
+        ] {
+            assert!(!is_allowed_wire_ref(git_ref), "{git_ref:?}");
+        }
+    }
+}
+
 pub(super) async fn exercise(relay: &Path, dll: &Path, adapter: &std::ffi::OsStr) -> Result {
     let git_ref = std::env::var("GITHUB_REF").unwrap_or_default();
-    let candidate_ref = git_ref
-        .strip_prefix("refs/heads/ci/formal-candidate/")
-        .is_some_and(|name| !name.is_empty() && !name.starts_with('/'));
     ensure(
         cfg!(all(windows, target_arch = "aarch64"))
             && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
             && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
             && std::env::var("GITHUB_REPOSITORY").as_deref() == Ok("AresJef/verysync-sidecar")
-            && (candidate_ref || git_ref == "refs/heads/verify/r24/windows-arm64-verysync-wire"),
+            && is_allowed_wire_ref(&git_ref),
         "use only the owned native Windows ARM64 job",
     )?;
     let binary =

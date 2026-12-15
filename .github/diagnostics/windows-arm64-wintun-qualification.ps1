@@ -3,15 +3,7 @@ param([string]$TcpPeer, [string]$Python, [string]$SdkHarness)
 $ErrorActionPreference = 'Stop'
 $dataCalibration = ![string]::IsNullOrEmpty($TcpPeer)
 $exerciseSdk = ![string]::IsNullOrEmpty($SdkHarness)
-$expectedRef = if ($exerciseSdk) {
-    'refs/heads/verify/r24/windows-arm64-verysync-wire'
-} elseif ($dataCalibration) {
-    'refs/heads/verify/r24/windows-arm64-tun-data'
-} else {
-    'refs/heads/verify/r24/windows-arm64-wintun-qualify'
-}
-$allowedRef = $env:GITHUB_REF -ceq $expectedRef -or
-    ($exerciseSdk -and $env:GITHUB_REF -cmatch '^refs/heads/ci/formal-candidate/[^/].*$')
+$allowedRef = $env:GITHUB_REF -cmatch '^(?:refs/heads/main|refs/heads/ci/release/[^/].*|refs/pull/[0-9]+/merge)$'
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_REPOSITORY -cne 'AresJef/verysync-sidecar' -or
     !$allowedRef -or
     [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'Arm64' -or

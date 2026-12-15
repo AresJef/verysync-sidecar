@@ -345,10 +345,7 @@ pub fn run() -> Report {
         .and_then(|name| name.into_string().ok())
         .ok_or("missing exact owned adapter name")?;
     let reference = env::var("GITHUB_REF")?;
-    let wire_ref = reference == "refs/heads/verify/r24/windows-arm64-verysync-wire"
-        || reference
-            .strip_prefix("refs/heads/ci/formal-candidate/")
-            .is_some_and(|name| !name.is_empty() && !name.starts_with('/'));
+    let wire_ref = verysync_isolated_tun_peer::is_allowed_wire_ref(&reference);
     let mode = if wire_ref && args.len() != 0 {
         let family = args
             .next()
@@ -361,7 +358,7 @@ pub fn run() -> Report {
             .filter(|port| *port != 0 && *port != PORT)
             .ok_or("missing exact private receiver loopback port")?;
         Mode::Relay { family, owned_port }
-    } else if wire_ref || reference == "refs/heads/verify/r24/windows-arm64-tun-data" {
+    } else if wire_ref {
         Mode::Calibration
     } else {
         return Err("the owned TCP test requires a dedicated verification ref".into());
