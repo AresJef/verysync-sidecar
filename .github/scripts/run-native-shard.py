@@ -11,7 +11,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / ".github/native-shards.json"
 PREPARATION = {"baseline_engine", "storage_peer", "ldap_tls", "test_examples",
-               "control_consumer", "upgrade_source"}
+               "control_consumer", "upgrade_source", "upgrade_consumer"}
 DRIVERS = {
     "windows_managed_permissions": "windows_managed_permissions",
     "managed_repair": "managed-repair-regressions",
@@ -95,6 +95,10 @@ def matrix(data):
         flags = set(shard["preparation"])
         require("baseline_engine" in flags <= PREPARATION and shard["cleanup"] == "check-cleanup"
                 and shard["cases"] and shard["required_steps"], "invalid shard contract")
+        if any(case["kind"] == "managed_repair" or case["target"] == "upgrade_engine"
+               for case in shard["cases"]):
+            require("upgrade_source" in flags and "Check previous engine cleanup" in shard["required_steps"],
+                    "repair and upgrade cases require the previous engine and its cleanup")
         for case in shard["cases"]:
             validate_case(case, shard["id"], packages)
         for platform in data["platforms"]:

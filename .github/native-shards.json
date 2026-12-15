@@ -68,11 +68,13 @@
         "storage_peer",
         "ldap_tls",
         "test_examples",
-        "control_consumer"
+        "control_consumer",
+        "upgrade_source"
       ],
       "required_steps": [
         "Verify native shard",
         "Check owned engine cleanup",
+        "Check previous engine cleanup",
         "Remove private LDAP trust"
       ],
       "cleanup": "check-cleanup",
@@ -472,7 +474,8 @@
       "timeout_minutes": 35,
       "preparation": [
         "baseline_engine",
-        "upgrade_source"
+        "upgrade_source",
+        "upgrade_consumer"
       ],
       "required_steps": [
         "Verify native shard",

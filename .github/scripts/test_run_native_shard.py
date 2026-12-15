@@ -51,6 +51,11 @@ class NativeShards(unittest.TestCase):
                       jobs["linux-host-privileged"])
         rows = NATIVE.matrix(self.data)["include"]
         self.assertEqual(len(rows), 24)
+        for row in rows:
+            self.assertEqual(row["upgrade_source"], row["shard"] in {"core-lifecycle", "external-egress"})
+            self.assertEqual(row["upgrade_consumer"], row["shard"] == "external-egress")
+        self.assertIn("Prepare previous engine\n        if: matrix.upgrade_source", native)
+        self.assertIn("Prepare independent upgrade consumer\n        if: matrix.upgrade_consumer", native)
         self.assertEqual(sum(r["os"] == "macos" for r in rows), 8)
         self.assertEqual({r["package"]: r["runner"] for r in rows}, {
             LINUX: "ubuntu-24.04", "linux-arm64-standard": "ubuntu-24.04-arm",

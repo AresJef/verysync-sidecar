@@ -106,7 +106,7 @@ jobs:
         if: matrix.test_examples
         run: python scripts/prepare-test-examples.py --toolchain "$TEST_TOOLCHAIN" --github-env "$GITHUB_ENV"
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v4
-        if: matrix.control_consumer || matrix.upgrade_source
+        if: matrix.control_consumer || matrix.upgrade_consumer
         with:
           name: native-frozen-package
           path: ${{ runner.temp }}/frozen-package
@@ -117,16 +117,19 @@ jobs:
           --candidate "$RUNNER_TEMP/frozen-package/candidate.crate"
           --candidate-identity "$RUNNER_TEMP/frozen-package/package.json"
           --work "$RUNNER_TEMP/control-consumer" --evidence "$RUNNER_TEMP/control-build" --github-env "$GITHUB_ENV"
-      - name: Prepare previous engine and independent upgrade consumer
+      - name: Prepare previous engine
         if: matrix.upgrade_source
         run: |
           python scripts/prepare-test-engine.py prepare --upgrade-source --package "${{ matrix.package }}" \
             --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV"
+      - name: Prepare independent upgrade consumer
+        if: matrix.upgrade_consumer
+        run: |
           python scripts/prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" --sdk-completion \
             --work "$RUNNER_TEMP/upgrade-package-consumer" --identity "$RUNNER_TEMP/frozen-package/package.json" \
             --crate "$RUNNER_TEMP/frozen-package/candidate.crate"
       - name: Prepare Linux process observer
-        if: matrix.upgrade_source && runner.os == 'Linux'
+        if: matrix.upgrade_consumer && runner.os == 'Linux'
         run: |
           if ! command -v strace >/dev/null; then
             strace_dir=$(mktemp -d "$RUNNER_TEMP/strace.XXXXXX")
