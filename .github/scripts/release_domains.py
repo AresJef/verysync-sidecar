@@ -17,6 +17,7 @@ REQUIRED = {
 }
 # Legacy measurement helpers are included whenever present in the selected tree.
 RESOURCE = REQUIRED | {
+    "releases/verysync-v2.33.2.json",  # Also consumed directly by engine preparation.
     "tests/resource_usage_engine.rs",
     "scripts/measure-native-resources.py", "scripts/collect-native-resources.py",
     "scripts/preflight-native-resources.py", "scripts/report-native-resources.py",
@@ -153,16 +154,29 @@ SITES = {
 CLOSE = {"(": ")", "[": "]", "{": "}"}
 
 
-def stripped_paths(files):
+def resource_path(path):
+    return path in RESOURCE or path.startswith(RESOURCE_PREFIXES)
+
+
+def rust_inputs(files):
     docs = HUMAN.intersection(files)
     docs.update(p for p in files if p.startswith("docs/agents-md-refs/") and p.endswith(".md"))
     included = set()
     test_filenames = set()
     sites = set()
-    for path, (_, blob) in files.items():
-        if not path.startswith(("src/", "tests/", "examples/")) or not path.endswith(".rs"):
+    resource_includes = set()
+    # Visit resource roots first. Follow include! as Rust code even when the
+    # fragment has another extension or lives outside the normal source tree.
+    roots = [path for path in files
+             if path.startswith(("src/", "tests/", "examples/")) and path.endswith(".rs")]
+    pending = [(path, resource_path(path)) for path in sorted(roots, key=resource_path)]
+    visited = set()
+    while pending:
+        path, resource_unit = pending.pop()
+        if path in visited:
             continue
-        items = list(tokens(blob.decode()))
+        visited.add(path)
+        items = list(tokens(files[path][1].decode()))
         if path.startswith("tests/"):
             # Also retain fixtures assembled with Path::join across several literals.
             for item in items:
@@ -174,8 +188,6 @@ def stripped_paths(files):
             if items[i + 1:i + 2] != ["!"]:
                 continue
             environment = name in ("env", "option_env")
-            if environment and not path.startswith("src/"):
-                continue
             args = items[i + 2:i + 5]
             if len(args) != 3 or args[0] not in CLOSE or CLOSE[args[0]] != args[2]:
                 raise ValueError(f"{path}: {name}! requires a single literal")
@@ -200,17 +212,22 @@ def stripped_paths(files):
                 docs.add(target)
             else:
                 included.add(target)
+                if resource_unit:
+                    resource_includes.add(target)
+                if name == "include":
+                    pending.append((target, resource_unit))
     if sites != SITES.keys():
         raise ValueError("Expected both audited CARGO_PKG_VERSION sites")
     if docs & included:
         raise ValueError(f"Non-documentation includes reference stripped files: {sorted(docs & included)}")
-    return {path for path in docs if posixpath.basename(path) not in test_filenames}
+    stripped = {path for path in docs if posixpath.basename(path) not in test_filenames}
+    return stripped, included, resource_includes
 
 
 def compute_release_digest(repo_root: str | Path, ref: str = "HEAD") -> dict[str, str]:
     source, tree, files = snapshot(repo_root, ref)
     version, cargo, lock = manifests(files)
-    stripped = stripped_paths(files)
+    stripped, included, resource_includes = rust_inputs(files)
     normalized = {"Cargo.toml": cargo, "Cargo.lock": lock}
     full = sha256()
     resource = sha256()
@@ -218,11 +235,16 @@ def compute_release_digest(repo_root: str | Path, ref: str = "HEAD") -> dict[str
         if path in stripped:
             continue
         mode, blob = files[path]
-        digest = normalized.get(path) or sha256(blob).hexdigest()
-        record = b"\0".join((path.encode(), mode, digest.encode())) + b"\n"
-        full.update(record)
-        if path in RESOURCE or path.startswith(RESOURCE_PREFIXES):
-            resource.update(record)
+        # A macro sees original bytes. Keep normalization independent for each
+        # domain so a test-only manifest read cannot change measurement identity.
+        raw = sha256(blob).hexdigest()
+        canonical_digest = normalized.get(path, raw)
+        prefix = path.encode() + b"\0" + mode + b"\0"
+        digest = raw if path in included else canonical_digest
+        full.update(prefix + digest.encode() + b"\n")
+        if resource_path(path) or path in resource_includes:
+            digest = raw if path in resource_includes else canonical_digest
+            resource.update(prefix + digest.encode() + b"\n")
     return {
         "source": source, "tree": tree, "version": version,
         "canonical_cargo_sha256": cargo, "canonical_lock_sha256": lock,

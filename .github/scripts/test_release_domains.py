@@ -101,6 +101,74 @@ class ReleaseDomains(unittest.TestCase):
         self.assertNotEqual(before["input_digest"], after["input_digest"])
         self.assertEqual(before["resource_input_digest"], after["resource_input_digest"])
 
+    def test_resource_include_dependencies(self):
+        for source, target, macro, resource in [
+            ("src/releases.rs", "releases/verysync-v2.33.2.json", "include_str", True),
+            ("src/other.rs", "assets/new.bin", "include_bytes", True),
+            ("tests/resource_usage_engine.rs", "other/fixture.csv", "include_str", True),
+            ("tests/common/input.rs", "assets/new.bin", "include_bytes", True),
+            ("tests/ordinary.rs", "other/fixture.csv", "include_str", False),
+            ("examples/demo.rs", "assets/new.bin", "include_bytes", False),
+        ]:
+            with self.subTest(source=source, target=target):
+                relative = "../" * source.count("/") + target
+                reader = {source: f'{macro}!("{relative}")'}
+                with self.assertRaisesRegex(ValueError, "unresolved include"):
+                    compute_release_digest(self.repo, self.commit(reader))
+                before = compute_release_digest(self.repo, self.commit({**reader, target: "{}"}))
+                after = compute_release_digest(self.repo, self.commit({**reader, target: "{}\n"}))
+                self.assertNotEqual(before["input_digest"], after["input_digest"])
+                changed = before["resource_input_digest"] != after["resource_input_digest"]
+                self.assertEqual(changed, resource)
+
+    def test_nested_resource_fragment(self):
+        inputs = {
+            "src/other.rs": 'include!("../shared/code.inc")',
+            "tests/ordinary.rs": 'include!("../shared/code.inc")',
+            "shared/code.inc": 'include_bytes!("data.bin")',
+            "shared/data.bin": "first",
+        }
+        before = compute_release_digest(self.repo, self.commit(inputs))
+        inputs["shared/data.bin"] = "second"
+        after = compute_release_digest(self.repo, self.commit(inputs))
+        self.assertNotEqual(before["input_digest"], after["input_digest"])
+        self.assertNotEqual(before["resource_input_digest"], after["resource_input_digest"])
+        inputs["shared/code.inc"] = ENV
+        with self.assertRaisesRegex(ValueError, "unaudited package"):
+            compute_release_digest(self.repo, self.commit(inputs))
+
+    def test_package_environment_in_all_compilation_units(self):
+        for folder in ("src", "tests", "tests/common", "examples"):
+            for macro in ("env", "option_env"):
+                path = f"{folder}/extra.rs"
+                with self.subTest(path=path, macro=macro):
+                    allowed = {path: f'{macro}!("CARGO_MANIFEST_DIR")'}
+                    compute_release_digest(self.repo, self.commit(allowed))
+                    for key in ("CARGO_PKG_VERSION", "CARGO_PKG_NAME", "CARGO_PKG_DESCRIPTION"):
+                        ref = self.commit({path: f'{macro}!("{key}")'})
+                        with self.assertRaisesRegex(ValueError, "unaudited package"):
+                            compute_release_digest(self.repo, ref)
+
+    def test_raw_manifest_bytes_are_scoped_to_the_reading_domain(self):
+        bump = {
+            "Cargo.toml": MANIFEST.replace("0.1.0", "0.1.1"),
+            "Cargo.lock": LOCK.replace("0.1.0", "0.1.1"),
+        }
+        for path, resource in [("src/reader.rs", True), ("tests/resource_usage_engine.rs", True),
+                               ("tests/ordinary.rs", False), ("examples/demo.rs", False)]:
+            for macro in ("include_str", "include_bytes"):
+                for target in ("Cargo.toml", "Cargo.lock"):
+                    with self.subTest(path=path, macro=macro, target=target):
+                        reader = {path: f'{macro}!("../{target}")'}
+                        before = compute_release_digest(self.repo, self.commit(reader))
+                        for edit in (bump, {target: "# bytes only\n" + (MANIFEST if target == "Cargo.toml" else LOCK)}):
+                            after = compute_release_digest(self.repo, self.commit({**reader, **edit}))
+                            for key in ("canonical_cargo_sha256", "canonical_lock_sha256"):
+                                self.assertEqual(before[key], after[key])
+                            self.assertNotEqual(before["input_digest"], after["input_digest"])
+                            changed = before["resource_input_digest"] != after["resource_input_digest"]
+                            self.assertEqual(changed, resource)
+
     def test_invalid_inputs(self):
         for path, content in [
             ("build.rs", ""), ("src/build.rs", ""), (".cargo/config.toml", ""),

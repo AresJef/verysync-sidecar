@@ -75,12 +75,37 @@ jobs:
               --candidate "$RUNNER_TEMP/frozen/candidate.crate" --candidate-identity "$RUNNER_TEMP/frozen/package.json" \
               --work "$RUNNER_TEMP/work-$profile" --evidence "$proof" --github-env "$settings" --profile "$profile"
             (
+              set -a
               source "$settings"
+              set +a
               for program in "$VERYSYNC_TEST_RECOVERY_EXAMPLE" "$VERYSYNC_TEST_PREVIEW_EXAMPLE" \
                 "$VERYSYNC_TEST_MANAGED_EXAMPLE" "$VERYSYNC_TEST_OBSERVATION_EXAMPLE" \
                 "$VERYSYNC_TEST_PREFLIGHT_EXAMPLE" "$VERYSYNC_TEST_REOPEN_RECEIPT_EXAMPLE"; do
                 [[ -n "$program" && -f "$program" && -x "$program" ]]
                 "$program" --help
+              done
+              run_consumer_test() {
+                local target="$1" test_name="$2" log="$proof/$1.log"
+                shift 2
+                cargo +1.85.0 test --locked --offline "$@" --test "$target" "$test_name" \
+                  -- --exact --nocapture 2>&1 | tee "$log"
+                if grep -Eq 'Package consumer not requested|0 passed' "$log"; then
+                  echo "Packaged consumer was skipped or no test passed for $target" >&2
+                  exit 1
+                fi
+                grep -Fx "test $test_name ... ok" "$log"
+                grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+              }
+              run_consumer_test control_preview_contract \
+                package_consumer_requires_approval_before_one_scoped_write
+              for expected in 'approval=false, modifying_requests=0' 'approval=true, modifying_requests=1'; do
+                grep -F "p4 package consumer: $expected, redacted_output=true" "$proof/control_preview_contract.log"
+              done
+              run_consumer_test control_reliability_engine \
+                package_consumer_distinguishes_acknowledgement_loss_and_later_changes --features engine-tests
+              for scenario in applied_unanswered unapplied_unanswered acknowledged_and_applied \
+                acknowledged_then_overwritten_independently acknowledged_with_failed_diagnostic_log; do
+                grep -Fq "\"scenario\":\"$scenario\"" "$proof/control_reliability_engine.log"
               done
               python3 -B scripts/check-control-corrections-output.py --listener "$VERYSYNC_TEST_RECOVERY_EXAMPLE" \
                 --preview "$VERYSYNC_TEST_PREVIEW_EXAMPLE" | tee "$proof/output.jsonl"
