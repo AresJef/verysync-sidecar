@@ -1,6 +1,6 @@
 # Orca Native workspace defaults (stablyai/orca).
 # Each Rust worktree keeps its own isolated target/ directory outside ResilioSync.
-# Never create .worktreeinclude, never add worktree.sharedDirectories, and never declare tools/.env in secrets.
+# Never create .worktreeinclude, never add worktree.sharedDirectories, and never declare secrets or inject local .env/Keychain credentials.
 setupAgentStartupPolicy: start-immediately
 defaultTabs:
   - title: Agent
