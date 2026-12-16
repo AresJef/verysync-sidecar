@@ -179,7 +179,6 @@ async fn trusted_management_tls_and_explicit_proxies_preserve_authentication_and
 }
 
 async fn connect_listener(options: ConnectOptions) -> TestResult<Client> {
-    let options = options.request_timeout(Duration::from_secs(2))?;
     Ok(tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             match Client::connect(options.clone()).await {
@@ -285,7 +284,8 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
             key.clone(),
         )
         .expected_device_id(id.clone())
-        .transport(ManagementTransport::default().trusted_certificates_pem(&ca)?),
+        .transport(ManagementTransport::default().trusted_certificates_pem(&ca)?)
+        .request_timeout(Duration::from_secs(2))?,
     )
     .await?;
     assert!(update.requested_fields_match(&tls.gui_listener().await?));
@@ -310,8 +310,7 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
         let options = ConnectOptions::new(peer.endpoint(true)?, key.clone())
             .expected_device_id(id.clone())
             .transport(ManagementTransport::default().trusted_certificates_pem(&peer.pem()?)?);
-        connect_listener(options.clone()).await?;
-        Client::connect(options.request_timeout(Duration::from_secs(10))?).await?
+        connect_listener(options.request_timeout(Duration::from_secs(10))?).await?
     } else {
         tls
     };
@@ -349,7 +348,8 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     }
     let http = connect_listener(
         ConnectOptions::new(core.client().endpoint().clone(), key.clone())
-            .expected_device_id(id.clone()),
+            .expected_device_id(id.clone())
+            .request_timeout(Duration::from_secs(2))?,
     )
     .await?;
     let readback = http.gui_listener().await?;
@@ -557,7 +557,8 @@ async fn native_gui_socket_modes_are_observed_on_the_actual_owned_socket() -> Te
         };
         let client = connect_listener(
             ConnectOptions::new(core.client().endpoint().clone(), key.clone())
-                .expected_device_id(id.clone()),
+                .expected_device_id(id.clone())
+                .request_timeout(Duration::from_secs(2))?,
         )
         .await?;
         let actual = client.gui_listener().await?;

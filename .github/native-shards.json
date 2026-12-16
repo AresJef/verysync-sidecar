@@ -570,6 +570,44 @@
             "--serve-controlled-upgrade-metadata",
             "--serve-pinned-upgrade-archive"
           ],
+          "child_summaries": [
+            {
+              "parent": "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_native_upgrade_reopen_after_three_real_initiator_exits",
+              "child": "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_upgrade_receipt_child",
+              "status": "ok",
+              "summary": [
+                1,
+                0,
+                0,
+                0,
+                "outer_minus_one"
+              ]
+            },
+            {
+              "parent": "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_native_upgrade_reopen_after_three_real_initiator_exits",
+              "child": "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_upgrade_receipt_child",
+              "status": "ok",
+              "summary": [
+                1,
+                0,
+                0,
+                0,
+                "outer_minus_one"
+              ]
+            },
+            {
+              "parent": "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_native_upgrade_reopen_after_three_real_initiator_exits",
+              "child": "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_upgrade_receipt_child",
+              "status": "ok",
+              "summary": [
+                1,
+                0,
+                0,
+                0,
+                "outer_minus_one"
+              ]
+            }
+          ],
           "allowed_ignored_helpers": [
             "upgrade_receipt_native::reopen_private_upgrade_receipt_child",
             "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_upgrade_receipt_child",

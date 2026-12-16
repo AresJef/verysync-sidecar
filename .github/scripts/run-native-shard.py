@@ -200,7 +200,6 @@ def cargo_result(text, case):
                 require(match[1] == status == "ok" and child, "failed or missing nested test")
                 children.append(dict(parent=parent, child=child, status=status,
                                      summary=list(map(int, match.groups()[1:]))))
-                parent = None
         elif depth:
             test = re.match(r"^test (\S+) \.\.\.(.*)$", line)
             if depth == 1:
@@ -222,7 +221,16 @@ def cargo_result(text, case):
     require(summary[1] == "ok" and passed > 0 and failed == measured == 0
             and passed + ignored == count, "invalid top-level test result")
     require(passed == case.get("expected_passed", passed), "unexpected passed count")
-    require(children == case.get("child_summaries", []), "nested cases differ from contract")
+    expected_children = []
+    for entry in case.get("child_summaries", []):
+        values = entry["summary"]
+        require(len(values) == 5, "invalid child summary")
+        if values[4] == "outer_minus_one":
+            require(filtered == 0, "nested count requires an unfiltered outer run")
+            entry = {**entry, "summary": [*values[:4], count - 1]}
+        require(all(type(value) is int for value in entry["summary"]), "invalid child counts")
+        expected_children.append(entry)
+    require(children == expected_children, "nested cases differ from contract")
     if case.get("check_cleanup"):
         require(filtered == 0, "partial storage suite")
     output = "\n".join(outer)

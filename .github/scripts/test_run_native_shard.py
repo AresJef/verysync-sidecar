@@ -295,6 +295,31 @@ class NativeShards(unittest.TestCase):
         with self.assertRaises(ValueError):
             NATIVE.cargo_result(start + summary(2), {"witnesses": ["child-marker"]})
 
+    def test_upgrade_requires_three_sequential_children_of_one_active_parent(self):
+        prefix = "upgrade_receipt_native::sdk31_upgrade_process_contracts::"
+        parent = prefix + "sdk31_native_upgrade_reopen_after_three_real_initiator_exits"
+        child = prefix + "sdk31_upgrade_receipt_child"
+        for package, count in [(LINUX, 29), (WINDOWS, 30)]:
+            case, = [case for case in self.cases(package, "external-egress")
+                     if case["target"] == "upgrade_engine" and case["kind"] == "isolated_cargo_test"]
+            start = f"running {count} tests\n"
+            start += "".join(f"test {name} ... ignored\n" for name in case["allowed_ignored_helpers"])
+            start += "".join(f"test other_{i} ... ok\n" for i in range(count - 4))
+            start += f"test {parent} ... \n"
+            run = f"running 1 test\ntest {child} ... ok\n" + summary(1, filtered=count - 1) + "\n"
+            end = "ok\n" + summary(count - 3, ignored=3)
+            NATIVE.cargo_result(start + run * 3 + end, case)
+            for reason, tail in {
+                "wrong count": run.replace(f"{count - 1} filtered", "0 filtered") + run * 2 + end,
+                "missing": run * 2 + end,
+                "extra": run * 4 + end,
+                "failed": run.replace("... ok", "... FAILED") + run * 2 + end,
+                "finished parent": run * 2 + "ok\n" + run + end,
+                "filtered outer": run * 3 + "ok\n" + summary(count - 3, ignored=3, filtered=1),
+            }.items():
+                with self.subTest(package=package, reason=reason), self.assertRaises(ValueError):
+                    NATIVE.cargo_result(start + tail, case)
+
     def test_probe_driver_requires_each_independent_result(self):
         run = "running 1 test\ntest fixture ... ok\n" + summary(1) + "\n"
         NATIVE.check_probe_runs(run * 2, 2)

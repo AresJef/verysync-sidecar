@@ -99,6 +99,13 @@ class Server(http.server.ThreadingHTTPServer):
         record(role=self.role, operation="handler_error")
 
 
+class LoopbackHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        # Dial the owned IPv4 listener while verifying its DNS identity.
+        with socket.create_connection(("127.0.0.1", self.port), timeout=self.timeout) as stream:
+            self.sock = self._context.wrap_socket(stream, server_hostname=self.host)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -134,7 +141,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if backend_tls is None:
             upstream = http.client.HTTPConnection("127.0.0.1", backend, timeout=8)
         else:
-            upstream = http.client.HTTPSConnection("localhost", backend, timeout=8, context=backend_tls)
+            upstream = LoopbackHTTPSConnection("localhost", backend, timeout=8, context=backend_tls)
         try:
             try:
                 upstream.request(self.command, path, body, headers)
