@@ -1,6 +1,7 @@
 """Exercise the actual management fixture's binding code without peer packages."""
 import ast
 import http.server
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -50,6 +51,67 @@ class ManagementBindingTests(unittest.TestCase):
                 if os.name != "nt":
                     self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
                 self.assertFalse((root / ".management-startup.tmp").exists())
+
+
+spec = importlib.util.spec_from_file_location(
+    "private_tls_fixture", Path(__file__).resolve().parents[1] / "private_tls_fixture.py"
+)
+tls = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tls)
+
+
+class PrivateTlsTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_private_exclusive_write(self):
+        path = self.root / "key"
+        tls.write_private(path, b"original")
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        with self.assertRaises(FileExistsError):
+            tls.write_private(path, b"replacement")
+        self.assertEqual(path.read_bytes(), b"original")
+
+    def test_reject_file_and_directory_links(self):
+        link = self.root / "link"
+        directory = self.root / "alias"
+        if os.name == "nt":
+            # Unprivileged Windows runners may not create symlinks.
+            with mock.patch.object(Path, "is_symlink", return_value=True):
+                with self.assertRaises(ValueError):
+                    tls.write_private(link, b"data")
+            return
+        link.symlink_to(self.root / "absent")
+        directory.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaises(FileExistsError):
+            tls.write_private(link, b"data")
+        with self.assertRaises(ValueError):
+            tls.write_private(directory / "key", b"data")
+        self.assertFalse((self.root / "absent").exists())
+        self.assertFalse((self.root / "key").exists())
+
+    def test_invalid_inputs_fail_before_crypto(self):
+        for options in [
+            {"key_algorithm": "unknown"}, {"leaf_dns": ()}, {"leaf_ips": ("bad",)},
+            {"leaf_dns": ("bad name",)}, {"leaf_cert_name": "../leaf"},
+            {"leaf_key_name": "folder\\key"}, {"ca_pem_name": ".."},
+            {"leaf_key_name": "SERVER.pem"}, {"write_ca_der": True, "ca_der_name": "ca.pem"},
+            {"extra_leaves": [{"filename": "extra", "cn": "extra"}]},
+            {"extra_leaves": [{"filename": "extra", "cn": "extra", "leaf_ips": ("bad",)}]},
+        ]:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                tls.issue_ephemeral_ca_bundle(self.root, **options)
+        with self.assertRaises(ValueError):
+            tls.issue_ephemeral_ca_bundle(self.root / "missing")
+        cert = self.root / "cert"
+        with self.assertRaises(ValueError):
+            tls.issue_self_signed_leaf(cert, cert)
+        with self.assertRaises(ValueError):
+            tls.issue_self_signed_leaf(cert, self.root / "key", leaf_ips=())
+        self.assertEqual(list(self.root.iterdir()), [])
 
 
 if __name__ == "__main__":

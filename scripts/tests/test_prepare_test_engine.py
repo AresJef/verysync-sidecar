@@ -8,6 +8,7 @@ import shutil
 import stat
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -89,13 +90,26 @@ class ProcessInventoryContracts(unittest.TestCase):
                 binary = parent / "private-liveness.exe"
                 arguments = ["-n", "60", "127.0.0.1"]
                 flags = subprocess.CREATE_NO_WINDOW
+                shutil.copyfile(source, binary)
+            elif sys.platform == "darwin":
+                # Copied system executables can violate macOS launch constraints.
+                binary = parent / "private-liveness"
+                subprocess.run(
+                    ["/usr/bin/cc", "-x", "c", "-", "-o", str(binary)],
+                    input=b"#include <unistd.h>\nint main(void){pause();return 0;}\n",
+                    timeout=15, check=True,
+                )
+                arguments = []
+                flags = 0
             else:
                 source = Path("/bin/sleep")
                 binary = parent / "private-liveness"
                 arguments = ["60"]
                 flags = 0
-            shutil.copyfile(source, binary)
+                shutil.copyfile(source, binary)
             binary.chmod(0o700)
+            other = unused / binary.name
+            shutil.copyfile(binary, other)
             alias = unused / ".." / binary.name
             process = subprocess.Popen(
                 [str(binary.resolve()), *arguments], stdin=subprocess.DEVNULL,
@@ -109,6 +123,14 @@ class ProcessInventoryContracts(unittest.TestCase):
                         self.fail("the retained exact private live process was not observed")
                     time.sleep(0.01)
                 self.assertIn(process.pid, HELPER.owned_processes(str(binary.resolve())))
+                if sys.platform == "darwin":
+                    # Independently confirm the kernel image behind the argv match.
+                    image = ctypes.create_string_buffer(4096)
+                    proc_pidpath = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath
+                    proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+                    self.assertGreater(proc_pidpath(process.pid, image, len(image)), 0)
+                    self.assertEqual(Path(os.fsdecode(image.value)), binary.resolve())
+                self.assertEqual(HELPER.owned_processes(str(other)), [])
                 with patch.dict(os.environ, {"VERYSYNC_TEST_BINARY": str(alias)}):
                     with self.assertRaises(RuntimeError):
                         HELPER.check_cleanup()

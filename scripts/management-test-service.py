@@ -5,11 +5,9 @@ Every forward target is one exact supplied owned backend or this process's TLS
 origin. This fixture never resolves or forwards arbitrary destinations.
 """
 import base64
-import datetime
 import hmac
 import http.client
 import http.server
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -42,10 +40,7 @@ def startup_phase(phase):
 
 
 startup_phase("loading_crypto")
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+import private_tls_fixture
 
 startup_phase("creating_certificates")
 observations = root / "management-observations.jsonl"
@@ -59,61 +54,14 @@ def record(**fields):
             output.write(json.dumps(fields) + "\n")
 
 
-now = datetime.datetime.now(datetime.timezone.utc)
-ca_key = ec.generate_private_key(ec.SECP256R1())
-ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Isolated management test CA")])
-ca_key_id = x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key())
-issuer_key_id = x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_key_id)
-ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
-      .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
-      .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=2))
-      .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
-      .add_extension(ca_key_id, critical=False)
-      .add_extension(issuer_key_id, critical=False)
-      .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False,
-                                  key_encipherment=False, data_encipherment=False,
-                                  key_agreement=False, key_cert_sign=True, crl_sign=True,
-                                  encipher_only=None, decipher_only=None), critical=True)
-      .sign(ca_key, hashes.SHA256()))
-leaf_key = ec.generate_private_key(ec.SECP256R1())
-leaf_key_id = x509.SubjectKeyIdentifier.from_public_key(leaf_key.public_key())
-leaf = (x509.CertificateBuilder()
-        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")]))
-        .issuer_name(ca_name).public_key(leaf_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=2))
-        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-        .add_extension(leaf_key_id, critical=False)
-        .add_extension(issuer_key_id, critical=False)
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
-        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
-        .sign(ca_key, hashes.SHA256()))
-# A separate native-core certificate keeps the origin's localhost-only
-# certificate available for the wrong-hostname test above.
-native_leaf = (x509.CertificateBuilder().subject_name(x509.Name([
-    x509.NameAttribute(NameOID.COMMON_NAME, "isolated-native-management")]))
-    .issuer_name(ca_name).public_key(leaf_key.public_key())
-    .serial_number(x509.random_serial_number())
-    .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=2))
-    .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-    .add_extension(leaf_key_id, critical=False)
-    .add_extension(issuer_key_id, critical=False)
-    .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
-    .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
-    .sign(ca_key, hashes.SHA256()))
-for name, data in [
-    ("native-server.pem", native_leaf.public_bytes(serialization.Encoding.PEM)),
-    ("ca.pem", ca.public_bytes(serialization.Encoding.PEM)),
-    ("ca.der", ca.public_bytes(serialization.Encoding.DER)),
-    ("server.pem", leaf.public_bytes(serialization.Encoding.PEM)),
-    ("server.key", leaf_key.private_bytes(serialization.Encoding.PEM,
-                                          serialization.PrivateFormat.PKCS8,
-                                          serialization.NoEncryption())),
-]:
-    path = root / name
-    with path.open("xb") as output:
-        output.write(data)
-    os.chmod(path, 0o600)
+private_tls_fixture.issue_ephemeral_ca_bundle(
+    root, key_algorithm="p256", write_ca_der=True,
+    ca_cn="Isolated management test CA", leaf_cn="localhost", leaf_dns=("localhost",),
+    extra_leaves=[{
+        "filename": "native-server.pem", "cn": "isolated-native-management",
+        "leaf_ips": ("127.0.0.1",),
+    }],
+)
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.minimum_version = ssl.TLSVersion.TLSv1_2
 context.load_cert_chain(root / "server.pem", root / "server.key")
