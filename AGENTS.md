@@ -4,14 +4,34 @@
 
 - Build a general-purpose asynchronous Rust control library for the official VerySync engine.
   Use the caller's Tokio runtime, one crate and feature flags for optional capabilities.
-- Pin engine support to `v2.33.2`. Maintain stable SemVer contracts from `0.1.0` onward.
-  Our code uses `MIT OR Apache-2.0`. The engine has separate distribution terms.
+- Pin engine support to `v2.33.2`. Allow explicit breaking changes in `0.2.0` only with a
+  complete `0.1 → 0.2` migration guide. Maintain SemVer compatibility throughout `0.2.x`.
+  Our code uses `MIT OR Apache-2.0`. The engine and dependencies retain their own terms.
 - Keep application login, encryption, schemas, databases and deployment roles outside the SDK.
 - Adding or compiling the dependency must never download or launch the engine.
   Require explicit runtime calls. Leave global logging, signals, process exit, system services,
   startup settings and firewall policy to the host.
 - Use native `Path` and `PathBuf` operations locally and explicit target `PathStyle` remotely.
   Reject lossy conversions. Keep `unsafe_code = "deny"` except in narrowly reviewed native modules.
+
+## Engineering Constitution
+
+Apply the [review rubric](docs/agents-md-refs/engineering-craft.md) to every change.
+No simplification may weaken any independent L1 safeguard.
+
+1. Keep the normal path easy to follow. Never hide failures for brevity or wrap a lone
+   implementation in an abstraction that adds no behavior.
+2. Share one authoritative implementation wherever two or more sites enforce the same contract.
+3. Give each decision one source of truth. Remove dead paths and duplicate copies with the change.
+4. Validate once at the boundary. Trust typed invariants inside and never swallow errors.
+5. Prefer Rust `std` and existing production dependencies. Default to zero new runtime crates.
+6. Preserve redaction, link and reparse point defenses, OS permissions and DACLs, bounded reads,
+   narrow unsafe scopes, isolation and honest four-level evidence. Never blindly retry writes.
+7. Name behavior and retain diagnostic error chains. Require compile-time ABI or behavior
+   evidence for exact `=` dependency pins.
+8. Retire obsolete paths with migration guidance. Remove stale history, orphan IDs and ownerless shims.
+9. Fix causes at the responsible boundary. Reject platform workarounds that relax checks,
+   doubled timeouts and fixes that conceal native engine defects.
 
 ## Orca-Native Worktree & Isolation Rules
 
@@ -28,35 +48,23 @@
 
 ## Verification Gates & Evidence Levels
 
-Run the [Quality workflow](.github/workflows/quality.yml) checks from the worktree root.
-The following commands use a POSIX shell. Keep documentation warnings fatal throughout.
+Use the [Quality workflow](.github/workflows/quality.yml) as the sole source of Quality commands.
+From the worktree root in a POSIX shell, run `export RUSTDOCFLAGS="-D warnings"`.
+Run every verification step in workflow order for both `QUALITY_JOBS`, first
+`Format, build, lint and docs` on Rust `1.99.1`, then `Minimum Rust 1.85` on Rust `1.85.0`.
+The [dependency audit](scripts/run-dependency-audit.py) needs network access. Set `RUNNER_TEMP`
+to a private directory under this tree's `target/` or a private temporary root.
+Offline, mark the audit unrun and Quality incomplete.
 
-```sh
-export RUSTDOCFLAGS="-D warnings"
-cargo +1.99.1 fmt --all -- --check
-cargo +1.99.1 check --lib --locked
-cargo +1.99.1 check --all-targets --locked
-cargo +1.99.1 test --lib --test client_contract --test transport_contract --test managed_contract --test events_contract --test devices_contract --test invitations_contract --test network_contract --test sync_observation_contract --test releases --locked
-cargo +1.99.1 test --features download --lib --test download --test cache --locked
-cargo +1.99.1 clippy --all-targets --all-features --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo +1.99.1 doc --no-deps --all-features --locked
-cargo +1.99.1 test --doc --features download --locked
-python3 scripts/run-dependency-audit.py --toolchain 1.99.1
-cargo +1.85.0 check --lib --no-default-features --locked
-cargo +1.85.0 check --all-targets --locked
-cargo +1.85.0 test --lib --test client_contract --test transport_contract --test managed_contract --test events_contract --test devices_contract --test invitations_contract --test network_contract --test sync_observation_contract --test releases --locked
-cargo +1.85.0 test --no-default-features --lib --test client_contract --test transport_contract --test managed_contract --test events_contract --test devices_contract --test invitations_contract --test network_contract --test sync_observation_contract --test releases --locked
-cargo +1.85.0 test --features download --lib --test download --test cache --locked
-cargo +1.85.0 test --doc --features download --locked
-python3 .github/scripts/check-repo-hygiene.py
-```
-
+For local hygiene, substitute the primary checkout path in
+`python3 -B .github/scripts/check-repo-hygiene.py --check-workspace --primary-root <primary-checkout>`.
 Before **every public push**, verify the public ancestor and substitute its commit ID in
-`python3 .github/scripts/check-repo-hygiene.py --range <verified-public-ancestor>..HEAD`.
+`python3 -B .github/scripts/check-repo-hygiene.py --range <verified-public-ancestor>..HEAD`.
 Stop if the checker or history is missing, or if any commit fails. Never bypass hooks with
 `--no-verify` or suppress a lint without evidence and a narrowly documented reason.
 
-Report the strongest level actually observed for each operation.
+Report the strongest level actually observed for each operation. Missing prerequisites, zero
+test cases, skipped checks and unauthorized ignores never satisfy a required gate.
 
 1. **Build passed** means the selected target compiled.
 2. **Request sent** means the command left the client.
@@ -71,11 +79,13 @@ Keep unknown effects explicit. Run isolated native tests for claims about engine
 - Write public source material and documentation in English. Use synthetic examples.
 - Keep the fail-closed `/*` and `/docs/*` allowlists in [.gitignore](.gitignore).
   Check staged content and history for private inputs, local paths and generated files.
-- The [Cargo manifest](Cargo.toml) has a separate `include` list. Keep governance outside
-  the crate. Put repository-only checks in `.github/scripts/` because Cargo ships Python
-  files under `scripts/`. Keep the archive within `PACKAGE_LIMIT = 2 MiB`.
+- Use the [Cargo manifest](Cargo.toml) `include` list to ship only what library consumers
+  need in the `0.2.0` `.crate`. Keep governance, internal CI and test scripts and oversized
+  tables unnecessary for consumers in Git only. Put repository checks in `.github/scripts/`.
+- Require all three limits together. Keep the archive compressed `< 2 MiB` (2,097,152 bytes),
+  unpacked `< 8 MiB` (8,388,608 bytes), and `< 999` members.
 - Preserve the two Quality jobs matched by `QUALITY_JOBS` in the release verifier.
-  Keep repository hygiene in its own workflow.
+  Keep repository hygiene in [its own workflow](.github/workflows/repo-hygiene.yml).
 
 ## User-Visible Copy
 
@@ -86,6 +96,7 @@ Keep unknown effects explicit. Run isolated native tests for claims about engine
 
 ## On-Demand Reference Map
 
+- [Engineering constitution and review rubric](docs/agents-md-refs/engineering-craft.md)
 - [Architecture and user-visible language](docs/agents-md-refs/architecture-invariants.md)
 - [Fixed engine limitations and deferred evidence](docs/agents-md-refs/verysync-v2332-limitations.md)
 - [Isolated testing and private inputs](docs/agents-md-refs/testing-and-isolation.md)
