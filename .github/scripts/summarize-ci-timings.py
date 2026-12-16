@@ -52,7 +52,7 @@ def summarize(jobs):
             mac_count += 1
             cancelled += int(empty_cancel)
             max_queue = max(max_queue, queued)
-            if start < end:
+            if not empty_cancel and start < end:
                 events.extend([(start, 1), (end, -1)])
 
     active = peak = 0

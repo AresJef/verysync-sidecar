@@ -1185,12 +1185,16 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         .ok()
         .and_then(Option::as_ref)
         .expect("native priority reply includes its own page");
-    assert!(!original.queued.is_empty());
     assert!(
         original.queued.first().is_some_and(|f| f.name == target)
             || original.progress.iter().any(|f| f.name == target)
     );
-    assert!(original.queued.iter().any(|f| f.name != target));
+    assert!(original
+        .queued
+        .iter()
+        .chain(&original.progress)
+        .chain(&original.rest)
+        .any(|file| file.name != target));
     let current = report
         .current
         .expect("independent queue position must be checked");

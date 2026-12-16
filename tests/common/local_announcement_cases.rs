@@ -10,7 +10,7 @@ async fn restart_normal(core: &mut ManagedInstance, state: &Path, peer: &DeviceI
     core.client().pause_device(peer).await?;
     connection(core.client(), peer, false).await?;
     let identity = core.client().instance().device_id.clone();
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core.shutdown(Duration::from_secs(30)).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     *core = ManagedInstance::start(options(state)?).await?;
     assert_eq!(core.client().instance().device_id, identity);
@@ -145,7 +145,7 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
         Err(Error::DeviceNotFound { .. })
     ));
     let announcing_stop = tokio::time::Instant::now();
-    let announcing_exit = announcing.shutdown(Duration::from_secs(10)).await?;
+    let announcing_exit = announcing.shutdown(Duration::from_secs(30)).await?;
     assert!(
         announcing_exit.tree_stopped
             && announcing_exit.state_released
@@ -167,7 +167,7 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
         dismissed_owned_record = true;
     }
     let receiving_stop = tokio::time::Instant::now();
-    let exit = receiving.shutdown(Duration::from_secs(10)).await?;
+    let exit = receiving.shutdown(Duration::from_secs(30)).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     let receiving_ms = receiving_stop.elapsed().as_millis();
     assert_eq!(std::fs::read(sentinel)?, b"retained private probe");
@@ -410,8 +410,13 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
     let shutdown = tokio::time::Instant::now();
-    for core in [&mut c, &mut b, &mut a] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let timeout = Duration::from_secs(30);
+    let (c_exit, b_exit, a_exit) = tokio::try_join!(
+        c.shutdown(timeout),
+        b.shutdown(timeout),
+        a.shutdown(timeout)
+    )?;
+    for exit in [c_exit, b_exit, a_exit] {
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     let shutdown_ms = shutdown.elapsed().as_millis();

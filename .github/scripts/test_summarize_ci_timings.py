@@ -56,6 +56,19 @@ class TimingTests(unittest.TestCase):
         self.assertIn("build", result.stdout)
         self.assertNotIn("macOS-15", result.stdout)
 
+    def test_cancelled_without_steps_does_not_occupy_a_macos_runner(self):
+        step = dict(name="build", conclusion="success", started_at=stamp(2), completed_at=stamp(4))
+        running = dict(job(1, 5), steps=[step])
+        cancelled = dict(job(0, 6, "unassigned"), conclusion="cancelled", steps=[])
+        result = self.invoke([running, cancelled])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["macos_job_count"], 2)
+        self.assertEqual(summary["macos_zero_step_cancelled_count"], 1)
+        self.assertEqual(summary["peak_macos_concurrency"], 1)
+        self.assertTrue(summary["jobs"][1]["zero_step_cancelled"])
+        self.assertEqual(summary["jobs"][1]["total_seconds"], 6)
+
     def test_required_job_and_step_fields_in_both_formats(self):
         step = dict(name="build", conclusion="success", started_at=stamp(2), completed_at=stamp(3))
         cancelled = dict(job(1, 5), conclusion="cancelled", steps=[step])
