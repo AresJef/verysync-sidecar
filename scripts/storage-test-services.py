@@ -564,6 +564,8 @@ def main():
     if len(raw) > 65536 or not raw.endswith(b"\n"):
         raise ValueError("bounded private fixture configuration required")
     config = json.loads(raw)
+    if args.protocol != "webdav" and any(key in config for key in ("public_tls_manifest", "private_ca", "tls_dir")):
+        raise ValueError("unexpected TLS options for this protocol")
     root = Path(config["root"]).resolve(strict=True)
     if not root.is_dir() or not config["user"] or not config["password"]:
         raise ValueError("explicit synthetic directory and credentials required")

@@ -240,9 +240,10 @@ def prepare(parent, *, expected_leaf_sha256=None):
         write_private(root / "manifest.json", (json.dumps(manifest) + "\n").encode())
         load_manifest(root / "manifest.json")
     except BaseException:
-        for name in FILES:
-            (root / name).unlink(missing_ok=True)
-        root.rmdir()
+        if not linked(root):
+            for name in FILES:
+                (root / name).unlink(missing_ok=True)
+            root.rmdir()
         raise
     return root / "manifest.json"
 

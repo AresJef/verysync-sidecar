@@ -105,17 +105,13 @@ pub(crate) fn windows_sid() -> TestResult<String> {
 }
 
 #[cfg(windows)]
-#[allow(dead_code)] // This shared native module also implements process jobs.
+#[allow(dead_code, clippy::duplicate_mod)] // The engine fixture also imports its own private Job implementation.
 #[path = "windows_fixture.rs"]
 pub(crate) mod windows_fixture;
 
 fn verify(path: &Path, directory: bool) -> TestResult {
     let meta = fs::symlink_metadata(path)?;
-    if !(if directory {
-        meta.is_dir()
-    } else {
-        meta.is_file()
-    }) {
+    if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
         return Err("expected an ordinary private fixture entry".into());
     }
     #[cfg(unix)]

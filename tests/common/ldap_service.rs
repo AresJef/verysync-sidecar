@@ -240,13 +240,18 @@ pub struct SharedPrivateCa {
 pub fn issue_shared_private_ca_bundle(dir: &Path) -> TestResult<SharedPrivateCa> {
     std::fs::create_dir(dir)?;
     privacy::protect_directory(dir)?;
-    let result=Command::new(std::env::var_os("VERYSYNC_STORAGE_TEST_PYTHON").ok_or("private interpreter required")?)
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts"))
-        .args(["-B","-c",r#"import json,sys,private_tls_fixture
+    let python =
+        std::env::var_os("VERYSYNC_STORAGE_TEST_PYTHON").ok_or("private interpreter required")?;
+    let issue = r#"import json, sys, private_tls_fixture
 from pathlib import Path
 bundle=private_tls_fixture.issue_ephemeral_ca_bundle(Path(sys.argv[1]), ca_cn="Isolated LDAP test CA",
     ca_pem_name="private-ca.pem",leaf_cert_name="synthetic-ldap-cert.pem",leaf_key_name="synthetic-ldap-key.pem")
-print(json.dumps(bundle["sha256"]))"#]).arg(dir).output()?;
+print(json.dumps(bundle["sha256"]))"#;
+    let result = Command::new(python)
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts"))
+        .args(["-B", "-c", issue])
+        .arg(dir)
+        .output()?;
     if !result.status.success() {
         return Err("shared LDAP issuance failed".into());
     }

@@ -100,8 +100,11 @@ def matrix(data):
         "core-lifecycle": 60, "config-sync": 60, "files-storage-p2p": 60, "external-egress": 35,
     }, "invalid shard names or timeouts")
     ldap = [c for shard in data["shards"] for c in shard["cases"] if c["target"] == "ldap_trusted_ca_engine"]
+    require(len(ldap) == 2 and all("platforms" not in c for c in ldap)
+            and sorted(sorted(c.get("os", [])) for c in ldap) == [["linux"], ["macos", "windows"]],
+            "invalid LDAP platform split")
     for platform in data["platforms"]:
-        matches = [c for c in ldap if platform["os"] in c.get("os", []) and "platforms" not in c]
+        matches = [c for c in ldap if platform["os"] in c["os"]]
         require(len(matches) == 1 and matches[0].get("test_filter") == "offline_"
                 and matches[0].get("expected_passed") == 2, "invalid offline LDAP coverage")
     rows = []
@@ -188,7 +191,7 @@ def cargo_result(text, case):
             test = re.match(r"^test (\S+) \.\.\.(.*)$", line)
             if depth == 1:
                 if test:
-                    parent = test[1]
+                    parent = None if test[2].strip() in ("ok", "FAILED") else test[1]
                 elif line in ("ok", "FAILED"):
                     parent = None
                 outer.append(line)

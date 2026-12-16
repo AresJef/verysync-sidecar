@@ -377,7 +377,7 @@ async fn public_https_webdav_rejects_untrusted_certificate_and_requires_explicit
     peer.stop()?;
     println!(
         "public HTTPS storage boundary evidence: {}",
-        serde_json::json!({"actual_private_tls_listener":true,"actual_unknown_certificate_refused":true,"actual_no_copy_before_explicit_choice":true,"actual_explicit_insecure_probe_succeeds":true,"actual_wrong_credentials_still_refused":true,"actual_exact_native_preview_and_run":true,"actual_all_source_and_target_payload_bytes":true,"actual_target_only_sentinel_retained":true,"actual_registration_removal_keeps_data":true,"actual_same_identity_and_normal_owned_exit":true,"certificate_pem_sha256":format!("{:x}",Sha256::digest(std::fs::read(root.join("synthetic-webdav-cert.pem"))?)),"trusted_identity_positive_claimed":false,"system_trust_modified":false})
+        serde_json::json!({"actual_private_tls_listener":true,"actual_unknown_certificate_refused":true,"actual_no_copy_before_explicit_choice":true,"actual_explicit_insecure_probe_succeeds":true,"actual_wrong_credentials_still_refused":true,"actual_exact_native_preview_and_run":true,"actual_all_source_and_target_payload_bytes":true,"actual_target_only_sentinel_retained":true,"actual_registration_removal_keeps_data":true,"actual_same_identity_and_normal_owned_exit":true,"certificate_pem_sha256":format!("{:x}",Sha256::digest(std::fs::read(root.join("private-tls").join("synthetic-webdav-cert.pem"))?)),"trusted_identity_positive_claimed":false,"system_trust_modified":false})
     );
     std::fs::remove_dir_all(root)?;
     Ok(())
