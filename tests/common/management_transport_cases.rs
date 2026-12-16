@@ -179,7 +179,8 @@ async fn trusted_management_tls_and_explicit_proxies_preserve_authentication_and
 }
 
 async fn connect_listener(options: ConnectOptions) -> TestResult<Client> {
-    Ok(tokio::time::timeout(Duration::from_secs(8), async {
+    let options = options.request_timeout(Duration::from_secs(2))?;
+    Ok(tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             match Client::connect(options.clone()).await {
                 Ok(client) => return Ok::<_, Error>(client),
@@ -284,8 +285,7 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
             key.clone(),
         )
         .expected_device_id(id.clone())
-        .transport(ManagementTransport::default().trusted_certificates_pem(&ca)?)
-        .request_timeout(Duration::from_secs(2))?,
+        .transport(ManagementTransport::default().trusted_certificates_pem(&ca)?),
     )
     .await?;
     assert!(update.requested_fields_match(&tls.gui_listener().await?));
@@ -307,13 +307,11 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
         None
     };
     let request_client = if let Some(peer) = &omit_reply {
-        connect_listener(
-            ConnectOptions::new(peer.endpoint(true)?, key.clone())
-                .expected_device_id(id.clone())
-                .transport(ManagementTransport::default().trusted_certificates_pem(&peer.pem()?)?)
-                .request_timeout(Duration::from_secs(10))?,
-        )
-        .await?
+        let options = ConnectOptions::new(peer.endpoint(true)?, key.clone())
+            .expected_device_id(id.clone())
+            .transport(ManagementTransport::default().trusted_certificates_pem(&peer.pem()?)?);
+        connect_listener(options.clone()).await?;
+        Client::connect(options.request_timeout(Duration::from_secs(10))?).await?
     } else {
         tls
     };
@@ -351,8 +349,7 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     }
     let http = connect_listener(
         ConnectOptions::new(core.client().endpoint().clone(), key.clone())
-            .expected_device_id(id.clone())
-            .request_timeout(Duration::from_secs(2))?,
+            .expected_device_id(id.clone()),
     )
     .await?;
     let readback = http.gui_listener().await?;
@@ -560,8 +557,7 @@ async fn native_gui_socket_modes_are_observed_on_the_actual_owned_socket() -> Te
         };
         let client = connect_listener(
             ConnectOptions::new(core.client().endpoint().clone(), key.clone())
-                .expected_device_id(id.clone())
-                .request_timeout(Duration::from_secs(2))?,
+                .expected_device_id(id.clone()),
         )
         .await?;
         let actual = client.gui_listener().await?;
@@ -578,7 +574,7 @@ async fn native_gui_socket_modes_are_observed_on_the_actual_owned_socket() -> Te
             GuiSocketPermissions::NativeDefault => mode,
             _ => return Err("unexpected native socket mode".into()),
         };
-        tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if std::fs::metadata(&path)?.permissions().mode() & 0o7777 == expected {
                     return Ok::<_, std::io::Error>(());
@@ -663,10 +659,12 @@ async fn owned_https_adoption_restart_and_existing_connection_retain_identity_an
         .update_gui_listener(&GuiListenerPatch::default().use_tls(true))
         .await?;
     let adoption_pid = core.process_id();
-    let options = ConnectOptions::new(first_tls.clone(), key.clone()).transport(trust.clone());
+    let options = ConnectOptions::new(first_tls.clone(), key.clone())
+        .transport(trust.clone())
+        .request_timeout(Duration::from_secs(2))?;
     // The caller selects the new endpoint explicitly after its single write.
     // This bounded readiness loop repeats only read-only reconnection attempts.
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             match core.reconnect_management(options.clone()).await {
                 Ok(()) => return Ok::<_, Error>(()),

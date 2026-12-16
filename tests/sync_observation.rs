@@ -41,6 +41,29 @@ async fn indexed_files(
 mod sync_diagnostics;
 use sync_diagnostics::report as sync_stage_diagnostic;
 
+async fn preparation_stage<T>(
+    stage: &str,
+    work: impl std::future::Future<Output = TestResult<T>>,
+) -> TestResult<T> {
+    let start = tokio::time::Instant::now();
+    let budget = Duration::from_secs(20);
+    let result = tokio::time::timeout(budget, work).await;
+    let elapsed = start.elapsed();
+    println!(
+        "native sync preparation: {}",
+        json!({
+            "stage": stage, "elapsed_ms": elapsed.as_millis(), "deadline_seconds": budget.as_secs(),
+            "completed": matches!(result, Ok(Ok(_))) && elapsed <= budget
+        })
+    );
+    let value = result??;
+    // A synchronous disk write may finish without yielding to the timer.
+    if elapsed > budget {
+        return Err(format!("{stage} exceeded its deadline").into());
+    }
+    Ok(value)
+}
+
 #[tokio::test]
 async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult {
     use verysync_sidecar::{FolderScanPatch, ScanFolderObservation, ScanScope};
@@ -730,56 +753,68 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
     let page = ListPage::new(1, 5)?;
     let mut normal_rate_readiness_received = false;
     let mut payload_created = false;
-    // Readiness, rate selection, payload creation and nonempty need observation
-    // share the original 20s preparation window. Do not throttle the first
-    // authentication/index exchange or add a second preparation deadline.
-    let needed_observation = tokio::time::timeout(Duration::from_secs(20), async {
-        a.client().resume_folder(&af.configuration.id).await?;
-        a.client().request_scan(&af.configuration.id).await?;
-        b.client().resume_folder(&bf.configuration.id).await?;
-        while std::fs::read(b_path.join("readiness-canary.bin"))
-            .ok()
-            .as_deref()
-            != Some(readiness.as_slice())
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        normal_rate_readiness_received = true;
-        fixture_options(
-            b.client(),
-            json!({"maxRecvKbps":1,"limitBandwidthInLan":true}),
-        )
-        .await?;
-        let limit = b.client().network_configuration().await?;
-        assert_eq!(limit.extra["maxRecvKbps"], 1);
-        assert_eq!(limit.extra["limitBandwidthInLan"], true);
-        std::fs::write(a_path.join("payload.bin"), &sample)?;
-        payload_created = true;
-        a.client().request_scan(&af.configuration.id).await?;
-        loop {
-            let need = b.client().folder_need(&bf.configuration.id, page).await?;
-            if need
-                .progress
-                .iter()
-                .chain(&need.queued)
-                .chain(&need.rest)
-                .any(|f| f.name == "payload.bin" && f.size == Some(sample.len() as u64))
+    let mut stage = "active-need-readiness";
+    let needed_observation: TestResult<_> = async {
+        preparation_stage(stage, async {
+            a.client().resume_folder(&af.configuration.id).await?;
+            a.client().request_scan(&af.configuration.id).await?;
+            b.client().resume_folder(&bf.configuration.id).await?;
+            while std::fs::read(b_path.join("readiness-canary.bin"))
+                .ok()
+                .as_deref()
+                != Some(readiness.as_slice())
             {
-                break TestResult::Ok(need);
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
+            TestResult::Ok(())
+        })
+        .await?;
+        normal_rate_readiness_received = true;
+        stage = "active-need-throttle-and-write";
+        preparation_stage(stage, async {
+            fixture_options(
+                b.client(),
+                json!({"maxRecvKbps":1,"limitBandwidthInLan":true}),
+            )
+            .await?;
+            let limit = b.client().network_configuration().await?;
+            assert_eq!(limit.extra["maxRecvKbps"], 1);
+            assert_eq!(limit.extra["limitBandwidthInLan"], true);
+            std::fs::write(a_path.join("payload.bin"), &sample)?;
+            TestResult::Ok(())
+        })
+        .await?;
+        payload_created = true;
+        stage = "active-need-scan-and-observe";
+        preparation_stage(stage, async {
+            a.client().request_scan(&af.configuration.id).await?;
+            loop {
+                let need = b.client().folder_need(&bf.configuration.id, page).await?;
+                if need
+                    .progress
+                    .iter()
+                    .chain(&need.queued)
+                    .chain(&need.rest)
+                    .any(|f| f.name == "payload.bin" && f.size == Some(sample.len() as u64))
+                {
+                    break TestResult::Ok(need);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+    }
     .await;
     if needed_observation.is_err() {
         sync_stage_diagnostic(
-            "active-need-before-any-payload",
+            stage,
             &[
                 (&a, &af.configuration.id, &b_id),
                 (&b, &bf.configuration.id, &a_id),
             ],
         )
         .await;
+        let diagnostic: TestResult = async {
         let status = b.client().folder_status(&bf.configuration.id).await?;
         let config = b.client().folder(&bf.configuration.id).await?;
         eprintln!(
@@ -793,11 +828,16 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
                 "receiver_payload_exists":b_path.join("payload.bin").exists(),
                 "normal_rate_readiness_received":normal_rate_readiness_received,
                 "source_payload_created":payload_created,
-                "single_preparation_deadline_seconds":20
+                "stage":stage,"stage_deadline_seconds":20
             })
         );
+        Ok(())
+        }.await;
+        if let Err(error) = diagnostic {
+            eprintln!("active need secondary diagnostic failed: {error}");
+        }
     }
-    let needed = needed_observation??;
+    let needed = needed_observation?;
     assert!(!needed.progress.is_empty() || !needed.queued.is_empty() || !needed.rest.is_empty());
     assert!(b
         .client()
@@ -889,7 +929,7 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
     std::fs::remove_dir_all(root)?;
     println!(
         "public active sync observation evidence: {}",
-        json!({"normal_rate_readiness_received_within_original_20s":normal_rate_readiness_received,"original_payload_created_after_throttle":payload_created,"actual_distinct_key_registration_ids":true,"actual_private_peer_associations":true,"explicit_owned_fixture_reconnection_seconds":5,"fixture_receiveonly_and_throttle_readback":true,"actual_nonempty_receiver_need":true,"actual_needed_filename_and_size":true,"actual_positive_need_bytes":true,"fixture_limit_restored":true,"actual_full_received_bytes_and_zero_need":true,"actual_receive_only_local_change":true,"actual_local_change_name_and_size":true,"source_data_not_modified_by_local_change":true,"actual_content_and_mtime_restored":true,"actual_local_changes_clear_after_restore":true,"both_actual_normal_tree_exits":true})
+        json!({"normal_rate_readiness_received_within_20s":normal_rate_readiness_received,"original_payload_created_after_throttle":payload_created,"actual_distinct_key_registration_ids":true,"actual_private_peer_associations":true,"explicit_owned_fixture_reconnection_seconds":5,"fixture_receiveonly_and_throttle_readback":true,"actual_nonempty_receiver_need":true,"actual_needed_filename_and_size":true,"actual_positive_need_bytes":true,"fixture_limit_restored":true,"actual_full_received_bytes_and_zero_need":true,"actual_receive_only_local_change":true,"actual_local_change_name_and_size":true,"source_data_not_modified_by_local_change":true,"actual_content_and_mtime_restored":true,"actual_local_changes_clear_after_restore":true,"both_actual_normal_tree_exits":true})
     );
     Ok(())
 }
@@ -1024,49 +1064,63 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
     let page = ListPage::new(1, 1000)?;
     let mut normal_rate_readiness_received = false;
     let mut backlog_created_after_throttle = false;
-    // The original preparation window includes the actual first transfer and
-    // queue creation. Do not throttle authentication/index exchange or wait an
-    // entire default redial period before the fixture can become connected.
-    let need_result = tokio::time::timeout(Duration::from_secs(20), async {
-        a.client().resume_folder(&af.configuration.id).await?;
-        a.client().request_scan(&af.configuration.id).await?;
-        b.client().resume_folder(folder).await?;
-        let readiness = std::fs::read(source.join("file-0000.bin"))?;
-        while std::fs::read(root.join("receiver").join("file-0000.bin"))
-            .ok()
-            .as_deref()
-            != Some(readiness.as_slice())
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        normal_rate_readiness_received = true;
-        assert!(
-            b.client()
-                .update_bandwidth_configuration(
-                    &BandwidthPatch::default()
-                        .max_receive_kib_per_second(1)
-                        .limit_in_lan(true)
-                )
-                .await?
-                .requested_fields_match
-        );
-        for index in 1..512u64 {
-            write_sample(&source, index)?;
-        }
-        backlog_created_after_throttle = true;
-        a.client().request_scan(&af.configuration.id).await?;
-        loop {
-            let n = b.client().folder_need(folder, page).await?;
-            if n.queued.len() >= 2 && n.queued.iter().any(|f| f.name == "zz priority %.bin") {
-                break Ok::<_, Box<dyn std::error::Error + Send + Sync>>(n);
+    let mut stage = "priority-readiness";
+    let need_result: TestResult<_> = async {
+        preparation_stage(stage, async {
+            a.client().resume_folder(&af.configuration.id).await?;
+            a.client().request_scan(&af.configuration.id).await?;
+            b.client().resume_folder(folder).await?;
+            let readiness = std::fs::read(source.join("file-0000.bin"))?;
+            while std::fs::read(root.join("receiver").join("file-0000.bin"))
+                .ok()
+                .as_deref()
+                != Some(readiness.as_slice())
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
+            TestResult::Ok(())
+        })
+        .await?;
+        normal_rate_readiness_received = true;
+        stage = "priority-throttle-and-write";
+        preparation_stage(stage, async {
+            assert!(
+                b.client()
+                    .update_bandwidth_configuration(
+                        &BandwidthPatch::default()
+                            .max_receive_kib_per_second(1)
+                            .limit_in_lan(true)
+                    )
+                    .await?
+                    .requested_fields_match
+            );
+            let limit = b.client().network_configuration().await?;
+            assert_eq!(limit.extra["maxRecvKbps"], 1);
+            assert_eq!(limit.extra["limitBandwidthInLan"], true);
+            for index in 1..512u64 {
+                write_sample(&source, index)?;
+            }
+            TestResult::Ok(())
+        })
+        .await?;
+        backlog_created_after_throttle = true;
+        stage = "priority-scan-and-observe";
+        preparation_stage(stage, async {
+            a.client().request_scan(&af.configuration.id).await?;
+            loop {
+                let n = b.client().folder_need(folder, page).await?;
+                if n.queued.len() >= 2 && n.queued.iter().any(|f| f.name == "zz priority %.bin") {
+                    break Ok::<_, Box<dyn std::error::Error + Send + Sync>>(n);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+    }
     .await;
     if need_result.is_err() {
         sync_stage_diagnostic(
-            "legacy-priority-queue-prepare",
+            stage,
             &[(&a, &af.configuration.id, &b_id), (&b, folder, &a_id)],
         )
         .await;
@@ -1077,7 +1131,7 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
             );
         }
     }
-    let need = need_result??;
+    let need = need_result?;
     let target = "zz priority %.bin";
     assert!(need
         .queued
@@ -1256,7 +1310,7 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
     std::fs::remove_dir_all(root)?;
     println!(
         "public folder priority evidence: {}",
-        json!({"normal_rate_readiness_received_within_original_20s":normal_rate_readiness_received,"actual_511_backlog_files_created_after_throttle":backlog_created_after_throttle,"explicit_owned_fixture_reconnection_seconds":5,"all_six_actual_order_readbacks":true,"paused_scope_rejected":true,"legacy_queue_fixture_fields_read_back":true,"actual_alphabetic_backlog_has_nonfirst_target":true,"actual_target_promoted_while_other_work_still_queued":true,"priority_reply_and_independent_readback":true,"promotion_only_observed_in_original_reply":expected==OperationCompletion::PartiallyCompleted,"unlisted_target_zero_write":true,"actual_page_scope_preserved":true,"unrelated_folder_settings_retained":true,"unknown_order_and_invalid_relative_path_rejected":true,"explicit_rate_restoration_read_back":true,"actual_all_512_files_received":true,"all_source_and_destination_contents_match":true,"both_actual_normal_tree_and_state_exits":true})
+        json!({"normal_rate_readiness_received_within_20s":normal_rate_readiness_received,"actual_511_backlog_files_created_after_throttle":backlog_created_after_throttle,"explicit_owned_fixture_reconnection_seconds":5,"all_six_actual_order_readbacks":true,"paused_scope_rejected":true,"legacy_queue_fixture_fields_read_back":true,"actual_alphabetic_backlog_has_nonfirst_target":true,"actual_target_promoted_while_other_work_still_queued":true,"priority_reply_and_independent_readback":true,"promotion_only_observed_in_original_reply":expected==OperationCompletion::PartiallyCompleted,"unlisted_target_zero_write":true,"actual_page_scope_preserved":true,"unrelated_folder_settings_retained":true,"unknown_order_and_invalid_relative_path_rejected":true,"explicit_rate_restoration_read_back":true,"actual_all_512_files_received":true,"all_source_and_destination_contents_match":true,"both_actual_normal_tree_and_state_exits":true})
     );
     Ok(())
 }

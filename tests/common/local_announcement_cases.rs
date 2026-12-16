@@ -108,7 +108,8 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
         assert!(applied.local_announce_enabled && !applied.global_announce_enabled);
     }
     let expected_ports = tcp_ports(announcing.client()).await?;
-    let until = tokio::time::Instant::now() + Duration::from_secs(45);
+    let discovery = tokio::time::Instant::now();
+    let until = discovery + Duration::from_secs(45);
     let mut saw_owned_announcement = false;
     let mut saw_pending_record = false;
     let mut observations = 0_u32;
@@ -129,6 +130,7 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+    let discovery_ms = discovery.elapsed().as_millis();
     assert!(observations > 0);
     assert_eq!(
         receiving.client().system_status().await?.device_id,
@@ -142,6 +144,7 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
         receiving.client().device(&announcing_id).await,
         Err(Error::DeviceNotFound { .. })
     ));
+    let announcing_stop = tokio::time::Instant::now();
     let announcing_exit = announcing.shutdown(Duration::from_secs(10)).await?;
     assert!(
         announcing_exit.tree_stopped
@@ -149,6 +152,7 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
             && !announcing_exit.forced
             && announcing_exit.code == Some(0)
     );
+    let announcing_ms = announcing_stop.elapsed().as_millis();
     let mut dismissed_owned_record = false;
     if saw_pending_record {
         receiving
@@ -162,13 +166,16 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
             .contains_key(&announcing_id));
         dismissed_owned_record = true;
     }
+    let receiving_stop = tokio::time::Instant::now();
     let exit = receiving.shutdown(Duration::from_secs(10)).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
+    let receiving_ms = receiving_stop.elapsed().as_millis();
     assert_eq!(std::fs::read(sentinel)?, b"retained private probe");
     std::fs::remove_dir_all(root)?;
     println!(
         "owned unknown announcement probe: {}",
         json!({
+            "discovery_ms":discovery_ms,"shutdown_ms":[announcing_ms,receiving_ms],
             "owned_identity_in_discovery_cache": saw_owned_announcement,
             "nonempty_owned_pending_record_observed": saw_pending_record,
             "originally_unconfigured_peer": true,
@@ -262,6 +269,7 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
     // Start discovery on the initiating process after the receiver is listening.
     // The peer still has to discover the endpoint and connect on its own.
     restart_normal(&mut a, &a_state, &b_id).await?;
+    let discovery = tokio::time::Instant::now();
     let found = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let snapshot = a.client().connections().await?;
@@ -277,6 +285,7 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
         }
     })
     .await;
+    let discovery_ms = discovery.elapsed().as_millis();
     if !matches!(&found, Ok(Ok(_))) {
         for (role, core, peer) in [("sender", &a, &b_id), ("receiver", &b, &a_id)] {
             let diagnostics: TestResult = async {
@@ -299,7 +308,7 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
                 "started_at":p.started_at,"in_bytes":p.in_bytes_total,"out_bytes":p.out_bytes_total}));
             eprintln!(
                 "owned local announcement address diagnostic: {}",
-                json!({"role":role,
+                json!({"discovery_ms":discovery_ms,"role":role,
                 "own_identity":core.client().instance().device_id.as_str(),"target_peer":peer.as_str(),
                 "local_enabled":cfg.local_announce_enabled,"global_enabled":cfg.global_announce_enabled,
                 "reconnection_seconds":cfg.reconnection_interval_seconds,"port":cfg.local_announce_port,
@@ -337,6 +346,7 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
         client.resume_folder(folder).await?;
     }
     a.client().request_scan(&af.configuration.id).await?;
+    let transfer = tokio::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let status = b.client().folder_status(&bf.configuration.id).await?;
@@ -353,6 +363,7 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
         }
     })
     .await??;
+    let transfer_ms = transfer.elapsed().as_millis();
     for core in [&a, &b] {
         setup(core.client(), port, &multicast, false).await?;
     }
@@ -398,16 +409,18 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
     }
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
+    let shutdown = tokio::time::Instant::now();
     for core in [&mut c, &mut b, &mut a] {
         let exit = core.shutdown(Duration::from_secs(10)).await?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
+    let shutdown_ms = shutdown.elapsed().as_millis();
     assert_eq!(std::fs::read(source.join("native-local.bin"))?, content);
     assert_eq!(std::fs::read(receiver.join("native-local.bin"))?, content);
     std::fs::remove_dir_all(root)?;
     println!(
         "public native local announcement evidence: {}",
-        json!({"explicit_isolated_CI_VM_only":true,"unique_nondefault_udp_port_and_multicast":true,"only_native_announcements_no_synthetic_wire_packets":true,"initial_disabled_no_peer_or_cache":true,"enabled_after_normal_restart_dynamic_peer_and_actual_cache":true,"actual_tcp_authenticated_peer":true,"actual_full_payload_bytes":262181,"disabled_after_normal_restart_fresh_third_peer_no_discovery_12s":true,"existing_connections_not_claimed_evicted":true,"all_five_normal_same_identity_restarts":true,"all_eight_normal_owned_tree_and_state_exits":true,"both_full_payloads_preserved":true,"global_discovery_disabled":true})
+        json!({"discovery_ms":discovery_ms,"transfer_ms":transfer_ms,"shutdown_ms":shutdown_ms,"explicit_isolated_CI_VM_only":true,"unique_nondefault_udp_port_and_multicast":true,"only_native_announcements_no_synthetic_wire_packets":true,"initial_disabled_no_peer_or_cache":true,"enabled_after_normal_restart_dynamic_peer_and_actual_cache":true,"actual_tcp_authenticated_peer":true,"actual_full_payload_bytes":262181,"disabled_after_normal_restart_fresh_third_peer_no_discovery_12s":true,"existing_connections_not_claimed_evicted":true,"all_five_normal_same_identity_restarts":true,"all_eight_normal_owned_tree_and_state_exits":true,"both_full_payloads_preserved":true,"global_discovery_disabled":true})
     );
     Ok(())
 }

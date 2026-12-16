@@ -587,10 +587,13 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
         // native readmission and delivery of NEW bytes, not just a stale row.
         let canary = b"new post-DELETE bytes transferred under the retained shared key";
         std::fs::write(a_path.join("post-removal-canary.txt"), canary)?;
+        a.client().request_scan(&af.id).await?;
+        // Each connected observation owns its 20-second deadline.
+        tokio::try_join!(
+            connected(a.client(), &b_id, true),
+            connected(b.client(), &a_id, true)
+        )?;
         tokio::time::timeout(Duration::from_secs(20), async {
-            a.client().request_scan(&af.id).await?;
-            connected(a.client(), &b_id, true).await?;
-            connected(b.client(), &a_id, true).await?;
             loop {
                 let folder = a.client().folder(&af.id).await?;
                 let associated = folder

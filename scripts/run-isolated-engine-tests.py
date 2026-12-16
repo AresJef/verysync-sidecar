@@ -364,7 +364,8 @@ class BlockedProxy(socketserver.ThreadingTCPServer):
     allow_reuse_address = False
 
     def __init__(self, discovery_file=None, discovery_token=None, upgrade_metadata=False,
-                 upgrade_archive=None):
+                 upgrade_archive=None, relay_timeout_seconds=30):
+        self.relay_timeout_seconds = relay_timeout_seconds
         super().__init__(("127.0.0.1", 0), BlockRequest)
         self.observed = {}
         self.errors = 0
@@ -541,7 +542,7 @@ class BlockRequest(socketserver.StreamRequestHandler):
                             self.server.controlled_upgrade_metadata_connections += 1
                         else:
                             self.server.forwarded += 1
-                    deadline = time.monotonic() + 30
+                    deadline = time.monotonic() + self.server.relay_timeout_seconds
                     while time.monotonic() < deadline:
                         readable, _, _ = select.select([self.request, upstream], [], [], 0.2)
                         for source in readable:
