@@ -1,5 +1,8 @@
 """Real loopback safety/credential controls for the explicit test-only proxy."""
+import hashlib
 import http.client
+import os
+import re
 import importlib.util
 import io
 import json
@@ -19,6 +22,86 @@ SOURCE = Path(__file__).resolve().parents[1] / "run-isolated-engine-tests.py"
 SPEC = importlib.util.spec_from_file_location("isolated_engine_tests", SOURCE)
 HELPER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(HELPER)
+
+
+def socket_suffixes(source):
+    # A tempfile directory adds a separator and six random ASCII characters.
+    for function in re.split(r"(?m)^\s*(?:pub(?:\(crate\))? )?(?:async )?fn ", source):
+        children = set(re.findall(
+            r'(?:options\(\s*&|let state = )root(?:\.path\(\))?\.join\("([^"]+)"\)', function))
+        for prefix in re.findall(
+                r'(?:\.prefix|TempDir::(?:new_with_prefix|with_prefix)|tempdir_with_prefix)'
+                r'\s*\(\s*(?:if cfg!\(windows\)\s*\{[^}]*\}\s*else\s*\{\s*)?"([^"]*)"', function):
+            if 'state.path().join("gui.sock")' in function:
+                yield f"/{prefix}XXXXXX/gui.sock"
+            else:
+                for child in children or {"core"}:
+                    yield f"/{prefix}XXXXXX/{child}/gui.sock"
+
+
+class SocketContracts(unittest.TestCase):
+    def test_tempfile_socket_budget(self):
+        suffixes = set()
+        for path in (SOURCE.parents[1] / "tests").rglob("*.rs"):
+            suffixes.update(socket_suffixes(path.read_text(encoding="utf-8")))
+        self.assertIn("/vsx-XXXXXX/state/gui.sock", suffixes)
+        self.assertIn("/vs-test-XXXXXX/gui.sock", suffixes)
+        self.assertIn("/vs-receive-permissions-XXXXXX/receiver/gui.sock", suffixes)
+        self.assertIn("/vsd 中文 spaces-XXXXXX/private state/gui.sock", suffixes)
+        limit = HELPER.RESERVED_UNIX_SOCKET_SUFFIX_BYTES
+        self.assertEqual(limit, 50)
+        self.assertEqual(HELPER.MAX_UNIX_TMPDIR_BYTES, 53)
+        for suffix in suffixes:
+            self.assertLessEqual(len(suffix.encode()), limit, suffix)
+        fixture = 'tempfile::Builder::new().prefix("' + "x" * 40 + '").tempdir()?'
+        self.assertTrue(any(len(s.encode()) > limit for s in socket_suffixes(fixture)))
+
+    def test_tmpdir_uses_encoded_bytes_and_fallback(self):
+        if os.name == "nt":
+            HELPER.validate_unix_socket_tmpdir({"TMPDIR": "x" * 100})
+            return
+        short = "/a 中" + "x" * (53 - len(os.fsencode("/a 中")))
+        env = {"TMPDIR": short + "///"}
+        HELPER.validate_unix_socket_tmpdir(env)
+        self.assertEqual(env["TMPDIR"], short + "///")
+        with patch.object(tempfile, "gettempdir", return_value=short + "x"):
+            for env in ({}, {"TMPDIR": ""}, {"TMPDIR": short + "x"}):
+                with self.assertRaisesRegex(ValueError, "54 bytes.*53 bytes"):
+                    HELPER.validate_unix_socket_tmpdir(env)
+
+    def test_both_wrappers_refuse_long_raw_and_resolved_paths_before_side_effects(self):
+        if os.name == "nt":
+            return
+        tracker_spec = importlib.util.spec_from_file_location(
+            "tracker", SOURCE.with_name("run-official-tracker-test.py"))
+        tracker = importlib.util.module_from_spec(tracker_spec)
+        tracker_spec.loader.exec_module(tracker)
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            root = Path(directory).resolve()
+            def child(size):
+                return root / ("x" * (size - len(os.fsencode(root)) - 1))
+            alias = child(48)
+            child(56).mkdir()
+            alias.symlink_to(child(56))
+            evidence = root / "evidence"
+            binary = root / "synthetic"
+            binary.touch()
+            for module, proxy, flags in (
+                (HELPER, "BlockedProxy", ["--test-target", "engine_control"]),
+                (tracker, "TrackerProxy", ["--allow-official-tracker"]),
+            ):
+                argv = [str(SOURCE), "--cargo", sys.executable, "--toolchain", "test",
+                        "--evidence-dir", str(evidence), *flags]
+                for path, size in ((child(54), 54), (alias, 56)):
+                    env = {"TMPDIR": str(path), "VERYSYNC_TEST_BINARY": str(binary),
+                           "VERYSYNC_TEST_BINARY_SHA256": hashlib.sha256(b"").hexdigest()}
+                    with patch.dict(os.environ, env), patch.object(sys, "argv", argv), \
+                            patch.object(module, proxy) as server, patch.object(HELPER.subprocess, "Popen") as run:
+                        with self.assertRaisesRegex(ValueError, f"{size} bytes.*53 bytes"):
+                            module.main()
+                        server.assert_not_called()
+                        run.assert_not_called()
+                        self.assertFalse(evidence.exists())
 
 
 class ProxyContracts(unittest.TestCase):
@@ -112,7 +195,7 @@ class ProxyContracts(unittest.TestCase):
         process.__enter__.return_value = process
         process.stdout = iter([output])
         process.wait.return_value = 7
-        with tempfile.TemporaryDirectory() as root:
+        with tempfile.TemporaryDirectory(dir="/tmp" if os.name != "nt" else None) as root:
             evidence = Path(root) / "evidence"
             binary = Path(root) / "synthetic-core-not-executed"
             binary.write_bytes(b"synthetic helper input; never executed")
@@ -127,7 +210,7 @@ class ProxyContracts(unittest.TestCase):
                 return {"fixture_only": True, "name": "synthetic-executable", "sha256": "f" * 64, "private_argv": "private-argv-value"}
             with patch.object(HELPER.sys, "argv", argv), \
                     patch.object(HELPER.sys, "stdout", console), \
-                    patch.dict(HELPER.os.environ, {"VERYSYNC_TEST_BINARY": str(binary),
+                    patch.dict(HELPER.os.environ, {"TMPDIR": root, "VERYSYNC_TEST_BINARY": str(binary),
                                                    "VERYSYNC_TEST_BINARY_SHA256": "0" * 64}), \
                     patch.object(HELPER.subprocess, "Popen", return_value=process), \
                     patch.object(HELPER, "prepare_native_opener", side_effect=prepare_opener):
@@ -656,13 +739,13 @@ class WallpaperSourceContracts(unittest.TestCase):
         process.__enter__.return_value=process
         process.stdout=iter([])
         process.wait.return_value=7
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory(dir="/tmp" if os.name != "nt" else None) as temporary:
             root=Path(temporary)
             binary=root/"not-executed"
             binary.write_bytes(b"synthetic never-run core")
             evidence=root/"evidence"
             argv=[str(SOURCE),"--toolchain","synthetic","--cargo",str(Path(sys.executable).resolve()),"--test-target","wallpaper_engine","--allow-wallpaper-source","--evidence-dir",str(evidence)]
-            with patch.object(HELPER.sys,"argv",argv), patch.dict(HELPER.os.environ,{"VERYSYNC_TEST_BINARY":str(binary),"VERYSYNC_TEST_BINARY_SHA256":"0"*64,"VERYSYNC_TEST_WALLPAPER_SOURCE_ALLOWED":"untrusted-parent"}), patch.object(HELPER.subprocess,"Popen",return_value=process) as run, patch.object(HELPER.sys,"stdout",io.StringIO()):
+            with patch.object(HELPER.sys,"argv",argv), patch.dict(HELPER.os.environ,{"TMPDIR": temporary, "VERYSYNC_TEST_BINARY":str(binary),"VERYSYNC_TEST_BINARY_SHA256":"0"*64,"VERYSYNC_TEST_WALLPAPER_SOURCE_ALLOWED":"untrusted-parent"}), patch.object(HELPER.subprocess,"Popen",return_value=process) as run, patch.object(HELPER.sys,"stdout",io.StringIO()):
                 self.assertEqual(HELPER.main(),7)
                 child=run.call_args.kwargs["env"]
                 self.assertEqual(child["NO_PROXY"],"127.0.0.1,localhost,::1,bing.com")

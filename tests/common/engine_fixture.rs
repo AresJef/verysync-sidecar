@@ -231,6 +231,18 @@ impl EngineFixture {
     pub async fn start_from(binary: TestBinary) -> TestResult<Self> {
         binary.verify()?;
         let state = tempfile::Builder::new().prefix("vs-test-").tempdir()?;
+        #[cfg(unix)]
+        let socket = {
+            use std::os::unix::ffi::OsStrExt;
+            let socket = state.path().join("gui.sock");
+            let resolved = fs::canonicalize(state.path())?.join("gui.sock");
+            if socket.as_os_str().as_bytes().len() >= 104
+                || resolved.as_os_str().as_bytes().len() >= 104
+            {
+                return Err("Private test socket path exceeds the Unix limit. Set a shorter private TMPDIR.".into());
+            }
+            socket
+        };
         protect_directory(state.path())?;
         fs::write(
             state.path().join("appconf.yaml"),
@@ -274,11 +286,6 @@ impl EngineFixture {
             .timeout(Duration::from_secs(5));
         #[cfg(unix)]
         let (builder, management_address, base) = {
-            let socket = state.path().join("gui.sock");
-            use std::os::unix::ffi::OsStrExt;
-            if socket.as_os_str().as_bytes().len() >= 104 {
-                return Err("private test socket path exceeds the portable Unix limit".into());
-            }
             let builder = builder.unix_socket(socket.as_path());
             (
                 builder,

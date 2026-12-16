@@ -96,7 +96,7 @@ def main():
     if not strace:
         parser.error("the hosted runner needs its explicit strace tool")
     root.mkdir(mode=0o700)
-    scratch = (root / "scratch").resolve()
+    scratch = (root / "s").resolve()
     scratch.mkdir(mode=0o700)
     env = dict(os.environ, TMPDIR=str(scratch), CARGO_NET_OFFLINE="true")
     preflight(strace, scratch, env)

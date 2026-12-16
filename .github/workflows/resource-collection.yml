@@ -66,6 +66,17 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
+      - name: Prepare a short private Unix socket directory
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          root=$(mktemp -d /tmp/vs-ci.XXXXXX)
+          trap 'rmdir "$root"' EXIT
+          [[ -d "$root" && ! -L "$root" ]]
+          chmod 0700 "$root"
+          TMPDIR="$root" python -B -c 'import runpy; runpy.run_path("scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
+          printf 'TMPDIR=%s\nVERYSYNC_SHORT_TMPDIR=%s\n' "$root" "$root" >> "$GITHUB_ENV"
+          trap - EXIT
       - name: Install fixed explicit measurement dependency and native MSRV
         run: |
           python -m pip install -r scripts/resource-test-requirements.txt
@@ -151,6 +162,13 @@ jobs:
             ${{ runner.temp }}/vs-resource-v35-pretrial/**/safe-error.json
             ${{ runner.temp }}/vs-resource-v35-pretrial/**/console.log
             ${{ runner.temp }}/vs-resource-v35-pretrial/pretrial-result.json
+      - name: Remove the short private Unix socket directory
+        if: always() && env.VERYSYNC_SHORT_TMPDIR != ''
+        shell: bash
+        run: |
+          root="$VERYSYNC_SHORT_TMPDIR"
+          [[ "$root" =~ ^(/private)?/tmp/vs-ci\.[a-zA-Z0-9]{6}$ && -d "$root" && ! -L "$root" ]]
+          rm -rf -- "$root"
 
   intel:
     name: Resource coverage (macos-amd64-standard)
@@ -169,6 +187,17 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
+      - name: Prepare a short private Unix socket directory
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          root=$(mktemp -d /tmp/vs-ci.XXXXXX)
+          trap 'rmdir "$root"' EXIT
+          [[ -d "$root" && ! -L "$root" ]]
+          chmod 0700 "$root"
+          TMPDIR="$root" python -B -c 'import runpy; runpy.run_path("scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
+          printf 'TMPDIR=%s\nVERYSYNC_SHORT_TMPDIR=%s\n' "$root" "$root" >> "$GITHUB_ENV"
+          trap - EXIT
       - name: Install fixed explicit measurement dependency and native MSRV
         run: |
           python -m pip install -r scripts/resource-test-requirements.txt
@@ -226,3 +255,10 @@ jobs:
             ${{ runner.temp }}/vs-resource-clock-calibration/calibration.json
             ${{ runner.temp }}/vs-resource-clock-calibration/safe-error.json
             ${{ runner.temp }}/vs-intel-resource-bounds/
+      - name: Remove the short private Unix socket directory
+        if: always() && env.VERYSYNC_SHORT_TMPDIR != ''
+        shell: bash
+        run: |
+          root="$VERYSYNC_SHORT_TMPDIR"
+          [[ "$root" =~ ^(/private)?/tmp/vs-ci\.[a-zA-Z0-9]{6}$ && -d "$root" && ! -L "$root" ]]
+          rm -rf -- "$root"

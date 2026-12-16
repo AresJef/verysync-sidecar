@@ -5,6 +5,7 @@ This is an explicit GitHub-hosted test operation, never a build hook. No physica
 disk is selected, and cleanup verifies the exact mount/image before detaching.
 """
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,11 @@ import secrets
 import shutil
 import subprocess
 import sys
+import time
+
+SPEC = importlib.util.spec_from_file_location("prepare_engine", Path(__file__).with_name("prepare-test-engine.py"))
+ENGINE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(ENGINE)
 
 
 def require_ci(parent, evidence):
@@ -41,10 +47,15 @@ class OwnedVolume:
         self.device = None
         self.cleanup_verified = False
 
-    def command(self, argv):
-        result = subprocess.run(argv, capture_output=True, check=False)
+    def command(self, argv, **options):
         with (self.evidence / "filesystem-commands.log").open("ab") as log:
             log.write((json.dumps(argv) + "\n").encode())
+            try:
+                result = subprocess.run(argv, capture_output=True, check=False, **options)
+            except subprocess.TimeoutExpired as error:
+                log.write((error.stdout or b"") + (error.stderr or b"") + b"\nTimed out\n")
+                raise
+            log.write(f"exit={result.returncode}\n".encode())
             log.write(result.stdout + result.stderr + b"\n")
         if result.returncode:
             print(json.dumps({"owned_filesystem_command": Path(argv[0]).name,
@@ -88,29 +99,80 @@ class OwnedVolume:
         self.device = devices[0]
         return True
 
-    def diskpart(self, name, lines):
+    def attach_vhd(self, lines):
         # DiskPart has its own quoted-string grammar; reject control characters
         # instead of treating JSON encoding as command-language escaping.
         for path in (self.image, self.mount):
             if any(c in str(path) for c in '\r\n"'):
                 raise ValueError("unsupported DiskPart path syntax")
-        script = self.root / (name + ".txt")
+        script = self.root / "attach.txt"
         script.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return self.command([str(Path(os.environ["SystemRoot"]) / "System32" / "diskpart.exe"), "/s", str(script)])
 
+    def storage_command(self, operation):
+        env = dict(os.environ, VERYSYNC_OWNED_VHD_QUERY=str(self.image))
+        script = ("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+                  + operation)
+        try:
+            return self.command(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                                env=env, timeout=60)
+        except subprocess.CalledProcessError as error:
+            detail = error.stderr.decode("utf-8", errors="replace")[-2000:]
+            raise RuntimeError(f"{operation.split()[0]} exited {error.returncode}: {detail}") from error
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(f"{operation.split()[0]} failed: {error}") from error
+
     def windows_image(self):
-        # Exact ImagePath is a data argument, not interpolated PowerShell code.
-        env = os.environ.copy()
-        env["VERYSYNC_OWNED_VHD_QUERY"] = str(self.image)
-        result = subprocess.run([
-            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-            "$ErrorActionPreference='Stop'; Get-DiskImage -ImagePath $env:VERYSYNC_OWNED_VHD_QUERY | "
-            "Select-Object ImagePath,Attached | ConvertTo-Json -Compress",
-        ], env=env, capture_output=True, text=True, check=True)
-        info = json.loads(result.stdout)
-        if Path(info["ImagePath"]).resolve() != self.image.resolve():
-            raise RuntimeError("queried image identity differs")
-        return info["Attached"] is True
+        output = self.storage_command(
+            "Get-DiskImage -ImagePath $env:VERYSYNC_OWNED_VHD_QUERY | "
+            "Select-Object ImagePath,Attached | ConvertTo-Json -Compress"
+        )
+        try:
+            info = json.loads(output)
+            path = info.get("ImagePath") if isinstance(info, dict) else None
+            if not isinstance(path, str) or not path or not Path(path).is_absolute():
+                raise ValueError("missing absolute ImagePath")
+            if Path(path).resolve(strict=True) != self.image.resolve(strict=True):
+                raise ValueError("image identity differs")
+            if type(info.get("Attached")) is not bool:
+                raise ValueError("Attached must be a boolean")
+        except (ValueError, OSError) as error:
+            raise RuntimeError(f"Cannot verify the owned VHD: {error}") from error
+        return info["Attached"]
+
+    def detach_windows_image(self):
+        binary = os.environ.get("VERYSYNC_TEST_BINARY")
+        if not binary or not Path(binary).is_absolute() or not Path(binary).is_file():
+            raise RuntimeError("Cannot verify the private engine executable. Retaining the VHD.")
+        try:
+            processes = ENGINE.owned_processes(binary)
+        except (ValueError, OSError, subprocess.SubprocessError, RuntimeError) as error:
+            raise RuntimeError(f"Cannot verify private engine cleanup: {error}") from error
+        if processes != []:
+            raise RuntimeError(f"Private engine inventory is not empty: {processes}. Retaining the VHD.")
+
+        attached = self.windows_image()
+        first_failure = None
+        for delay in (0, 1, 2, 4):
+            if attached is not True:
+                break
+            if delay:
+                time.sleep(delay)
+            try:
+                self.storage_command("Dismount-DiskImage -ImagePath $env:VERYSYNC_OWNED_VHD_QUERY")
+            except RuntimeError as error:
+                first_failure = first_failure or str(error)
+                print(f"VHD dismount failed: {error}. Checking attachment independently.", flush=True)
+            try:
+                attached = self.windows_image()
+            except RuntimeError as error:
+                if first_failure:
+                    raise RuntimeError(f"First dismount failure: {first_failure}. {error}") from error
+                raise
+            if attached is True and not first_failure:
+                first_failure = "Dismount-DiskImage exited 0 but the VHD remained attached"
+        if attached is not False:
+            raise RuntimeError(f"VHD detachment is unconfirmed. First failure: {first_failure}")
 
     def attach(self):
         if sys.platform == "linux":
@@ -128,10 +190,12 @@ class OwnedVolume:
             if not self.mac_image():
                 raise RuntimeError("owned disk image did not attach")
         else:
-            self.diskpart("attach", [f'create vdisk file="{self.image}" maximum=32 type=expandable',
-                                    f'select vdisk file="{self.image}"', "attach vdisk",
-                                    "create partition primary", "format fs=ntfs quick label=VerySyncOwned",
-                                    f'assign mount="{self.mount}"'])
+            self.attach_vhd([
+                f'create vdisk file="{self.image}" maximum=32 type=expandable',
+                f'select vdisk file="{self.image}"', "attach vdisk",
+                "create partition primary", "format fs=ntfs quick label=VerySyncOwned",
+                f'assign mount="{self.mount}"',
+            ])
             if not self.windows_image():
                 raise RuntimeError("owned VHD did not attach")
         usage = shutil.disk_usage(self.mount)
@@ -153,10 +217,9 @@ class OwnedVolume:
             if self.mac_image():
                 raise RuntimeError("owned disk image is still attached")
         elif self.image.exists():
-            if self.windows_image():
-                self.diskpart("detach", [f'select vdisk file="{self.image}"', "detach vdisk"])
-            if self.windows_image():
-                raise RuntimeError("owned VHD is still attached")
+            if self.image.is_symlink() or not self.image.is_file():
+                raise RuntimeError("Cannot verify the owned VHD file. Retaining the fixture.")
+            self.detach_windows_image()
         # No recursive deletion across a mount point. Failure leaves evidence
         # and the owned image for diagnosis instead of touching another volume.
         # A detached Windows volume may leave a dangling directory mount point:
@@ -164,10 +227,19 @@ class OwnedVolume:
         # observes our exact entry. rmdir removes only that entry after detach.
         if os.path.lexists(self.mount):
             self.mount.rmdir()
-        for child in self.root.iterdir():
-            if child not in {self.image, self.root / "attach.txt", self.root / "detach.txt"} or child.is_symlink():
+        children = list(self.root.iterdir())
+        for child in children:
+            if child not in {self.image, self.root / "attach.txt"} or child.is_symlink():
                 raise RuntimeError("unexpected fixture child; refuse deletion: "+child.name)
-            child.unlink()
+        for child in children:
+            for attempt in range(9):
+                try:
+                    child.unlink()
+                    break
+                except OSError as error:
+                    if child != self.image or getattr(error, "winerror", None) != 32 or attempt == 8:
+                        raise
+                    time.sleep(0.25)
         self.root.rmdir()
         self.cleanup_verified = True
 

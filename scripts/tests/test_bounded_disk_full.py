@@ -1,11 +1,13 @@
 """Provisioning guards preserve host filesystems and actual failure outcomes."""
 import importlib.util
+import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 SPEC = importlib.util.spec_from_file_location(
     "bounded_disk", Path(__file__).resolve().parents[1] / "run-bounded-disk-full-tests.py")
@@ -79,6 +81,101 @@ class BoundedDiskContracts(unittest.TestCase):
         volume.mount.rmdir.assert_called_once()
         volume.root.rmdir.assert_called_once()
         self.assertTrue(volume.cleanup_verified)
+
+
+class WindowsVolumeContracts(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        binary = root / "fixture.exe"
+        binary.touch()
+        env = {"GITHUB_ACTIONS": "true", "RUNNER_OS": "Windows", "RUNNER_TEMP": str(root),
+               "VERYSYNC_TEST_BINARY": str(binary)}
+        self.enterContext(patch.dict(os.environ, env))
+        self.enterContext(patch.object(sys, "platform", "win32"))
+        self.inventory = self.enterContext(patch.object(DRIVER.ENGINE, "owned_processes", return_value=[]))
+        self.run = self.enterContext(patch.object(subprocess, "run"))
+        self.sleep = self.enterContext(patch.object(DRIVER.time, "sleep"))
+        self.volume = DRIVER.OwnedVolume(root, root / "evidence")
+        self.volume.image.touch()
+        (self.volume.root / "attach.txt").touch()
+
+    def result(self, data, code=0):
+        return subprocess.CompletedProcess([], code, json.dumps(data).encode(), b"first error" if code else b"")
+
+    def query(self, attached):
+        return self.result({"ImagePath": str(self.volume.image), "Attached": attached})
+
+    def assert_retained(self):
+        self.assertTrue(self.volume.mount.is_dir())
+        self.assertTrue(self.volume.image.exists())
+        self.assertFalse(self.volume.cleanup_verified)
+
+    def test_inventory_precedes_storage_operations(self):
+        for inventory in ([1234], None, OSError("unavailable")):
+            self.inventory.side_effect = [inventory]
+            with self.assertRaises(RuntimeError):
+                self.volume.cleanup()
+            self.assert_retained()
+        for path in ("", "relative.exe", str(self.volume.root / "missing.exe")):
+            with patch.dict(os.environ, {"VERYSYNC_TEST_BINARY": path}), self.assertRaises(RuntimeError):
+                self.volume.cleanup()
+        self.run.assert_not_called()
+
+    def test_query_requires_known_identity_and_boolean(self):
+        for attached in (True, False):
+            self.run.return_value = self.query(attached)
+            self.assertIs(self.volume.windows_image(), attached)
+        for invalid in (self.query(None), self.query("false"), self.query(0), self.result([]),
+                        self.result({"ImagePath": str(self.volume.image)}),
+                        self.result({"ImagePath": "", "Attached": False}),
+                        self.result({"ImagePath": sys.executable, "Attached": False}),
+                        self.result(None, 1), subprocess.TimeoutExpired("powershell.exe", 60)):
+            self.run.side_effect = [invalid]
+            with self.assertRaises(RuntimeError):
+                self.volume.cleanup()
+            self.assert_retained()
+
+    def test_retry_only_while_attached(self):
+        self.run.side_effect = [self.query(True)] + [self.result(None, 1), self.query(True)] * 3 + [
+            self.result(None), self.query(False)]
+        self.volume.cleanup()
+        self.assertTrue(self.volume.cleanup_verified)
+        self.assertFalse(self.volume.root.exists())
+        self.assertEqual(self.sleep.call_args_list, [call(1), call(2), call(4)])
+        self.assertEqual(self.run.call_count, 9)
+        for index, invocation in enumerate(self.run.call_args_list):
+            script = invocation.args[0][-1]
+            self.assertIn("Dismount-DiskImage" if index % 2 else "Get-DiskImage", script)
+            self.assertNotIn(str(self.volume.image), script)
+            self.assertIn("$env:VERYSYNC_OWNED_VHD_QUERY", script)
+            self.assertEqual(invocation.kwargs["env"]["VERYSYNC_OWNED_VHD_QUERY"], str(self.volume.image))
+            self.assertEqual(invocation.kwargs["timeout"], 60)
+
+    def test_unconfirmed_detach_preserves_first_failure(self):
+        for code, diagnostic in ((0, "remained attached"), (1, "first error")):
+            self.run.reset_mock()
+            self.run.side_effect = [self.query(True), self.result(None, code), self.query(True)] + [
+                self.result(None), self.query(True)] * 3
+            with self.assertRaisesRegex(RuntimeError, diagnostic):
+                self.volume.cleanup()
+            self.assertEqual(self.run.call_count, 9)
+            self.assert_retained()
+
+    def test_failed_command_with_confirmed_detach_is_logged_without_retry(self):
+        self.run.side_effect = [self.query(True), self.result(None, 1), self.query(False)]
+        self.volume.cleanup()
+        self.assertTrue(self.volume.cleanup_verified)
+        self.sleep.assert_not_called()
+        self.assertIn(b"first error", (self.volume.evidence / "filesystem-commands.log").read_bytes())
+
+    def test_unknown_postcondition_stops_before_retry_or_deletion(self):
+        self.run.side_effect = [self.query(True), self.result(None, 1), self.query(None)]
+        with self.assertRaisesRegex(RuntimeError, "first error"):
+            self.volume.cleanup()
+        self.sleep.assert_not_called()
+        self.assert_retained()
 
 
 if __name__ == "__main__":

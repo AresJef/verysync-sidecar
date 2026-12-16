@@ -587,6 +587,24 @@ BUSINESS_UPGRADE_TRACES = {
 REOPEN_UPGRADE_TRACE = "sdk31_native_upgrade_reopen_after_three_real_initiator_exits"
 
 
+UNIX_SOCKET_PATH_LIMIT_BYTES = 104
+RESERVED_UNIX_SOCKET_SUFFIX_BYTES = 50
+MAX_UNIX_TMPDIR_BYTES = UNIX_SOCKET_PATH_LIMIT_BYTES - 1 - RESERVED_UNIX_SOCKET_SUFFIX_BYTES
+
+
+def validate_unix_socket_tmpdir(env=None):
+    if os.name == "nt":
+        return
+    env = os.environ if env is None else env
+    path = env.get("TMPDIR") or tempfile.gettempdir()
+    length = max(len(os.fsencode(value.rstrip("/"))) for value in (path, os.path.realpath(path)))
+    if length > MAX_UNIX_TMPDIR_BYTES:
+        raise ValueError(
+            f"TMPDIR uses {length} bytes, exceeding the Unix socket directory limit of "
+            f"{MAX_UNIX_TMPDIR_BYTES} bytes. Set TMPDIR to a shorter private directory."
+        )
+
+
 def main():
     # Cargo/native diagnostics are decoded as UTF-8 below. Windows redirected
     # console defaults can be a legacy code page; preserve Unicode diagnostics
@@ -683,6 +701,7 @@ def main():
         raise ValueError("the fixed executable SHA-256 is required")
     if not args.evidence_dir.is_absolute():
         raise ValueError("an absolute private evidence directory is required")
+    validate_unix_socket_tmpdir()
     args.evidence_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
     discovery_file = args.evidence_dir / "private-discovery-target.json" if args.allow_private_discovery else None
     discovery_token = secrets.token_hex(32) if args.allow_private_discovery else None

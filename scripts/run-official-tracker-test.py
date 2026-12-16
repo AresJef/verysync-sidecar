@@ -85,6 +85,7 @@ def main():
     args = parser.parse_args()
     if not args.cargo or not Path(args.cargo).is_absolute() or not args.evidence_dir.is_absolute():
         raise ValueError("explicit absolute Cargo and evidence paths required")
+    BASE.validate_unix_socket_tmpdir()
     binary = Path(os.environ["VERYSYNC_TEST_BINARY"])
     expected = os.environ["VERYSYNC_TEST_BINARY_SHA256"]
     if not binary.is_absolute() or len(expected) != 64 or hashlib.sha256(binary.read_bytes()).hexdigest() != expected:

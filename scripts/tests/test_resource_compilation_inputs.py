@@ -22,13 +22,16 @@ class CompilationInputIdentity(unittest.TestCase):
         self.assertEqual(len(documents), 42)
         self.assertEqual(len(documents), len(set(documents)))
         native_reader = ['scripts/darwin-owned-sample.c', 'scripts/darwin_owned_reader.py']
-        for name in documents + ['releases/verysync-v2.33.2.json'] + native_reader:
+        tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=root)
+        names = set(map(os.fsdecode, tracked.rstrip(b'\0').split(b'\0')))
+        self.assertTrue(set(documents + ['releases/verysync-v2.33.2.json'] + native_reader) <= names)
+        for name in sorted(names):
             blob = subprocess.check_output(['git', 'show', 'HEAD:' + name], cwd=root)
             checked_out = subprocess.check_output(
                 ['git', '-c', 'core.autocrlf=true', 'cat-file', '--filters',
                  '--path=' + name, 'HEAD:' + name], cwd=root)
             self.assertTrue(checked_out == blob,
-                            'Windows-style Git checkout changed compiled input bytes: ' + name)
+                            'Windows-style Git checkout changed tracked bytes: ' + name)
 
     def test_resource_identity_across_clean_commits(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ):

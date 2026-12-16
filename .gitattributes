@@ -1,10 +1,17 @@
-# Keep the measured source bytes identical on every native checkout.
+* text=auto eol=lf
 *.rs text eol=lf
-Cargo.toml text eol=lf
-Cargo.lock text eol=lf
-scripts/*.py text eol=lf
-tests/common/control_loopback_capture.py text eol=lf
-scripts/darwin-owned-sample.c text eol=lf
-tests/fixtures/resource-protocol.json text eol=lf
-docs/public/*.md text eol=lf
-releases/*.json text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.csv text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE-* text eol=lf

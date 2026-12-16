@@ -70,6 +70,17 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
+      - name: Prepare a short private Unix socket directory
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          root=$(mktemp -d /tmp/vs-ci.XXXXXX)
+          trap 'rmdir "$root"' EXIT
+          [[ -d "$root" && ! -L "$root" ]]
+          chmod 0700 "$root"
+          TMPDIR="$root" python -B -c 'import runpy; runpy.run_path("scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
+          printf 'TMPDIR=%s\nVERYSYNC_SHORT_TMPDIR=%s\n' "$root" "$root" >> "$GITHUB_ENV"
+          trap - EXIT
       - name: Check extraction and exact process inventory contracts
         if: matrix.test_examples
         run: |
@@ -158,6 +169,13 @@ jobs:
       - name: Remove private LDAP trust
         if: always() && matrix.ldap_tls
         run: python scripts/prepare-ldap-tls-fixture.py cleanup --parent "$RUNNER_TEMP"
+      - name: Remove the short private Unix socket directory
+        if: always() && env.VERYSYNC_SHORT_TMPDIR != ''
+        shell: bash
+        run: |
+          root="$VERYSYNC_SHORT_TMPDIR"
+          [[ "$root" =~ ^(/private)?/tmp/vs-ci\.[a-zA-Z0-9]{6}$ && -d "$root" && ! -L "$root" ]]
+          rm -rf -- "$root"
 
   linux-host-privileged:
     name: Linux host effects (${{ matrix.package }})
