@@ -24,37 +24,225 @@ HELPER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(HELPER)
 
 
-def socket_suffixes(source):
-    # A tempfile directory adds a separator and six random ASCII characters.
-    for function in re.split(r"(?m)^\s*(?:pub(?:\(crate\))? )?(?:async )?fn ", source):
-        children = set(re.findall(
-            r'(?:options\(\s*&|let state = )root(?:\.path\(\))?\.join\("([^"]+)"\)', function))
-        for prefix in re.findall(
-                r'(?:\.prefix|TempDir::(?:new_with_prefix|with_prefix)|tempdir_with_prefix)'
-                r'\s*\(\s*(?:if cfg!\(windows\)\s*\{[^}]*\}\s*else\s*\{\s*)?"([^"]*)"', function):
-            if 'state.path().join("gui.sock")' in function:
-                yield f"/{prefix}XXXXXX/gui.sock"
-            else:
-                for child in children or {"core"}:
-                    yield f"/{prefix}XXXXXX/{child}/gui.sock"
+RUST_TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|r(?P<hashes>#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"', re.S)
+
+
+def rust_string(token):
+    if token.startswith("r"):
+        return token[token.index('"') + 1:token.rindex('"')]
+
+    def unescape(match):
+        escape = match[1]
+        if escape.startswith("u{"):
+            return chr(int(escape[2:-1].replace("_", ""), 16))
+        if escape.startswith("x"):
+            return chr(int(escape[1:], 16))
+        if escape.startswith("\n"):
+            return ""
+        return {"n": "\n", "r": "\r", "t": "\t", "0": "\0", '"': '"', "'": "'", "\\": "\\"}[escape]
+
+    return re.sub(r"\\(u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|\n\s*|.)", unescape, token[1:-1])
+
+
+def arguments(code):
+    """Split a call after its opening parenthesis, with literals already masked."""
+    depth = start = 0
+    for index, char in enumerate(code):
+        if depth == 0 and char in ",)":
+            if code[start:index].strip():
+                yield code[start:index].strip()
+            if char == ")":
+                return
+            start = index + 1
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+    raise ValueError("unterminated call")
+
+
+def state_path(expression, before, literals):
+    """Resolve a fixture state argument back through preceding local bindings."""
+    expression = expression.lstrip("&").strip()
+    base = re.match(r"(\w+)(?:\s*\.path\(\))?", expression)
+    if not base:
+        raise ValueError(expression)
+    name = base[1]
+    bindings = list(re.finditer(rf"\blet\s+(?:mut\s+)?{name}\s*=\s*([^;]+);", before))
+    if not bindings:
+        raise ValueError(expression)
+    binding = bindings[-1]
+    value = binding[1].strip()
+    if re.search(r"\b(?:tempdir(?:_in|_with_prefix)?|TempDir::\w+)\s*\(", value):
+        if re.search(r"\.\s*join\s*\(", value):
+            raise ValueError(value)
+        path = ""
+    else:
+        if ".restore_to(" in value:
+            value = next(arguments(value.split(".restore_to(", 1)[1]))
+        path = state_path(value, before[:binding.start()], literals)
+
+    rest = expression[base.end():].strip()
+    while rest:
+        join = re.match(r"\.\s*join\s*\(", rest)
+        if not join:
+            raise ValueError(expression)
+        tail = rest[join.end():].lstrip()
+        arg, = arguments(tail)
+        if arg in literals:
+            child = rust_string(literals[arg])
+        elif formatted := re.fullmatch(r"format!\((@\d+)\)", arg):
+            # These fixtures use bounded integer loop indices.
+            template = rust_string(literals[formatted[1]])
+            loop = re.search(r"for index in 0\.\.(\d+)\s*\{", before)
+            if not loop or not template.endswith("{index}"):
+                raise ValueError(arg)
+            child = template.format(index=int(loop[1]) - 1)
+        elif index := re.fullmatch(r"(\w+)\.to_string\(\)", arg):
+            enumerated = re.search(
+                rf"for \({index[1]}, \w+\) in \[(\d+(?:,\s*\d+)*)\]\.into_iter\(\)\.enumerate\(\)", before)
+            if not enumerated:
+                raise ValueError(arg)
+            child = str(enumerated[1].count(","))
+        else:
+            raise ValueError(arg)
+        path += "/" + child
+        rest = tail[len(arg):].lstrip().removeprefix(")").strip()
+    return path
+
+
+def socket_suffixes(source, filename="<fixture>"):
+    """Check literal tempfile prefixes against state paths in the same Rust function.
+
+    Mask strings and comments before splitting calls so delimiters inside a
+    literal never change the parsed arguments. Preserve lines for diagnostics.
+    """
+    literals = {}
+
+    def mask(match):
+        token = match[0]
+        if token.startswith("/"):
+            return "\n" * token.count("\n") + " "
+        key = f"@{len(literals)}"
+        literals[key] = token
+        return key + "\n" * token.count("\n")
+
+    code = RUST_TOKEN.sub(mask, source)
+    starts = [0, *(m.start() for m in re.finditer(r"\bfn\s+\w+", code)), len(code)]
+    for start, end in zip(starts, starts[1:]):
+        body = code[start:end]
+        if "tempdir" not in body and "TempDir::" not in body:
+            continue
+        prefixes = []
+        children = set()
+        settings = set()
+        for call in re.finditer(
+                r"(\.prefix|\bTempDir::(?:new_with_prefix|with_prefix)|\btempdir_with_prefix|"
+                r"\boptions|\bManagedOptions::new|\bowned_old(?:_with_app_settings)?)\s*\(", body):
+            before = body[:call.start()]
+            if call[1] == ".prefix" and before.endswith("IndexBrowseOptions::default()"):
+                continue
+            try:
+                args = list(arguments(body[call.end():]))
+                if call[1] == "options" and args:
+                    children.add(state_path(args[-1], before, literals))
+                    binding = re.search(r"\blet\s+(\w+)\s*=\s*(?:\w+::)*$", before)
+                    if binding:
+                        settings.add(binding[1])
+                elif call[1] == "ManagedOptions::new":
+                    state = args[1]
+                    if re.fullmatch(r"\w+\.state_directory\(\)", state):
+                        # Reuses a previously scanned options constructor.
+                        if state.split(".")[0] not in settings:
+                            raise ValueError(state)
+                    else:
+                        children.add(state_path(state, before, literals))
+                elif call[1].startswith("owned_old"):
+                    # owned_old_with_app_settings passes root.join("c") to options.
+                    children.add(state_path(args[0], before, literals) + "/c")
+                    binding = re.search(r"let \([^,]+,\s*(\w+),[^)]+\)\s*=\s*$", before)
+                    if binding:
+                        settings.add(binding[1])
+                elif call[1] != "options":
+                    prefix = re.sub(r"if cfg!\(windows\)\s*\{[^}]*\}\s*else\s*\{\s*(@\d+)\s*\}",
+                                    r"\1", args[0])
+                    prefixes.append(rust_string(literals[prefix]))
+            except (ValueError, KeyError, IndexError, StopIteration) as error:
+                line = code.count("\n", 0, start + call.start()) + 1
+                raise AssertionError(f"{filename}:{line}: unresolved socket path in {call[1]}: {error}") from error
+
+        # Explicit Unix endpoints outside options (including EngineFixture).
+        for endpoint in re.finditer(r'(\w+(?:\.path\(\))?)\.join\((@\d+)\)', body):
+            if rust_string(literals[endpoint[2]]) == "gui.sock":
+                try:
+                    children.add(state_path(endpoint[1], body[:endpoint.start()], literals))
+                except ValueError as error:
+                    line = code.count("\n", 0, start + endpoint.start()) + 1
+                    raise AssertionError(f"{filename}:{line}: unresolved Unix endpoint: {error}") from error
+        if not prefixes and not children:
+            continue
+        # Unprefixed tempfile builders use ".tmp". Also check the prefix alone
+        # for helpers that create the directory and return it to another caller.
+        for prefix in prefixes or [".tmp"]:
+            for child in children or {""}:
+                yield f"/{prefix}XXXXXX{child}/gui.sock"
 
 
 class SocketContracts(unittest.TestCase):
+    def checked_suffixes(self, source, filename="<fixture>"):
+        suffixes = set(socket_suffixes(source, filename))
+        for suffix in suffixes:
+            size = len(suffix.encode("utf-8"))
+            self.assertLessEqual(size, HELPER.RESERVED_UNIX_SOCKET_SUFFIX_BYTES,
+                                 f"{filename}: {size} bytes: {suffix}")
+        return suffixes
+
     def test_tempfile_socket_budget(self):
         suffixes = set()
         for path in (SOURCE.parents[1] / "tests").rglob("*.rs"):
-            suffixes.update(socket_suffixes(path.read_text(encoding="utf-8")))
+            found = self.checked_suffixes(path.read_text(encoding="utf-8"), path)
+            if path.name == "maintenance_engine.rs":
+                expected = "/vpaths-XXXXXX/owned state 二/gui.sock"
+                self.assertIn(expected, found)
+                self.assertEqual(len(expected.encode()), 39)
+            suffixes.update(found)
         self.assertIn("/vsx-XXXXXX/state/gui.sock", suffixes)
         self.assertIn("/vs-test-XXXXXX/gui.sock", suffixes)
         self.assertIn("/vs-receive-permissions-XXXXXX/receiver/gui.sock", suffixes)
         self.assertIn("/vsd 中文 spaces-XXXXXX/private state/gui.sock", suffixes)
-        limit = HELPER.RESERVED_UNIX_SOCKET_SUFFIX_BYTES
-        self.assertEqual(limit, 50)
+        self.assertEqual(HELPER.RESERVED_UNIX_SOCKET_SUFFIX_BYTES, 50)
         self.assertEqual(HELPER.MAX_UNIX_TMPDIR_BYTES, 53)
-        for suffix in suffixes:
-            self.assertLessEqual(len(suffix.encode()), limit, suffix)
         fixture = 'tempfile::Builder::new().prefix("' + "x" * 40 + '").tempdir()?'
-        self.assertTrue(any(len(s.encode()) > limit for s in socket_suffixes(fixture)))
+        with self.assertRaisesRegex(AssertionError, "56 bytes"):
+            self.checked_suffixes(fixture)
+
+    def test_bound_state_and_raw_prefix_budget(self):
+        fixture = r'''
+            let root = tempfile::Builder::new().prefix(PREFIX).tempdir()?.keep();
+            let state_input = root.join("owned state \u{4e8c}");
+            options(&state_input)?;
+        '''
+        for literal in ('"{}"', 'r"{}"', 'r#"{}"#'):
+            with self.subTest(literal=literal):
+                short = fixture.replace("PREFIX", literal.format("x" * 18))
+                self.assertEqual(self.checked_suffixes(short), {"/" + "x" * 18 + "XXXXXX/owned state 二/gui.sock"})
+                long = fixture.replace("PREFIX", literal.format("x" * 19))
+                with self.assertRaisesRegex(AssertionError, "51 bytes: .*owned state 二/gui.sock"):
+                    self.checked_suffixes(long)
+
+    def test_managed_constructor_tracks_nested_paths_and_escapes(self):
+        fixture = r'''
+            let dir = tempfile::Builder::new().prefix(r#"ab"c"#).tempdir()?;
+            let parent = dir.path().join("a\"b").join(r"sub");
+            ManagedOptions::new(program, &parent.join("x\\y"), endpoint)?;
+        '''
+        self.assertEqual(self.checked_suffixes(fixture), {r'/ab"cXXXXXX/a"b/sub/x\y/gui.sock'})
+
+    def test_unknown_state_path_reports_source_location(self):
+        root = 'let root = tempfile::Builder::new().prefix("a").tempdir()?;\n'
+        for call in ("options(&root.join(dynamic))", "ManagedOptions::new(p, &unknown, endpoint)"):
+            with self.assertRaisesRegex(AssertionError, r"example\.rs:2: unresolved socket path"):
+                self.checked_suffixes(root + call, "example.rs")
 
     def test_tmpdir_uses_encoded_bytes_and_fallback(self):
         if os.name == "nt":

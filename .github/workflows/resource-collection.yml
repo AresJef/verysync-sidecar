@@ -72,7 +72,7 @@ jobs:
         run: |
           root=$(mktemp -d /tmp/vs-ci.XXXXXX)
           trap 'rmdir "$root"' EXIT
-          [[ -d "$root" && ! -L "$root" ]]
+          [[ -d "$root" && ! -L "$root" ]] || exit 1
           chmod 0700 "$root"
           TMPDIR="$root" python -B -c 'import runpy; runpy.run_path("scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
           printf 'TMPDIR=%s\nVERYSYNC_SHORT_TMPDIR=%s\n' "$root" "$root" >> "$GITHUB_ENV"
@@ -167,7 +167,7 @@ jobs:
         shell: bash
         run: |
           root="$VERYSYNC_SHORT_TMPDIR"
-          [[ "$root" =~ ^(/private)?/tmp/vs-ci\.[a-zA-Z0-9]{6}$ && -d "$root" && ! -L "$root" ]]
+          [[ "$root" =~ ^(/private)?/tmp/vs-ci\.[a-zA-Z0-9]{6}$ && -d "$root" && ! -L "$root" ]] || exit 1
           rm -rf -- "$root"
 
   intel:
@@ -193,7 +193,7 @@ jobs:
         run: |
           root=$(mktemp -d /tmp/vs-ci.XXXXXX)
           trap 'rmdir "$root"' EXIT
-          [[ -d "$root" && ! -L "$root" ]]
+          [[ -d "$root" && ! -L "$root" ]] || exit 1
           chmod 0700 "$root"
           TMPDIR="$root" python -B -c 'import runpy; runpy.run_path("scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
           printf 'TMPDIR=%s\nVERYSYNC_SHORT_TMPDIR=%s\n' "$root" "$root" >> "$GITHUB_ENV"
@@ -260,5 +260,5 @@ jobs:
         shell: bash
         run: |
           root="$VERYSYNC_SHORT_TMPDIR"
-          [[ "$root" =~ ^(/private)?/tmp/vs-ci\.[a-zA-Z0-9]{6}$ && -d "$root" && ! -L "$root" ]]
+          [[ "$root" =~ ^(/private)?/tmp/vs-ci\.[a-zA-Z0-9]{6}$ && -d "$root" && ! -L "$root" ]] || exit 1
           rm -rf -- "$root"
