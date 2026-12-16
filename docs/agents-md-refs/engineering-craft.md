@@ -24,7 +24,7 @@ each applicable protection. The right column identifies work to remove.
 
 | Boundary | Preserve | Remove |
 | --- | --- | --- |
-| Credentials | Redact secrets in errors, logs and diagnostics. Never access `tools/.env`. | Wrappers that discard the entire error chain to hide a secret. |
+| Credentials | Redact secrets in errors, logs and diagnostics. Never access `.env` files or real local Keychain development credentials. | Wrappers that discard the entire error chain to hide a secret. |
 | Files and archives | Prevent symlink and reparse point traversal, verify opened handles and bound extraction. | Repeated path checks that race the open. |
 | Path semantics | Use native local `Path` and `PathBuf` and explicit remote `PathStyle`. Reject loss. | String round trips and repeated validation of unchanged typed paths. |
 | Private state | Restrict state directories and keys with OS permissions and Windows DACLs. | Speculative cross-process locks without an ownership contract. |

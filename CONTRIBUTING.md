@@ -31,8 +31,10 @@ Check inherited `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` overrides. Never
 point either across worktrees, share directories or create `.worktreeinclude`.
 
 Never contact, stop or modify the host's active VerySync instance. Never read,
-copy or commit `tools/.env`, import it into Orca Project Secrets or inject it
-into terminals. Use synthetic files, dedicated executables and fresh private
+copy or commit any `.env` file, including `tools/.env`. Never import these files
+into Orca Project Secrets or inject them into terminals. Keep real local Keychain
+development credentials off limits to agents, builds and ordinary tests.
+Use synthetic files, dedicated executables and fresh private
 state, identities, credentials and endpoints. Protect state and keys with OS
 permissions and Windows DACLs.
 
