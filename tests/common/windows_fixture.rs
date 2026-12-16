@@ -4,6 +4,7 @@
 //! This closes the race where the engine creates descendants before assignment.
 #![allow(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
@@ -14,7 +15,8 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    GetHandleInformation, LocalFree, ERROR_NO_MORE_FILES, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    GetHandleInformation, LocalFree, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
@@ -33,7 +35,12 @@ use windows_sys::Win32::System::JobObjects::{
     TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, OpenThread, ResumeThread, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    THREAD_SUSPEND_RESUME,
+};
+
+const MAX_JOB_MEMBERS: usize = 256;
 
 pub(crate) struct Job(OwnedHandle);
 
@@ -207,9 +214,19 @@ impl Job {
         {
             return Err(io::Error::last_os_error());
         }
+        Ok(JobSnapshot {
+            limit_flags: limits.BasicLimitInformation.LimitFlags,
+            handle_inheritable: handle_flags & HANDLE_FLAG_INHERIT != 0,
+            root_in_job: in_job != 0,
+            active_processes: self.active_processes()?,
+            process_ids: self.process_ids()?,
+        })
+    }
+
+    fn process_ids(&self) -> io::Result<Vec<u32>> {
         // A usize-backed buffer supplies native pointer alignment and room
         // for the two u32 counts plus at most 256 process IDs on both targets.
-        let mut storage = vec![0usize; 258];
+        let mut storage = vec![0usize; MAX_JOB_MEMBERS + 2];
         if unsafe {
             QueryInformationJobObject(
                 self.0.as_raw_handle(),
@@ -226,25 +243,17 @@ impl Job {
         // both counts before borrowing its flexible array member.
         let list = unsafe { &*storage.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
         let count = list.NumberOfProcessIdsInList as usize;
-        if count > 256 || list.NumberOfAssignedProcesses as usize > count {
+        if count > MAX_JOB_MEMBERS || list.NumberOfAssignedProcesses as usize > count {
             return Err(io::Error::other("private Job process bound exceeded"));
         }
         let ids = unsafe {
             std::slice::from_raw_parts(ptr::addr_of!(list.ProcessIdList).cast::<usize>(), count)
         };
-        let process_ids = ids
-            .iter()
+        ids.iter()
             .map(|&pid| {
                 u32::try_from(pid).map_err(|_| io::Error::other("Job returned invalid process ID"))
             })
-            .collect::<io::Result<_>>()?;
-        Ok(JobSnapshot {
-            limit_flags: limits.BasicLimitInformation.LimitFlags,
-            handle_inheritable: handle_flags & HANDLE_FLAG_INHERIT != 0,
-            root_in_job: in_job != 0,
-            active_processes: self.active_processes()?,
-            process_ids,
-        })
+            .collect()
     }
 
     pub(crate) fn assign_and_resume(&self, child: &Child) -> io::Result<()> {
@@ -297,15 +306,98 @@ impl Job {
         Ok(())
     }
 
+    // Retain the process objects, not just their numeric IDs. Job accounting
+    // can reach zero before Windows signals the last process handle.
+    fn retain_members(&self, handles: &mut BTreeMap<u32, OwnedHandle>) -> io::Result<bool> {
+        let ids = self.process_ids()?;
+        for &pid in &ids {
+            if handles.contains_key(&pid) {
+                continue;
+            }
+            if handles.len() >= MAX_JOB_MEMBERS {
+                return Err(io::Error::other(
+                    "private Job rundown exceeded process bound",
+                ));
+            }
+            // SAFETY: Request only wait access to an enumerated Job member.
+            // No individual process is ever terminated using a PID.
+            let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            if raw.is_null() {
+                let error = io::Error::last_os_error();
+                // A process can disappear between enumeration and OpenProcess.
+                // Accept a nonexistent PID only after confirming its removal.
+                if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
+                    && !self.process_ids()?.contains(&pid)
+                {
+                    continue;
+                }
+                return Err(error);
+            }
+            // SAFETY: Each successful OpenProcess returns a new owned handle.
+            handles.insert(pid, unsafe { OwnedHandle::from_raw_handle(raw) });
+        }
+        Ok(ids.is_empty())
+    }
+
     pub(crate) fn terminate_and_wait(&self) -> io::Result<()> {
-        if self.active_processes()? != 0 {
-            // SAFETY: This is the private job, containing only the suspended-
-            // then-assigned fixture and its descendants; no global PID lookup.
-            if unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) } == 0 {
-                return Err(io::Error::last_os_error());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut handles = BTreeMap::new();
+        // Repeat enumeration until a pass finds no new members. A failed
+        // inventory must still attempt to stop the entire private Job.
+        let inventory = loop {
+            let before = handles.len();
+            if let Err(error) = self.retain_members(&mut handles) {
+                break Err(error);
+            }
+            if handles.len() == before {
+                break Ok(());
+            }
+            if Instant::now() >= deadline {
+                break Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Job membership did not stabilize",
+                ));
+            }
+        };
+        // SAFETY: Termination targets only this owned, noninheritable Job.
+        if unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        inventory?;
+
+        loop {
+            // Pick up descendants created between the last scan and termination.
+            let empty = self.retain_members(&mut handles)?;
+            if empty && self.active_processes()? == 0 {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "terminated Job still has members",
+                ));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+        for (pid, handle) in handles {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // SAFETY: The owned process handle remains valid for this bounded
+            // wait. All members share the original five-second deadline.
+            match unsafe {
+                WaitForSingleObject(handle.as_raw_handle(), remaining.as_millis() as u32)
+            } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("Windows Job process {pid} did not finish rundown"),
+                    ))
+                }
+                _ => return Err(io::Error::last_os_error()),
             }
         }
-        self.wait_empty(Duration::from_secs(5))
+        Ok(())
     }
 }
 
