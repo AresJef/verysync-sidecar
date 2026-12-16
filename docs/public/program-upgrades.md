@@ -297,8 +297,8 @@ with `--serve-pinned-upgrade-archive`. The proxy must record controlled
 requests and zero official metadata connections. Check the actual executable
 and authenticated restart separately from the HTTP or CLI reply.
 
-For a dated observation of the official feed, manually dispatch the engine
-workflow with `probe_live_upgrade_metadata` enabled. This selects
+For a dated observation of the official feed, manually dispatch
+`upstream-live-probes.yml` with `probe_upgrade_metadata` enabled. This selects
 `--allow-upgrade-metadata` in place of controlled metadata and keeps the
 archive local. Record the feed date, target and refusals separately. This
 probe cannot establish public asset delivery or replace the controlled gate.

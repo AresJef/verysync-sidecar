@@ -260,7 +260,13 @@ bypass. Strict public-CA LDAPS has separate native evidence below. It does not e
 strict StartTLS success; further directory conditions and final same-source
 integration remain separate.
 
-The separate `ldap_trusted_ca_engine` target selects an explicitly prepared,
+Tier 1 runs offline. Linux supplies a private CA through `SSL_CERT_FILE`
+and an empty `SSL_CERT_DIR` to the isolated child. macOS and Windows check
+strict untrusted-chain rejection and the native StartTLS refusal. The manual
+Tier 2 workflow `upstream-live-probes.yml` selects public-CA loopback LDAP
+with `probe_ldap_public_ca`. Both tiers require `system_trust_mutations = 0`.
+
+The live cases in `ldap_trusted_ca_engine` select an explicitly prepared,
 pinned public-CA certificate for the synthetic `ldap.localhost.direct` peer.
 The fixture uses the publisher's internal-development certificate bundle and
 keeps its key in private temporary files. It never adds or removes operating
@@ -291,7 +297,7 @@ handshake, with no completed handshake or bind request. The owned core must
 retain the specific native missing-server-name error, API management, identity
 and caller bytes, then release its tree and state normally. This case rejects
 an unrelated authentication failure or unavailable peer as evidence of that
-specific limitation. The two strict-certificate cases now have actual evidence on all six standard
+specific limitation. The two strict-certificate cases have historical evidence on all six standard
 macOS/Linux/Windows AMD64/ARM64 profiles in
 [run 43959371005](https://github.com/AresJef/verysync-sidecar/actions/runs/43959371005)
 under producer `174ad5fbb293b72cbfd1a028d454cedf4f6437fb`, with the original

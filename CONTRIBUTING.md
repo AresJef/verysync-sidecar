@@ -45,6 +45,13 @@ The `engine-tests` feature enables test support. Adding or building the crate
 never downloads or starts an engine. Use the following scripts from a source checkout.
 See `docs/agents-md-refs/testing-and-isolation.md` there for ownership checks.
 
+On macOS, run socket fixtures in a subshell with a private short temporary
+directory. The resolved path must fit in 53 bytes. A default path under
+`/var/folders` can expand to 56 or 57 bytes. The wrapper checks the path
+and never silently rewrites `TMPDIR`. For example, inside the subshell run
+`export TMPDIR="$(mktemp -d /tmp/vs-ci.XXXXXX)"`, check that it is a real
+directory with mode 0700, and remove it with `rmdir "$TMPDIR"` after cleanup.
+
 1. Fetch locked dependencies. Set `PACKAGE` to the official v2.33.2 catalog ID
    matching your OS and CPU and `PRIVATE_PARENT` to an existing private directory.
 
@@ -146,7 +153,12 @@ private-state exceptions to small modules under `src/managed/native`. Document
 each unsafe block with `// SAFETY:`. Keep blocking filesystem work and process
 reaping on the private owner thread. Test effects on matched native targets.
 
-From a source checkout, see `.github/workflows/engine-tests.yml`. It runs on
+Tier 1 uses deterministic fixtures in `.github/workflows/engine-tests.yml`.
+Tier 2 uses manual `upstream-live-probes.yml` dispatches for upgrade metadata,
+Bing wallpaper, official tracker registration and public-CA LDAP. Record each
+live result against its source and date separately from release acceptance.
+
+For Tier 1, see `.github/workflows/engine-tests.yml`. It runs on
 pull requests and manual `workflow_dispatch`. The pull request filter
 `paths-ignore: ['docs/**', '**/*.md']` skips changes confined to those paths.
 Merging a PR does not automatically rerun native acceptance on `main`.

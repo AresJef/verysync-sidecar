@@ -26,8 +26,16 @@ The native manifest `.github/native-shards.json` expands six platforms across
 four shards (core lifecycle, configuration and sync, files and storage with
 P2P, and external egress), plus one catalog and four host jobs. Check the
 controlled loopback upgrade metadata witness and pinned archive in the
-external egress shard. A manual `probe_live_upgrade_metadata` run observes
-the upstream feed separately and cannot replace that gate.
+external egress shard. The 16 Linux and Windows shards run in a separate matrix
+from the eight macOS shards. The macOS matrix offers longer work first and
+allows three concurrent jobs for pull requests or four for manual dispatches.
+Only newer pull request runs on the same ref cancel earlier runs.
+The shared preparation action leaves verification and cleanup visible in
+each job. All 29 display names remain required.
+
+Tier 2 live probes in `upstream-live-probes.yml` cover upgrade metadata,
+Bing wallpaper, official tracker registration and public-CA LDAP separately.
+They cannot replace the deterministic Tier 1 checks.
 
 The Windows native-browser acceptance job is required on applicable pull requests
 and manual runs for both AMD64 and ARM64. It first verifies owned protocol

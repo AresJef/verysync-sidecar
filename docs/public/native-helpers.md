@@ -276,6 +276,10 @@ let receipt = client.request_native_folder_open(
 
 ## Native wallpaper resources
 
+Tier 1 checks native refusal with the source blocked and verifies owned exit.
+Select `probe_wallpaper` in the manual `upstream-live-probes.yml` workflow
+to check live Bing image retrieval and the conditional HTTP 304 response.
+
 `native_wallpaper(if_none_match)` retrieves `/verysync/wallpaper` from the
 authenticated target after a fresh identity check. The fixed program fetches
 its Bing metadata and image upstream. The SDK contacts only the management
@@ -582,7 +586,7 @@ they are not relabeled as successful native runs.
 
 ## Native verification scope
 
-[Run 43888496709](https://github.com/AresJef/verysync-sidecar/actions/runs/43888496709)
+Historical [run 43888496709](https://github.com/AresJef/verysync-sidecar/actions/runs/43888496709)
 contains six complete standard native bundles. Their auxiliary cases separately
 verify an acknowledged restart followed by actual unforced exit and explicit
 state-preserving relaunch; target-directory creation, reads and completions;

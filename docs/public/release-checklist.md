@@ -132,10 +132,9 @@ applicable required outcome remains open.
   Run `python3 .github/scripts/publish-github-release.py --metadata release.json --check-actions`
   with GitHub read access. Review the six resource profiles, native effects,
   cleanup and applicable licensed, minimum-system and network evidence.
-- Keep `probe_live_upgrade_metadata` false for acceptance. Retain the dispatch
-  input and controlled loopback proxy observations with the run. The optional
-  live-upstream probe shares the same step name, so a successful step alone
-  cannot identify its mode. Keep that probe separate from release evidence.
+- Retain the controlled loopback proxy observations from `engine-tests.yml`.
+  Keep manual `upstream-live-probes.yml` results separate from acceptance,
+  including any dated observation of upgrade metadata.
 - Execute current/minimum compiler contracts, doc-tests, feature checks, strict
   lint/docs and dependency advisories. Preserve failures and unverified conditions.
 - Keep actual version/platform/transport/authorization coverage explicit. Raw

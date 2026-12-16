@@ -28,6 +28,10 @@ only HTTPS CONNECTs to `control.verysync.cn:443`, `control-v4.verysync.cn:443` a
 requests are denied. This is a scoped HTTP proxy observation, not an OS-wide
 no-egress guarantee or a complete enumeration of native network destinations.
 
+Tier 1 leaves official registration disabled. For a manual Tier 2 run in
+`upstream-live-probes.yml`, select both `probe_official_tracker` and
+`allow_official_tracker_metadata` after obtaining permission.
+
 Running this test sends native registration metadata, potentially including the
 synthetic device ID, public key, version, IP and ports, to official services.
 It requires explicit authorization and `--allow-official-tracker`. The ordinary

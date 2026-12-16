@@ -31,6 +31,12 @@ the check or downgrade. Test client authentication and file retention independen
 See [SFTP trust observations](../public/local-sync.md).
 
 ### Strict LDAP StartTLS
+Tier 1 runs offline. Linux supplies a private CA through `SSL_CERT_FILE`
+and an empty `SSL_CERT_DIR` to the isolated child. macOS and Windows check
+strict untrusted-chain rejection and the native StartTLS refusal. The manual
+Tier 2 workflow `upstream-live-probes.yml` selects public-CA loopback LDAP
+with `probe_ldap_public_ca`. Both tiers require `system_trust_mutations = 0`.
+
 All six profiles accepted the extended operation at the server but the engine reported
 `either ServerName or InsecureSkipVerify must be specified` before completing TLS.
 Require no bind request, intact verification settings and preserved data. A saved

@@ -1,6 +1,9 @@
 
 ## Transport settings and tracker/NAT observations
 
+Tier 1 uses controlled peers. Only the separately authorized manual Tier 2
+[official tracker probe](official-tracker-validation.md) tests live registration.
+
 VerySync may use a tracker to find peers, a directly reachable address to
 connect to them, or a relay to pass traffic when direct contact fails. Network
 address translation (NAT) can change the public address and port. A STUN reply

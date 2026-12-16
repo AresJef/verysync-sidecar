@@ -1,5 +1,8 @@
 # Native GUI resources
 
+For [wallpaper](native-helpers.md), distinguish the Tier 1 source-denial case
+from the manual Tier 2 Bing image and conditional response checks.
+
 The native program exposes a few resources useful independently of its GUI.
 These methods reuse the explicit authenticated management connection, selected
 URL prefix, response bound and deadline. They execute no browser or JavaScript.

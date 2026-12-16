@@ -4,6 +4,10 @@
 Use progress and need snapshots to see what the selected engine reports as
 remaining. When you need to prove that particular files have arrived, compare
 those files on the two endpoints. A reported percentage describes the index.
+For the separate bounded disk-full case on Windows, verify the owned VHD
+attachment and teardown independently of sync progress. DiskPart creates
+the volume. Cleanup checks the exact image and private processes before
+dismounting it.
 
 Use `DeliveryBatch` when you need to verify that specific files reached every
 selected recipient. Supply the source device and folder, the expected length

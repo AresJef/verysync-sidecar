@@ -605,12 +605,12 @@ still produced an actual native refusal. Source data, target-only data and copie
 bytes remained intact, and owned teardown completed normally.
 
 This deliberately insecure synthetic endpoint does not establish positive
-trusted-CA/server-identity acceptance. A separate strict HTTPS native case now
-uses the existing fingerprint-pinned public-CA loopback development fixture,
-with explicit private preparation and cleanup. It requires a correct hostname,
+trusted-CA/server-identity acceptance. The Tier 1 HTTPS WebDAV case passes a private CA
+to an isolated child through `RCLONE_CA_CERT` and checks its receipt against
+the CA and leaf fingerprints. It requires a correct hostname,
 rejects the same certificate through the loopback IP, retains credential
 validation, and verifies exact data before and after restart without TLS bypass.
-The dedicated case passed on all six standard macOS, Windows and Linux
+The historical public-CA loopback case passed on all six standard macOS, Windows and Linux
 AMD64/ARM64 native profiles against v2.33.2 in
 [native run 44095566343](https://github.com/AresJef/verysync-sidecar/actions/runs/44095566343).
 The producer was `2097a64dc636c77ff215ee1e46f76574fbe9f258` (tree

@@ -330,7 +330,7 @@ manifest at the tested commit, including any verified Tier 0 baseline.
 The upgrade gate uses controlled loopback metadata and pinned official signed
 archives. Record availability, refusal or request acknowledgement separately
 from observed replacement bytes, restart, identity and data. The manual
-`probe_live_upgrade_metadata` option observes the live upstream feed. The
+`probe_upgrade_metadata` option in `upstream-live-probes.yml` observes the live upstream feed. The
 2026-11-16 feed lacked a Windows ARM64 asset. The provider refusal and
 separate explicit archive results retain their historical scope.
 
