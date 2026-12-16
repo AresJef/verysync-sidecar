@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Explicit specialist tracker test: genuine TLS, owned connection cut, private metadata."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
@@ -13,6 +14,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from urllib.parse import urlsplit
 
 HOSTS = frozenset({"control.verysync.cn", "control-v4.verysync.cn", "control-v6.verysync.cn"})
@@ -23,36 +25,61 @@ SPEC.loader.exec_module(BASE)
 
 
 class TrackerRequest(BASE.BlockRequest):
-    def handle(self):
-        # Only an allowed official CONNECT can receive the base handler's 200.
-        # Observe the successful flush without duplicating its relay loop.
-        output = self.wfile
-        proxy = self.server
-        connection = self.request
-
-        class Response:
-            established = False
-
-            def write(self, data):
-                written = output.write(data)
-                self.established = data.startswith(b"HTTP/1.1 200 Connection Established")
-                return written
-
-            def flush(self):
-                output.flush()
-                if self.established:
-                    with proxy.guard:
-                        if proxy.fault.is_set():
-                            raise ConnectionAbortedError("tracker cut already activated")
-                        proxy.active_tunnels.add(connection)
-
-        self.wfile = Response()
+    @contextmanager
+    def official_relay(self, upstream, deadline):
+        self.upstream = upstream
+        self.deadline = deadline
+        self.io_lock = threading.Lock()
+        with self.server.guard:
+            if self.server.fault.is_set():
+                raise ConnectionAbortedError("tracker cut already activated")
+            self.server.relays[self.request] = self
         try:
-            super().handle()
+            yield
         finally:
-            self.wfile = output
-            with proxy.guard:
-                proxy.active_tunnels.discard(connection)
+            with self.server.guard:
+                self.server.relays.pop(self.request, None)
+
+    @contextmanager
+    def transfer(self):
+        # Exclude concurrent reads between the readiness check and MSG_PEEK.
+        with self.io_lock:
+            try:
+                yield
+            except (OSError, ValueError):
+                with self.server.guard:
+                    self.server.relays.pop(self.request, None)
+                raise
+
+    def cut_if_live(self):
+        # The caller holds the registry guard. Never wait for a transfer that
+        # may itself need that guard to record bytes or unregister an error.
+        if not self.io_lock.acquire(blocking=False):
+            return False
+        try:
+            for endpoint in (self.request, self.upstream):
+                if endpoint.fileno() < 0:
+                    return False
+                readable, _, errors = select.select([endpoint], [], [endpoint], 0)
+                if errors:
+                    return False
+                if readable:
+                    timeout = endpoint.gettimeout()
+                    try:
+                        endpoint.setblocking(False)
+                        if not endpoint.recv(1, socket.MSG_PEEK):
+                            return False
+                    finally:
+                        endpoint.settimeout(timeout)
+            if time.monotonic() >= self.deadline:
+                return False
+            self.upstream.shutdown(socket.SHUT_RDWR)
+            self.request.shutdown(socket.SHUT_RDWR)
+            return True
+        except (OSError, ValueError):
+            return False
+        finally:
+            self.io_lock.release()
 
 
 class TrackerProxy(BASE.BlockedProxy):
@@ -61,7 +88,8 @@ class TrackerProxy(BASE.BlockedProxy):
         self.RequestHandlerClass = TrackerRequest
         self.control, self.token = control, token
         self.ack = control.with_suffix(".ack")
-        self.active_tunnels = set()
+        self.relays = {}
+        self.active_tunnels = self.relays.keys()
         self.active_tunnels_cut_count = 0
         self.cut_ack_written = False
         self.fault = threading.Event()
@@ -91,17 +119,7 @@ class TrackerProxy(BASE.BlockedProxy):
             if self.fault.is_set():
                 return False
             self.fault.set()
-            for connection in self.active_tunnels:
-                try:
-                    # A peer FIN can be pending before the relay sees EOF.
-                    if connection.fileno() < 0:
-                        continue
-                    if select.select([connection], [], [], 0)[0] and not connection.recv(1, socket.MSG_PEEK):
-                        continue
-                    connection.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    continue
-                self.active_tunnels_cut_count += 1
+            self.active_tunnels_cut_count = sum(relay.cut_if_live() for relay in self.relays.values())
             if self.active_tunnels_cut_count:
                 pending = self.ack.with_suffix(".pending")
                 try:

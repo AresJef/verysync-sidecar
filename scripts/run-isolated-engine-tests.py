@@ -449,6 +449,13 @@ class BlockedProxy(socketserver.ThreadingTCPServer):
 
 
 class BlockRequest(socketserver.StreamRequestHandler):
+    def official_relay(self, upstream, deadline):
+        # Specialist handlers may coordinate each transfer with a controlled cut.
+        return nullcontext()
+
+    def transfer(self):
+        return nullcontext()
+
     def handle(self):
         self.request.settimeout(1)
         first = self.rfile.readline(8193)
@@ -543,18 +550,21 @@ class BlockRequest(socketserver.StreamRequestHandler):
                         else:
                             self.server.forwarded += 1
                     deadline = time.monotonic() + self.server.relay_timeout_seconds
-                    while time.monotonic() < deadline:
-                        readable, _, _ = select.select([self.request, upstream], [], [], 0.2)
-                        for source in readable:
-                            data = source.recv(65536)
-                            if not data:
-                                outcome = "client_eof" if source is self.request else "provider_eof"
-                                return
-                            if tunnel is not None:
-                                with self.server.guard:
-                                    field = "client_bytes" if source is self.request else "provider_bytes"
-                                    tunnel[field] += len(data)
-                            (upstream if source is self.request else self.request).sendall(data)
+                    relay = self.official_relay(upstream, deadline) if official else nullcontext()
+                    with relay:
+                        while time.monotonic() < deadline:
+                            readable, _, _ = select.select([self.request, upstream], [], [], 0.2)
+                            for source in readable:
+                                with self.transfer():
+                                    data = source.recv(65536)
+                                    if not data:
+                                        outcome = "client_eof" if source is self.request else "provider_eof"
+                                        return
+                                    if tunnel is not None:
+                                        with self.server.guard:
+                                            field = "client_bytes" if source is self.request else "provider_bytes"
+                                            tunnel[field] += len(data)
+                                    (upstream if source is self.request else self.request).sendall(data)
                 return
             except (OSError, ValueError) as error:
                 outcome = ("socket_timeout" if isinstance(error, TimeoutError) else
