@@ -2,35 +2,45 @@
 
 ## Compatibility and delivery
 
-Maintain SemVer compatibility from the first stable release, 0.1.0. Keep existing
-calls working in compatible updates. Give breaking changes an explicit incompatible
-version and migration instructions. Follow [API compatibility](../public/api-compatibility.md).
-Historical alpha methods, modules, arguments, results, configuration, errors and events
-had no stability guarantee or required compatibility layer. An exact alpha requirement
-such as `=0.1.0-alpha.1` pins that dependency alone. Data protection, isolation, native
-protocols and outcome semantics apply at every stage.
+Release 0.2.0 with explicit breaking changes and a complete 0.1 → 0.2 migration
+guide. Maintain SemVer compatibility throughout 0.2.x. Follow the
+[API compatibility policy](../public/api-compatibility.md) and
+[engineering review rubric](engineering-craft.md). Enforce data protection,
+isolation, native protocols and outcome semantics at every stage.
 
-Publish source and development history on GitHub and versioned Rust packages on crates.io.
-A registry lookup cannot reserve a name. Require working Rust controls, English docs,
-examples and corresponding hosted tests before any initial alpha. Avoid placeholders.
-Continue to the agreed full scope. Describe actual supported versions, platforms,
-licenses, refusals and outstanding checks. Keep the [changelog](../../CHANGELOG.md) current.
+Publish source and development history on GitHub and versioned Rust packages on
+crates.io. A registry lookup cannot reserve a name. Require working Rust controls,
+English documentation, runnable examples and corresponding hosted tests before
+release. Reject placeholders. Document actual supported versions, platforms,
+licenses, refusals and outstanding checks. Keep the [changelog](../../CHANGELOG.md)
+current.
 
 ## Source and package boundaries
 
-1. [Git ignores](../../.gitignore) deny root and documentation entries by default.
-   Allow only reviewed public material. Keep credentials, private evidence, local
-   configuration, vendor binaries and build output outside source control. Check
-   tracked files separately because ignore rules do not remove tracked content.
-2. [Cargo include](../../Cargo.toml) selects the crate independently. Keep implementation
-   and unit tests in `src/`, contracts and fixtures in `tests/`, runnable examples in
-   `examples/`, catalog metadata in `releases/` and usage guides in `docs/public/`.
-   Cargo ships `scripts/**/*.py`. Keep repository-only governance tools under
-   `.github/scripts/` and agent references outside packaged guides.
-3. The [release verifier](../../.github/scripts/publish-github-release.py) enforces
-   `PACKAGE_LIMIT = 2 MiB` (2097152 bytes) and matches `QUALITY_JOBS` exactly to
-   `Format, build, lint and docs` and `Minimum Rust 1.85`. Keep repository hygiene
+1. Keep the fail-closed `/*` and `/docs/*` allowlists in
+   [Git ignores](../../.gitignore). Allow only reviewed public material. Exclude
+   credentials, private evidence, local configuration, vendor binaries and build
+   output. Inspect tracked files separately because ignores cannot remove them.
+2. Limit the 0.2.0 [Cargo include list](../../Cargo.toml) to consumer needs.
+   Ship implementation and unit tests in `src/`, contracts and fixtures in `tests/`,
+   runnable examples in `examples/`, required catalog metadata in `releases/`,
+   guides in `docs/public/` and root manifests, licenses and documentation.
+   Keep internal CI and test scripts (`scripts/**/*.py`) and oversized metadata
+   unnecessary for consumers in Git only. Put repository checks in
+   `.github/scripts/`. Keep agent references outside packaged guides.
+3. Apply the combined limits from [package compatibility](../../.github/workflows/package-compatibility.yml)
+   and the [release verifier](../../.github/scripts/publish-github-release.py).
+   Require compressed `< 2 MiB` (2,097,152 bytes), unpacked `< 8 MiB` (8,388,608 bytes),
+   and `< 999` members. All three must hold.
+4. Preserve the verifier's exact `QUALITY_JOBS` names, `Format, build, lint and docs`
+   and `Minimum Rust 1.85`. Keep [repository hygiene](../../.github/workflows/repo-hygiene.yml)
    separate from [Quality](../../.github/workflows/quality.yml).
+
+In stage 3, update the 0.2.0 version and include list in `Cargo.toml` together with
+`.github/scripts/publish-github-release.py` and `.github/workflows/package-compatibility.yml`
+without suppressing compatibility checks, since the workflow currently invokes
+`scripts/check-control-candidate-compatibility.py` with a `--release-type patch`
+comparison against 0.1.0 and 0.1.1 that blocks breaking changes.
 
 Inspect the manifest with `RUSTUP_TOOLCHAIN=1.85.0 cargo package --no-verify --locked --offline --list`.
 This Cargo option skips compilation for inventory only. Never bypass Git hooks.
@@ -46,21 +56,25 @@ byte-for-byte by Git blob ID against regular files in the candidate tree, mappin
 
 ## Public push and CI
 
-Run `python3 .github/scripts/check-repo-hygiene.py` on the checkout. Before every
+Run `python3 -B .github/scripts/check-repo-hygiene.py` on the checkout. Before every
 public push, identify a verified public ancestor, confirm ancestry and inspect all
-outgoing commits with `python3 .github/scripts/check-repo-hygiene.py --range <verified-public-ancestor>..HEAD`
+outgoing commits with `python3 -B .github/scripts/check-repo-hygiene.py --range <verified-public-ancestor>..HEAD`
 after replacing the placeholder. A clean tip can conceal removed private content.
 Block the push on missing history, unavailable checks or findings.
 
 Branches under `ci/release/**` run Quality, repository hygiene and
 [package compatibility](../../.github/workflows/package-compatibility.yml).
 
-Eight of twelve workflows provide 58 release jobs. Tier 1 runs every lane
-fresh. Tier 0 keeps those three lanes fresh and permits heavy jobs from one
-verified ancestor with equal release and resource digests and the same major
-and minor version. Require all six v35 profiles. The native shard manifest
-replaces the diagnostic catalog. Historical alpha records and the completion
-table remain in Git history. Supply stable metadata at dispatch.
+Use the [release domain classifier](../../.github/scripts/release_domains.py)
+to determine the required tier and the [native shard manifest](../../.github/native-shards.json)
+for coverage. Require all six standard 64-bit native profiles, AMD64 and ARM64
+on each of macOS, Linux and Windows. Supply stable metadata at dispatch.
+
+- **Tier 1** requires fresh runs of every release job.
+- **Tier 0** requires fresh Quality, repository hygiene and package compatibility
+  runs. Reuse heavy jobs only from a single verified ancestor with the same major
+  and minor version and identical release and resource digests. If no ancestor
+  qualifies, run those jobs afresh.
 
 ## Release evidence
 

@@ -2,14 +2,15 @@
 
 ## Worktree and fixture ownership
 
-Keep the main checkout clean. Use a dedicated Orca worktree and its private `target/`
+Keep the main checkout clean. Use a dedicated Orca worktree and its private `<worktree>/target/`
 outside ResilioSync for edits and checks. Record baseline, owner, task, exact paths,
 artifacts and cleanup conditions. Preserve unique work and readable evidence before
 removing only known, inactive paths. Retain anything with uncertain ownership.
 Never create `.worktreeinclude`, share build directories or inject local secrets.
 
-For tasks that merge into or push to `main`, preserve in-flight work first. At handoff,
-record the primary checkout's branch, package version and commit SHA. Compare them
+Before merging into or pushing to `main`, preserve in-flight work and verify GitHub.
+Repeat the comparison at handoff. Record the primary checkout's branch, package
+version and commit SHA. Compare them
 with the current commit and package version on GitHub's `main` using read-only checks.
 A cached `origin/main` cannot establish the live value. Report differences and anything
 you could not verify separately.
@@ -24,22 +25,57 @@ for each test instance. Verify ownership before any process operation. Never kil
 ## Engine tests
 
 1. Follow the [fixture instructions](../../CONTRIBUTING.md). Select the exact v2.33.2
-   catalog package. Run `python3 scripts/prepare-test-engine.py prepare --package "$PACKAGE" --parent "$PRIVATE_PARENT"`
+   catalog package. Run `python3 -B scripts/prepare-test-engine.py prepare --package "$PACKAGE" --parent "$PRIVATE_PARENT"`
    with a private parent. The helper verifies the pinned HTTPS archive size and SHA-256
    and extracts only the executable. A verified local archive may be supplied with
    `--archive`. Preparation alone launches nothing.
 2. Explicitly set `VERYSYNC_TEST_BINARY` and `VERYSYNC_TEST_BINARY_SHA256` from the
    same preparation receipt. Verify path, digest and architecture before launch.
    Choose a new private absolute evidence directory and fetch locked dependencies.
-3. Run `python3 scripts/run-isolated-engine-tests.py --toolchain 1.85.0 --test-target engine_control --evidence-dir "$EVIDENCE_DIR"`.
+3. Run `python3 -B scripts/run-isolated-engine-tests.py --toolchain 1.85.0 --test-target engine_control --evidence-dir "$EVIDENCE_DIR"`.
    Select the actual target and mechanism for other cases. Preserve the wrapper's
    loopback isolation and canary checks. Verify expected test names, counts and effects.
-   Missing prerequisites, zero cases, skips and ignored cases cannot pass a required gate.
-4. Even after failure, run `python3 scripts/prepare-test-engine.py check-cleanup` with
+4. Even after failure, run `python3 -B scripts/prepare-test-engine.py check-cleanup` with
    the same fixture variables. Check any separate upgrade source with `--upgrade-source`.
    This reports remaining processes at the exact path. Independently verify tree exit,
    released state, identity and data retention. Keep failures and retries separate.
    Publish only redacted receipts. Keep binaries, state and raw traces private.
+
+Disable startup, tray, discovery, trackers, relays and NAT by default. Isolate child
+profiles, caches and temporary files. On macOS deny non-loopback traffic and writes
+outside the fixture for engines and helpers. Verify exact-image absence outside the
+owned group. Signal a Unix group only while its matching unreaped root reserves
+the ID. On Windows assign suspended children to a private kill-on-close Job before
+resuming. Require normal exit without force and test panic cleanup separately.
+Check owner/System DACLs on state, configuration and keys. Reject extra readers.
+
+Require explicit opt-in for special fixtures. Modify only dedicated upgrade copies.
+Keep browser fallback inside an owned sandbox or private mount namespace. Drop
+privileges before running Cargo or SDK code and verify actor exit before cleanup.
+Only a disposable isolated Linux CI VM may elevate the hash-verified watch-limit
+case with an allowlisted environment. Raise by one, read back, restore and verify
+the original value, including on failure. Never change the developer host.
+
+## Test & CI Craft Rules
+
+Apply the [engineering review rubric](engineering-craft.md) to tests and CI.
+
+- Use controlled local or loopback fixtures or fixed, digest-verified artifacts for
+  blocking CI and release gates. Restrict live public probes such as wallpaper and
+  upgrade feeds to explicit manual `workflow_dispatch` diagnostics. Never block a
+  release on their availability.
+- Set separate deadlines for readiness, each control request, transfer, graceful
+  exit and cleanup. Never combine unrelated phases, blindly double timeouts,
+  add speculative sleeps or relax checks on one platform to hide a failure.
+- Reuse public or internal SDK primitives for protocol parsing, HTTP and cleanup
+  in fixtures and helpers. Name targets and cases by observable behavior. Keep
+  test policy and dependencies outside production code.
+- Fail required gates on missing prerequisites, zero executed cases, skips or
+  unauthorized ignores. Only declared subprocess helpers receive separate
+  accounting. [Native shards](../../.github/native-shards.json) declare them and
+  [the runner](../../.github/scripts/run-native-shard.py) checks exact names and
+  counts against the resolved `allowed_ignored_helpers` list. Every required
+  assertion still applies.
 
 ## Platform and effect evidence
 
