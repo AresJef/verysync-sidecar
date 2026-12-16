@@ -47,23 +47,30 @@ fn native_outcome<T>(result: &verysync_sidecar::Result<T>) -> TestResult<serde_j
 
 async fn worker(root: &Path) -> TestResult {
     let known = root.join("explicit-known-hosts");
-    if !root.is_absolute()
-        || std::fs::read(root.join("owned-worker-marker"))? != b"owned synthetic SFTP worker"
-        || std::env::var_os("RCLONE_SFTP_KNOWN_HOSTS_FILE").as_deref() != Some(known.as_os_str())
-        || known.exists()
-    {
-        return Err("explicit fresh owned worker and trust-file path required".into());
+    let data = super::isolated_case_child::read_private_handoff(root)?;
+    if std::env::var_os("RCLONE_SFTP_KNOWN_HOSTS_FILE").as_deref() != Some(known.as_os_str()) {
+        return Err("unexpected SFTP trust path".into());
     }
-    let mut peer = storage_service::Service::start(StorageProtocol::Sftp, root, Duration::ZERO)?;
-    let result = async {
-        let wrong = public_key(&root.join("synthetic-client-key.pem"))?;
-        let matching = public_key(&root.join("synthetic-host-key.pem"))?;
-        assert_ne!(wrong, matching);
-        let endpoint = peer.endpoint.clone().insecure_tls(false)?;
-        std::fs::write(
-            peer.share.join("sentinel.bin"),
-            b"retained destination-only bytes",
-        )?;
+    match std::fs::symlink_metadata(&known) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => return Err("expected fresh trust file path".into()),
+    }
+    let field = |name: &str| data[name].as_str().ok_or("missing SFTP handoff field");
+    let share = root.join("synthetic-share");
+    super::private_fixture_directory::verify_private_directory(&share)?;
+    let uri = field("uri")?;
+    if !uri.starts_with("sftp://127.0.0.1:") {
+        return Err("loopback SFTP endpoint required".into());
+    }
+    let endpoint = StorageEndpoint::remote(StorageProtocol::Sftp, uri)?
+        .connection_timeout_seconds(6)
+        .credentials(field("user")?, field("password")?)?
+        .insecure_tls(false)?;
+    let wrong = field("wrong")?;
+    let matching = field("matching")?;
+    assert_ne!(wrong, matching);
+    let records = {
         let mut records = Vec::new();
         let mut identities = Vec::new();
         for (kind, key, fill) in [("wrong", wrong, 0x35), ("matching", matching, 0xa1)] {
@@ -114,14 +121,14 @@ async fn worker(root: &Path) -> TestResult {
                         )
                         .await?;
                     execute(&core, &job.job_id).await?;
-                    assert_eq!(std::fs::read(peer.share.join(&name))?, payload);
+                    assert_eq!(std::fs::read(share.join(&name))?, payload);
                     assert_eq!(std::fs::read(source.join(&name))?, payload);
                     core.client().delete_local_sync_job(&job.job_id).await?;
-                    assert_eq!(std::fs::read(peer.share.join(&name))?, payload);
+                    assert_eq!(std::fs::read(share.join(&name))?, payload);
                     copied = true;
                 }
                 assert_eq!(
-                    std::fs::read(peer.share.join("sentinel.bin"))?,
+                    std::fs::read(share.join("sentinel.bin"))?,
                     b"retained destination-only bytes"
                 );
                 assert_eq!(std::fs::read(&known)?, policy.as_bytes());
@@ -148,57 +155,82 @@ async fn worker(root: &Path) -> TestResult {
         }
         assert_eq!(identities.len(), 2);
         std::fs::remove_file(&known)?;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(records)
-    }
-    .await;
-    peer.stop()?;
-    let records = result?;
+        records
+    };
     println!(
         "{RECEIPT}{}",
         serde_json::json!({"records":records,
         "only_fresh_test_subprocess_environment":true,"two_fresh_owned_generations":true,
         "two_distinct_native_device_identities":true,
         "distinct_synthetic_keys":true,"insecure_tls_false":true,"system_trust_unchanged":true,
-        "explicit_trust_file_removed":!known.exists(),"peer_stopped":true,
+        "explicit_trust_file_removed":!known.try_exists()?,
         "verified_server_identity_claimed":false})
     );
     Ok(())
 }
 
-pub async fn run() -> TestResult {
-    if let Some(root) = std::env::var_os(WORKER) {
-        return worker(Path::new(&root)).await;
+fn with_cleanup<T>(result: TestResult<T>, cleanup: TestResult, action: &str) -> TestResult<T> {
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(format!("{action} failed: {error}").into()),
+        (Err(primary), Err(error)) => Err(format!("{primary}; {action} failed: {error}").into()),
     }
-    let root = tempfile::Builder::new()
-        .prefix("vs-sftp-host-")
-        .tempdir()?
-        .keep();
-    super::private_fixture_directory::protect_directory(&root)?;
+}
+
+fn run_worker(root: &Path, peer: &storage_service::Service) -> TestResult<serde_json::Value> {
     std::fs::write(
-        root.join("owned-worker-marker"),
-        b"owned synthetic SFTP worker",
+        peer.share.join("sentinel.bin"),
+        b"retained destination-only bytes",
+    )?;
+    let wrong = public_key(&root.join("synthetic-client-key.pem"))?;
+    let matching = public_key(&root.join("synthetic-host-key.pem"))?;
+    super::isolated_case_child::handoff(
+        root,
+        &serde_json::json!({
+            "uri":peer.endpoint.uri(),"user":peer.endpoint.extra()["user"],
+            "password":peer.endpoint.extra()["password"],"wrong":wrong,"matching":matching
+        }),
     )?;
     let receipt = super::isolated_case_child::exact(
         TEST,
         WORKER,
-        &root,
+        root,
         &[(
             "RCLONE_SFTP_KNOWN_HOSTS_FILE",
             &root.join("explicit-known-hosts"),
         )],
         RECEIPT,
     )?;
-    assert_eq!(
-        receipt["records"].as_array().ok_or("records absent")?.len(),
-        2
-    );
-    assert_eq!(receipt["peer_stopped"], true);
-    assert_eq!(receipt["explicit_trust_file_removed"], true);
-    super::private_fixture_directory::remove_owned_private_directory(
+    if receipt["records"].as_array().map(Vec::len) != Some(2)
+        || receipt["explicit_trust_file_removed"] != true
+        || root.join("explicit-known-hosts").try_exists()?
+    {
+        return Err("invalid SFTP worker receipt".into());
+    }
+    Ok(receipt)
+}
+
+pub async fn run() -> TestResult {
+    if let Some(root) = std::env::var_os(WORKER) {
+        return worker(Path::new(&root)).await;
+    }
+    let owned = tempfile::Builder::new().prefix("vs-sftp-host-").tempdir()?;
+    let root = owned.path();
+    super::private_fixture_directory::protect_directory(root)?;
+    let result = (|| {
+        let mut peer =
+            storage_service::Service::start(StorageProtocol::Sftp, root, Duration::ZERO)?;
+        let receipt = run_worker(root, &peer);
+        with_cleanup(receipt, peer.stop(), "SFTP peer stop")
+    })();
+    let root = owned.keep();
+    let removed = super::private_fixture_directory::remove_owned_private_directory(
         &root,
         &std::env::temp_dir(),
         "vs-sftp-host-",
-    )?;
+    );
+    let mut receipt = with_cleanup(result, removed, "SFTP root removal")?;
+    receipt["peer_stopped"] = true.into();
     println!("public SFTP server identity boundary evidence: {receipt}");
     Ok(())
 }

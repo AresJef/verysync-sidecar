@@ -992,54 +992,198 @@ mod isolated_fixture_contracts {
     use super::{isolated_case_child, private_fixture_directory as privacy};
     use std::{fs, net::TcpListener, process::Command, time::Duration};
 
+    const MODE: &str = "VS_TREE_CASE";
+    const MARKER: &str = "VS_TREE_LISTENER";
+
+    fn command() -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "isolated_fixture_contracts::abrupt_closed_streams",
+            "--nocapture",
+        ]);
+        command
+    }
+
+    fn wait_ready(marker: &std::path::Path) {
+        let start = std::time::Instant::now();
+        while !marker.is_file() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "listener did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
-    fn watchdog_reaps_descendants() {
-        const MARKER: &str = "VS_SYNTHETIC_TREE";
-        let command = || {
-            let mut cmd = Command::new(std::env::current_exe().unwrap());
-            cmd.args([
-                "--exact",
-                "isolated_fixture_contracts::watchdog_reaps_descendants",
-                "--nocapture",
-            ]);
-            cmd
+    fn abrupt_closed_streams() {
+        let Some(mode) = std::env::var_os(MODE) else {
+            exercise("closed");
+            return;
         };
-        if let Some(path) = std::env::var_os(MARKER) {
-            if std::env::var_os("VS_SYNTHETIC_LEAF").is_some() {
-                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                fs::write(path, listener.local_addr().unwrap().to_string()).unwrap();
-                std::thread::sleep(Duration::from_secs(15));
-            } else {
-                command().env("VS_SYNTHETIC_LEAF", "1").status().unwrap();
-            }
+        if mode == "alone" {
             return;
         }
+        let marker = std::path::PathBuf::from(std::env::var_os(MARKER).unwrap());
+        if mode == "leaf" {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let ready = marker.with_extension("tmp");
+            fs::write(
+                &ready,
+                format!("{} {}", std::process::id(), listener.local_addr().unwrap()),
+            )
+            .unwrap();
+            fs::rename(ready, marker).unwrap();
+            std::thread::sleep(Duration::from_secs(12));
+            return;
+        }
+        let mut leaf = command();
+        leaf.env(MODE, "leaf");
+        if mode == "closed" || mode == "normal" {
+            leaf.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        }
+        // The adverse cases intentionally exit before wait. The outer owner
+        // must reclaim this exact listener without the leader's assistance.
+        #[allow(clippy::zombie_processes)]
+        let mut child = leaf.spawn().unwrap();
+        wait_ready(&marker);
+        if mode == "watchdog" || mode == "unwind" {
+            child.wait().unwrap();
+        } else if mode == "closed" || mode == "inherited" {
+            std::process::exit(7);
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_absent(pid: u32) {
+        let output = Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.code() == Some(1) && output.stdout.is_empty(),
+            "descendant {pid} still present"
+        );
+    }
+
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    fn assert_absent(pid: u32) {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+            System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        };
+        // SAFETY: query only the recorded synthetic PID with wait-only access.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(ERROR_INVALID_PARAMETER as i32)
+            );
+        } else {
+            // SAFETY: the live handle is used once and then closed exactly once.
+            let result = unsafe {
+                let state = WaitForSingleObject(handle, 0);
+                CloseHandle(handle);
+                state
+            };
+            assert_eq!(result, WAIT_OBJECT_0);
+        }
+    }
+
+    fn exercise(mode: &str) {
         let owned = tempfile::tempdir().unwrap();
         let marker = owned.path().join("listener");
-        let peer = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = peer.local_addr().unwrap();
-        let error =
-            isolated_case_child::run(command().env(MARKER, &marker), Duration::from_secs(3))
-                .unwrap_err();
-        assert!(error.to_string().contains("timed out"));
-        drop(peer);
-        let _parent = TcpListener::bind(addr).unwrap();
-        let _leaf = TcpListener::bind(fs::read_to_string(marker).unwrap()).unwrap();
+        let mut leader = command();
+        leader.env(MARKER, &marker).env(MODE, mode);
+        let timeout = if mode == "watchdog" {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(8)
+        };
+        let start = std::time::Instant::now();
+        let result = isolated_case_child::run(&mut leader, timeout);
+        let record = fs::read_to_string(&marker).unwrap();
+        let (pid, address) = record.split_once(' ').unwrap();
+        assert_absent(pid.parse().unwrap());
+        let _rebound = TcpListener::bind(address).unwrap();
+        if mode == "normal" {
+            result.unwrap();
+            return;
+        }
+        let error = result.unwrap_err().to_string();
+        if mode == "watchdog" {
+            assert!(error.contains("timed out"), "{error}");
+        } else {
+            assert!(start.elapsed() < timeout, "waited until watchdog");
+            if mode == "leak" {
+                assert!(error.contains("pipe"), "{error}");
+            } else {
+                assert!(error.contains("exited") && error.contains('7'), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn normal_exit_without_descendants() {
+        isolated_case_child::run(command().env(MODE, "alone"), Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn abrupt_inherited_pipe() {
+        exercise("inherited");
     }
     #[test]
-    fn early_exit_is_failure() {
-        #[cfg(unix)]
-        let error = isolated_case_child::run(
-            Command::new("/bin/sh").args(["-c", "exit 7"]),
-            Duration::from_secs(5),
-        );
-        #[cfg(windows)]
-        let error = isolated_case_child::run(
-            Command::new(privacy::windows_tool("cmd.exe").unwrap()).args(["/d", "/c", "exit 7"]),
-            Duration::from_secs(5),
-        );
-        assert!(error.unwrap_err().to_string().contains("exited"));
+    fn normal_exit_reclaims_listener() {
+        exercise("normal");
     }
+    #[test]
+    fn success_with_inherited_pipe_is_failure() {
+        exercise("leak");
+    }
+    #[test]
+    fn watchdog_reaps_descendants() {
+        exercise("watchdog");
+    }
+
+    #[test]
+    fn unwind_stops_live_listener() {
+        let owned = tempfile::tempdir().unwrap();
+        let marker = owned.path().join("listener");
+        let result = std::panic::catch_unwind(|| {
+            let _owner = isolated_case_child::Owner::spawn(
+                command().env(MODE, "unwind").env(MARKER, &marker),
+            )
+            .unwrap();
+            wait_ready(&marker);
+            panic!("synthetic owner unwind");
+        });
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"synthetic owner unwind")
+        );
+        let record = fs::read_to_string(&marker).unwrap();
+        let (pid, address) = record.split_once(' ').unwrap();
+        assert_absent(pid.parse().unwrap());
+        let _rebound = TcpListener::bind(address).unwrap();
+    }
+
+    #[test]
+    fn cleanup_failure_is_visible() {
+        for reason in [None, Some("watchdog timed out")] {
+            let error = isolated_case_child::checked_cleanup(
+                Err(std::io::Error::other("synthetic termination failure")),
+                reason,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(reason.unwrap_or("case exit")));
+            assert!(error.contains("tree cleanup failed: synthetic termination failure"));
+        }
+    }
+
     #[test]
     fn refuse_swaps_links_and_unowned_directories() {
         let parent = tempfile::tempdir().unwrap();

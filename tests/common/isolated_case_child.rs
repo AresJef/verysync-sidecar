@@ -2,7 +2,7 @@
 use std::{
     io::{self, Read, Write},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -18,7 +18,7 @@ fn configure_private_fixture_group(command: &mut Command) {
     // async-signal-safe setpgid; no allocation, locks or caller state changes.
     unsafe {
         command.pre_exec(|| {
-            if libc::setpgid(0, 0) < 0 {
+            if libc::setpgid(0, 0) < 0 || libc::getpgid(0) != libc::getpid() {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -28,19 +28,73 @@ fn configure_private_fixture_group(command: &mut Command) {
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn terminate_unreaped_fixture_group(child: &mut Child) -> io::Result<()> {
-    if child.try_wait()?.is_some() {
-        // A reaped root no longer reserves its PID. Do not signal a group that
-        // might have reused that numeric identity; exact cleanup remains a gate.
-        return Ok(());
+fn peek_exited_without_reaping(pid: u32) -> io::Result<bool> {
+    // SAFETY: waitid writes a valid siginfo_t. Zero initialization distinguishes
+    // WNOHANG with no reported event. WNOWAIT retains the exact child's PID.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: only inspect this owned child, with a writable local result.
+    if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    let pid = i32::try_from(child.id()).map_err(io::Error::other)?;
-    // SAFETY: this uniquely retained, unreaped child reserves its PID even if it
-    // exits now. We created its private group before exec and verify ownership.
-    if unsafe { libc::getpgid(pid) } != pid {
-        return Err(io::Error::other(
-            "fixture no longer owns its private process group",
-        ));
+    Ok(info.si_signo != 0)
+}
+
+#[cfg(unix)]
+fn group_state(group: i32) -> io::Result<(bool, bool)> {
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "pid=,pgid=,stat="])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("cannot inspect owned group"));
+    }
+    let mut zombie_leader = false;
+    let mut live_descendant = false;
+    for row in std::str::from_utf8(&output.stdout)
+        .map_err(io::Error::other)?
+        .lines()
+    {
+        let mut fields = row.split_whitespace();
+        let mut next = || {
+            fields
+                .next()
+                .ok_or_else(|| io::Error::other("invalid process inventory"))
+        };
+        let pid = next()?.parse::<i32>().map_err(io::Error::other)?;
+        let pgid = next()?.parse::<i32>().map_err(io::Error::other)?;
+        let zombie = next()?.starts_with('Z');
+        if pgid == group {
+            zombie_leader |= pid == group && zombie;
+            live_descendant |= pid != group && !zombie;
+        }
+    }
+    Ok((zombie_leader, live_descendant))
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn terminate_unreaped_fixture_group(pid: i32) -> io::Result<()> {
+    // SAFETY: the Owner has not waited on this exact child yet.
+    let pgid = unsafe { libc::getpgid(pid) };
+    if pgid != pid {
+        // Darwin hides zombies from getpgid. Require both a waitable child
+        // and an exact zombie PID/PGID row while WNOWAIT reserves the PID.
+        let darwin_zombie = cfg!(target_os = "macos")
+            && pgid == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            && peek_exited_without_reaping(pid as u32)?;
+        if !darwin_zombie {
+            return Err(io::Error::other("fixture lost private group ownership"));
+        }
+        let (zombie_leader, live_descendant) = group_state(pid)?;
+        if !zombie_leader {
+            return Err(io::Error::other("missing unreaped private group leader"));
+        }
+        // Darwin rejects killpg on an all-zombie group with EPERM. No live
+        // member can fork or hold a descriptor after this verified snapshot.
+        if !live_descendant {
+            return Ok(());
+        }
     }
     // SAFETY: the unreaped group leader still reserves this private group ID.
     // No caller, unrelated group or name-based process selection is involved.
@@ -50,28 +104,71 @@ fn terminate_unreaped_fixture_group(child: &mut Child) -> io::Result<()> {
             return Err(error);
         }
     }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while group_state(pid)?.1 {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("live descendant after group termination"));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
     Ok(())
 }
-struct Owner {
+
+pub(super) struct Owner {
     child: Child,
     #[cfg(windows)]
     job: windows_fixture::Job,
-    done: bool,
+    reaped: bool,
 }
+
 impl Owner {
-    fn stop(&mut self) -> io::Result<()> {
+    pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
         #[cfg(unix)]
-        terminate_unreaped_fixture_group(&mut self.child)?;
+        configure_private_fixture_group(command);
+        #[cfg(windows)]
+        let job = {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0004);
+            windows_fixture::Job::new()?
+        };
+        let owner = Owner {
+            child: command
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+            reaped: false,
+            #[cfg(windows)]
+            job,
+        };
+        #[cfg(windows)]
+        if let Err(error) = owner.job.assign_and_resume(&owner.child) {
+            let mut owner = owner;
+            owner.child.kill()?;
+            return Err(error);
+        }
+        Ok(owner)
+    }
+    fn exited(&mut self) -> io::Result<bool> {
+        #[cfg(unix)]
+        return peek_exited_without_reaping(self.child.id());
+        #[cfg(windows)]
+        Ok(self.child.try_wait()?.is_some())
+    }
+    fn stop(&mut self) -> io::Result<ExitStatus> {
+        #[cfg(unix)]
+        terminate_unreaped_fixture_group(
+            i32::try_from(self.child.id()).map_err(io::Error::other)?,
+        )?;
         #[cfg(windows)]
         self.job.terminate_and_wait()?;
-        self.child.wait()?;
-        self.done = true;
-        Ok(())
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
     }
 }
 impl Drop for Owner {
     fn drop(&mut self) {
-        if !self.done {
+        if !self.reaped {
             if let Err(error) = self.stop() {
                 eprintln!("case tree cleanup failed: {error}");
             }
@@ -89,51 +186,56 @@ fn capture(pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<io::Resu
         Ok(bytes)
     })
 }
+pub(super) fn checked_cleanup(
+    result: io::Result<ExitStatus>,
+    reason: Option<&str>,
+) -> io::Result<ExitStatus> {
+    result.map_err(|e| {
+        io::Error::other(format!(
+            "{}: tree cleanup failed: {e}",
+            reason.unwrap_or("case exit")
+        ))
+    })
+}
+
 pub(super) fn run(command: &mut Command, timeout: Duration) -> TestResult<(String, Vec<u8>)> {
-    #[cfg(unix)]
-    configure_private_fixture_group(command);
-    #[cfg(windows)]
-    let job = {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0004);
-        windows_fixture::Job::new()?
-    };
-    let mut owner = Owner {
-        child: command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-        done: false,
-        #[cfg(windows)]
-        job,
-    };
-    #[cfg(windows)]
-    if let Err(error) = owner.job.assign_and_resume(&owner.child) {
-        owner.child.kill()?;
-        return Err(error.into());
-    }
+    let mut owner = Owner::spawn(command)?;
     let out = capture(owner.child.stdout.take().ok_or("missing stdout")?);
     let err = capture(owner.child.stderr.take().ok_or("missing stderr")?);
     let start = Instant::now();
-    loop {
-        if out.is_finished() && err.is_finished() {
-            if let Some(status) = owner.child.try_wait()? {
-                owner.done = true;
-                let stdout = out.join().map_err(|_| "stdout reader failed")??;
-                let stderr = err.join().map_err(|_| "stderr reader failed")??;
-                if !status.success() {
-                    return Err(format!("case child exited {status}").into());
-                }
-                return Ok((String::from_utf8(stdout)?, stderr));
+    let mut exited_at = None;
+    let reason = loop {
+        if start.elapsed() >= timeout {
+            break Some("case child watchdog timed out");
+        }
+        if exited_at.is_none() && owner.exited()? {
+            exited_at = Some(Instant::now());
+        }
+        if let Some(exit) = exited_at {
+            if out.is_finished() && err.is_finished() {
+                break None;
+            }
+            if exit.elapsed() >= Duration::from_millis(100) {
+                break Some("descendant held case pipe open");
             }
         }
-        if start.elapsed() >= timeout {
-            owner.stop()?;
-            return Err("case child watchdog timed out".into());
-        }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    let status = checked_cleanup(owner.stop(), reason)?;
+    let stdout = out.join();
+    let stderr = err.join();
+    if exited_at.is_some() && !status.success() {
+        return Err(format!("case child exited {status}").into());
     }
+    if let Some(message) = reason {
+        return Err(message.into());
+    }
+    Ok((
+        String::from_utf8(stdout.map_err(|_| "stdout reader failed")??)?,
+        stderr.map_err(|_| "stderr reader failed")??,
+    ))
 }
+
 #[allow(dead_code)] // Synthetic controller tests use run directly.
 pub(super) fn exact(
     test: &str,
@@ -179,17 +281,22 @@ pub(super) fn handoff(root: &Path, data: &serde_json::Value) -> TestResult<()> {
 }
 #[allow(dead_code)] // Controller tests run synthetic children without credentials.
 pub(super) fn read_handoff(root: &Path, policy: &str, ca: &Path) -> TestResult<serde_json::Value> {
-    use super::private_fixture_directory as privacy;
-    privacy::verify_private_directory(root)?;
-    let path = root.join("handoff.json");
-    privacy::verify_private_file(&path)?;
-    if !root.is_absolute()
-        || std::path::PathBuf::from(std::env::var_os(policy).ok_or("missing trust setting")?)
-            .canonicalize()?
-            != ca.canonicalize()?
-    {
+    let selected =
+        std::path::PathBuf::from(std::env::var_os(policy).ok_or("missing trust setting")?);
+    if selected.canonicalize()? != ca.canonicalize()? {
         return Err("unexpected child trust selection".into());
     }
+    read_private_handoff(root)
+}
+
+#[allow(dead_code)] // The synthetic controller tests have no credentials.
+pub(super) fn read_private_handoff(root: &Path) -> TestResult<serde_json::Value> {
+    if !root.is_absolute() {
+        return Err("unexpected child trust selection".into());
+    }
+    super::private_fixture_directory::verify_private_directory(root)?;
+    let path = root.join("handoff.json");
+    super::private_fixture_directory::verify_private_file(&path)?;
     Ok(serde_json::from_reader(
         std::fs::File::open(path)?.take(16384),
     )?)
