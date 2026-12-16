@@ -123,11 +123,25 @@ def matrix(data):
                     "inconsistent platform tags")
             rows.append({**platform, "shard": shard["id"], "timeout_minutes": shard["timeout_minutes"],
                          **{key: key in flags for key in sorted(PREPARATION)}})
-    # Offer the longest macOS shards first. GitHub can still reorder runner assignments.
-    rows.sort(key=lambda row: (row["os"] != "macos",
-                               row["shard"] not in {"core-lifecycle", "files-storage-p2p"},
-                               row["arch"] != "amd64"))
     return {"include": rows}
+
+
+def split_matrices(data):
+    rows = matrix(data)["include"]
+    other = [row for row in rows if row["os"] != "macos"]
+    macos = [row for row in rows if row["os"] == "macos"]
+    require(len(other) == 16 and len(macos) == 8, "invalid macOS matrix split")
+
+    # Offer the longest shards first. Runner assignment order is up to GitHub.
+    def priority(row):
+        arch = row["arch"] != "amd64"
+        shard = row["shard"]
+        if shard in {"core-lifecycle", "files-storage-p2p"}:
+            return (0, arch, shard)
+        return (1, shard, arch)
+
+    macos.sort(key=priority)
+    return {"include": other}, {"include": macos}
 
 
 def select(data, package, shard_id):
@@ -416,7 +430,9 @@ def main():
         cargo_result(Path(path).read_text(encoding="utf-8"), probes[kind])
         return
     if args.matrix:
-        print("matrix=" + json.dumps(matrix(data), separators=(",", ":")))
+        other, macos = split_matrices(data)
+        print("matrix=" + json.dumps(other, separators=(",", ":")))
+        print("macos_matrix=" + json.dumps(macos, separators=(",", ":")))
         return
     platform, cases = select(data, args.platform, args.shard)
     if args.shard == "core-lifecycle":

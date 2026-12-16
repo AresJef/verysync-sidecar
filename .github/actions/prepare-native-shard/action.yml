@@ -1,0 +1,131 @@
+name: Prepare native shard
+description: Prepare the pinned engine and selected native fixtures
+inputs:
+  package:
+    description: Official engine package identifier
+    required: true
+  rust:
+    description: Rust host triple
+    required: true
+  storage_peer:
+    description: Install private protocol peer tools
+    default: 'false'
+  test_examples:
+    description: Check fixture contracts and build examples
+    default: 'false'
+  control_consumer:
+    description: Build the independent control consumer
+    default: 'false'
+  upgrade_source:
+    description: Prepare the previous engine
+    default: 'false'
+  upgrade_consumer:
+    description: Build the independent upgrade consumer
+    default: 'false'
+runs:
+  using: 'composite'
+  steps:
+    - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      with:
+        python-version: '3.13'
+    - name: Prepare a short private Unix socket directory
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        root=$(mktemp -d /tmp/vs-ci.XXXXXX)
+        trap 'rmdir "$root"' EXIT
+        [[ -d "$root" && ! -L "$root" ]] || exit 1
+        chmod 0700 "$root"
+        TMPDIR="$root" python -B -c 'import runpy; runpy.run_path("scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
+        printf 'TMPDIR=%s\nVERYSYNC_SHORT_TMPDIR=%s\n' "$root" "$root" >> "$GITHUB_ENV"
+        trap - EXIT
+    - name: Check extraction and exact process inventory contracts
+      if: inputs.test_examples == 'true'
+      shell: bash
+      run: |
+        python -m unittest discover -s scripts/tests -p test_prepare_test_engine.py
+        python -m unittest discover -s scripts/tests -p test_prepare_test_examples.py
+        python -m unittest discover -s scripts/tests -p test_run_isolated_engine_tests.py
+    - name: Install native Rust toolchain
+      shell: bash
+      env:
+        TEST_TOOLCHAIN: 1.85.0-${{ inputs.rust }}
+      run: |
+        rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
+        printf 'TEST_TOOLCHAIN=%s\n' "$TEST_TOOLCHAIN" >> "$GITHUB_ENV"
+    - name: Record compiler identity
+      shell: bash
+      run: rustc +"$TEST_TOOLCHAIN" -vV
+    - name: Fetch locked Rust dependencies before offline runtime isolation
+      shell: bash
+      run: cargo +"$TEST_TOOLCHAIN" fetch --locked
+    - name: Explicitly prepare fixed official test engine
+      shell: bash
+      run: >-
+        python scripts/prepare-test-engine.py prepare
+        --package "${{ inputs.package }}"
+        --parent "${{ runner.temp }}"
+        --github-env "${{ github.env }}"
+    - name: Select separate x64 protocol-peer tools on Windows ARM
+      if: inputs.storage_peer == 'true' && inputs.package == 'windows-arm64-standard'
+      id: storage_tools_python
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      with:
+        python-version: '3.13'
+        architecture: x64
+        update-environment: false
+    - name: Explicitly prepare private protocol peer tools, separate from native SDK and core
+      if: inputs.storage_peer == 'true'
+      env:
+        VERYSYNC_STORAGE_BASE_PYTHON: ${{ steps.storage_tools_python.outputs.python-path }}
+      shell: bash
+      run: >-
+        python scripts/prepare-storage-test-environment.py
+        --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
+    - name: Check LDAP certificate contracts with private peer tools
+      if: inputs.storage_peer == 'true' && inputs.test_examples == 'true'
+      shell: bash
+      run: '"$VERYSYNC_STORAGE_TEST_PYTHON" -B -m unittest discover -s scripts/tests -p test_ldap_tls_fixture.py'
+    - name: Prepare examples
+      if: inputs.test_examples == 'true'
+      shell: bash
+      run: python scripts/prepare-test-examples.py --toolchain "$TEST_TOOLCHAIN" --github-env "$GITHUB_ENV"
+    - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v4
+      if: inputs.control_consumer == 'true' || inputs.upgrade_consumer == 'true'
+      with:
+        name: native-frozen-package
+        path: ${{ runner.temp }}/frozen-package
+    - name: Prepare independent control examples
+      if: inputs.control_consumer == 'true'
+      shell: bash
+      run: >-
+        python scripts/prepare-control-reliability-consumer.py --toolchain "$TEST_TOOLCHAIN" --reopen-receipt
+        --candidate "$RUNNER_TEMP/frozen-package/candidate.crate"
+        --candidate-identity "$RUNNER_TEMP/frozen-package/package.json"
+        --work "$RUNNER_TEMP/control-consumer" --evidence "$RUNNER_TEMP/control-build" --github-env "$GITHUB_ENV"
+    - name: Prepare previous engine
+      if: inputs.upgrade_source == 'true'
+      shell: bash
+      run: |
+        python scripts/prepare-test-engine.py prepare --upgrade-source --package "${{ inputs.package }}" \
+          --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV"
+    - name: Prepare independent upgrade consumer
+      if: inputs.upgrade_consumer == 'true'
+      shell: bash
+      run: |
+        python scripts/prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" --sdk-completion \
+          --work "$RUNNER_TEMP/upgrade-package-consumer" --identity "$RUNNER_TEMP/frozen-package/package.json" \
+          --crate "$RUNNER_TEMP/frozen-package/candidate.crate"
+    - name: Prepare Linux process observer
+      if: inputs.upgrade_consumer == 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        if ! command -v strace >/dev/null; then
+          strace_dir=$(mktemp -d "$RUNNER_TEMP/strace.XXXXXX")
+          (
+            cd "$strace_dir"
+            apt-get download strace
+            dpkg-deb -x ./strace_*.deb "$strace_dir/unpacked"
+          )
+          printf '%s\n' "$strace_dir/unpacked/usr/bin" >> "$GITHUB_PATH"
+        fi

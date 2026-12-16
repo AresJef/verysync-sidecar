@@ -9,8 +9,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: engine-fixture-${{ github.ref }}
-  cancel-in-progress: true
+  group: engine-fixture-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: never
@@ -23,6 +23,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      macos_matrix: ${{ steps.plan.outputs.macos_matrix }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -56,100 +57,54 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: ./.github/actions/prepare-native-shard
         with:
-          python-version: '3.13'
-      - name: Prepare a short private Unix socket directory
-        if: runner.os == 'macOS'
+          package: ${{ matrix.package }}
+          rust: ${{ matrix.rust }}
+          storage_peer: ${{ matrix.storage_peer }}
+          test_examples: ${{ matrix.test_examples }}
+          control_consumer: ${{ matrix.control_consumer }}
+          upgrade_source: ${{ matrix.upgrade_source }}
+          upgrade_consumer: ${{ matrix.upgrade_consumer }}
+      - name: Verify native shard
+        run: >-
+          python -B .github/scripts/run-native-shard.py --platform "${{ matrix.package }}" --shard "${{ matrix.shard }}"
+      - name: Check owned engine cleanup
+        if: always()
+        run: python scripts/prepare-test-engine.py check-cleanup
+      - name: Check previous engine cleanup
+        if: always() && matrix.upgrade_source
+        run: python scripts/prepare-test-engine.py check-cleanup --upgrade-source
+
+  native-macos:
+    needs: artifact-catalog
+    name: ${{ matrix.package }} / ${{ matrix.shard }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ github.event_name == 'pull_request' && 3 || 4 }}
+      matrix: ${{ fromJSON(needs.artifact-catalog.outputs.macos_matrix) }}
+    defaults:
+      run:
         shell: bash
-        run: |
-          root=$(mktemp -d /tmp/vs-ci.XXXXXX)
-          trap 'rmdir "$root"' EXIT
-          [[ -d "$root" && ! -L "$root" ]] || exit 1
-          chmod 0700 "$root"
-          TMPDIR="$root" python -B -c 'import runpy; runpy.run_path("scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
-          printf 'TMPDIR=%s\nVERYSYNC_SHORT_TMPDIR=%s\n' "$root" "$root" >> "$GITHUB_ENV"
-          trap - EXIT
-      - name: Check extraction and exact process inventory contracts
-        if: matrix.test_examples
-        run: |
-          python -m unittest discover -s scripts/tests -p test_prepare_test_engine.py
-          python -m unittest discover -s scripts/tests -p test_prepare_test_examples.py
-          python -m unittest discover -s scripts/tests -p test_run_isolated_engine_tests.py
-      - name: Install native Rust toolchain
-        run: rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
-      - name: Record compiler identity
-        run: rustc +"$TEST_TOOLCHAIN" -vV
-      - name: Fetch locked Rust dependencies before offline runtime isolation
-        run: cargo +"$TEST_TOOLCHAIN" fetch --locked
-      - name: Explicitly prepare fixed official test engine
-        run: >-
-          python scripts/prepare-test-engine.py prepare
-          --package "${{ matrix.package }}"
-          --parent "${{ runner.temp }}"
-          --github-env "${{ github.env }}"
-      - name: Select separate x64 protocol-peer tools on Windows ARM
-        if: matrix.storage_peer && matrix.package == 'windows-arm64-standard'
-        id: storage_tools_python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          python-version: '3.13'
-          architecture: x64
-          update-environment: false
-      - name: Explicitly prepare private protocol peer tools, separate from native SDK and core
-        if: matrix.storage_peer
-        env:
-          VERYSYNC_STORAGE_BASE_PYTHON: ${{ steps.storage_tools_python.outputs.python-path }}
-        run: >-
-          python scripts/prepare-storage-test-environment.py
-          --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
-      - name: Check LDAP certificate contracts with private peer tools
-        if: matrix.storage_peer && matrix.test_examples
-        run: '"$VERYSYNC_STORAGE_TEST_PYTHON" -B -m unittest discover -s scripts/tests -p test_ldap_tls_fixture.py'
-      - name: Prepare examples
-        if: matrix.test_examples
-        run: python scripts/prepare-test-examples.py --toolchain "$TEST_TOOLCHAIN" --github-env "$GITHUB_ENV"
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v4
-        if: matrix.control_consumer || matrix.upgrade_consumer
+          persist-credentials: false
+      - uses: ./.github/actions/prepare-native-shard
         with:
-          name: native-frozen-package
-          path: ${{ runner.temp }}/frozen-package
-      - name: Prepare independent control examples
-        if: matrix.control_consumer
-        run: >-
-          python scripts/prepare-control-reliability-consumer.py --toolchain "$TEST_TOOLCHAIN" --reopen-receipt
-          --candidate "$RUNNER_TEMP/frozen-package/candidate.crate"
-          --candidate-identity "$RUNNER_TEMP/frozen-package/package.json"
-          --work "$RUNNER_TEMP/control-consumer" --evidence "$RUNNER_TEMP/control-build" --github-env "$GITHUB_ENV"
-      - name: Prepare previous engine
-        if: matrix.upgrade_source
-        run: |
-          python scripts/prepare-test-engine.py prepare --upgrade-source --package "${{ matrix.package }}" \
-            --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV"
-      - name: Prepare independent upgrade consumer
-        if: matrix.upgrade_consumer
-        run: |
-          python scripts/prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" --sdk-completion \
-            --work "$RUNNER_TEMP/upgrade-package-consumer" --identity "$RUNNER_TEMP/frozen-package/package.json" \
-            --crate "$RUNNER_TEMP/frozen-package/candidate.crate"
-      - name: Prepare Linux process observer
-        if: matrix.upgrade_consumer && runner.os == 'Linux'
-        run: |
-          if ! command -v strace >/dev/null; then
-            strace_dir=$(mktemp -d "$RUNNER_TEMP/strace.XXXXXX")
-            (
-              cd "$strace_dir"
-              apt-get download strace
-              dpkg-deb -x ./strace_*.deb "$strace_dir/unpacked"
-            )
-            printf '%s\n' "$strace_dir/unpacked/usr/bin" >> "$GITHUB_PATH"
-          fi
+          package: ${{ matrix.package }}
+          rust: ${{ matrix.rust }}
+          storage_peer: ${{ matrix.storage_peer }}
+          test_examples: ${{ matrix.test_examples }}
+          control_consumer: ${{ matrix.control_consumer }}
+          upgrade_source: ${{ matrix.upgrade_source }}
+          upgrade_consumer: ${{ matrix.upgrade_consumer }}
       - name: Verify native shard
         run: >-
           python -B .github/scripts/run-native-shard.py --platform "${{ matrix.package }}" --shard "${{ matrix.shard }}"

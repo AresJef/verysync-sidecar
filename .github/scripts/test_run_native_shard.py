@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,6 +14,7 @@ from unittest.mock import patch
 SPEC = importlib.util.spec_from_file_location("native", Path(__file__).with_name("run-native-shard.py"))
 NATIVE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(NATIVE)
+ACTION = NATIVE.ROOT / ".github/actions/prepare-native-shard/action.yml"
 WINDOWS = "windows-amd64-standard"
 LINUX = "linux-amd64-standard"
 
@@ -32,6 +34,7 @@ class NativeShards(unittest.TestCase):
 
     def test_offline_only_and_private_interpreter(self):
         workflow = (NATIVE.ROOT / self.data["workflow"]).read_text()
+        workflow += ACTION.read_text()
         source = Path(NATIVE.__file__).read_text()
         for marker in ["probe_live_upgrade_metadata", "--live-upgrade-metadata",
                        "ldap_tls", "Remove private LDAP trust"]:
@@ -89,23 +92,80 @@ class NativeShards(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 NATIVE.check_controlled_metadata({**report, field: not value})
 
+    def test_matrix_outputs(self):
+        other, macos = NATIVE.split_matrices(self.data)
+        self.assertEqual(len(other["include"]), 16)
+        self.assertTrue(all(row["os"] != "macos" for row in other["include"]))
+        self.assertCountEqual(other["include"] + macos["include"], NATIVE.matrix(self.data)["include"])
+        self.assertEqual([(r["arch"], r["shard"]) for r in macos["include"]], [
+            ("amd64", "core-lifecycle"), ("amd64", "files-storage-p2p"),
+            ("arm64", "core-lifecycle"), ("arm64", "files-storage-p2p"),
+            ("amd64", "config-sync"), ("arm64", "config-sync"),
+            ("amd64", "external-egress"), ("arm64", "external-egress"),
+        ])
+        output = subprocess.check_output([sys.executable, "-B", NATIVE.__file__, "--matrix"], text=True)
+        self.assertEqual(output.splitlines(), [
+            key + "=" + json.dumps(value, separators=(",", ":"))
+            for key, value in [("matrix", other), ("macos_matrix", macos)]
+        ])
+
+    def test_preparation_action(self):
+        action = ACTION.read_text()
+        for document in [(NATIVE.ROOT / self.data["workflow"]).read_text(), action]:
+            for ref in re.findall(r"^ *(?:- )?uses: (\S+)", document, re.M):
+                if ref.startswith("./.github/actions/"):
+                    path = (NATIVE.ROOT / ref / "action.yml").resolve(strict=True)
+                    self.assertTrue(path.is_file() and NATIVE.ROOT in path.parents)
+                else:
+                    self.assertRegex(ref, r"@[a-f0-9]{40}$")
+        self.assertIn("  using: 'composite'", action)
+        for step in action.split("\n    - ")[1:]:
+            if "\n      run:" in step:
+                self.assertIn("\n      shell: bash\n", step)
+        flags = re.sub(r"inputs\.(?:storage_peer|test_examples|control_consumer|upgrade_source|upgrade_consumer) == 'true'",
+                       "", action)
+        self.assertNotRegex(flags, r"inputs\.(?!rust\b|package\b)")
+        self.assertIn("if: inputs.storage_peer == 'true' && inputs.package == 'windows-arm64-standard'", action)
+        self.assertIn("architecture: x64\n        update-environment: false", action)
+        self.assertIn("if: inputs.storage_peer == 'true' && inputs.test_examples == 'true'", action)
+        self.assertIn('[[ -d "$root" && ! -L "$root" ]] || exit 1', action)
+        self.assertIn('chmod 0700 "$root"', action)
+        self.assertIn('["validate_unix_socket_tmpdir"]()', action)
+        self.assertIn('prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" --sdk-completion', action)
+        self.assertIn("Prepare previous engine\n      if: inputs.upgrade_source == 'true'", action)
+        self.assertIn("Prepare independent upgrade consumer\n      if: inputs.upgrade_consumer == 'true'", action)
+
     def test_job_inventory_and_cleanup(self):
         # Check the exact workflow layout without adding a dependency to repo hygiene.
         workflow = (NATIVE.ROOT / self.data["workflow"]).read_text()
         sections = re.split(r"^  ([a-z-]+):$", workflow.split("\njobs:\n")[1], flags=re.M)
         jobs = dict(zip(sections[1::2], sections[2::2]))
-        self.assertEqual(set(jobs), {"artifact-catalog", "native", "linux-host-privileged",
+        self.assertEqual(set(jobs), {"artifact-catalog", "native", "native-macos", "linux-host-privileged",
                                     "windows-browser-integration"})
         static = jobs["artifact-catalog"]
         self.assertIn("    runs-on: " + self.data["static_job"]["runner"] + "\n", static)
         self.assertIn("      matrix: ${{ steps.plan.outputs.matrix }}", static)
         self.assertIn('id: plan\n        run: python3 -B .github/scripts/run-native-shard.py --matrix', static)
-        native = jobs["native"]
-        self.assertIn("      matrix: ${{ fromJSON(needs.artifact-catalog.outputs.matrix) }}", native)
-        self.assertIn("    timeout-minutes: ${{ matrix.timeout_minutes }}", native)
-        self.assertIn('prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" --sdk-completion', native)
-        self.assertIn('if: always() && matrix.upgrade_source\n'
-                      '        run: python scripts/prepare-test-engine.py check-cleanup --upgrade-source', native)
+        self.assertIn("      macos_matrix: ${{ steps.plan.outputs.macos_matrix }}", static)
+        self.assertIn("  group: engine-fixture-${{ github.event_name }}-"
+                      "${{ github.event_name == 'pull_request' && github.ref || github.run_id }}", workflow)
+        self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}", workflow)
+        self.assertIn("      max-parallel: ${{ github.event_name == 'pull_request' && 3 || 4 }}",
+                      jobs["native-macos"])
+        other, macos = NATIVE.split_matrices(self.data)
+        matrices = {"native": other["include"], "native-macos": macos["include"]}
+        for key, output in [("native", "matrix"), ("native-macos", "macos_matrix")]:
+            native = jobs[key]
+            self.assertIn("      matrix: ${{ fromJSON(needs.artifact-catalog.outputs." + output + ") }}", native)
+            self.assertIn("    timeout-minutes: ${{ matrix.timeout_minutes }}", native)
+            self.assertLess(native.index("uses: actions/checkout@"),
+                            native.index("uses: ./.github/actions/prepare-native-shard"))
+            self.assertIn('if: always() && matrix.upgrade_source\n'
+                          '        run: python scripts/prepare-test-engine.py check-cleanup --upgrade-source', native)
+            for field in ("package", "rust", "storage_peer", "test_examples", "control_consumer",
+                          "upgrade_source", "upgrade_consumer"):
+                self.assertIn("          " + field + ": ${{ matrix." + field + " }}\n", native)
+        self.assertIn('rm -rf -- "$root"', jobs["native-macos"])
         self.assertIn('--watch-limit-log "$RUNNER_TEMP/vs-host-watch-limit-positive/host-control-engine.log"',
                       jobs["linux-host-privileged"])
         rows = NATIVE.matrix(self.data)["include"]
@@ -113,8 +173,7 @@ class NativeShards(unittest.TestCase):
         for row in rows:
             self.assertEqual(row["upgrade_source"], row["shard"] in {"core-lifecycle", "external-egress"})
             self.assertEqual(row["upgrade_consumer"], row["shard"] == "external-egress")
-        self.assertIn("Prepare previous engine\n        if: matrix.upgrade_source", native)
-        self.assertIn("Prepare independent upgrade consumer\n        if: matrix.upgrade_consumer", native)
+        self.assertEqual(sum(row["upgrade_source"] for row in rows), 12)
         self.assertEqual(sum(r["os"] == "macos" for r in rows), 8)
         self.assertEqual({r["package"]: r["runner"] for r in rows}, {
             LINUX: "ubuntu-24.04", "linux-arm64-standard": "ubuntu-24.04-arm",
@@ -132,8 +191,8 @@ class NativeShards(unittest.TestCase):
             self.assertNotIn("\n    if:", job)
             self.assertNotIn("continue-on-error:", job)
             self.assertIn("        if: always()\n        run: python scripts/prepare-test-engine.py check-cleanup\n", job)
-            if key == "native":
-                profiles = rows
+            if key in matrices:
+                profiles = matrices[key]
             else:
                 profiles = []
                 for entry in job.split("          - runner: ")[1:]:
@@ -143,7 +202,7 @@ class NativeShards(unittest.TestCase):
             for row in profiles:
                 name = template.replace("${{ matrix.package }}", row["package"])
                 name = name.replace("${{ matrix.shard }}", row.get("shard", ""))
-                if key != "native":
+                if key not in matrices:
                     host = next(h for h in self.data["host_jobs"] if h["name"] == name)
                     self.assertEqual((host["key"], host["runner"]), (key, row["runner"]))
                 self.assertNotIn(name, actual)
