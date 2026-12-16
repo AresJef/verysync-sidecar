@@ -33,8 +33,11 @@ for each test instance. Verify ownership before any process operation. Never kil
    same preparation receipt. Verify path, digest and architecture before launch.
    Choose a new private absolute evidence directory and fetch locked dependencies.
 3. Run `python3 -B scripts/run-isolated-engine-tests.py --toolchain 1.85.0 --test-target engine_control --evidence-dir "$EVIDENCE_DIR"`.
-   Select the actual target and mechanism for other cases. Preserve the wrapper's
-   loopback isolation and canary checks. Verify expected test names, counts and effects.
+   Select the actual target and mechanism for other cases. Keep the wrapper's
+   non-forwarding HTTP 403 loopback proxy. Preserve the separate unit test in
+   `scripts/tests/test_run_isolated_engine_tests.py` that checks HTTP and CONNECT
+   against a loopback canary and verifies that proxy records omit credentials.
+   Verify expected test names, counts and effects.
 4. Even after failure, run `python3 -B scripts/prepare-test-engine.py check-cleanup` with
    the same fixture variables. Check any separate upgrade source with `--upgrade-source`.
    This reports remaining processes at the exact path. Independently verify tree exit,
@@ -50,11 +53,16 @@ resuming. Require normal exit without force and test panic cleanup separately.
 Check owner/System DACLs on state, configuration and keys. Reject extra readers.
 
 Require explicit opt-in for special fixtures. Modify only dedicated upgrade copies.
-Keep browser fallback inside an owned sandbox or private mount namespace. Drop
-privileges before running Cargo or SDK code and verify actor exit before cleanup.
-Only a disposable isolated Linux CI VM may elevate the hash-verified watch-limit
-case with an allowlisted environment. Raise by one, read back, restore and verify
-the original value, including on failure. Never change the developer host.
+Require an owned browser opener in a private macOS test sandbox, a private mount
+namespace on a disposable Linux CI VM (drop privileges and all capabilities before
+running Cargo or SDK code), or controlled capture through the effective per-user
+Windows ProgId with restoration of the original association. Reject uncontrolled
+fallback, including uncontrolled ShellExecute, and verify actor exit before cleanup.
+Only on a disposable isolated Linux CI VM, verify the prebuilt `host_control_engine`
+binary hash and enforce per-case opt-ins in an allowlisted environment before
+elevation. Raise the watch limit by one, read it back and verify restoration of
+the original value even on failure. Verify sleep inhibition during transfer and
+release after exit. Never change the developer host.
 
 ## Test & CI Craft Rules
 
@@ -71,11 +79,14 @@ Apply the [engineering review rubric](engineering-craft.md) to tests and CI.
   in fixtures and helpers. Name targets and cases by observable behavior. Keep
   test policy and dependencies outside production code.
 - Fail required gates on missing prerequisites, zero executed cases, skips or
-  unauthorized ignores. Only declared subprocess helpers receive separate
-  accounting. [Native shards](../../.github/native-shards.json) declare them and
-  [the runner](../../.github/scripts/run-native-shard.py) checks exact names and
-  counts against the resolved `allowed_ignored_helpers` list. Every required
-  assertion still applies.
+  unauthorized ignores. [Native shards](../../.github/native-shards.json) list
+  subprocess helpers as well as specialized cases and control witnesses requiring
+  explicit `--ignored` runs by dedicated drivers or in isolated environments.
+  [The runner](../../.github/scripts/run-native-shard.py) merges platform entries
+  into `allowed_ignored_helpers` and checks exact names and counts, rejecting
+  undeclared, renamed or missing entries. Listing only accounts for ignores in ordinary shards.
+  It proves neither execution nor success. Each required case must pass under
+  its dedicated driver with every required assertion.
 
 ## Platform and effect evidence
 

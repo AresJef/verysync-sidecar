@@ -65,9 +65,13 @@ See `docs/agents-md-refs/testing-and-isolation.md` there for ownership checks.
      --test-target engine_control --evidence-dir "<absolute-new-private-evidence-dir>"
    ```
 
-   The wrapper runs Cargo offline. Its loopback proxy rejects requests with
-   HTTP 403 and checks HTTP and CONNECT forwarding with a canary. This cannot
-   prove OS-wide isolation. Disable discovery, trackers, relay, NAT, external
+   The wrapper runs Cargo offline and starts a loopback proxy that rejects
+   requests with HTTP 403 without forwarding them. A separate test in
+   `scripts/tests/test_run_isolated_engine_tests.py`, run by `engine-tests.yml`,
+   uses a loopback canary to verify that the proxy forwards neither HTTP nor
+   CONNECT requests and checks that it records no credentials.
+   A wrapper run alone does not run that test.
+   This cannot prove OS-wide isolation. Disable discovery, trackers, relay, NAT, external
    connections, tray and startup by default. Authenticate the private socket
    or loopback endpoint and verify the generated identity before any mutation.
 
@@ -101,13 +105,17 @@ startup settings, firewall, browser installation or global proxy.
 - Use only the isolated wrapper and owned opener for browser fallback. Keep
   helper state separate and verify exact process exit before removing captures.
   A captured launch cannot establish that a window opened. On Linux, require
-  a disposable CI VM, private mounts, verified ancestry, original UID and groups,
+  a disposable CI VM, a private mount namespace, verified ancestry, original UID and groups,
   zero capabilities and an environment allowlist excluding secrets. On macOS,
-  deny the pinned browser candidates in the test sandbox. Refuse uncontrolled
-  Windows fallback. Verify cancellation before any observer intervention.
-- Confine elevated watch-limit checks to the dedicated disposable Linux CI VM.
-  Verify the prebuilt test hash, elevate only that case and verify restoration
-  of the original value even after failure.
+  deny the pinned browser candidates in a private test sandbox. On Windows,
+  capture dispatch through the effective per-user ProgId and restore the original
+  association. Refuse uncontrolled fallback, including uncontrolled ShellExecute.
+  Verify cancellation before any observer intervention.
+- Only on a disposable Linux CI VM, verify the prebuilt `host_control_engine`
+  binary hash and enforce each case's environment gates before elevation.
+  Raise the watch limit by one, read it back and verify restoration even on
+  failure. For sleep inhibition, verify the lock during transfer and its release
+  after exit. Never change a developer host.
 - Use controlled fixtures or digest-pinned artifacts for blocking checks.
   Reserve live wallpaper and upgrade sources for manual `workflow_dispatch`
   diagnostics. Never require live provider availability for release.

@@ -39,7 +39,9 @@ For compatible updates, compare the candidate's complete public Rust API against
 that baseline using `--baseline-rev` with the recorded commit or
 `--baseline-version` with the exact published version. On each supported target,
 check default features, `--only-explicit-features` with no features selected,
-and `--all-features`.
+and `--all-features`. Also check public Rust APIs added by every previously
+accepted stable release in the same series, including subsequent patch or
+minor releases within that series.
 
 Version and migration review must handle intentional incompatible changes before
 publishing them. Do not suppress a failed check or change its baseline just to

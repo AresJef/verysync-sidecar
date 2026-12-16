@@ -28,10 +28,12 @@ current.
    Keep internal CI and test scripts (`scripts/**/*.py`) and oversized metadata
    unnecessary for consumers in Git only. Put repository checks in
    `.github/scripts/`. Keep agent references outside packaged guides.
-3. Apply the combined limits from [package compatibility](../../.github/workflows/package-compatibility.yml)
-   and the [release verifier](../../.github/scripts/publish-github-release.py).
-   Require compressed `< 2 MiB` (2,097,152 bytes), unpacked `< 8 MiB` (8,388,608 bytes),
-   and `< 999` members. All three must hold.
+3. Together, [package compatibility](../../.github/workflows/package-compatibility.yml)
+   and the [release verifier](../../.github/scripts/publish-github-release.py)
+   constrain compressed size to `< 2 MiB` (2,097,152 bytes) and unpacked size to
+   `< 8 MiB` (8,388,608 bytes). The project also requires `< 999` members (998 maximum).
+   Independently count final members offline. The verifier checks `len(files) < 999`
+   before insertion, allowing member 999. Enforce the strict count there in stage 3.
 4. Preserve the verifier's exact `QUALITY_JOBS` names, `Format, build, lint and docs`
    and `Minimum Rust 1.85`. Keep [repository hygiene](../../.github/workflows/repo-hygiene.yml)
    separate from [Quality](../../.github/workflows/quality.yml).
@@ -41,6 +43,11 @@ In stage 3, update the 0.2.0 version and include list in `Cargo.toml` together w
 without suppressing compatibility checks, since the workflow currently invokes
 `scripts/check-control-candidate-compatibility.py` with a `--release-type patch`
 comparison against 0.1.0 and 0.1.1 that blocks breaking changes.
+Before removing internal scripts and oversized tables from the archive, inventory
+consumers that copy scripts from the unpacked crate (such as
+`scripts/prepare-upgrade-receipt-consumer.py`) and verify that all relative links
+in shipped guides still resolve inside it, including links to `docs/capabilities.csv`
+and `docs/platforms.csv`.
 
 Inspect the manifest with `RUSTUP_TOOLCHAIN=1.85.0 cargo package --no-verify --locked --offline --list`.
 This Cargo option skips compilation for inventory only. Never bypass Git hooks.
@@ -65,8 +72,9 @@ Block the push on missing history, unavailable checks or findings.
 Branches under `ci/release/**` run Quality, repository hygiene and
 [package compatibility](../../.github/workflows/package-compatibility.yml).
 
-Use the [release domain classifier](../../.github/scripts/release_domains.py)
-to determine the required tier and the [native shard manifest](../../.github/native-shards.json)
+Use [publish-github-release.py](../../.github/scripts/publish-github-release.py) `plan`
+to determine Tier 0 or Tier 1. It calls [release_domains.py](../../.github/scripts/release_domains.py)
+to compute release and resource input digests. Use the [native shard manifest](../../.github/native-shards.json)
 for coverage. Require all six standard 64-bit native profiles, AMD64 and ARM64
 on each of macOS, Linux and Windows. Supply stable metadata at dispatch.
 

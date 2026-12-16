@@ -167,7 +167,9 @@ that release. Reassess scope and candidate identity for later versions.
 - **Pending device dismissal** requires authorized isolated ingress generating a real nonempty
   pending device. Read and dismiss that exact identity and verify data protection.
   The three-node test returned 84 empty reads. Keep empty-list and missing-record
-  tests, pending folders and device ignores independent. See [devices](../public/devices.md).
+  tests, pending folders and device ignores independent. See [devices](../public/devices.md)
+  for the registered-device comparison and [invitations](../public/invitations.md)
+  for the `pending_devices` protocol, empty lists and missing-record rejection.
 
 ## Engine Upgrade Qualification Checklist (v2.34+)
 
