@@ -5,8 +5,8 @@ running instance with its management address and API key, read its status and
 confirm the device identity before making changes. Start an isolated instance
 with its own files only when your application should manage its lifetime.
 
-This is the unreleased 0.1.2 development version. The latest release on
-crates.io is 0.1.1.
+This branch prepares the breaking changes planned for 0.2.0. The latest stable
+release on crates.io is 0.1.1.
 
 Start with [three tasks you can run from an empty Rust project](docs/public/first-success.md) or find
 an entry in the [SDK operation guide](docs/public/sdk-operations.md). The
@@ -180,15 +180,40 @@ protocol byte counters. Loopback evidence is separate from WAN acceptance.
 from explicitly selected official v2.33.2 artifacts, standard/legacy builds and
 their ABI evidence. Selecting a source performs no download or execution.
 
-The development plan runs through full delivery. Alpha releases are intermediate milestones: after publishing an alpha, development continues in the same project until the complete agreed functionality, platforms, documentation, and examples pass acceptance and the full release is delivered.
+The [file versioning API](docs/public/file-history.md) covers simple, trashcan
+and staggered policies, caller-selected native external versioners, archive
+locations, bounded archive browsing and guarded restoration. Global audit
+recording requires Pro entitlement.
+
+The [core maintenance API](docs/public/core-maintenance.md) exposes native error
+logs, bounded log snapshots, native profiles and authenticated metrics. Scoped
+index resets and stopped-owner database commands return their native outcomes.
+Callers coordinate backups, peers and restarts.
+
+The [resource mutation API](docs/public/file-mutations.md) covers native directory
+creation, file copy/move, text replacement and scoped deletion. Copy and move
+stay within one logical volume. For Windows directory move-and-merge and recursive
+deletion, v2.33.2 may return an error after partial effects. Check the actual
+filesystem when the outcome is unknown.
+
+The [Local Sync API](docs/public/local-sync.md) covers explicit storage endpoints,
+job registration, analysis, execution and observation, plus scoped updates that
+preserve unselected settings. See the release checks for scope by protocol and
+for the entitled triggers deferred in this release.
+
+The [native Local-API connections](docs/public/local-api.md) provide separate
+typed version/status reads, bounded scoped raw requests and explicit owned startup
+configuration. The release checks record the ordinary effects, native entitlement
+refusals and deferred licensed cases.
 
 ## Development decisions
 
 - Tokio-based asynchronous APIs, separate management connections and managed-instance ownership, observable long-running tasks, and an event stream.
 - One crate with internal modules and optional features for capabilities such as downloading the official program.
 - Local development on macOS; cross-platform builds and runtime acceptance through GitHub Actions.
-- English-only documentation for the first public release.
-- Source on GitHub and package releases on crates.io. The first alpha established the package with tested management operations. The first stable release follows the documented native, platform and registry checks.
+- English documentation, source on GitHub and versioned packages on crates.io.
+- See [CONTRIBUTING.md](CONTRIBUTING.md) for engineering standards. From a source checkout,
+  also read `AGENTS.md` and `docs/agents-md-refs/engineering-craft.md`.
 
 The library remains independent of application frameworks and business workflows. Callers choose when to run instances, what roles devices take, and how to combine operations.
 
@@ -383,15 +408,19 @@ feature. Other combinations are outside that evidence, rather than declared
 unsupported. Planned families stay `NotImplemented` / `NotRun`, and raw transport
 retains its own status separately from typed feature coverage.
 
+Use these commands for a quick local smoke check (not the full release gate).
+
 ```sh
 cargo fmt --all -- --check
 cargo check --all-targets --locked
 cargo test --lib --locked
-cargo test --test client_contract --locked
-cargo test --test transport_contract --locked
 cargo clippy --all-targets --all-features --locked -- -D warnings
-cargo doc --no-deps --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
 ```
+
+From a source checkout, follow `.github/workflows/quality.yml` for the full
+static and contract checks and [CONTRIBUTING.md](CONTRIBUTING.md) for isolated
+engine tests.
 
 Read the [release checks](docs/public/release-checklist.md) and the [getting-started guide](docs/public/getting-started.md) for explicit connection, folder control, failure interpretation and actual example commands. The [complete management example](examples/manage_existing.rs) confirms create/update/resume/pause/unregister configuration readbacks on a deliberately chosen instance.
 
@@ -399,39 +428,11 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before running engine integration tests.
 
 ## API stability
 
-All public APIs are unstable throughout alpha. Methods, modules, parameters, return values, configuration, errors, and events may be added, removed, renamed, or reorganized without backward compatibility. Compatibility layers for earlier alpha releases are not required. Pin an exact alpha version and review the changelog before upgrading.
-
-Version 0.1.0 is the first stable public API baseline. Compatible updates
-preserve existing usage. Incompatible changes require a corresponding version
-change and migration guidance. [API compatibility guide](docs/public/api-compatibility.md)
+The 0.1.x series preserves the stable public Rust API introduced in 0.1.0.
+The planned 0.2.0 release will introduce breaking changes and include a complete
+0.1 → 0.2 migration guide. Updates within 0.2.x will maintain SemVer compatibility.
+See the [API compatibility guide](docs/public/api-compatibility.md).
 
 ## Licensing
 
 Project-owned code is licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The official VerySync program and third-party dependencies remain subject to their own terms. The controller's license does not grant redistribution rights for the official program. No official executable is included in this repository or crate.
-
-
-The [file versioning API](docs/public/file-history.md) covers simple, trashcan
-and staggered policies, caller-selected native external versioners, archive
-locations, bounded archive browsing and guarded restoration. Global audit
-recording requires Pro entitlement.
-
-The [core maintenance API](docs/public/core-maintenance.md) exposes native error
-logs, bounded log snapshots, native profiles and authenticated metrics. Scoped
-index resets and stopped-owner database commands return their native outcomes.
-Callers coordinate backups, peers and restarts.
-
-The [resource mutation API](docs/public/file-mutations.md) covers native directory
-creation, file copy/move, text replacement and scoped deletion. Copy and move
-stay within one logical volume. For Windows directory move-and-merge and recursive
-deletion, v2.33.2 may return an error after partial effects. Check the actual
-filesystem when the outcome is unknown.
-
-The [Local Sync API](docs/public/local-sync.md) covers explicit storage endpoints,
-job registration, analysis, execution and observation, plus scoped updates that
-preserve unselected settings. See the release checks for scope by protocol and
-for the entitled triggers deferred in this release.
-
-The [native Local-API connections](docs/public/local-api.md) provide separate
-typed version/status reads, bounded scoped raw requests and explicit owned startup
-configuration. The release checks record the ordinary effects, native entitlement
-refusals and deferred licensed cases.
