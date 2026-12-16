@@ -93,6 +93,19 @@ class PrivateTlsTests(unittest.TestCase):
         self.assertFalse((self.root / "absent").exists())
         self.assertFalse((self.root / "key").exists())
 
+    def test_invalid_common_names_fail_before_crypto(self):
+        for cn in ("", 123, "a" * 65):
+            extra = {"filename": "extra.pem", "cn": cn, "leaf_dns": ("localhost",)}
+            for options in ({"ca_cn": cn}, {"leaf_cn": cn}, {"extra_leaves": [extra]}):
+                with self.subTest(options=options):
+                    with self.assertRaisesRegex(ValueError, "common name"):
+                        tls.issue_ephemeral_ca_bundle(self.root, **options)
+                    self.assertEqual(list(self.root.iterdir()), [])
+            with self.subTest(self_signed=cn):
+                with self.assertRaisesRegex(ValueError, "common name"):
+                    tls.issue_self_signed_leaf(self.root / "cert", self.root / "key", cn=cn)
+                self.assertEqual(list(self.root.iterdir()), [])
+
     def test_invalid_inputs_fail_before_crypto(self):
         for options in [
             {"key_algorithm": "unknown"}, {"leaf_dns": ()}, {"leaf_ips": ("bad",)},

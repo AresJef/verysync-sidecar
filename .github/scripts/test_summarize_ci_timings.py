@@ -56,6 +56,34 @@ class TimingTests(unittest.TestCase):
         self.assertIn("build", result.stdout)
         self.assertNotIn("macOS-15", result.stdout)
 
+    def test_required_job_and_step_fields_in_both_formats(self):
+        step = dict(name="build", conclusion="success", started_at=stamp(2), completed_at=stamp(3))
+        cancelled = dict(job(1, 5), conclusion="cancelled", steps=[step])
+        for output in ("json", "text"):
+            options = ("--format", output)
+            for scope, fields in (("job", cancelled.keys() - {"runner_name"}), ("step", step)):
+                for field in sorted(fields):
+                    with self.subTest(output=output, scope=scope, field=field):
+                        incomplete = dict(cancelled, steps=[step.copy()])
+                        record = incomplete if scope == "job" else incomplete["steps"][0]
+                        del record[field]
+                        result = self.invoke([job(1, 2)], [incomplete], options=options)
+                        self.assertEqual(result.returncode, 1)
+                        self.assertEqual(result.stdout, "")
+                        self.assertEqual(result.stderr,
+                                         "Invalid jobs export. Check job fields and UTC timestamps.\n")
+
+            for steps, expected in (([], 1), ([step], 0)):
+                with self.subTest(output=output, expected=expected):
+                    result = self.invoke([dict(cancelled, steps=steps)], options=options)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    if output == "json":
+                        summary = json.loads(result.stdout)
+                        self.assertEqual(summary["macos_zero_step_cancelled_count"], expected)
+                        self.assertEqual(summary["jobs"][0]["zero_step_cancelled"], bool(expected))
+                    else:
+                        self.assertIn(f"macos_zero_step_cancelled_count = {expected}", result.stdout)
+
     def test_invalid_exports_never_emit_partial_results(self):
         missing = job(1, 5)
         del missing["created_at"]

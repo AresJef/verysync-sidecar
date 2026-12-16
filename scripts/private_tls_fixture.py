@@ -68,9 +68,9 @@ def issue_ephemeral_ca_bundle(
         ca_files.append(target(ca_der_name))
     leaves = [_leaf(target(leaf_cert_name), leaf_cn, leaf_dns, leaf_ips)]
     for extra in extra_leaves:
-        if not isinstance(extra, dict) or not extra.get("cn"):
+        if not isinstance(extra, dict):
             raise ValueError("expected an extra leaf with a common name")
-        leaves.append(_leaf(target(extra.get("filename")), extra["cn"],
+        leaves.append(_leaf(target(extra.get("filename")), extra.get("cn"),
                             extra.get("leaf_dns", ()), extra.get("leaf_ips", ())))
     return _issue(leaves, target(leaf_key_name), key_algorithm, ca_files, ca_cn)
 
@@ -84,6 +84,13 @@ def issue_self_signed_leaf(
 
 def _issue(leaves, key_path, algorithm, ca_files=(), ca_cn=None):
     _validate_targets([key_path, *ca_files, *(leaf[0] for leaf in leaves)], algorithm)
+    common_names = [cn for _, cn, _, _ in leaves]
+    if ca_files:
+        common_names.append(ca_cn)
+    for cn in common_names:
+        if not isinstance(cn, str) or not 1 <= len(cn) <= 64:
+            raise ValueError("common name must be a string of 1 to 64 characters")
+
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -115,6 +122,7 @@ def _issue(leaves, key_path, algorithm, ca_files=(), ca_cn=None):
                 .add_extension(authority, critical=False))
 
     pem = serialization.Encoding.PEM
+    outputs = []
     fingerprints = {}
     if ca_files:
         usage = x509.KeyUsage(digital_signature=True, content_commitment=False,
@@ -125,7 +133,7 @@ def _issue(leaves, key_path, algorithm, ca_files=(), ca_cn=None):
               .add_extension(usage, critical=True).sign(signer, hashes.SHA256()))
         for path in ca_files:
             encoding = pem if path == ca_files[0] else serialization.Encoding.DER
-            write_private(path, ca.public_bytes(encoding))
+            outputs.append((path, ca.public_bytes(encoding)))
             fingerprints[str(path)] = ca.fingerprint(hashes.SHA256()).hex()
 
     for path, cn, names, addresses in leaves:
@@ -135,8 +143,10 @@ def _issue(leaves, key_path, algorithm, ca_files=(), ca_cn=None):
                 .add_extension(x509.SubjectAlternativeName(sans), critical=False)
                 .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
                 .sign(signer, hashes.SHA256()))
-        write_private(path, leaf.public_bytes(pem))
+        outputs.append((path, leaf.public_bytes(pem)))
         fingerprints[str(path)] = leaf.fingerprint(hashes.SHA256()).hex()
-    write_private(key_path, key.private_bytes(
-        pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    key_bytes = key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    outputs.append((key_path, key_bytes))
+    for path, data in outputs:
+        write_private(path, data)
     return {"key_path": str(key_path), "sha256": fingerprints}

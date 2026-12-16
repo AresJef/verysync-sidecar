@@ -39,7 +39,7 @@ def summarize(jobs):
         start, end, row = timing(job)
         created = timestamp(job["created_at"])
         labels = job["labels"]
-        steps = job.get("steps", [])
+        steps = job["steps"]
         if (not isinstance(labels, list) or not all(isinstance(label, str) for label in labels)
                 or not isinstance(steps, list) or not isinstance(job["status"], str) or not job["status"]):
             raise ValueError("invalid job metadata")
