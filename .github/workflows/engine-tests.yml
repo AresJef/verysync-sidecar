@@ -23,7 +23,8 @@ jobs:
     timeout-minutes: 20
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
-      macos_matrix: ${{ steps.plan.outputs.macos_matrix }}
+      macos_wave1_matrix: ${{ steps.plan.outputs.macos_wave1_matrix }}
+      macos_wave2_matrix: ${{ steps.plan.outputs.macos_wave2_matrix }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -80,7 +81,7 @@ jobs:
         if: always() && matrix.upgrade_source
         run: python scripts/prepare-test-engine.py check-cleanup --upgrade-source
 
-  native-macos:
+  native-macos-wave1:
     needs: artifact-catalog
     name: ${{ matrix.package }} / ${{ matrix.shard }}
     runs-on: ${{ matrix.runner }}
@@ -88,7 +89,50 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: ${{ github.event_name == 'pull_request' && 3 || 4 }}
-      matrix: ${{ fromJSON(needs.artifact-catalog.outputs.macos_matrix) }}
+      matrix: ${{ fromJSON(needs.artifact-catalog.outputs.macos_wave1_matrix) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare-native-shard
+        with:
+          package: ${{ matrix.package }}
+          rust: ${{ matrix.rust }}
+          storage_peer: ${{ matrix.storage_peer }}
+          test_examples: ${{ matrix.test_examples }}
+          control_consumer: ${{ matrix.control_consumer }}
+          upgrade_source: ${{ matrix.upgrade_source }}
+          upgrade_consumer: ${{ matrix.upgrade_consumer }}
+      - name: Verify native shard
+        run: >-
+          python -B .github/scripts/run-native-shard.py --platform "${{ matrix.package }}" --shard "${{ matrix.shard }}"
+      - name: Check owned engine cleanup
+        if: always()
+        run: python scripts/prepare-test-engine.py check-cleanup
+      - name: Check previous engine cleanup
+        if: always() && matrix.upgrade_source
+        run: python scripts/prepare-test-engine.py check-cleanup --upgrade-source
+      - name: Remove the short private Unix socket directory
+        if: always() && env.VERYSYNC_SHORT_TMPDIR != ''
+        shell: bash
+        run: |
+          root="$VERYSYNC_SHORT_TMPDIR"
+          [[ "$root" =~ ^(/private)?/tmp/vs-ci\.[a-zA-Z0-9]{6}$ && -d "$root" && ! -L "$root" ]] || exit 1
+          rm -rf -- "$root"
+
+  native-macos-wave2:
+    needs: [artifact-catalog, native-macos-wave1]
+    if: always() && needs.artifact-catalog.result == 'success'
+    name: ${{ matrix.package }} / ${{ matrix.shard }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ github.event_name == 'pull_request' && 3 || 4 }}
+      matrix: ${{ fromJSON(needs.artifact-catalog.outputs.macos_wave2_matrix) }}
     defaults:
       run:
         shell: bash

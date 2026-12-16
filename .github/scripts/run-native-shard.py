@@ -129,19 +129,12 @@ def matrix(data):
 def split_matrices(data):
     rows = matrix(data)["include"]
     other = [row for row in rows if row["os"] != "macos"]
-    macos = [row for row in rows if row["os"] == "macos"]
-    require(len(other) == 16 and len(macos) == 8, "invalid macOS matrix split")
-
-    # Offer the longest shards first. Runner assignment order is up to GitHub.
-    def priority(row):
-        arch = row["arch"] != "amd64"
-        shard = row["shard"]
-        if shard in {"core-lifecycle", "files-storage-p2p"}:
-            return (0, arch, shard)
-        return (1, shard, arch)
-
-    macos.sort(key=priority)
-    return {"include": other}, {"include": macos}
+    macos = sorted((row for row in rows if row["os"] == "macos"),
+                   key=lambda row: (row["arch"], row["shard"]))
+    wave1 = [row for row in macos if row["shard"] in {"core-lifecycle", "files-storage-p2p"}]
+    wave2 = [row for row in macos if row["shard"] in {"config-sync", "external-egress"}]
+    require(len(other) == 16 and len(wave1) == len(wave2) == 4, "invalid macOS matrix split")
+    return {"include": other}, {"include": wave1}, {"include": wave2}
 
 
 def select(data, package, shard_id):
@@ -438,9 +431,10 @@ def main():
         cargo_result(Path(path).read_text(encoding="utf-8"), probes[kind])
         return
     if args.matrix:
-        other, macos = split_matrices(data)
+        other, wave1, wave2 = split_matrices(data)
         print("matrix=" + json.dumps(other, separators=(",", ":")))
-        print("macos_matrix=" + json.dumps(macos, separators=(",", ":")))
+        print("macos_wave1_matrix=" + json.dumps(wave1, separators=(",", ":")))
+        print("macos_wave2_matrix=" + json.dumps(wave2, separators=(",", ":")))
         return
     platform, cases = select(data, args.platform, args.shard)
     if args.shard == "core-lifecycle":

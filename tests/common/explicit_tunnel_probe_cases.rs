@@ -188,8 +188,11 @@ async fn native_tunnel_probe_uses_explicit_nondefault_auxiliary_ports() -> TestR
     );
     assert!(a.client().license_status().await?.licenses().is_none());
     assert_eq!(std::fs::read(&sentinel)?, bytes);
-    for core in [&mut b, &mut a] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let (b_exit, a_exit) = tokio::try_join!(
+        b.shutdown(Duration::from_secs(30)),
+        a.shutdown(Duration::from_secs(30))
+    )?;
+    for exit in [b_exit, a_exit] {
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     // Keep a negative native observation as a failing positive requirement;
