@@ -13,7 +13,7 @@ caller, boundary or test when rejecting a change. Line count alone proves little
 | Trust validated types | Boundaries validate input once and internal code uses the resulting type. | Layers recheck an invariant without new input or suppress a failure. |
 | Prefer proven tools | Rust standard APIs or existing crates implement the required semantics. | Custom parsing or a new dependency duplicates available behavior. |
 | Preserve security | Each applicable L1 safeguard has independent evidence. | Simpler code weakens even one protection or overstates verification. |
-| Keep maintenance local | Names describe behavior, errors retain causes and pins cite proof. | A generic error erases the failing operation or an exact pin lacks evidence. |
+| Keep maintenance local | Names describe behavior, errors retain causes and each exact pin cites a reproducible compile-time ABI assertion. | A generic error erases the failing operation or an exact pin lacks a reproducible compile-time ABI assertion. |
 | Retire legacy code | Caller and platform checks establish a migration path. | An ownerless shim, obsolete milestone or unexplained identifier survives. |
 | Fix root causes | A controlled comparison demonstrates the fix at the responsible boundary. | A platform exemption, extra wait or later success hides the original defect. |
 
@@ -73,7 +73,8 @@ functions needs no second parser. Keep the check that detects the real change.
 ### Exact versions
 
 Use standard SemVer ranges with `Cargo.lock` and `--locked` for reproducible checks.
-Require a reproducible compile-time ABI or behavior constraint for an exact `=` pin.
+Require a reproducible compile-time ABI assertion for every exact `=` dependency pin.
+Behavioral evidence may supplement the assertion but cannot replace it.
 Place a comment next to the pin identifying the assertion and what permits removal.
 
 For example, [Cargo.toml](../../Cargo.toml) pins `libc = "=0.2.186"`. On GNU/Linux

@@ -27,8 +27,8 @@ No simplification may weaken any independent L1 safeguard.
 5. Prefer Rust `std` and existing production dependencies. Default to zero new runtime crates.
 6. Preserve redaction, link and reparse point defenses, OS permissions and DACLs, bounded reads,
    narrow unsafe scopes, isolation and honest four-level evidence. Never blindly retry writes.
-7. Name behavior and retain diagnostic error chains. Require compile-time ABI or behavior
-   evidence for exact `=` dependency pins.
+7. Name behavior and retain diagnostic error chains. Require a reproducible compile-time
+   ABI assertion for every exact `=` dependency pin.
 8. Retire obsolete paths with migration guidance. Remove stale history, orphan IDs and ownerless shims.
 9. Fix causes at the responsible boundary. Reject platform workarounds that relax checks,
    doubled timeouts and fixes that conceal native engine defects.
