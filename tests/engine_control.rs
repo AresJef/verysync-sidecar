@@ -1041,6 +1041,24 @@ mod isolated_fixture_contracts {
         let mut leaf = command();
         leaf.env(MODE, "leaf");
         if mode == "closed" || mode == "normal" {
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+
+                // Redirecting the leaf to NUL still lets it inherit unrelated
+                // pipe handles. Only the closed-stream leader clears these flags.
+                for stream in [
+                    std::io::stdout().as_raw_handle(),
+                    std::io::stderr().as_raw_handle(),
+                ] {
+                    // SAFETY: The synthetic leader owns both live standard
+                    // handles. Only their inheritance bit changes before spawn.
+                    #[allow(unsafe_code)]
+                    let changed = unsafe { SetHandleInformation(stream, HANDLE_FLAG_INHERIT, 0) };
+                    assert_ne!(changed, 0, "{}", std::io::Error::last_os_error());
+                }
+            }
             leaf.stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
         }
