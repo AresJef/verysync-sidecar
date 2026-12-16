@@ -26,41 +26,48 @@ if transport not in ("plain", "tls", "starttls"):
     raise ValueError("explicit supported test transport required")
 tls_context = None
 public_manifest = config.get("public_tls_manifest")
-if public_manifest is not None:
-    if transport not in ("tls", "starttls"):
-        raise ValueError("public CA fixture requires explicit encrypted transport selection")
-    import ldap_tls_fixture
-    ldap_tls_fixture.check_dns()
-    _, certificate, private_key = ldap_tls_fixture.load_manifest(public_manifest)
-    cert_path, key_path = root / "synthetic-ldap-cert.pem", root / "synthetic-ldap-key.pem"
-    ldap_tls_fixture.write_private(cert_path, certificate)
-    ldap_tls_fixture.write_private(key_path, private_key)
-    tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls_context.load_cert_chain(cert_path, key_path)
-elif transport != "plain":
-    from datetime import datetime, timedelta, timezone
-    import ipaddress
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
+private = config.get("private_ca", False)
+shared = config.get("private_ca_dir")
+if type(private) is not bool:
+    raise ValueError("boolean private_ca required")
+modes = sum((private, shared is not None, public_manifest is not None))
+if modes > 1 or (modes and transport == "plain"):
+    raise ValueError("select one certificate source with encrypted transport")
+details = {"private_ca": private or shared is not None}
+if transport != "plain":
+    import private_tls_fixture
+    directory = root if shared is None else Path(shared)
+    if not directory.is_absolute() or directory.is_symlink() or not directory.is_dir():
+        raise ValueError("absolute certificate directory required")
+    cert_path = directory / "synthetic-ldap-cert.pem"
+    key_path = directory / "synthetic-ldap-key.pem"
+    ca_path = directory / "private-ca.pem"
+    if public_manifest is not None:
+        import ldap_tls_fixture
+        ldap_tls_fixture.check_dns()
+        _, certificate, private_key = ldap_tls_fixture.load_manifest(public_manifest)
+        private_tls_fixture.write_private(cert_path, certificate)
+        private_tls_fixture.write_private(key_path, private_key)
+    elif private:
+        private_tls_fixture.issue_ephemeral_ca_bundle(
+            root, ca_cn="Isolated LDAP test CA", leaf_cn="localhost", leaf_dns=("localhost",),
+            leaf_ips=(), key_algorithm="rsa2048", ca_pem_name=ca_path.name,
+            leaf_cert_name=cert_path.name, leaf_key_name=key_path.name)
+    elif shared is None:
+        private_tls_fixture.issue_self_signed_leaf(cert_path, key_path, cn="synthetic LDAP peer",
+                                                   key_algorithm="rsa2048")
+    if details["private_ca"]:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+        for path in (cert_path, ca_path, key_path):
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+                raise ValueError("bounded regular TLS files required")
 
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "synthetic LDAP peer")])
-    now = datetime.now(timezone.utc)
-    cert_builder = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
-            .public_key(key.public_key()).serial_number(x509.random_serial_number())
-            .not_valid_before(now - timedelta(minutes=1))
-            .not_valid_after(now + timedelta(days=1))
-            .add_extension(x509.SubjectAlternativeName(
-                [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
-            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False))
-    cert = cert_builder.sign(key, hashes.SHA256())
-    cert_path, key_path = root / "synthetic-ldap-cert.pem", root / "synthetic-ldap-key.pem"
-    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM,
-                         serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-    os.chmod(key_path, 0o600)
+        def fingerprint(path):
+            return x509.load_pem_x509_certificate(path.read_bytes()).fingerprint(hashes.SHA256()).hex()
+
+        details.update(ca_cert=str(ca_path.resolve()), ca_sha256=fingerprint(ca_path),
+                       leaf_sha256=fingerprint(cert_path))
     tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls_context.load_cert_chain(cert_path, key_path)
 
@@ -179,6 +186,6 @@ with Server(("127.0.0.1", 0), Handler) as server:
         raise ValueError("reserved live-instance port refused")
     print(json.dumps({"ready": True, "loopback_only": True,
                       "port": server.server_address[1], "protocol": "ldap", "transport": transport,
-                      "public_ca": public_manifest is not None,
+                      "public_ca": public_manifest is not None, **details,
                       "python_platform": sysconfig.get_platform()}), flush=True)
     server.serve_forever(poll_interval=0.1)

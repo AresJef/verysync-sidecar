@@ -19,11 +19,11 @@ import threading
 import time
 
 
-def ready(protocol, port, tls=False, *, public_ca=False):
+def ready(protocol, port, tls=False, **details):
     if not 0 < port <= 65535 or port == 18886:
         raise ValueError("invalid owned test endpoint")
     print(json.dumps({"ready": True, "protocol": protocol, "port": port, "tls": tls,
-                      "loopback_only": True, "public_ca": public_ca,
+                      "loopback_only": True, **details,
                       "python_platform": sysconfig.get_platform()}), flush=True)
 
 
@@ -91,8 +91,17 @@ def ftp(config, root):
 
 
 def webdav(config, root):
-    if config.get("public_tls_manifest") is not None and config.get("tls") is not True:
-        raise ValueError("public-CA WebDAV fixture requires explicit TLS")
+    if "public_tls_manifest" in config:
+        raise ValueError("public_tls_manifest is unsupported")
+    private = config.get("private_ca", False)
+    if type(private) is not bool:
+        raise ValueError("boolean private_ca required")
+    if private and config.get("tls") is not True:
+        raise ValueError("private-CA WebDAV fixture requires explicit TLS")
+    tls_dir = Path(config.get("tls_dir", root.parent))
+    if not tls_dir.is_absolute() or tls_dir.is_symlink() or not tls_dir.is_dir():
+        raise ValueError("absolute TLS directory required")
+    details = {"private_ca": private}
     from cheroot.wsgi import Server
     from wsgidav.wsgidav_app import WsgiDAVApp
     from wsgidav.fs_dav_provider import FileResource
@@ -137,43 +146,25 @@ def webdav(config, root):
     })
     server = Server(("127.0.0.1", 0), app, numthreads=8)
     if config.get("tls", False):
-        from datetime import datetime, timedelta, timezone
-        import ipaddress
-        from cryptography import x509
-        from cryptography.hazmat.primitives import hashes, serialization
-        from cryptography.hazmat.primitives.asymmetric import rsa
-        from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
+        import private_tls_fixture
         from cheroot.ssl.builtin import BuiltinSSLAdapter
 
-        cert_path = root.parent / "synthetic-webdav-cert.pem"
-        key_path = root.parent / "synthetic-webdav-key.pem"
-        public_manifest = config.get("public_tls_manifest")
-        if public_manifest is not None:
-            import ldap_tls_fixture
-            ldap_tls_fixture.check_dns()
-            _, certificate, private_key = ldap_tls_fixture.load_manifest(public_manifest)
-            ldap_tls_fixture.write_private(cert_path, certificate)
-            ldap_tls_fixture.write_private(key_path, private_key)
+        cert_path = tls_dir / "synthetic-webdav-cert.pem"
+        key_path = tls_dir / "synthetic-webdav-key.pem"
+        if private:
+            ca_path = tls_dir / "private-ca.pem"
+            bundle = private_tls_fixture.issue_ephemeral_ca_bundle(
+                tls_dir, ca_cn="Isolated WebDAV test CA", leaf_cn="localhost",
+                leaf_dns=("localhost",), leaf_ips=(), key_algorithm="rsa2048",
+                ca_pem_name=ca_path.name, leaf_cert_name=cert_path.name, leaf_key_name=key_path.name)
+            details.update(ca_cert=str(ca_path.resolve()), ca_sha256=bundle["sha256"][str(ca_path)],
+                           leaf_sha256=bundle["sha256"][str(cert_path)])
         else:
-            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-            name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "synthetic loopback peer")])
-            now = datetime.now(timezone.utc)
-            cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
-                    .public_key(key.public_key()).serial_number(x509.random_serial_number())
-                    .not_valid_before(now - timedelta(minutes=1))
-                    .not_valid_after(now + timedelta(days=1))
-                    .add_extension(x509.SubjectAlternativeName([
-                        x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
-                    .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
-                    .sign(key, hashes.SHA256()))
-            cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-            key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM,
-                                 serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-            os.chmod(key_path, 0o600)
+            private_tls_fixture.issue_self_signed_leaf(cert_path, key_path, key_algorithm="rsa2048")
         server.ssl_adapter = BuiltinSSLAdapter(str(cert_path), str(key_path), None)
     server.prepare()
     ready("webdav", server.socket.getsockname()[1], config.get("tls", False),
-          public_ca=config.get("public_tls_manifest") is not None)
+          **details)
     server.serve()
 
 

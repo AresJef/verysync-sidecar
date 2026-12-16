@@ -1,4 +1,7 @@
 //! Explicit test-only protocol peer; never called by library code or Cargo build.
+#[path = "private_fixture_directory.rs"]
+pub(crate) mod private_fixture_directory;
+use private_fixture_directory as privacy;
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Write},
@@ -12,6 +15,9 @@ type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct Service {
     child: Option<Child>,
+    pub ca_cert: Option<std::path::PathBuf>,
+    pub ca_sha256: Option<String>,
+    pub leaf_sha256: Option<String>,
     pub endpoint: StorageEndpoint,
     pub bad_endpoint: StorageEndpoint,
     pub share: PathBuf,
@@ -20,10 +26,10 @@ pub struct Service {
     pub python_platform: String,
 }
 #[derive(Clone, Copy)]
-enum ServerTls<'a> {
+enum ServerTls {
     Off,
     SelfSigned,
-    PublicCa(&'a Path),
+    PrivateCa,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -62,12 +68,12 @@ impl Service {
         )
     }
     #[allow(dead_code)] // Only the strict HTTPS native case selects this fixture.
-    pub fn start_public_https(root: &Path, manifest: &Path) -> TestResult<Self> {
+    pub fn start_private_ca_https(root: &Path) -> TestResult<Self> {
         Self::configured(
             StorageProtocol::WebDav,
             root,
             Duration::ZERO,
-            ServerTls::PublicCa(manifest),
+            ServerTls::PrivateCa,
             None,
             FtpPeerMode::Password,
             false,
@@ -128,7 +134,7 @@ impl Service {
         protocol: StorageProtocol,
         root: &Path,
         write_delay: Duration,
-        tls: ServerTls<'_>,
+        tls: ServerTls,
         smb_auth: Option<&str>,
         ftp_mode: FtpPeerMode,
         sftp_key_only: bool,
@@ -136,10 +142,7 @@ impl Service {
         if ftp_mode != FtpPeerMode::Password && protocol != StorageProtocol::Ftp {
             return Err("FTP peer policy requires the explicit FTP protocol".into());
         }
-        let public_manifest = match tls {
-            ServerTls::PublicCa(path) => Some(path),
-            _ => None,
-        };
+        let private = matches!(tls, ServerTls::PrivateCa);
         let tls = !matches!(tls, ServerTls::Off);
         if write_delay.as_millis() > 100 {
             return Err("bounded write delay is test-only".into());
@@ -147,7 +150,17 @@ impl Service {
         let python = std::env::var_os("VERYSYNC_STORAGE_TEST_PYTHON")
             .ok_or("explicit private storage test interpreter required")?;
         let share = root.join("synthetic-share");
-        std::fs::create_dir_all(&share)?;
+        if share.try_exists()? {
+            privacy::verify_private_directory(&share)?;
+        } else {
+            std::fs::create_dir_all(&share)?;
+            privacy::protect_directory(&share)?;
+        }
+        let tls_dir = root.join("private-tls");
+        if tls {
+            std::fs::create_dir(&tls_dir)?;
+            privacy::protect_directory(&tls_dir)?;
+        }
         let mut random = [0u8; 32];
         getrandom::fill(&mut random).map_err(|_| "OS randomness unavailable")?;
         let user: String = random[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -179,6 +192,9 @@ impl Service {
             .spawn()?;
         let mut service = Self {
             child: Some(child),
+            ca_cert: None,
+            ca_sha256: None,
+            leaf_sha256: None,
             endpoint: placeholder.clone(),
             bad_endpoint: placeholder,
             share,
@@ -191,8 +207,9 @@ impl Service {
             .ok_or("private service owner absent")?;
         let mut input = child.stdin.take().ok_or("private service stdin absent")?;
         let mut configuration = serde_json::json!({"root":service.share,"user":user,"password":password,"write_delay_ms":write_delay.as_millis(),"tls":tls,"smb_auth":smb_auth});
-        if let Some(manifest) = public_manifest {
-            configuration["public_tls_manifest"] = serde_json::to_value(manifest)?;
+        if tls {
+            configuration["tls_dir"] = serde_json::to_value(&tls_dir)?;
+            configuration["private_ca"] = private.into();
         }
         if ftp_mode != FtpPeerMode::Password {
             configuration["record_ftp_events"] = true.into();
@@ -237,8 +254,36 @@ impl Service {
         if ready["ready"] != true || ready["loopback_only"] != true || ready["tls"] != tls {
             return Err("service has no explicit private readiness".into());
         }
-        if public_manifest.is_some() && ready["public_ca"] != true {
-            return Err("public-CA peer did not confirm its explicit fixture".into());
+        if tls {
+            privacy::verify_private_directory(&tls_dir)?;
+            privacy::verify_private_file(&tls_dir.join("synthetic-webdav-key.pem"))?;
+            if ready["private_ca"] != private {
+                return Err("unexpected WebDAV trust mode".into());
+            }
+            if private {
+                let path = PathBuf::from(ready["ca_cert"].as_str().ok_or("missing CA")?);
+                if !path.is_absolute()
+                    || path.file_name() != Some("private-ca.pem".as_ref())
+                    || path.parent().ok_or("missing CA parent")?.canonicalize()?
+                        != tls_dir.canonicalize()?
+                {
+                    return Err("unexpected CA path".into());
+                }
+                privacy::verify_private_file(&path)?;
+                service.ca_cert = Some(path);
+                service.ca_sha256 = Some(
+                    ready["ca_sha256"]
+                        .as_str()
+                        .ok_or("missing CA digest")?
+                        .into(),
+                );
+                service.leaf_sha256 = Some(
+                    ready["leaf_sha256"]
+                        .as_str()
+                        .ok_or("missing leaf digest")?
+                        .into(),
+                );
+            }
         }
         service.python_platform = ready["python_platform"]
             .as_str()
@@ -258,11 +303,7 @@ impl Service {
         } else {
             "/"
         };
-        let host = if public_manifest.is_some() {
-            "ldap.localhost.direct"
-        } else {
-            "127.0.0.1"
-        };
+        let host = if private { "localhost" } else { "127.0.0.1" };
         let endpoint =
             StorageEndpoint::remote(protocol, &format!("{scheme}://{host}:{port}{path}"))?
                 .connection_timeout_seconds(6);

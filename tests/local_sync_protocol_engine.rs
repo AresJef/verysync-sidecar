@@ -595,80 +595,94 @@ async fn public_sftp_inline_key_copies_real_bytes_and_preserves_native_probe_bou
     Ok(())
 }
 
-// The explicit native runner serializes tests. This changes only this disposable
-// test process before starting owned cores, and restores every previous entry.
-struct PrivateTlsNoProxy(Vec<(&'static str, Option<std::ffi::OsString>)>);
-impl PrivateTlsNoProxy {
-    fn select() -> Self {
-        let names = if cfg!(windows) {
-            vec!["NO_PROXY"]
-        } else {
-            vec!["NO_PROXY", "no_proxy"]
-        };
-        let previous = names
-            .into_iter()
-            .map(|name| (name, std::env::var_os(name)))
-            .collect::<Vec<_>>();
-        for (name, old) in &previous {
-            let mut selected = old.clone().unwrap_or_default();
-            selected.push(",ldap.localhost.direct");
-            std::env::set_var(name, selected);
-        }
-        Self(previous)
-    }
-}
-impl Drop for PrivateTlsNoProxy {
-    fn drop(&mut self) {
-        for (name, previous) in &self.0 {
-            match previous {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
-    }
-}
+#[path = "common/isolated_case_child.rs"]
+mod isolated_case_child;
+use storage_service::private_fixture_directory;
 
 #[tokio::test]
-async fn public_https_webdav_trusted_chain_hostname_credentials_and_data_are_verified() -> TestResult
-{
-    use verysync_sidecar::Error;
-    let manifest = std::path::PathBuf::from(
-        std::env::var_os("VERYSYNC_TEST_LDAP_TLS_MANIFEST")
-            .ok_or("explicit prepared private public-CA loopback TLS fixture required")?,
-    );
-    if !manifest.is_absolute() || manifest.file_name().is_none_or(|p| p != "manifest.json") {
-        return Err("absolute private TLS manifest required".into());
-    }
-    let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-    assert_eq!(fixture["hostname"], "ldap.localhost.direct");
-    let bypass = PrivateTlsNoProxy::select();
-    let root = tempfile::Builder::new()
-        .prefix("vs-dav-trusted-")
-        .tempdir()?
-        .keep();
-    let source = root.join("source");
-    std::fs::create_dir(&source)?;
+async fn private_ca_https_webdav_trusted_chain_hostname_credentials_and_data_are_verified(
+) -> TestResult {
+    use std::path::PathBuf;
+    const TEST: &str =
+        "private_ca_https_webdav_trusted_chain_hostname_credentials_and_data_are_verified";
+    const MARKER: &str = "VERYSYNC_DAV_WORKER";
+    const PREFIX: &str = "WebDAV child receipt: ";
     let payload = vec![0x6d; 262144];
-    std::fs::write(source.join("trusted TLS %.bin"), &payload)?;
-    let mut peer = storage_service::Service::start_public_https(&root, &manifest)?;
-    std::fs::write(peer.share.join("sentinel.bin"), b"trusted TLS target-only")?;
-    let checked = peer.endpoint.clone().insecure_tls(false)?;
-    assert!(checked.uri().starts_with("https://ldap.localhost.direct:"));
-    let wrong_host = StorageEndpoint::remote(
-        StorageProtocol::WebDav,
-        &checked
-            .uri()
-            .replacen("ldap.localhost.direct", "127.0.0.1", 1),
-    )?
-    .credentials(
-        checked.extra()["user"]
-            .as_str()
-            .ok_or("private user absent")?,
-        checked.extra()["password"]
-            .as_str()
-            .ok_or("private password absent")?,
-    )?
-    .insecure_tls(false)?;
+    let Some(worker) = std::env::var_os(MARKER) else {
+        let owned = tempfile::Builder::new().prefix("vs-dav-ca-").tempdir()?;
+        let root = owned.path().to_path_buf();
+        private_fixture_directory::protect_directory(&root)?;
+        let source = root.join("source");
+        std::fs::create_dir(&source)?;
+        std::fs::write(source.join("trusted TLS %.bin"), &payload)?;
+        let mut peer = storage_service::Service::start_private_ca_https(&root)?;
+        std::fs::write(peer.share.join("sentinel.bin"), b"trusted TLS target-only")?;
+        let uri = peer.endpoint.uri();
+        isolated_case_child::handoff(
+            &root,
+            &serde_json::json!({
+            "uri":uri,"wrong":uri.replacen("localhost","127.0.0.1",1),
+            "user":peer.endpoint.extra()["user"],"password":peer.endpoint.extra()["password"],
+            "bad":peer.bad_endpoint.extra()["password"],"share":peer.share,"source":source,
+            "ca":peer.ca_sha256,"leaf":peer.leaf_sha256}),
+        )?;
+        let result = isolated_case_child::exact(
+            TEST,
+            MARKER,
+            &root,
+            &[(
+                "RCLONE_CA_CERT",
+                peer.ca_cert.as_deref().ok_or("missing CA")?,
+            )],
+            PREFIX,
+        );
+        peer.stop()?;
+        let receipt = result?;
+        if receipt
+            != serde_json::json!({"verified":true,"ca":peer.ca_sha256,"leaf":peer.leaf_sha256})
+        {
+            return Err("invalid DAV receipt".into());
+        }
+        owned.close()?;
+        assert!(!root.try_exists()?);
+        println!(
+            "private HTTPS WebDAV evidence: {}",
+            serde_json::json!({
+            "trust_mechanism":"rclone_ca_cert_env","system_trust_mutations":0,
+            "actual_strict_chain_and_hostname_success":true,"actual_wrong_hostname_refused":true,
+            "actual_wrong_credentials_refused":true,"actual_owned_peer_and_private_files_removed":true,
+            "actual_no_transfer_before_explicit_run":true,"actual_exact_payloads_before_and_after_restart":true,
+            "actual_strict_policy_persisted":true,"actual_normal_tree_and_state_release":true,
+            "ca_sha256":peer.ca_sha256,"leaf_sha256":peer.leaf_sha256})
+        );
+        return Ok(());
+    };
+    dav_child(PathBuf::from(worker), payload, PREFIX).await
+}
+async fn dav_child(root: std::path::PathBuf, payload: Vec<u8>, prefix: &str) -> TestResult {
+    use std::path::PathBuf;
+    use verysync_sidecar::Error;
+    let data = isolated_case_child::read_handoff(
+        &root,
+        "RCLONE_CA_CERT",
+        &root.join("private-tls/private-ca.pem").canonicalize()?,
+    )?;
+    let field = |key: &str| data[key].as_str().ok_or("missing DAV handoff field");
+    let source = root.join("source");
+    let share = root.join("synthetic-share");
+    assert_eq!(PathBuf::from(field("source")?), source);
+    assert_eq!(PathBuf::from(field("share")?), share);
+    let endpoint = |uri: &str, password: &str| -> TestResult<StorageEndpoint> {
+        Ok(
+            StorageEndpoint::remote(StorageProtocol::WebDav, field(uri)?)?
+                .credentials(field("user")?, field(password)?)?
+                .insecure_tls(false)?,
+        )
+    };
+    let checked = endpoint("uri", "password")?;
+    assert!(checked.uri().starts_with("https://localhost:"));
+    let wrong_host = endpoint("wrong", "password")?;
+    let bad = endpoint("uri", "bad")?;
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     let identity = core.client().instance().device_id.clone();
     core.client().probe_storage_endpoint(&checked).await?;
@@ -696,7 +710,7 @@ async fn public_https_webdav_trusted_chain_hostname_credentials_and_data_are_ver
     );
     let denied = core
         .client()
-        .probe_storage_endpoint(&peer.bad_endpoint.clone().insecure_tls(false)?)
+        .probe_storage_endpoint(&bad)
         .await
         .expect_err("strict TLS must retain credential validation");
     let denied = match &denied {
@@ -710,7 +724,7 @@ async fn public_https_webdav_trusted_chain_hostname_credentials_and_data_are_ver
         ),
         "actual credential refusal required, observed {denied:?}"
     );
-    assert!(!peer.share.join("trusted TLS %.bin").exists());
+    assert!(!share.join("trusted TLS %.bin").exists());
     let job = core
         .client()
         .create_local_sync_job(
@@ -726,10 +740,7 @@ async fn public_https_webdav_trusted_chain_hostname_credentials_and_data_are_ver
     assert_disabled_insecure_tls_readback(&job.side_b);
     let first = execute(&core, &job.job_id).await?;
     assert_eq!(first.summary.failed, 0);
-    assert_eq!(
-        std::fs::read(peer.share.join("trusted TLS %.bin"))?,
-        payload
-    );
+    assert_eq!(std::fs::read(share.join("trusted TLS %.bin"))?, payload);
     core.restart(Duration::from_secs(30)).await?;
     let retained = core.client().local_sync_job(&job.job_id).await?;
     assert_disabled_insecure_tls_readback(&retained.side_b);
@@ -741,35 +752,25 @@ async fn public_https_webdav_trusted_chain_hostname_credentials_and_data_are_ver
     let next = execute(&core, &job.job_id).await?;
     assert_ne!(first.id, next.id);
     assert_eq!(next.summary.failed, 0);
-    for path in [&source, &peer.share] {
+    for path in [&source, &share] {
         assert_eq!(std::fs::read(path.join("trusted TLS %.bin"))?, payload);
         assert_eq!(std::fs::read(path.join("after-restart.bin"))?, next_payload);
     }
     assert_eq!(
-        std::fs::read(peer.share.join("sentinel.bin"))?,
+        std::fs::read(share.join("sentinel.bin"))?,
         b"trusted TLS target-only"
     );
     core.client().delete_local_sync_job(&job.job_id).await?;
     assert_eq!(
-        std::fs::read(peer.share.join("after-restart.bin"))?,
+        std::fs::read(share.join("after-restart.bin"))?,
         next_payload
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let exit = core.shutdown(Duration::from_secs(10)).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
-    peer.stop()?;
-    std::fs::remove_dir_all(&root)?;
-    assert!(!root.exists());
-    drop(bypass);
     println!(
-        "public trusted HTTPS WebDAV identity evidence: {}",
-        serde_json::json!({
-        "actual_strict_chain_and_hostname_success":true,"actual_wrong_hostname_refused":true,
-        "actual_wrong_credentials_refused":true,"actual_no_transfer_before_explicit_run":true,
-        "actual_exact_payloads_before_and_after_restart":true,"actual_strict_policy_persisted":true,
-        "actual_same_identity_source_sentinel_and_registration_removal_retention":true,
-        "actual_normal_tree_and_state_release":true,"actual_owned_peer_and_private_files_removed":true,
-        "leaf_sha256":fixture["leaf_sha256"],"system_trust_mutations":0,"insecure_tls":false})
+        "{prefix}{}",
+        serde_json::json!({"verified":true,"ca":data["ca"],"leaf":data["leaf"]})
     );
     Ok(())
 }

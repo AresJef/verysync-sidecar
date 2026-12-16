@@ -981,3 +981,114 @@ async fn capabilities_report_matches_native_coordinates_without_inventing_author
     }
     Ok(())
 }
+
+#[path = "common/isolated_case_child.rs"]
+mod isolated_case_child;
+#[allow(clippy::duplicate_mod)] // engine_fixture keeps its readback module private to its own tests.
+#[path = "common/private_fixture_directory.rs"]
+mod private_fixture_directory;
+
+mod isolated_fixture_contracts {
+    use super::{isolated_case_child, private_fixture_directory as privacy};
+    use std::{fs, net::TcpListener, process::Command, time::Duration};
+
+    #[test]
+    fn watchdog_reaps_descendants() {
+        const MARKER: &str = "VS_SYNTHETIC_TREE";
+        let command = || {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "isolated_fixture_contracts::watchdog_reaps_descendants",
+                "--nocapture",
+            ]);
+            cmd
+        };
+        if let Some(path) = std::env::var_os(MARKER) {
+            if std::env::var_os("VS_SYNTHETIC_LEAF").is_some() {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                fs::write(path, listener.local_addr().unwrap().to_string()).unwrap();
+                std::thread::sleep(Duration::from_secs(15));
+            } else {
+                command().env("VS_SYNTHETIC_LEAF", "1").status().unwrap();
+            }
+            return;
+        }
+        let owned = tempfile::tempdir().unwrap();
+        let marker = owned.path().join("listener");
+        let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = peer.local_addr().unwrap();
+        let error =
+            isolated_case_child::run(command().env(MARKER, &marker), Duration::from_secs(3))
+                .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        drop(peer);
+        let _parent = TcpListener::bind(addr).unwrap();
+        let _leaf = TcpListener::bind(fs::read_to_string(marker).unwrap()).unwrap();
+    }
+    #[test]
+    fn early_exit_is_failure() {
+        #[cfg(unix)]
+        let error = isolated_case_child::run(
+            Command::new("/bin/sh").args(["-c", "exit 7"]),
+            Duration::from_secs(5),
+        );
+        #[cfg(windows)]
+        let error = isolated_case_child::run(
+            Command::new(privacy::windows_tool("cmd.exe").unwrap()).args(["/d", "/c", "exit 7"]),
+            Duration::from_secs(5),
+        );
+        assert!(error.unwrap_err().to_string().contains("exited"));
+    }
+    #[test]
+    fn refuse_swaps_links_and_unowned_directories() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("owned-case");
+        fs::create_dir(&root).unwrap();
+        privacy::protect_directory(&root).unwrap();
+        fs::write(root.join("keep"), b"sentinel").unwrap();
+        assert!(privacy::protect_directory(&root).is_err());
+        let link = parent.path().join("owned-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        #[cfg(windows)]
+        assert!(Command::new(privacy::windows_tool("cmd.exe").unwrap())
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(privacy::protect_directory(&link).is_err());
+        assert!(privacy::verify_private_directory(&link).is_err());
+        assert!(privacy::remove_owned_private_directory(&link, parent.path(), "owned-").is_err());
+        assert!(privacy::remove_owned_private_directory(&root, parent.path(), "other-").is_err());
+        assert!(privacy::remove_owned_private_directory(&root, &root, "owned-").is_err());
+        assert_eq!(fs::read(root.join("keep")).unwrap(), b"sentinel");
+    }
+    #[test]
+    fn reject_extra_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        privacy::protect_directory(root).unwrap();
+        let key = root.join("key");
+        fs::write(&key, b"test").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        for path in [root, key.as_path()] {
+            assert!(Command::new(privacy::windows_tool("icacls.exe").unwrap())
+                .arg(path)
+                .args(["/grant", "*S-1-1-0:R"])
+                .status()
+                .unwrap()
+                .success());
+        }
+        assert!(privacy::verify_private_directory(root).is_err());
+        assert!(privacy::verify_private_file(&key).is_err());
+    }
+}

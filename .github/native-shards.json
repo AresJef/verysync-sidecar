@@ -66,7 +66,6 @@
       "preparation": [
         "baseline_engine",
         "storage_peer",
-        "ldap_tls",
         "test_examples",
         "control_consumer",
         "upgrade_source"
@@ -74,8 +73,7 @@
       "required_steps": [
         "Verify native shard",
         "Check owned engine cleanup",
-        "Check previous engine cleanup",
-        "Remove private LDAP trust"
+        "Check previous engine cleanup"
       ],
       "cleanup": "check-cleanup",
       "cases": [
@@ -215,7 +213,62 @@
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "ldap_trusted_ca_engine"
+          "target": "ldap_trusted_ca_engine",
+          "test_filter": "offline_",
+          "expected_passed": 2,
+          "os": [
+            "linux"
+          ],
+          "child_summaries": [
+            {
+              "parent": "offline_private_ca_ldaps_verifies_chain_hostname_password_and_exact_cleanup",
+              "child": "offline_private_ca_ldaps_verifies_chain_hostname_password_and_exact_cleanup",
+              "status": "ok",
+              "summary": [
+                1,
+                0,
+                0,
+                0,
+                3
+              ]
+            },
+            {
+              "parent": "offline_private_ca_starttls_refusal_with_same_certificate_ldaps_control",
+              "child": "offline_private_ca_starttls_refusal_with_same_certificate_ldaps_control",
+              "status": "ok",
+              "summary": [
+                1,
+                0,
+                0,
+                0,
+                3
+              ]
+            }
+          ],
+          "witnesses": [
+            "\"strict_ldaps_positive_verified_here\":true",
+            "\"trust_mechanism\":\"ssl_cert_file_env\"",
+            "\"same_certificate_strict_ldaps_control_login\":true",
+            "\"same_ca_and_leaf_fingerprint_verified\":true",
+            "\"system_trust_mutations\":0"
+          ]
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "ldap_trusted_ca_engine",
+          "test_filter": "offline_",
+          "expected_passed": 2,
+          "os": [
+            "macos",
+            "windows"
+          ],
+          "witnesses": [
+            "\"strict_ldaps_positive_verified_here\":false",
+            "\"untrusted_private_ca_strict_refusal\":true",
+            "\"same_certificate_strict_ldaps_control_login\":false",
+            "\"native_missing_server_name_refusal_preserved\":true",
+            "\"system_trust_mutations\":0"
+          ]
         },
         {
           "kind": "isolated_cargo_test",
@@ -330,13 +383,11 @@
       "timeout_minutes": 60,
       "preparation": [
         "baseline_engine",
-        "storage_peer",
-        "ldap_tls"
+        "storage_peer"
       ],
       "required_steps": [
         "Verify native shard",
-        "Check owned engine cleanup",
-        "Remove private LDAP trust"
+        "Check owned engine cleanup"
       ],
       "cleanup": "check-cleanup",
       "cases": [
@@ -384,12 +435,36 @@
           "target": "local_sync_protocol_engine",
           "expected_passed": 11,
           "check_cleanup": true,
-          "child_summary": [
-            1,
-            0,
-            0,
-            0,
-            10
+          "child_summaries": [
+            {
+              "parent": "private_ca_https_webdav_trusted_chain_hostname_credentials_and_data_are_verified",
+              "child": "private_ca_https_webdav_trusted_chain_hostname_credentials_and_data_are_verified",
+              "status": "ok",
+              "summary": [
+                1,
+                0,
+                0,
+                0,
+                10
+              ]
+            },
+            {
+              "parent": "public_sftp_server_identity_reports_actual_wrong_and_matching_host_policies",
+              "child": "public_sftp_server_identity_reports_actual_wrong_and_matching_host_policies",
+              "status": "ok",
+              "summary": [
+                1,
+                0,
+                0,
+                0,
+                10
+              ]
+            }
+          ],
+          "witnesses": [
+            "\"trust_mechanism\":\"rclone_ca_cert_env\"",
+            "\"system_trust_mutations\":0",
+            "public SFTP server identity boundary evidence: "
           ]
         },
         {
@@ -522,20 +597,10 @@
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "wallpaper_engine"
-        },
-        {
-          "kind": "isolated_cargo_test",
           "target": "wallpaper_engine",
-          "args": [
-            "--allow-wallpaper-source"
-          ]
-        },
-        {
-          "kind": "official_tracker",
-          "target": "network",
-          "args": [
-            "--allow-official-tracker"
+          "args": [],
+          "witnesses": [
+            "native_wallpaper_source_denial_preserved=true source_bypass_not_enabled=true normal_owned_tree_exit=true"
           ]
         }
       ]

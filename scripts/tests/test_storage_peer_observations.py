@@ -15,10 +15,15 @@ SPEC.loader.exec_module(PEER)
 
 
 class PublicHttpsPeerBoundary(unittest.TestCase):
-    def test_public_ca_manifest_cannot_be_advertised_by_a_plaintext_listener(self):
+    def test_reject_legacy_manifest_and_non_boolean_private_ca(self):
+        for config in [{"public_tls_manifest": None}, {"private_ca": 1}, {"private_ca": "true"}]:
+            with self.assertRaises(ValueError):
+                PEER.webdav(config, Path("/uncreated"))
+
+    def test_private_ca_requires_tls(self):
         for tls in [False, None, "true", 1]:
             with self.subTest(tls=tls), self.assertRaisesRegex(ValueError, "explicit TLS"):
-                PEER.webdav({"public_tls_manifest": "/unread/synthetic/manifest.json", "tls": tls}, Path("/uncreated"))
+                PEER.webdav({"private_ca": True, "tls": tls}, Path("/uncreated"))
 
 
 class FtpObservationContracts(unittest.TestCase):

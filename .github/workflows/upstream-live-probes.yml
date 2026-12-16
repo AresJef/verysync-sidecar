@@ -1,0 +1,287 @@
+name: Upstream live probes
+
+on:
+  workflow_dispatch:
+    inputs:
+      probe_upgrade_metadata:
+        description: Probe upgrade metadata
+        type: boolean
+        default: false
+      probe_wallpaper:
+        description: Probe wallpaper
+        type: boolean
+        default: false
+      probe_official_tracker:
+        description: Probe official tracker
+        type: boolean
+        default: false
+      allow_official_tracker_metadata:
+        description: Allow official tracker metadata
+        type: boolean
+        default: false
+      probe_ldap_public_ca:
+        description: Probe ldap public ca
+        type: boolean
+        default: false
+      expected_ldap_leaf_sha256:
+        description: Optional lowercase LDAP leaf SHA-256
+        type: string
+        required: false
+      platform_scope:
+        description: Runner selection
+        type: choice
+        default: all-six
+        options:
+          - all-six
+          - macos-and-windows
+          - macos-amd64-standard
+          - macos-arm64-standard
+          - windows-amd64-standard
+          - windows-arm64-standard
+          - linux-amd64-standard
+          - linux-arm64-standard
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-live-probes-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      non_macos_matrix: ${{ steps.plan.outputs.non_macos_matrix }}
+      macos_matrix: ${{ steps.plan.outputs.macos_matrix }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          INPUTS: ${{ toJSON(inputs) }}
+        run: |
+          python3 -B - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import json, os, re
+          options = json.loads(os.environ["INPUTS"])
+          if not any(options[k] for k in options if k.startswith("probe_")):
+              raise SystemExit("Select at least one probe")
+          if options["probe_official_tracker"] and not options["allow_official_tracker_metadata"]:
+              raise SystemExit("Explicit tracker metadata permission required")
+          pin = options.get("expected_ldap_leaf_sha256", "")
+          if pin and not re.fullmatch("[0-9a-f]{64}", pin):
+              raise SystemExit("Invalid LDAP fingerprint")
+          scope = options["platform_scope"]
+          rows = [p for p in json.load(open(".github/native-shards.json"))["platforms"]
+                  if scope in ("all-six", p["package"]) or
+                  (scope == "macos-and-windows" and p["os"] in ("macos", "windows"))]
+          if not rows:
+              raise SystemExit("Unknown platform")
+          for key, mac in (("macos_matrix", True), ("non_macos_matrix", False)):
+              group = [p for p in rows if (p["os"] == "macos") == mac]
+              print(key + "=" + (json.dumps({"include": group}) if group else ""))
+          PYTHON
+
+  probe-non-macos:
+    needs: plan
+    if: needs.plan.outputs.non_macos_matrix != ''
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.non_macos_matrix) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Install native Rust toolchain
+        run: rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
+      - name: Record compiler identity
+        run: rustc +"$TEST_TOOLCHAIN" -vV
+      - name: Fetch locked Rust dependencies before offline runtime isolation
+        run: cargo +"$TEST_TOOLCHAIN" fetch --locked
+      - name: Explicitly prepare fixed official test engine
+        run: >-
+          python scripts/prepare-test-engine.py prepare
+          --package "${{ matrix.package }}"
+          --parent "${{ runner.temp }}"
+          --github-env "${{ github.env }}"
+      - name: Select separate x64 protocol-peer tools on Windows ARM
+        if: inputs.probe_ldap_public_ca && matrix.package == 'windows-arm64-standard'
+        id: storage_tools_python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+          update-environment: false
+      - name: Explicitly prepare private protocol peer tools, separate from native SDK and core
+        if: inputs.probe_ldap_public_ca
+        env:
+          VERYSYNC_STORAGE_BASE_PYTHON: ${{ steps.storage_tools_python.outputs.python-path }}
+        run: >-
+          python scripts/prepare-storage-test-environment.py
+          --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
+      - name: Prepare previous engine
+        if: inputs.probe_upgrade_metadata
+        run: |
+          python scripts/prepare-test-engine.py prepare --upgrade-source --package "${{ matrix.package }}" \
+            --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV"
+      - name: Prepare public LDAP chain
+        if: inputs.probe_ldap_public_ca
+        env:
+          PIN: ${{ inputs.expected_ldap_leaf_sha256 }}
+        run: |
+          args=()
+          if [[ -n "$PIN" ]]; then args+=(--expected-leaf-sha256 "$PIN"); fi
+          python scripts/prepare-ldap-tls-fixture.py prepare --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" "${args[@]}"
+      - name: Probe upgrade metadata
+        if: inputs.probe_upgrade_metadata
+        run: |
+          python scripts/run-isolated-engine-tests.py --test-target upgrade_engine --toolchain "$TEST_TOOLCHAIN" --allow-upgrade-metadata --serve-pinned-upgrade-archive --evidence-dir "$RUNNER_TEMP/upgrade_metadata"
+          python3 -B .github/scripts/run-native-shard.py --verify-probe-log upgrade_metadata "$RUNNER_TEMP/upgrade_metadata/upgrade-engine.log"
+      - name: Probe wallpaper
+        if: inputs.probe_wallpaper
+        run: |
+          python scripts/run-isolated-engine-tests.py --test-target wallpaper_engine --toolchain "$TEST_TOOLCHAIN" --allow-wallpaper-source --evidence-dir "$RUNNER_TEMP/wallpaper"
+          python3 -B .github/scripts/run-native-shard.py --verify-probe-log wallpaper "$RUNNER_TEMP/wallpaper/wallpaper-engine.log"
+      - name: Probe official tracker
+        if: inputs.probe_official_tracker
+        run: |
+          python scripts/run-official-tracker-test.py --toolchain "$TEST_TOOLCHAIN" --allow-official-tracker --evidence-dir "$RUNNER_TEMP/official_tracker"
+          python3 -B .github/scripts/run-native-shard.py --verify-probe-log official_tracker "$RUNNER_TEMP/official_tracker/native-tracker.log"
+      - name: Probe ldap public ca
+        if: inputs.probe_ldap_public_ca
+        run: |
+          python scripts/run-isolated-engine-tests.py --test-target ldap_trusted_ca_engine --toolchain "$TEST_TOOLCHAIN" --test-filter live_public_ca_ --evidence-dir "$RUNNER_TEMP/ldap_public_ca"
+          python3 -B .github/scripts/run-native-shard.py --verify-probe-log ldap_public_ca "$RUNNER_TEMP/ldap_public_ca/ldap-trusted-ca-engine.log"
+      - name: Check owned engine cleanup
+        if: always()
+        run: python scripts/prepare-test-engine.py check-cleanup
+      - name: Check previous engine cleanup
+        if: always() && inputs.probe_upgrade_metadata
+        run: python scripts/prepare-test-engine.py check-cleanup --upgrade-source
+      - name: Remove private LDAP material
+        if: always() && inputs.probe_ldap_public_ca
+        run: python scripts/prepare-ldap-tls-fixture.py cleanup --parent "$RUNNER_TEMP"
+
+  probe-macos:
+    needs: plan
+    if: needs.plan.outputs.macos_matrix != ''
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.plan.outputs.macos_matrix) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Prepare a short private Unix socket directory
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          root=$(mktemp -d /tmp/vs-ci.XXXXXX)
+          trap 'rmdir "$root"' EXIT
+          [[ -d "$root" && ! -L "$root" ]] || exit 1
+          chmod 0700 "$root"
+          TMPDIR="$root" python -B -c 'import runpy; runpy.run_path("scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
+          printf 'TMPDIR=%s\nVERYSYNC_SHORT_TMPDIR=%s\n' "$root" "$root" >> "$GITHUB_ENV"
+          trap - EXIT
+      - name: Install native Rust toolchain
+        run: rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
+      - name: Record compiler identity
+        run: rustc +"$TEST_TOOLCHAIN" -vV
+      - name: Fetch locked Rust dependencies before offline runtime isolation
+        run: cargo +"$TEST_TOOLCHAIN" fetch --locked
+      - name: Explicitly prepare fixed official test engine
+        run: >-
+          python scripts/prepare-test-engine.py prepare
+          --package "${{ matrix.package }}"
+          --parent "${{ runner.temp }}"
+          --github-env "${{ github.env }}"
+      - name: Select separate x64 protocol-peer tools on Windows ARM
+        if: inputs.probe_ldap_public_ca && matrix.package == 'windows-arm64-standard'
+        id: storage_tools_python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+          update-environment: false
+      - name: Explicitly prepare private protocol peer tools, separate from native SDK and core
+        if: inputs.probe_ldap_public_ca
+        env:
+          VERYSYNC_STORAGE_BASE_PYTHON: ${{ steps.storage_tools_python.outputs.python-path }}
+        run: >-
+          python scripts/prepare-storage-test-environment.py
+          --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
+      - name: Prepare previous engine
+        if: inputs.probe_upgrade_metadata
+        run: |
+          python scripts/prepare-test-engine.py prepare --upgrade-source --package "${{ matrix.package }}" \
+            --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV"
+      - name: Prepare public LDAP chain
+        if: inputs.probe_ldap_public_ca
+        env:
+          PIN: ${{ inputs.expected_ldap_leaf_sha256 }}
+        run: |
+          args=()
+          if [[ -n "$PIN" ]]; then args+=(--expected-leaf-sha256 "$PIN"); fi
+          python scripts/prepare-ldap-tls-fixture.py prepare --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" "${args[@]}"
+      - name: Probe upgrade metadata
+        if: inputs.probe_upgrade_metadata
+        run: |
+          python scripts/run-isolated-engine-tests.py --test-target upgrade_engine --toolchain "$TEST_TOOLCHAIN" --allow-upgrade-metadata --serve-pinned-upgrade-archive --evidence-dir "$RUNNER_TEMP/upgrade_metadata"
+          python3 -B .github/scripts/run-native-shard.py --verify-probe-log upgrade_metadata "$RUNNER_TEMP/upgrade_metadata/upgrade-engine.log"
+      - name: Probe wallpaper
+        if: inputs.probe_wallpaper
+        run: |
+          python scripts/run-isolated-engine-tests.py --test-target wallpaper_engine --toolchain "$TEST_TOOLCHAIN" --allow-wallpaper-source --evidence-dir "$RUNNER_TEMP/wallpaper"
+          python3 -B .github/scripts/run-native-shard.py --verify-probe-log wallpaper "$RUNNER_TEMP/wallpaper/wallpaper-engine.log"
+      - name: Probe official tracker
+        if: inputs.probe_official_tracker
+        run: |
+          python scripts/run-official-tracker-test.py --toolchain "$TEST_TOOLCHAIN" --allow-official-tracker --evidence-dir "$RUNNER_TEMP/official_tracker"
+          python3 -B .github/scripts/run-native-shard.py --verify-probe-log official_tracker "$RUNNER_TEMP/official_tracker/native-tracker.log"
+      - name: Probe ldap public ca
+        if: inputs.probe_ldap_public_ca
+        run: |
+          python scripts/run-isolated-engine-tests.py --test-target ldap_trusted_ca_engine --toolchain "$TEST_TOOLCHAIN" --test-filter live_public_ca_ --evidence-dir "$RUNNER_TEMP/ldap_public_ca"
+          python3 -B .github/scripts/run-native-shard.py --verify-probe-log ldap_public_ca "$RUNNER_TEMP/ldap_public_ca/ldap-trusted-ca-engine.log"
+      - name: Check owned engine cleanup
+        if: always()
+        run: python scripts/prepare-test-engine.py check-cleanup
+      - name: Check previous engine cleanup
+        if: always() && inputs.probe_upgrade_metadata
+        run: python scripts/prepare-test-engine.py check-cleanup --upgrade-source
+      - name: Remove private LDAP material
+        if: always() && inputs.probe_ldap_public_ca
+        run: python scripts/prepare-ldap-tls-fixture.py cleanup --parent "$RUNNER_TEMP"
+      - name: Remove the short private Unix socket directory
+        if: always() && env.VERYSYNC_SHORT_TMPDIR != ''
+        shell: bash
+        run: |
+          root="$VERYSYNC_SHORT_TMPDIR"
+          [[ "$root" =~ ^(/private)?/tmp/vs-ci\.[a-zA-Z0-9]{6}$ && -d "$root" && ! -L "$root" ]] || exit 1
+          rm -rf -- "$root"

@@ -10,14 +10,13 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / ".github/native-shards.json"
-PREPARATION = {"baseline_engine", "storage_peer", "ldap_tls", "test_examples",
+PREPARATION = {"baseline_engine", "storage_peer", "test_examples",
                "control_consumer", "upgrade_source", "upgrade_consumer"}
 DRIVERS = {
     "windows_managed_permissions": "windows_managed_permissions",
     "managed_repair": "managed-repair-regressions",
     "lifetime_probe": "mechanism",
     "bounded_disk_full": "disk_full_engine",
-    "official_tracker": "network",
     "upgrade_http_consumer": "upgrade_receipt_contract",
     "upgrade_recovery_consumer": "upgrade_engine",
     "upgrade_blocked_cli": "upgrade_engine",
@@ -54,13 +53,20 @@ def validate_case(case, shard, platforms):
     require(set(case.get("platforms", [])) <= platforms, "unknown platform selector")
     require(set(case.get("os", [])) <= {"linux", "macos", "windows"}, "unknown OS selector")
     args = case.get("args", [])
-    if shard != "external-egress":
-        require(target not in {"download_engine", "upgrade_engine", "wallpaper_engine"}
-                and kind != "official_tracker" and args in ([], ["--allow-private-discovery"]),
-                "external case outside external-egress")
-    if kind == "isolated_cargo_test" and target == "upgrade_engine":
-        require(args == ["--serve-controlled-upgrade-metadata", "--serve-pinned-upgrade-archive"],
-                "upgrade gate requires controlled metadata and pinned archive")
+    expected = []
+    if target in {"download_engine", "upgrade_engine", "wallpaper_engine"}:
+        require(shard == "external-egress", "external case outside external-egress")
+    if (shard, kind, target, case.get("test_filter")) == (
+            "files-storage-p2p", "isolated_cargo_test", "network", "actual_"):
+        expected = ["--allow-private-discovery"]
+    elif kind == "isolated_cargo_test" and target == "upgrade_engine":
+        expected = ["--serve-controlled-upgrade-metadata", "--serve-pinned-upgrade-archive"]
+    elif kind == "upgrade_blocked_cli":
+        expected = ["--blocked-upgrade-check"]
+    require(args == expected, "invalid native case arguments")
+    if target == "wallpaper_engine":
+        require("native_wallpaper_source_denial_preserved=true source_bypass_not_enabled=true normal_owned_tree_exit=true"
+                in case.get("witnesses", []), "missing offline wallpaper denial")
     if kind == "upgrade_recovery_consumer":
         require(not args and case["test_filter"] == "native_same_attempt_observes", "invalid recovery selector")
     if kind == "upgrade_blocked_cli":
@@ -93,6 +99,11 @@ def matrix(data):
     require({s["id"]: s["timeout_minutes"] for s in data["shards"]} == {
         "core-lifecycle": 60, "config-sync": 60, "files-storage-p2p": 60, "external-egress": 35,
     }, "invalid shard names or timeouts")
+    ldap = [c for shard in data["shards"] for c in shard["cases"] if c["target"] == "ldap_trusted_ca_engine"]
+    for platform in data["platforms"]:
+        matches = [c for c in ldap if platform["os"] in c.get("os", []) and "platforms" not in c]
+        require(len(matches) == 1 and matches[0].get("test_filter") == "offline_"
+                and matches[0].get("expected_passed") == 2, "invalid offline LDAP coverage")
     rows = []
     for shard in data["shards"]:
         flags = set(shard["preparation"])
@@ -116,7 +127,7 @@ def matrix(data):
     return {"include": rows}
 
 
-def select(data, package, shard_id, live_upgrade_metadata=False):
+def select(data, package, shard_id):
     rows = matrix(data)["include"]
     require(any(r["package"] == package and r["shard"] == shard_id for r in rows),
             "unknown platform or shard")
@@ -128,8 +139,6 @@ def select(data, package, shard_id, live_upgrade_metadata=False):
         if package not in case.get("platforms", [package]) or platform["os"] not in case.get("os", [platform["os"]]):
             continue
         resolved = dict(case)
-        if live_upgrade_metadata and case["kind"] == "isolated_cargo_test" and case["target"] == "upgrade_engine":
-            resolved["args"] = ["--allow-upgrade-metadata", "--serve-pinned-upgrade-archive"]
         resolved["env"] = {**case.get("env", {}), **case.get(prefix + "env", {})}
         resolved["witnesses"] = case.get("witnesses", []) + case.get(prefix + "witnesses", [])
         resolved["allowed_ignored_helpers"] = (case.get("allowed_ignored_helpers", [])
@@ -146,6 +155,7 @@ def cargo_result(text, case):
     summary = None
     outer = []
     children = []
+    parent = None
     for line in text.splitlines():
         start = re.fullmatch(r"running (\d+) tests?", line)
         if start:
@@ -158,6 +168,9 @@ def cargo_result(text, case):
             require(summary is None, "multiple top-level runs")
             if depth == 0:
                 count = int(start[1])
+            else:
+                require(depth == 1 and parent and start[1] == "1", "unexpected nested run")
+                child = status = None
             depth += 1
             continue
         match = SUMMARY.fullmatch(line)
@@ -167,16 +180,32 @@ def cargo_result(text, case):
             if depth == 0:
                 summary = match
             else:
-                children.append([int(value) for value in match.groups()[1:]])
-        elif depth == 1:
-            outer.append(line)
+                require(match[1] == status == "ok" and child, "failed or missing nested test")
+                children.append(dict(parent=parent, child=child, status=status,
+                                     summary=list(map(int, match.groups()[1:]))))
+                parent = None
+        elif depth:
+            test = re.match(r"^test (\S+) \.\.\.(.*)$", line)
+            if depth == 1:
+                if test:
+                    parent = test[1]
+                elif line in ("ok", "FAILED"):
+                    parent = None
+                outer.append(line)
+            else:
+                if test:
+                    require(child is None, "multiple child cases")
+                    child = test[1]
+                outcome = test[2].strip() if test else line
+                if outcome in ("ok", "FAILED"):
+                    require(child and status is None, "unexpected child status")
+                    status = outcome
     require(depth == 0 and summary is not None, "missing top-level Cargo summary")
     passed, failed, ignored, measured, filtered = map(int, summary.groups()[1:])
     require(summary[1] == "ok" and passed > 0 and failed == measured == 0
             and passed + ignored == count, "invalid top-level test result")
     require(passed == case.get("expected_passed", passed), "unexpected passed count")
-    if "child_summary" in case:
-        require(children == [case["child_summary"]], "missing SFTP worker result")
+    require(children == case.get("child_summaries", []), "nested cases differ from contract")
     if case.get("check_cleanup"):
         require(filtered == 0, "partial storage suite")
     output = "\n".join(outer)
@@ -313,9 +342,6 @@ def run_case(case, platform, toolchain, temp, evidence):
             script = "run-bounded-disk-full-tests.py"
             args += ["--parent", str(temp)]
             log = evidence / "native" / log.name
-        elif kind == "official_tracker":
-            script = "run-official-tracker-test.py"
-            log = evidence / "native-tracker.log"
         elif kind == "managed_repair":
             args += ["--managed-repair-regressions"]
         elif kind == "lifetime_probe":
@@ -365,16 +391,31 @@ def main():
     mode.add_argument("--watch-limit-log", type=Path)
     parser.add_argument("--platform")
     parser.add_argument("--shard")
-    parser.add_argument("--live-upgrade-metadata", action="store_true")
+    mode.add_argument("--verify-probe-log", nargs=2)
     args = parser.parse_args()
     if args.watch_limit_log:
         check_watch_limit(args.watch_limit_log.read_text(encoding="utf-8"))
         return
     data = json.loads(MANIFEST.read_text())
+    if args.verify_probe_log:
+        kind, path = args.verify_probe_log
+        upgrade = next(c for s in data["shards"] for c in s["cases"]
+                       if c["target"] == "upgrade_engine" and c["kind"] == "isolated_cargo_test")
+        probes = {
+            "upgrade_metadata": dict(allowed_ignored_helpers=upgrade["allowed_ignored_helpers"],
+                                     witnesses=["public native kernel upgrade evidence: "]),
+            "wallpaper": dict(expected_passed=1, witnesses=["native_wallpaper_image_resource=true native_conditional_304=true"]),
+            "official_tracker": dict(expected_passed=1, witnesses=["native tracker registration and controlled disconnect: "]),
+            "ldap_public_ca": dict(expected_passed=2, witnesses=["native_ldap_trusted_ca_effects=12",
+                "strict_chain_and_hostname=true", "system_trust_mutations=0",
+                '"same_certificate_strict_ldaps_control_login":true', '"native_missing_server_name_refusal_preserved":true']),
+        }
+        cargo_result(Path(path).read_text(encoding="utf-8"), probes[kind])
+        return
     if args.matrix:
         print("matrix=" + json.dumps(matrix(data), separators=(",", ":")))
         return
-    platform, cases = select(data, args.platform, args.shard, args.live_upgrade_metadata)
+    platform, cases = select(data, args.platform, args.shard)
     if args.shard == "core-lifecycle":
         for name in ("MANAGED", "RECOVERY", "OBSERVATION", "PREVIEW", "PREFLIGHT", "REOPEN_RECEIPT"):
             require(Path(os.environ[f"VERYSYNC_TEST_{name}_EXAMPLE"]).is_file(), "missing package example")

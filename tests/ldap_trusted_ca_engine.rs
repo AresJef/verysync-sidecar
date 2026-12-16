@@ -1,4 +1,4 @@
-//! Explicit strict public-CA LDAP acceptance without system trust modification.
+//! Explicit strict offline and opt-in public-CA LDAP acceptance without system trust modification.
 #[path = "common/ldap_service.rs"]
 #[allow(dead_code)]
 mod ldap_service;
@@ -19,7 +19,10 @@ fn require_private_fixture() -> TestResult<PathBuf> {
     if !path.is_absolute() || path.file_name().is_none_or(|name| name != "manifest.json") {
         return Err("absolute private TLS manifest required".into());
     }
-    Ok(path.canonicalize()?)
+    if !path.symlink_metadata()?.is_file() {
+        return Err("regular manifest required".into());
+    }
+    Ok(path)
 }
 fn denied(result: verysync_sidecar::Result<GuiSession>) {
     assert!(
@@ -28,23 +31,19 @@ fn denied(result: verysync_sidecar::Result<GuiSession>) {
     );
 }
 
-#[tokio::test]
-async fn native_trusted_ca_ldap_verifies_chain_hostname_password_and_exact_cleanup() -> TestResult {
-    let manifest = require_private_fixture()?;
-    let root = tempfile::Builder::new()
-        .prefix("vs-ldap-trusted-")
-        .tempdir()?
-        .keep();
-    let peer_root = root.join("peer");
-    std::fs::create_dir(&peer_root)?;
-    let mut peer = ldap_service::LdapService::start_public_tls(&peer_root, &manifest)?;
+use ldap_service::LdapService;
+use std::path::Path;
+#[cfg(target_os = "linux")]
+#[path = "common/isolated_case_child.rs"]
+mod isolated_case_child;
+use ldap_service::private_fixture_directory;
+
+async fn positive(root: &Path, peer: &LdapService, host: &str) -> TestResult {
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     let id = core.client().instance().device_id.clone();
     let sentinel = root.join("sentinel.bin");
     std::fs::write(&sentinel, b"strict trusted LDAP keeps bytes")?;
-    let localhost = peer
-        .address
-        .replacen("127.0.0.1:", "ldap.localhost.direct:", 1);
+    let localhost = peer.address.replacen("127.0.0.1:", host, 1);
     assert!(
         core.client()
             .update_ldap_configuration(
@@ -131,81 +130,67 @@ async fn native_trusted_ca_ldap_verifies_chain_hostname_password_and_exact_clean
     assert_eq!(std::fs::read(sentinel)?, b"strict trusted LDAP keeps bytes");
     let exit = core.shutdown(Duration::from_secs(10)).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
-    peer.stop()?;
-    std::fs::remove_dir_all(&root)?;
-    assert!(!root.exists());
-    println!("native_ldap_trusted_ca_effects=12 strict_chain_and_hostname=true bypass=false private_peer_and_files_removed=true system_trust_mutations=0");
     Ok(())
 }
 
-#[tokio::test]
-async fn native_trusted_ca_starttls_refusal_preserves_strict_policy_and_never_sends_bind_credentials(
+async fn refusal(
+    root: &Path,
+    peer: &LdapService,
+    control: Option<&LdapService>,
+    host: &str,
+    transport: LdapTransport,
 ) -> TestResult {
-    let manifest = require_private_fixture()?;
-    let root = tempfile::Builder::new()
-        .prefix("vs-ldap-starttls-trusted-")
-        .tempdir()?
-        .keep();
     let sentinel = root.join("unrelated caller bytes");
     std::fs::write(&sentinel, b"strict StartTLS preserves caller data")?;
-    let tls_root = root.join("ldaps-control");
-    let starttls_root = root.join("starttls");
-    std::fs::create_dir(&tls_root)?;
-    std::fs::create_dir(&starttls_root)?;
-    let mut tls_peer = ldap_service::LdapService::start_public_tls(&tls_root, &manifest)?;
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     let id = core.client().instance().device_id.clone();
-    let tls_host = tls_peer
-        .address
-        .replacen("127.0.0.1:", "ldap.localhost.direct:", 1);
-    let selected_tls = core
-        .client()
-        .update_ldap_configuration(
-            &LdapPatch::default()
-                .address(tls_host)
-                .bind_dn("uid=%s,dc=example,dc=test")
-                .transport(LdapTransport::Tls)
-                .insecure_skip_verify(false)
-                .search_base_dn("")
-                .search_filter(""),
+    if let Some(tls_peer) = control {
+        let tls_host = tls_peer.address.replacen("127.0.0.1:", host, 1);
+        let selected_tls = core
+            .client()
+            .update_ldap_configuration(
+                &LdapPatch::default()
+                    .address(tls_host)
+                    .bind_dn("uid=%s,dc=example,dc=test")
+                    .transport(LdapTransport::Tls)
+                    .insecure_skip_verify(false)
+                    .search_base_dn("")
+                    .search_filter(""),
+            )
+            .await?;
+        assert!(selected_tls.requested_fields_match);
+        let strict_tls = core.client().ldap_configuration().await?;
+        assert!(!strict_tls.insecure_skip_verify && strict_tls.transport == LdapTransport::Tls);
+        core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
+            .await?;
+        let control = GuiSession::login(
+            GuiLoginOptions::new(
+                core.client().endpoint().clone(),
+                tls_peer.credentials.clone(),
+            )
+            .expected_device_id(id.clone())
+            .request_timeout(Duration::from_secs(5))?,
         )
         .await?;
-    assert!(selected_tls.requested_fields_match);
-    let strict_tls = core.client().ldap_configuration().await?;
-    assert!(!strict_tls.insecure_skip_verify && strict_tls.transport == LdapTransport::Tls);
-    core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
-        .await?;
-    let control = GuiSession::login(
-        GuiLoginOptions::new(
-            core.client().endpoint().clone(),
-            tls_peer.credentials.clone(),
-        )
-        .expected_device_id(id.clone())
-        .request_timeout(Duration::from_secs(5))?,
-    )
-    .await?;
-    assert_eq!(control.system_status().await?.device_id, id);
-    assert!(control.logout().await?.session_rejected);
-    assert!(tls_peer
-        .observations()?
-        .iter()
-        .any(|r| r["operation"] == "bindRequest"
-            && r["encrypted"] == true
-            && r["result_code"] == 0));
-    tls_peer.stop()?;
-
-    let mut peer = ldap_service::LdapService::start_public_starttls(&starttls_root, &manifest)?;
-    core.set_gui_auth_mode(&GuiAuthMode::Static, Duration::from_secs(10))
-        .await?;
-    let host = peer
-        .address
-        .replacen("127.0.0.1:", "ldap.localhost.direct:", 1);
+        assert_eq!(control.system_status().await?.device_id, id);
+        assert!(control.logout().await?.session_rejected);
+        assert!(tls_peer
+            .observations()?
+            .iter()
+            .any(|r| r["operation"] == "bindRequest"
+                && r["encrypted"] == true
+                && r["result_code"] == 0));
+        core.set_gui_auth_mode(&GuiAuthMode::Static, Duration::from_secs(10))
+            .await?;
+    }
+    let host = peer.address.replacen("127.0.0.1:", host, 1);
     assert!(
         core.client()
             .update_ldap_configuration(
                 &LdapPatch::default()
+                    .bind_dn("uid=%s,dc=example,dc=test")
                     .address(host)
-                    .transport(LdapTransport::StartTls)
+                    .transport(transport.clone())
                     .insecure_skip_verify(false)
             )
             .await?
@@ -221,9 +206,11 @@ async fn native_trusted_ca_starttls_refusal_preserves_strict_policy_and_never_se
     .await;
     denied(result);
     let observed = peer.observations()?;
-    assert!(observed
-        .iter()
-        .any(|r| r["operation"] == "startTls" && r["result_code"] == 0));
+    if transport == LdapTransport::StartTls {
+        assert!(observed
+            .iter()
+            .any(|r| r["operation"] == "startTls" && r["result_code"] == 0));
+    }
     assert!(observed
         .iter()
         .any(|r| r["operation"] == "tlsHandshakeRejected"));
@@ -231,7 +218,7 @@ async fn native_trusted_ca_starttls_refusal_preserves_strict_policy_and_never_se
         .iter()
         .any(|r| r["operation"] == "tlsHandshake" || r["operation"] == "bindRequest"));
     let policy = core.client().ldap_configuration().await?;
-    assert!(!policy.insecure_skip_verify && policy.transport == LdapTransport::StartTls);
+    assert!(!policy.insecure_skip_verify && policy.transport == transport);
     assert_eq!(core.client().system_status().await?.device_id, id);
     assert_eq!(
         std::fs::read(&sentinel)?,
@@ -239,27 +226,233 @@ async fn native_trusted_ca_starttls_refusal_preserves_strict_policy_and_never_se
     );
     let exit = core.shutdown(Duration::from_secs(10)).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
-    let diagnostic = String::from_utf8_lossy(exit.diagnostic.body_bytes());
-    assert!(
-        diagnostic.contains("either ServerName or InsecureSkipVerify must be specified"),
-        "strict StartTLS must preserve the specific native missing-server-name refusal"
-    );
+    if transport == LdapTransport::StartTls {
+        let diagnostic = String::from_utf8_lossy(exit.diagnostic.body_bytes());
+        assert!(
+            diagnostic.contains("either ServerName or InsecureSkipVerify must be specified"),
+            "strict StartTLS must preserve the specific native missing-server-name refusal"
+        );
+    }
+    Ok(())
+}
+
+fn starttls_evidence(control: bool) -> serde_json::Value {
+    serde_json::json!({
+        "same_certificate_strict_ldaps_control_login":control,
+        "matching_hostname_and_chain_verification_enabled":true,
+        "native_starttls_extended_operation_accepted":true,
+        "native_missing_server_name_refusal_preserved":true,
+        "no_tls_handshake_or_bind_credentials_after_starttls":true,
+        "no_implicit_bypass_or_downgrade":true,
+        "api_management_identity_and_sentinel_retained":true,
+        "normal_owned_tree_and_state_exit":true,"private_peer_and_files_removed":true,
+        "system_trust_mutations":0
+    })
+}
+
+#[tokio::test]
+async fn live_public_ca_ldap_verifies_chain_hostname_password_and_exact_cleanup() -> TestResult {
+    let manifest = require_private_fixture()?;
+    let owned = tempfile::Builder::new().prefix("vs-ldap-live-").tempdir()?;
+    let root = owned.path();
+    private_fixture_directory::protect_directory(root)?;
+    let dir = root.join("peer");
+    std::fs::create_dir(&dir)?;
+    let mut peer = LdapService::start_public_tls(&dir, &manifest)?;
+    positive(root, &peer, "ldap.localhost.direct:").await?;
     peer.stop()?;
-    std::fs::remove_dir_all(&root)?;
-    assert!(!root.exists());
+    owned.close()?;
+    println!("native_ldap_trusted_ca_effects=12 strict_chain_and_hostname=true bypass=false private_peer_and_files_removed=true system_trust_mutations=0");
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_public_ca_starttls_refusal_preserves_strict_policy_and_never_sends_bind_credentials(
+) -> TestResult {
+    let manifest = require_private_fixture()?;
+    let owned = tempfile::Builder::new()
+        .prefix("vs-ldap-lstls-")
+        .tempdir()?;
+    let root = owned.path();
+    private_fixture_directory::protect_directory(root)?;
+    std::fs::create_dir(root.join("control"))?;
+    std::fs::create_dir(root.join("peer"))?;
+    let mut control = LdapService::start_public_tls(&root.join("control"), &manifest)?;
+    let mut peer = LdapService::start_public_starttls(&root.join("peer"), &manifest)?;
+    refusal(
+        root,
+        &peer,
+        Some(&control),
+        "ldap.localhost.direct:",
+        LdapTransport::StartTls,
+    )
+    .await?;
+    control.stop()?;
+    peer.stop()?;
+    owned.close()?;
     println!(
         "native strict StartTLS boundary evidence: {}",
-        serde_json::json!({
-            "same_certificate_strict_ldaps_control_login":true,
-            "matching_hostname_and_chain_verification_enabled":true,
-            "native_starttls_extended_operation_accepted":true,
-            "native_missing_server_name_refusal_preserved":true,
-            "no_tls_handshake_or_bind_credentials_after_starttls":true,
-            "no_implicit_bypass_or_downgrade":true,
-            "api_management_identity_and_sentinel_retained":true,
-            "normal_owned_tree_and_state_exit":true,"private_peer_and_files_removed":true,
-            "system_trust_mutations":0
-        })
+        starttls_evidence(true)
+    );
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn offline_strict_ldaps_rejects_untrusted_private_ca_chain() -> TestResult {
+    let owned = tempfile::Builder::new().prefix("vs-ldap-off-").tempdir()?;
+    let root = owned.path();
+    private_fixture_directory::protect_directory(root)?;
+    let dir = root.join("peer");
+    std::fs::create_dir(&dir)?;
+    let mut peer = LdapService::start_private_ca_tls(&dir)?;
+    let result = refusal(root, &peer, None, "localhost:", LdapTransport::Tls).await;
+    peer.stop()?;
+    result?;
+    owned.close()?;
+    println!(
+        "offline LDAPS evidence: {}",
+        serde_json::json!({"strict_ldaps_positive_verified_here":false,"untrusted_private_ca_strict_refusal":true,"no_bind_credentials_sent":true,"system_trust_mutations":0})
+    );
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn offline_strict_starttls_refusal_preserves_strict_policy_without_public_ca() -> TestResult {
+    let owned = tempfile::Builder::new().prefix("vs-ldap-stls-").tempdir()?;
+    let root = owned.path();
+    private_fixture_directory::protect_directory(root)?;
+    let dir = root.join("peer");
+    std::fs::create_dir(&dir)?;
+    let mut peer = LdapService::start_private_ca_starttls(&dir)?;
+    let result = refusal(root, &peer, None, "localhost:", LdapTransport::StartTls).await;
+    peer.stop()?;
+    result?;
+    owned.close()?;
+    println!("offline StartTLS evidence: {}", starttls_evidence(false));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn offline_private_ca_ldaps_verifies_chain_hostname_password_and_exact_cleanup() -> TestResult
+{
+    const TEST: &str =
+        "offline_private_ca_ldaps_verifies_chain_hostname_password_and_exact_cleanup";
+    if let Some(path) = std::env::var_os(WORKER) {
+        return linux_child(Path::new(&path), TEST, false).await;
+    }
+    let owned = tempfile::Builder::new().prefix("vs-ldap-ca-").tempdir()?;
+    let root = owned.path();
+    private_fixture_directory::protect_directory(root)?;
+    let dir = root.join("peer");
+    std::fs::create_dir(&dir)?;
+    let mut peer = LdapService::start_private_ca_tls(&dir)?;
+    let result = linux_parent(root, TEST, &peer, None);
+    peer.stop()?;
+    result?;
+    owned.close()?;
+    println!(
+        "offline LDAPS evidence: {}",
+        serde_json::json!({"strict_ldaps_positive_verified_here":true,"trust_mechanism":"ssl_cert_file_env","system_trust_mutations":0})
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn offline_private_ca_starttls_refusal_with_same_certificate_ldaps_control() -> TestResult {
+    const TEST: &str = "offline_private_ca_starttls_refusal_with_same_certificate_ldaps_control";
+    if let Some(path) = std::env::var_os(WORKER) {
+        return linux_child(Path::new(&path), TEST, true).await;
+    }
+    let owned = tempfile::Builder::new().prefix("vs-ldap-stls-").tempdir()?;
+    let root = owned.path();
+    private_fixture_directory::protect_directory(root)?;
+    let dir = root.join("peer");
+    std::fs::create_dir(&dir)?;
+    let shared = ldap_service::issue_shared_private_ca_bundle(&root.join("shared-tls"))?;
+    let control_dir = root.join("control");
+    std::fs::create_dir(&control_dir)?;
+    let mut control = LdapService::start_shared_private_ca(&control_dir, "tls", &shared)?;
+    let mut peer = LdapService::start_shared_private_ca(&dir, "starttls", &shared)?;
+    assert_eq!(control.ca_sha256, peer.ca_sha256);
+    assert_eq!(control.leaf_sha256, peer.leaf_sha256);
+    let result = linux_parent(root, TEST, &peer, Some(&control));
+    control.stop()?;
+    peer.stop()?;
+    result?;
+    owned.close()?;
+    let mut evidence = starttls_evidence(true);
+    evidence["same_ca_and_leaf_fingerprint_verified"] = true.into();
+    println!("offline StartTLS evidence: {evidence}");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+const WORKER: &str = "VERYSYNC_LDAP_WORKER";
+#[cfg(target_os = "linux")]
+fn linux_parent(
+    root: &Path,
+    test: &str,
+    peer: &LdapService,
+    control: Option<&LdapService>,
+) -> TestResult {
+    let empty = root.join("empty-ca-dir");
+    std::fs::create_dir(&empty)?;
+    private_fixture_directory::protect_directory(&empty)?;
+    isolated_case_child::handoff(
+        root,
+        &serde_json::json!({"peer":peer.handoff(),"control":control.map(LdapService::handoff)}),
+    )?;
+    let receipt = isolated_case_child::exact(
+        test,
+        WORKER,
+        root,
+        &[
+            (
+                "SSL_CERT_FILE",
+                peer.ca_cert.as_deref().ok_or("missing LDAP CA")?,
+            ),
+            ("SSL_CERT_DIR", &empty),
+        ],
+        "LDAP child receipt: ",
+    )?;
+    if receipt != serde_json::json!({"verified":test}) {
+        return Err("incorrect LDAP receipt".into());
+    }
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+async fn linux_child(root: &Path, test: &str, starttls: bool) -> TestResult {
+    let ca = root
+        .join(if starttls { "shared-tls" } else { "peer" })
+        .join("private-ca.pem");
+    let empty = root.join("empty-ca-dir");
+    if std::env::var_os("SSL_CERT_DIR").as_deref() != Some(empty.as_os_str())
+        || std::fs::read_dir(empty)?.next().is_some()
+    {
+        return Err("expected empty CA directory".into());
+    }
+    let data = isolated_case_child::read_handoff(root, "SSL_CERT_FILE", &ca)?;
+    let peer = LdapService::from_handoff(&root.join("peer"), &data["peer"])?;
+    if starttls {
+        let control = LdapService::from_handoff(&root.join("control"), &data["control"])?;
+        refusal(
+            root,
+            &peer,
+            Some(&control),
+            "localhost:",
+            LdapTransport::StartTls,
+        )
+        .await?;
+    } else {
+        positive(root, &peer, "localhost:").await?;
+    }
+    println!(
+        "LDAP child receipt: {}",
+        serde_json::json!({"verified":test})
     );
     Ok(())
 }

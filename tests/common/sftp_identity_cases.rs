@@ -1,12 +1,6 @@
 //! Synthetic server-key observations in a fresh test subprocess, never host trust.
 use super::{execute, options, storage_service, TestResult};
-use std::{
-    fs::File,
-    io::Write,
-    path::Path,
-    process::Command,
-    time::{Duration, Instant},
-};
+use std::{path::Path, process::Command, time::Duration};
 use verysync_sidecar::{
     CreateLocalSyncJob, Error, LocalSyncMode, ManagedInstance, StorageEndpoint, StorageProtocol,
     TargetPath,
@@ -14,7 +8,7 @@ use verysync_sidecar::{
 
 const WORKER: &str = "VERYSYNC_SYNTHETIC_SFTP_IDENTITY_WORKER";
 const TEST: &str = "public_sftp_server_identity_reports_actual_wrong_and_matching_host_policies";
-const RECEIPT: &str = "public SFTP server identity boundary evidence: ";
+const RECEIPT: &str = "SFTP child receipt: ";
 
 fn public_key(path: &Path) -> TestResult<String> {
     let python = std::env::var_os("VERYSYNC_STORAGE_TEST_PYTHON")
@@ -179,66 +173,32 @@ pub async fn run() -> TestResult {
         .prefix("vs-sftp-host-")
         .tempdir()?
         .keep();
+    super::private_fixture_directory::protect_directory(&root)?;
     std::fs::write(
         root.join("owned-worker-marker"),
         b"owned synthetic SFTP worker",
     )?;
-    // Set policy only on a new child. Never mutate this process's environment,
-    // the controller's SSH files, or the environment of unrelated tests.
-    let stdout_path = root.join("worker.stdout.log");
-    let stderr_path = root.join("worker.stderr.log");
-    let mut child = Command::new(std::env::current_exe()?)
-        .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
-        .env(WORKER, &root)
-        .env(
+    let receipt = super::isolated_case_child::exact(
+        TEST,
+        WORKER,
+        &root,
+        &[(
             "RCLONE_SFTP_KNOWN_HOSTS_FILE",
-            root.join("explicit-known-hosts"),
-        )
-        .stdout(File::create(&stdout_path)?)
-        .stderr(File::create(&stderr_path)?)
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            return Err(
-                "owned SFTP identity worker exceeded its explicit 120-second deadline".into(),
-            );
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    for path in [&stdout_path, &stderr_path] {
-        if std::fs::metadata(path)?.len() > 1024 * 1024 {
-            return Err("owned SFTP worker diagnostic output exceeded its bound".into());
-        }
-    }
-    let stdout = std::fs::read_to_string(&stdout_path)?;
-    std::io::stdout().write_all(stdout.as_bytes())?;
-    std::io::stderr().write_all(&std::fs::read(&stderr_path)?)?;
-    assert!(status.success(), "owned SFTP identity worker failed");
-    let receipts: Vec<_> = stdout
-        .lines()
-        .filter_map(|line| {
-            line.find(RECEIPT)
-                .map(|offset| &line[offset + RECEIPT.len()..])
-        })
-        .collect();
-    assert_eq!(
-        receipts.len(),
-        1,
-        "exactly one actual native receipt required"
-    );
-    let receipt: serde_json::Value = serde_json::from_str(receipts[0])?;
+            &root.join("explicit-known-hosts"),
+        )],
+        RECEIPT,
+    )?;
     assert_eq!(
         receipt["records"].as_array().ok_or("records absent")?.len(),
         2
     );
     assert_eq!(receipt["peer_stopped"], true);
     assert_eq!(receipt["explicit_trust_file_removed"], true);
-    std::fs::remove_dir_all(root)?;
+    super::private_fixture_directory::remove_owned_private_directory(
+        &root,
+        &std::env::temp_dir(),
+        "vs-sftp-host-",
+    )?;
+    println!("public SFTP server identity boundary evidence: {receipt}");
     Ok(())
 }

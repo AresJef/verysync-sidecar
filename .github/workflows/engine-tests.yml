@@ -2,11 +2,6 @@ name: Engine fixture
 
 on:
   workflow_dispatch:
-    inputs:
-      probe_live_upgrade_metadata:
-        description: 'Run on-demand live upgrades.verysync.cn probe instead of controlled loopback metadata'
-        type: boolean
-        default: false
   pull_request:
     paths-ignore: ['docs/**', '**/*.md']
 
@@ -87,7 +82,6 @@ jobs:
           python -m unittest discover -s scripts/tests -p test_prepare_test_engine.py
           python -m unittest discover -s scripts/tests -p test_prepare_test_examples.py
           python -m unittest discover -s scripts/tests -p test_run_isolated_engine_tests.py
-          python -m unittest discover -s scripts/tests -p test_ldap_tls_fixture.py
       - name: Install native Rust toolchain
         run: rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
       - name: Record compiler identity
@@ -115,9 +109,9 @@ jobs:
         run: >-
           python scripts/prepare-storage-test-environment.py
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
-      - name: Prepare private LDAP trust
-        if: matrix.ldap_tls
-        run: python scripts/prepare-ldap-tls-fixture.py prepare --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV"
+      - name: Check LDAP certificate contracts with private peer tools
+        if: matrix.storage_peer && matrix.test_examples
+        run: '"$VERYSYNC_STORAGE_TEST_PYTHON" -B -m unittest discover -s scripts/tests -p test_ldap_tls_fixture.py'
       - name: Prepare examples
         if: matrix.test_examples
         run: python scripts/prepare-test-examples.py --toolchain "$TEST_TOOLCHAIN" --github-env "$GITHUB_ENV"
@@ -159,16 +153,12 @@ jobs:
       - name: Verify native shard
         run: >-
           python -B .github/scripts/run-native-shard.py --platform "${{ matrix.package }}" --shard "${{ matrix.shard }}"
-          ${{ github.event_name == 'workflow_dispatch' && inputs.probe_live_upgrade_metadata && matrix.shard == 'external-egress' && '--live-upgrade-metadata' || '' }}
       - name: Check owned engine cleanup
         if: always()
         run: python scripts/prepare-test-engine.py check-cleanup
       - name: Check previous engine cleanup
         if: always() && matrix.upgrade_source
         run: python scripts/prepare-test-engine.py check-cleanup --upgrade-source
-      - name: Remove private LDAP trust
-        if: always() && matrix.ldap_tls
-        run: python scripts/prepare-ldap-tls-fixture.py cleanup --parent "$RUNNER_TEMP"
       - name: Remove the short private Unix socket directory
         if: always() && env.VERYSYNC_SHORT_TMPDIR != ''
         shell: bash

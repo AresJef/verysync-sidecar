@@ -1,4 +1,7 @@
 //! Exact retained child for a test-only TLS origin and private authenticated proxies.
+#[allow(clippy::duplicate_mod)] // Also compiled without LDAP by the control reliability target.
+#[path = "private_fixture_directory.rs"]
+mod privacy;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -33,6 +36,7 @@ impl ManagementService {
 
     fn start_fixture(root: &Path, backend_port: u16, native_ca: Option<&str>) -> TestResult<Self> {
         std::fs::create_dir(root)?;
+        privacy::protect_directory(root)?;
         let python = std::env::var_os("VERYSYNC_STORAGE_TEST_PYTHON")
             .ok_or("explicit private management test Python required")?;
         let mut random = [0; 24];
@@ -102,6 +106,8 @@ impl ManagementService {
         if ready["ready"] != true || ready["loopback_only"] != true {
             return Err("management peer readiness differs".into());
         }
+        privacy::verify_private_directory(root)?;
+        privacy::verify_private_file(&root.join("server.key"))?;
         service.python_platform = ready["python_platform"]
             .as_str()
             .ok_or("management peer platform absent")?

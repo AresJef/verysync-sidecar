@@ -18,6 +18,7 @@ def main():
     parser.add_argument("action", choices=["prepare", "cleanup"])
     parser.add_argument("--parent", type=Path, required=True)
     parser.add_argument("--github-env", type=Path)
+    parser.add_argument("--expected-leaf-sha256")
     args = parser.parse_args()
     if args.action == "cleanup":
         path = os.environ.get("VERYSYNC_TEST_LDAP_TLS_MANIFEST")
@@ -27,7 +28,7 @@ def main():
         return 0
     if args.github_env is None:
         raise ValueError("explicit environment output required")
-    path = fixture.prepare(args.parent)
+    path = fixture.prepare(args.parent, expected_leaf_sha256=args.expected_leaf_sha256)
     if "\n" in str(path) or "\r" in str(path):
         fixture.cleanup(path, args.parent)
         raise ValueError("fixture path cannot contain environment separators")
@@ -37,7 +38,7 @@ def main():
     except BaseException:
         fixture.cleanup(path, args.parent)
         raise
-    print("Prepared pinned public-CA loopback TLS fixture; keys remain private; system trust unchanged")
+    print("Prepared validated public-CA loopback TLS fixture; keys remain private; system trust unchanged")
     return 0
 
 

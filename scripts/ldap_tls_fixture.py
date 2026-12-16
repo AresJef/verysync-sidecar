@@ -13,21 +13,31 @@ import tempfile
 import urllib.request
 import urllib.parse
 import zipfile
+import stat
+import csv
+import unicodedata
+from datetime import datetime, timezone
+from private_tls_fixture import write_private
+
+SCOPE = "synthetic loopback development only; never publish keys"
+README_HOSTS = {"raw.githubusercontent.com"}
+BUNDLE_HOSTS = {"get.localhost.direct", "aka.re"}
 
 HOSTNAME = "ldap.localhost.direct"
 SOURCE = "https://github.com/Upinel/localhost.direct"
 README_URL = "https://raw.githubusercontent.com/Upinel/localhost.direct/master/README.md"
-README_SHA256 = "5fd457cf93ddc050df0584883257aeb000ec8565c968ba7104994d840d1110c8"
 # Canonical destination of the publisher's documented short download link.
 BUNDLE_URL = "https://get.localhost.direct/localhost.direct.OP.zip"
-BUNDLE_SHA256 = "775a3517f5c7c1b62165d72dff98e092b432502d454a0dcd687b2463c2832ad8"
-LEAF_SHA256 = "a747b1c21a3f5269462e0c005b41f32dbca8e5da59f20f879380e26bc03af2d7"
 FILES = {"certificate-chain.pem", "private-key.pem", "manifest.json"}
+
+
+def linked(path):
+    return path.is_symlink() or bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
 
 
 def read_bounded(path, limit):
     path = Path(path)
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+    if linked(path) or not path.is_file() or path.stat().st_size > limit:
         raise ValueError("bounded regular private fixture file required")
     with path.open("rb") as source:
         value = source.read(limit + 1)
@@ -57,25 +67,42 @@ def check_dns():
 
 
 class DownloadPolicy(urllib.request.HTTPRedirectHandler):
+    def __init__(self, hosts):
+        super().__init__()
+        self.hosts = hosts
+
+    def validate(self, url):
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "https" or parsed.hostname not in self.hosts or parsed.username is not None:
+            raise ValueError("unexpected development-fixture URL")
+
     def redirect_request(self, request, response, code, message, headers, new_url):
-        parsed = urllib.parse.urlsplit(new_url)
-        if parsed.scheme != "https" or parsed.hostname not in {"aka.re", "get.localhost.direct"}:
-            raise ValueError("unexpected development-fixture redirect")
+        self.validate(new_url)
         return super().redirect_request(request, response, code, message, headers, new_url)
 
 
-def download(url, digest, limit):
-    opener = urllib.request.build_opener(DownloadPolicy())
+def download(url, limit, allowed_hosts):
+    policy = DownloadPolicy(allowed_hosts)
+    policy.validate(url)
+    opener = urllib.request.build_opener(policy)
     request = urllib.request.Request(url, headers={"User-Agent": "verysync-sidecar-ci-fixture/1.0"})
     with opener.open(request, timeout=20) as response:
         value = response.read(limit + 1)
-    if len(value) > limit or hashlib.sha256(value).hexdigest() != digest:
-        raise ValueError("pinned development fixture changed; review the publisher's current bundle explicitly")
+    if len(value) > limit:
+        raise ValueError("oversize development fixture")
+    return value, hashlib.sha256(value).hexdigest()
+
+
+def digest(value):
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        raise ValueError("expected lowercase SHA-256")
     return value
 
 
-def select_pair(bundle, password):
-    from datetime import datetime, timezone
+def select_pair(bundle, password, expected_leaf_sha256=None):
+    if expected_leaf_sha256 is not None:
+        digest(expected_leaf_sha256)
+    from cryptography.x509.oid import ExtendedKeyUsageOID
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
 
@@ -99,13 +126,19 @@ def select_pair(bundle, password):
     now = datetime.now(timezone.utc)
     for chain in certificates:
         for leaf in chain:
-            if leaf.fingerprint(hashes.SHA256()).hex() != LEAF_SHA256:
+            fingerprint = leaf.fingerprint(hashes.SHA256()).hex()
+            if expected_leaf_sha256 is not None and fingerprint != expected_leaf_sha256:
                 continue
-            if not leaf.not_valid_before_utc <= now < leaf.not_valid_after_utc:
-                raise ValueError("pinned LDAP development certificate expired or is not yet valid")
-            names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-            if "*.localhost.direct" not in names.get_values_for_type(x509.DNSName):
-                raise ValueError("pinned LDAP development certificate hostname differs")
+            if leaf.issuer == leaf.subject or not leaf.not_valid_before_utc <= now < leaf.not_valid_after_utc:
+                continue
+            extensions = {type(ext.value): ext.value for ext in leaf.extensions}
+            names = extensions.get(x509.SubjectAlternativeName)
+            if not names or not set(names.get_values_for_type(x509.DNSName)) & {HOSTNAME, "*.localhost.direct"}:
+                continue
+            constraints = extensions.get(x509.BasicConstraints)
+            usage = extensions.get(x509.ExtendedKeyUsage)
+            if (constraints and constraints.ca) or (usage is not None and ExtendedKeyUsageOID.SERVER_AUTH not in usage):
+                continue
             for key in keys:
                 if public(key.public_key()) == public(leaf.public_key()):
                     # The bundle contains leaf-only and chain-only files too.
@@ -120,46 +153,52 @@ def select_pair(bundle, password):
                         ordered[-1].verify_directly_issued_by(issuer)
                         if issuer in ordered or len(ordered) >= 6:
                             raise ValueError("unexpected development certificate chain")
-                        if issuer.subject == issuer.issuer:
-                            break
+                        if not issuer.not_valid_before_utc <= now < issuer.not_valid_after_utc:
+                            raise ValueError("issuer outside validity interval")
+                        for ext in issuer.extensions:
+                            if isinstance(ext.value, x509.BasicConstraints) and not ext.value.ca:
+                                raise ValueError("issuer is not a CA")
                         ordered.append(issuer)
                     if len(ordered) < 2:
                         raise ValueError("public CA intermediate chain is absent")
                     return (b"".join(item.public_bytes(serialization.Encoding.PEM) for item in ordered),
                             key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                              serialization.NoEncryption()), leaf.not_valid_after_utc.isoformat())
-    raise ValueError("pinned valid certificate and matching private key were not found")
+                                              serialization.NoEncryption()), fingerprint, leaf.not_valid_after_utc.isoformat())
+    raise ValueError("valid certificate and matching private key were not found")
 
 
-def write_private(path, content):
-    with Path(path).open("xb") as output:
-        os.chmod(path, 0o600)
-        output.write(content)
-
-
-def load_manifest(path):
-    path = Path(path)
-    if not path.is_absolute() or path.name != "manifest.json" or path.parent.is_symlink():
+def receipt(path):
+    if not path.is_absolute() or path.name != "manifest.json" or linked(path.parent):
         raise ValueError("explicit absolute private TLS manifest required")
     value = json.loads(read_bounded(path, 4096))
     expected = {"hostname": HOSTNAME, "certificate": "certificate-chain.pem",
-                "private_key": "private-key.pem", "leaf_sha256": LEAF_SHA256,
-                "bundle_sha256": BUNDLE_SHA256, "source": SOURCE}
-    if any(value.get(key) != item for key, item in expected.items()):
+                "private_key": "private-key.pem", "source": SOURCE, "scope": SCOPE}
+    if not isinstance(value, dict) or any(value.get(key) != item for key, item in expected.items()):
         raise ValueError("private TLS fixture manifest identity differs")
-    certificate = read_bounded(path.parent / expected["certificate"], 65536)
-    private_key = read_bounded(path.parent / expected["private_key"], 16384)
+    for key in ("leaf_sha256", "bundle_sha256"):
+        digest(value.get(key))
+    if datetime.fromisoformat(str(value.get("not_after"))).tzinfo is None:
+        raise ValueError("expected explicit certificate expiry")
+    return value
+
+
+def load_manifest(path, *, expected_leaf_sha256=None):
+    path = Path(path)
+    value = receipt(path)
+    certificate = read_bounded(path.parent / value["certificate"], 65536)
+    private_key = read_bounded(path.parent / value["private_key"], 16384)
     # Recheck the exact leaf, validity and key match on every peer launch.
-    from datetime import datetime, timezone
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes
     leaf = x509.load_pem_x509_certificate(certificate)
-    if leaf.fingerprint(hashes.SHA256()).hex() != LEAF_SHA256:
+    if (leaf.fingerprint(hashes.SHA256()).hex() != value["leaf_sha256"]
+            or leaf.not_valid_after_utc.isoformat() != value["not_after"]
+            or (expected_leaf_sha256 is not None and digest(expected_leaf_sha256) != value["leaf_sha256"])):
         raise ValueError("private TLS certificate identity differs")
     if not leaf.not_valid_before_utc <= datetime.now(timezone.utc) < leaf.not_valid_after_utc:
-        raise ValueError("pinned TLS fixture is outside its validity interval")
+        raise ValueError("private TLS fixture is outside its validity interval")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(path.parent / expected["certificate"], path.parent / expected["private_key"])
+    context.load_cert_chain(path.parent / value["certificate"], path.parent / value["private_key"])
     return value, certificate, private_key
 
 
@@ -167,30 +206,37 @@ def publisher_password(readme):
     section = re.search(r"(?ms)^### [^\n]*B\. Public CA Certificate[^\n]*\n(.*?)(?=^### |\Z)", readme)
     if section is None:
         raise ValueError("publisher's explicit public-CA section is absent")
-    match = re.search(r"^Password:\s*(.+)$", section[1], re.MULTILINE)
+    match = re.search(r"^Password: *(.+)$", section[1], re.MULTILINE)
     if match is None:
         raise ValueError("publisher's explicit development password is absent")
-    return match[1].strip().strip("*`\"'").encode("utf-8")
+    raw = match[1].strip(" ").strip("*`\"'")
+    if not 1 <= len(raw.encode()) <= 128 or any(unicodedata.category(c) == "Cc" for c in raw):
+        raise ValueError("invalid development password")
+    return raw.encode()
 
 
-def prepare(parent):
+def prepare(parent, *, expected_leaf_sha256=None):
+    if expected_leaf_sha256 is not None:
+        digest(expected_leaf_sha256)
     print("private_ldap_tls_preparation_stage=dns", flush=True)
     check_dns()
-    print("private_ldap_tls_preparation_stage=pinned_publisher_metadata", flush=True)
-    readme = download(README_URL, README_SHA256, 32768).decode("utf-8")
+    print("private_ldap_tls_preparation_stage=publisher_metadata", flush=True)
+    readme = download(README_URL, 32768, README_HOSTS)[0].decode("utf-8")
     password = publisher_password(readme)
-    print("private_ldap_tls_preparation_stage=pinned_certificate_bundle", flush=True)
-    bundle = download(BUNDLE_URL, BUNDLE_SHA256, 1048576)
-    certificate, private_key, expiry = select_pair(bundle, password)
+    print("private_ldap_tls_preparation_stage=certificate_bundle", flush=True)
+    bundle, bundle_hash = download(BUNDLE_URL, 1048576, BUNDLE_HOSTS)
+    certificate, private_key, leaf_hash, expiry = select_pair(bundle, password, expected_leaf_sha256)
     print("private_ldap_tls_preparation_stage=validated_certificate_and_key", flush=True)
     root = Path(tempfile.mkdtemp(prefix="vs-public-ldap-tls-", dir=Path(parent).resolve(strict=True)))
-    os.chmod(root, 0o700)
     try:
+        sid = protect(root)
         write_private(root / "certificate-chain.pem", certificate)
         write_private(root / "private-key.pem", private_key)
+        if sid:
+            verify_acl(root / "private-key.pem", sid, False)
         manifest = {"hostname": HOSTNAME, "certificate": "certificate-chain.pem", "private_key": "private-key.pem",
-                    "leaf_sha256": LEAF_SHA256, "bundle_sha256": BUNDLE_SHA256, "source": SOURCE,
-                    "not_after": expiry, "scope": "synthetic loopback development only; never publish keys"}
+                    "leaf_sha256": leaf_hash, "bundle_sha256": bundle_hash, "source": SOURCE,
+                    "not_after": expiry, "scope": SCOPE}
         write_private(root / "manifest.json", (json.dumps(manifest) + "\n").encode())
         load_manifest(root / "manifest.json")
     except BaseException:
@@ -204,13 +250,87 @@ def prepare(parent):
 def cleanup(manifest, parent):
     manifest = Path(manifest)
     root = manifest.parent
-    if (not manifest.is_absolute() or manifest.name != "manifest.json" or root.is_symlink()
+    if (not manifest.is_absolute() or manifest.name != "manifest.json" or linked(root)
             or root.parent.resolve(strict=True) != Path(parent).resolve(strict=True)
             or not root.name.startswith("vs-public-ldap-tls-")):
         raise ValueError("cleanup is restricted to an exact prepared private fixture directory")
-    load_manifest(manifest)
+    receipt(manifest)
     if {item.name for item in root.iterdir()} != FILES:
         raise ValueError("unexpected private fixture content; refusing cleanup")
+    if any(linked(item) or not item.is_file() for item in root.iterdir()):
+        raise ValueError("unexpected private fixture member")
     for name in FILES:
         (root / name).unlink()
     root.rmdir()
+
+
+def protect(root):
+    if linked(root) or not root.is_dir() or any(root.iterdir()):
+        raise ValueError("fresh ordinary directory required")
+    if os.name != "nt":
+        root.chmod(0o700)
+        metadata = root.lstat()
+        if stat.S_IMODE(metadata.st_mode) != 0o700 or metadata.st_uid != os.geteuid():
+            raise ValueError("private owner directory required")
+        return None
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    identity = subprocess.check_output([system / "whoami.exe", "/user", "/fo", "csv", "/nh"],
+                                       timeout=10).decode("ascii", errors="replace")
+    sid = next(csv.reader(identity.splitlines()))[-1]
+    if not re.fullmatch(r"S-1-(?:[0-9]+-)+[0-9]+", sid):
+        raise ValueError("invalid Windows user SID")
+    for args in [["/reset"], ["/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F",
+                             "/grant:r", "*S-1-5-18:(OI)(CI)F"]]:
+        subprocess.run([system / "icacls.exe", root, *args], check=True, timeout=10,
+                       stdout=subprocess.DEVNULL)
+    verify_acl(root, sid, True)
+    return sid
+
+
+def verify_acl(path, owner, require_protected):
+    import ctypes as c
+    if linked(path):
+        raise ValueError("unexpected reparse point")
+    api = c.WinDLL("advapi32", use_last_error=True)
+    free = c.WinDLL("kernel32").LocalFree
+    free.argtypes = [c.c_void_p]
+    free.restype = c.c_void_p
+    acl, descriptor = c.c_void_p(), c.c_void_p()
+    allocated = []
+    try:
+        error = api.GetNamedSecurityInfoW(c.c_wchar_p(str(path)), 1, 4, None, None,
+                                          c.byref(acl), None, c.byref(descriptor))
+        if error:
+            raise c.WinError(error)
+        control, revision = c.c_ushort(), c.c_ulong()
+        if not api.GetSecurityDescriptorControl(descriptor, c.byref(control), c.byref(revision)):
+            raise c.WinError(c.get_last_error())
+        if require_protected and not control.value & 0x1000:
+            raise ValueError("unprotected fixture directory")
+        # ACL.AceCount is a WORD at byte four. Require precisely two full-access grants.
+        if not acl.value or c.c_ushort.from_address(acl.value + 4).value != 2:
+            raise ValueError("unexpected fixture readers")
+        for principal in (owner, "S-1-5-18"):
+            sid = c.c_void_p()
+            if not api.ConvertStringSidToSidW(c.c_wchar_p(principal), c.byref(sid)):
+                raise c.WinError(c.get_last_error())
+            allocated.append(sid)
+        seen = set()
+        for index in range(2):
+            ace = c.c_void_p()
+            if not api.GetAce(acl, index, c.byref(ace)):
+                raise c.WinError(c.get_last_error())
+            if (c.c_ubyte.from_address(ace.value).value != 0
+                    or c.c_ushort.from_address(ace.value + 2).value < 16
+                    or c.c_uint32.from_address(ace.value + 4).value != 0x001f01ff):
+                raise ValueError("unexpected fixture access mask")
+            principal = c.c_void_p(ace.value + 8)
+            if not api.IsValidSid(principal):
+                raise ValueError("invalid fixture SID")
+            seen.update(i for i, sid in enumerate(allocated) if api.EqualSid(principal, sid))
+        if seen != {0, 1}:
+            raise ValueError("unexpected fixture principals")
+    finally:
+        for pointer in [descriptor, *allocated]:
+            if pointer.value:
+                free(pointer)

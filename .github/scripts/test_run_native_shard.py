@@ -30,22 +30,55 @@ class NativeShards(unittest.TestCase):
     def cases(self, package, shard):
         return NATIVE.select(self.data, package, shard)[1]
 
-    def test_live_upgrade_feed_requires_manual_override(self):
+    def test_offline_only_and_private_interpreter(self):
         workflow = (NATIVE.ROOT / self.data["workflow"]).read_text()
-        self.assertIn("  workflow_dispatch:\n    inputs:\n      probe_live_upgrade_metadata:\n"
-                      "        description: 'Run on-demand live upgrades.verysync.cn probe instead of controlled loopback metadata'\n"
-                      "        type: boolean\n        default: false\n", workflow)
-        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.probe_live_upgrade_metadata "
-                      "&& matrix.shard == 'external-egress' && '--live-upgrade-metadata' || ''", workflow)
-        self.assertEqual(workflow.count("--live-upgrade-metadata"), 1)
+        source = Path(NATIVE.__file__).read_text()
+        for marker in ["probe_live_upgrade_metadata", "--live-upgrade-metadata",
+                       "ldap_tls", "Remove private LDAP trust"]:
+            self.assertNotIn(marker, workflow.replace("test_ldap_tls_fixture.py", "") + source + json.dumps(self.data))
+        self.assertEqual(workflow.count("test_ldap_tls_fixture.py"), 1)
+        self.assertLess(workflow.index("prepare-storage-test-environment.py"), workflow.index("test_ldap_tls_fixture.py"))
+        self.assertIn('"$VERYSYNC_STORAGE_TEST_PYTHON" -B -m unittest discover -s scripts/tests -p test_ldap_tls_fixture.py', workflow)
         for platform in self.data["platforms"]:
-            package = platform["package"]
-            live = NATIVE.select(self.data, package, "external-egress", live_upgrade_metadata=True)[1]
-            default = self.cases(package, "external-egress")
-            self.assertEqual(default[1]["args"], ["--serve-controlled-upgrade-metadata",
-                                                  "--serve-pinned-upgrade-archive"])
-            self.assertEqual(live[1]["args"], ["--allow-upgrade-metadata", "--serve-pinned-upgrade-archive"])
-            self.assertEqual(live[:1] + live[2:], default[:1] + default[2:])
+            cases = self.cases(platform["package"], "core-lifecycle")
+            ldap, = [c for c in cases if c["target"] == "ldap_trusted_ca_engine"]
+            self.assertEqual((ldap["test_filter"], ldap["expected_passed"]), ("offline_", 2))
+            linux = platform["os"] == "linux"
+            self.assertIn('"strict_ldaps_positive_verified_here":' + json.dumps(linux), ldap["witnesses"])
+            self.assertEqual(len(ldap.get("child_summaries", [])), 2 if linux else 0)
+
+    def test_dispatch_only_probes(self):
+        workflow = (NATIVE.ROOT / ".github/workflows/upstream-live-probes.yml").read_text()
+        self.assertIn("on:\n  workflow_dispatch:", workflow)
+        self.assertNotRegex(workflow, r"(?m)^  (push|pull_request|schedule):")
+        for marker in ["permissions:\n  contents: read", "max-parallel: 2", "]] || exit 1",
+                       "Select at least one probe", "Explicit tracker metadata permission required",
+                       "allow_official_tracker_metadata", "github.run_id", "cancel-in-progress: false",
+                       "persist-credentials: false", "if: always() && env.VERYSYNC_SHORT_TMPDIR"]:
+            self.assertIn(marker, workflow)
+        for action in re.findall(r"uses: (\S+)", workflow):
+            self.assertRegex(action, "@[a-f0-9]{40}$")
+        for marker in ["upload-artifact", "continue-on-error:"]:
+            self.assertNotIn(marker, workflow)
+        for kind in ["upgrade_metadata", "wallpaper", "official_tracker", "ldap_public_ca"]:
+            self.assertEqual(workflow.count("--verify-probe-log " + kind), 2)
+        for name in ["inputs.probe_upgrade_metadata", "inputs.probe_ldap_public_ca"]:
+            self.assertEqual(workflow.count("if: always() && " + name), 2)
+        self.assertNotIn("upstream-live-probes.yml", Path(NATIVE.__file__).with_name("publish-github-release.py").read_text())
+
+    def test_external_switches_fail_closed(self):
+        cases = self.cases(LINUX, "external-egress")
+        self.assertEqual([c["target"] for c in cases], ["download_engine", "upgrade_engine",
+                         "upgrade_receipt_contract", "upgrade_engine", "upgrade_engine", "wallpaper_engine"])
+        self.assertIn("native_wallpaper_source_denial_preserved=true source_bypass_not_enabled=true normal_owned_tree_exit=true",
+                      cases[-1]["witnesses"])
+        for flag in ["--allow-wallpaper-source", "--allow-wallpaper", "--allow-upgrade-metadata",
+                     "--allow-upgrade", "--allow-official-tracker", "--allow-official"]:
+            for case in cases:
+                with self.assertRaises(ValueError):
+                    NATIVE.validate_case(dict(case, args=[flag]), "external-egress", set())
+        with self.assertRaises(ValueError):
+            NATIVE.validate_case(dict(kind="official_tracker", target="network"), "external-egress", set())
 
     def test_controlled_upgrade_witness_is_mandatory(self):
         report = dict(controlled_upgrade_metadata_enabled=True, loopback_only=True,
@@ -169,8 +202,7 @@ class NativeShards(unittest.TestCase):
             self.assertEqual([c["kind"] for c in external[2:5]],
                              ["upgrade_http_consumer", "upgrade_recovery_consumer", "upgrade_blocked_cli"])
             self.assertEqual(external[4]["args"], ["--blocked-upgrade-check"])
-            self.assertEqual([c.get("args", []) for c in external[-3:]],
-                             [[], ["--allow-wallpaper-source"], ["--allow-official-tracker"]])
+            self.assertEqual(external[-1]["args"], [])
 
     def test_unknown_inputs_and_missing_switch(self):
         for package, shard in [("unknown", "config-sync"), (LINUX, "unknown")]:
@@ -187,7 +219,17 @@ class NativeShards(unittest.TestCase):
     def test_child_replay_cannot_replace_parent_or_supply_witness(self):
         child = "running 1 test\ntest inner ... child-marker\nok\n" + summary(1, filtered=10)
         start = "running 2 tests\ntest first ... \n" + child + "\nok\ntest second ... ok\n"
-        NATIVE.cargo_result(start + summary(2), {"child_summary": [1, 0, 0, 0, 10]})
+        case = {"child_summaries": [dict(parent="first", child="inner", status="ok", summary=[1, 0, 0, 0, 10])]}
+        NATIVE.cargo_result(start + summary(2), case)
+        second = child.replace("inner", "another")
+        both = start.replace("second ... ok", "second ... \n" + second + "\nok")
+        pair = {"child_summaries": case["child_summaries"] + [
+            dict(parent="second", child="another", status="ok", summary=[1, 0, 0, 0, 10])]}
+        NATIVE.cargo_result(both + summary(2), pair)
+        for changed in [start, both.replace("first", "second"), both.replace("inner", "wrong"),
+                        both.replace("another", "inner"), both.replace("child-marker\nok", "child-marker\nFAILED")]:
+            with self.assertRaises(ValueError):
+                NATIVE.cargo_result(changed + summary(2), pair)
         for end in ["", summary(1, failed=1), summary(0), summary(1), summary(2) + "\n" + summary(2)]:
             with self.assertRaises(ValueError):
                 NATIVE.cargo_result(start + end, {})
