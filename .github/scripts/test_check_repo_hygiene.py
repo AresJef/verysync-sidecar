@@ -298,7 +298,7 @@ PATH="$ORIGINAL_PATH" exec git "$@"
                 self.write("Cargo.toml", f'[package]\ninclude = ["{pattern}"]\n')
                 self.check("package-include")
 
-    def test_build_isolation(self):
+    def install_cargo_stub(self):
         cargo = self.parent / "cargo"
         cargo.write_text(f"#!{sys.executable}\n" + """
 import json, os, sys
@@ -312,6 +312,88 @@ print(json.dumps(data))
         self.env["PATH"] = str(self.parent) + os.pathsep + self.env["PATH"]
         self.env.pop("CARGO_BUILD_BUILD_DIR", None)
         self.env["TEST_TARGET"] = str(self.root / "target")
+        return cargo
+
+    def test_root_env_entries(self):
+        self.install_cargo_stub()
+        marker = "synthetic-env-marker"
+        env = self.root / ".env"
+        self.write(".env", marker)
+        self.write(".env.local", marker)
+        (self.root / ".env.bak").symlink_to("missing")
+        (self.root / ".ENV.dir").mkdir()
+        (self.root / ".env.link").symlink_to("Cargo.toml")
+        self.write(".environment", marker)
+        expected = [{"rule": "plaintext-env", "path": name} for name in
+                    (".ENV.dir", ".env", ".env.bak", ".env.link", ".env.local")]
+
+        def check_modes():
+            for args in ((), ("--check-workspace",)):
+                output = self.check("plaintext-env", *args)
+                self.assertNotIn(marker, output)
+                self.assertEqual(json.loads(output)["errors"], expected)
+
+        check_modes()
+        env.chmod(0o000)
+        try:
+            check_modes()
+        finally:
+            env.chmod(0o600)
+        env.unlink()
+        env.symlink_to("missing")
+        check_modes()
+
+    def test_private_tools_and_env_entries(self):
+        self.write("tools/keychain.py", "# private fixture")
+        self.write("tools/nested/.env", "nested fixture")
+        self.check()
+        self.write("tools/.env", "synthetic-env-marker")
+        self.write("tools/.env.bak", "synthetic-env-marker")
+
+        def check_entries():
+            output = self.check("plaintext-env")
+            self.assertNotIn("synthetic-env-marker", output)
+            self.assertEqual(json.loads(output)["errors"], [
+                {"rule": "plaintext-env", "path": "tools/.env"},
+                {"rule": "plaintext-env", "path": "tools/.env.bak"},
+            ])
+
+        check_entries()
+        env = self.root / "tools/.env"
+        env.unlink()
+        env.symlink_to("missing")
+        check_entries()
+
+    def test_workspace_tools(self):
+        self.install_cargo_stub()
+        tools = self.root / "tools"
+        self.write("tools/keychain.py", "# private fixture")
+        output = self.check("primary-workspace", "--check-workspace", "--primary-root", self.root)
+        self.assertEqual(json.loads(output)["errors"], [{"rule": "primary-workspace", "path": "."}])
+
+        def check_tools():
+            for args in ((), ("--primary-root", self.parent)):
+                output = self.check("private-tools-in-worktree", "--check-workspace", *args)
+                self.assertIn({"rule": "private-tools-in-worktree", "path": "tools"},
+                              json.loads(output)["errors"])
+                self.assertNotIn("plaintext-env", output)
+
+        check_tools()
+        tools.rename(self.parent / "outside")
+        tools.touch()
+        check_tools()
+        tools.unlink()
+        tools.symlink_to("missing")
+        check_tools()
+        tools.unlink()
+        (self.parent / "outside/.env").touch()
+        tools.symlink_to(self.parent / "outside")
+        check_tools()
+        self.env["TEST_TARGET"] = str(self.parent)
+        self.check("build-isolation", "--check-workspace")
+
+    def test_build_isolation(self):
+        cargo = self.install_cargo_stub()
         self.check(None, "--check-workspace")
         self.env["CARGO_BUILD_BUILD_DIR"] = ""
         self.check(None, "--check-workspace")
