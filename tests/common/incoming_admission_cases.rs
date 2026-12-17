@@ -304,14 +304,14 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
         let mut state =
             0x9e3779b97f4a7c15u64 ^ ((phase as u64 + 1).wrapping_mul(0xd1b54a32d192ed03));
         assert_ne!(state, 0);
-        for chunk in bytes.chunks_exact_mut(8) {
+        for chunk in bytes.as_chunks_mut::<8>().0 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             chunk.copy_from_slice(&state.to_le_bytes());
         }
         let mut current = std::collections::BTreeSet::new();
-        for chunk in bytes.chunks_exact(131072) {
+        for chunk in bytes.as_chunks::<131072>().0 {
             let digest: [u8; 32] = sha2::Sha256::digest(chunk).into();
             assert!(
                 !all_hashes.contains(&digest),

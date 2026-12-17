@@ -124,7 +124,10 @@ async fn start_authenticate_reuse_identity_and_reject_state_conflict() -> TestRe
         .read(true)
         .write(true)
         .open(path.join("verysync.lock"))?;
-    assert!(fs2::FileExt::try_lock_exclusive(&upstream_lock).is_err());
+    assert!(matches!(
+        upstream_lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
     let sample = path.join("managed-sample");
     std::fs::create_dir(&sample)?;
     std::fs::write(
@@ -174,7 +177,7 @@ async fn start_authenticate_reuse_identity_and_reject_state_conflict() -> TestRe
         .create(true)
         .truncate(false)
         .open(path.join("verysync.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&upstream_lock)?;
+    std::fs::File::try_lock(&upstream_lock)?;
     let config_before_rejection = Sha256::digest(std::fs::read(path.join("setting.dat"))?);
     assert!(matches!(
         ManagedInstance::start(settings.clone()).await,
@@ -188,7 +191,7 @@ async fn start_authenticate_reuse_identity_and_reject_state_conflict() -> TestRe
         Sha256::digest(std::fs::read(path.join("setting.dat"))?),
         config_before_rejection
     );
-    fs2::FileExt::unlock(&upstream_lock)?;
+    std::fs::File::unlock(&upstream_lock)?;
     drop(upstream_lock);
     let mut second = start_checked(settings).await?;
     assert_eq!(second.client().instance().device_id, identity);
@@ -741,8 +744,12 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
             .read(true)
             .write(true)
             .open(state.join(".verysync-sidecar-lease"))?;
-        if fs2::FileExt::try_lock_exclusive(&lease).is_ok() {
-            break;
+        match lease.try_lock() {
+            Ok(()) => {
+                break;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
         if std::time::Instant::now() >= deadline {
             return Err("failed restart retained its lease past cleanup bound".into());

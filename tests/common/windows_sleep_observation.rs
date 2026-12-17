@@ -48,7 +48,9 @@ fn decode_native_requests(raw: &[u8]) -> TestResult<String> {
             return Err("truncated native UTF-16 power request snapshot".into());
         }
         let units: Vec<_> = wide
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         return Ok(String::from_utf16(&units)?);

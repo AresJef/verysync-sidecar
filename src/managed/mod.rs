@@ -1,5 +1,6 @@
 //! Explicit ownership of a program and a library-owned private state directory.
 
+mod appconf;
 #[cfg(feature = "download")]
 mod archive;
 mod backup;
@@ -41,7 +42,7 @@ mod log_health;
 pub use log_health::{ManagedLogError, ManagedLogHealth};
 mod browser;
 mod launcher;
-mod native;
+pub(crate) mod native;
 mod process;
 pub use browser::{NativeBrowserExit, NativeBrowserOutcome};
 mod restart;

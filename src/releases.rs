@@ -350,11 +350,8 @@ pub fn official_programs() -> Result<Vec<OfficialProgram>> {
             {
                 return Err(invalid());
             }
-            let mut sha256 = [0u8; 32];
-            for (i, byte) in sha256.iter_mut().enumerate() {
-                *byte =
-                    u8::from_str_radix(&a.sha256[i * 2..i * 2 + 2], 16).map_err(|_| invalid())?;
-            }
+            let sha256 =
+                crate::internal::hex_digest::decode_fixed(&a.sha256).ok_or_else(invalid)?;
             let format = match a.archive_format.as_str() {
                 "zip" => ArchiveFormat::Zip,
                 "tar.gz" => ArchiveFormat::TarGz,

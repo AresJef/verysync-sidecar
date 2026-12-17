@@ -282,9 +282,8 @@ impl Client {
             report.outcome,
             SelectivePathOutcome::AlreadyMatched | SelectivePathOutcome::Unconfirmed
         ) {
-            context.phase(OperationPhase::Verifying);
             let checked = context
-                .wait(context.deadline, VERIFY, async {
+                .verify_write(VERIFY, async {
                     loop {
                         if let (Some(expected), Some(observed)) =
                             (expected_index_presence, &report.observed)

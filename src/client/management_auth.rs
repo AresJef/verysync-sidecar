@@ -8,6 +8,23 @@ use crate::{
 use std::time::Duration;
 use tokio::time::Instant;
 
+fn gui_credentials_body(credentials: &crate::GuiCredentials) -> Result<serde_json::Value> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct GuiPatch<'a> {
+        user: &'a str,
+        password: &'a str,
+        auth_mode: &'static str,
+    }
+    serde_json::to_value(GuiPatch {
+        user: &credentials.username,
+        password: &credentials.password,
+        auth_mode: "static",
+    })
+    .map_err(|_| Error::InvalidConfiguration {
+        reason: "cannot encode GUI credentials",
+    })
+}
 impl Client {
     pub(crate) async fn connect_management_replacement(
         &self,
@@ -29,7 +46,7 @@ impl Client {
         credentials: &crate::GuiCredentials,
         timeout: Duration,
     ) -> Result<crate::GuiCredentialUpdate> {
-        let body = serde_json::json!({"user":credentials.username,"password":credentials.password,"authMode":"static"});
+        let body = gui_credentials_body(credentials)?;
         let (client, configuration, write_acknowledged) = self
             .patch_gui_configuration(body, timeout, "set local GUI credentials")
             .await?;
@@ -64,16 +81,13 @@ impl Client {
                 .version_policy(self.connection.version_policy)
                 .request_timeout(self.connection.timeout)?
                 .response_limit(self.connection.response_limit)?;
-        let body = serde_json::json!({"user": credentials.username, "password": credentials.password, "authMode": "static"});
+        let body = gui_credentials_body(credentials)?;
         let context = options.start()?;
         let mut guard = None;
         let mut write = Default::default();
         let mut selected = None;
         let attempted = context
-            .wait(context.dispatch_deadline(), CHANGE, async {
-                context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
-                self.observe_control_identity().await?;
+            .dispatch_write(self, &mut guard, CHANGE, async {
                 let generation =
                     self.system_status()
                         .await?
@@ -137,19 +151,15 @@ impl Client {
                 .await;
             if let Err(error) = observed {
                 const BACKOFF: Duration = Duration::from_millis(200);
-                let decision = if !enabled {
-                    ReadRetryDecision::Disabled
-                } else if !matches!(error, Error::Timeout { .. } | Error::Transport { .. }) {
-                    ReadRetryDecision::CauseNotEligible
-                } else if context.deadline.saturating_duration_since(Instant::now()) <= BACKOFF {
-                    ReadRetryDecision::InsufficientTime
-                } else if !self.read_retry_budget.take() {
-                    ReadRetryDecision::SharedBudgetExhausted
-                } else {
-                    ReadRetryDecision::Permitted
-                };
-                report.retry_decision = Some(decision);
-                observed = if decision == ReadRetryDecision::Permitted {
+                let reservation = crate::internal::retry::ReadRetryExecutor::reserve_gui_read(
+                    self,
+                    enabled,
+                    context.deadline,
+                    BACKOFF,
+                    &error,
+                );
+                observed = if let Ok(executor) = reservation {
+                    report.retry_decision = Some(ReadRetryDecision::Permitted);
                     report.first_reconnect_error = Some(error);
                     context.phase(OperationPhase::WaitingToRetry);
                     context
@@ -157,11 +167,11 @@ impl Client {
                             tokio::time::sleep(BACKOFF).await;
                             context.phase(OperationPhase::Verifying);
                             report.reconnect_attempts = 2;
-                            self.read_changed_gui_credentials(&generation, credentials)
-                                .await
+                            executor.gui_configuration(&generation, credentials).await
                         })
                         .await
                 } else {
+                    report.retry_decision = reservation.err();
                     Err(error)
                 };
             }
@@ -210,7 +220,7 @@ impl Client {
         Ok(report)
     }
 
-    async fn read_changed_gui_credentials(
+    pub(crate) async fn read_changed_gui_credentials(
         &self,
         generation: &str,
         credentials: &crate::GuiCredentials,

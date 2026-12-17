@@ -9,6 +9,34 @@ use managed_fixture::{options, TestResult};
 use std::{path::PathBuf, time::Duration};
 use verysync_sidecar::{Error, ManagedInstance, ResourceTransferOptions};
 
+fn disk_usage(volume: &std::path::Path) -> TestResult<(u64, u64)> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let python = PathBuf::from(
+        std::env::var_os("VERYSYNC_TEST_PYTHON").ok_or("missing bounded volume interpreter")?,
+    );
+    assert!(python.is_absolute());
+    const SAMPLE: &str =
+        "import json,shutil,sys; u=shutil.disk_usage(sys.argv[1]); print(json.dumps([u.total,u.free]))";
+    let mut child = Command::new(python)
+        .args(["-I", "-S", "-c", SAMPLE])
+        .arg(volume)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(257)
+        .read_to_end(&mut bytes);
+    let status = child.wait()?;
+    assert!(read? <= 256 && status.success());
+    let [capacity, free]: [u64; 2] = serde_json::from_slice(&bytes)?;
+    assert!(capacity >= free);
+    Ok((capacity, free))
+}
+
 fn bounded_filesystem() -> TestResult<(PathBuf, String, u64, u64)> {
     let path = PathBuf::from(
         std::env::var_os("VERYSYNC_TEST_BOUNDED_FS")
@@ -23,8 +51,7 @@ fn bounded_filesystem() -> TestResult<(PathBuf, String, u64, u64)> {
         std::fs::read_to_string(path.join("owned-volume.txt"))?,
         nonce
     );
-    let total = fs2::total_space(&path)?;
-    let free = fs2::available_space(&path)?;
+    let (total, free) = disk_usage(&path)?;
     // A failed mount must never turn this into a host-disk filling test.
     assert!((4 * 1024 * 1024..=40 * 1024 * 1024).contains(&total));
     assert!(free >= 2 * 1024 * 1024 && free <= total);
@@ -74,7 +101,8 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
     );
     let (retained, _) = resource_faults::verify_pattern(&destination, &pattern, total)?;
     assert!(retained > 0 && retained < total);
-    let free_at_failure = fs2::available_space(&volume)?;
+    let (failure_capacity, free_at_failure) = disk_usage(&volume)?;
+    assert_eq!(failure_capacity, capacity);
     assert_eq!(
         std::fs::read_to_string(volume.join("owned-volume.txt"))?,
         nonce
@@ -88,7 +116,8 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
     // The caller deliberately releases only its partial output. The SDK never
     // silently removes data, retries the request, or resets engine state.
     std::fs::remove_file(&destination)?;
-    let free_after_release = fs2::available_space(&volume)?;
+    let (released_capacity, free_after_release) = disk_usage(&volume)?;
+    assert_eq!(released_capacity, capacity);
     assert!(free_after_release > free_at_failure);
     let recovered = volume.join("explicit-recovery.bin");
     let receipt = core

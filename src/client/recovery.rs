@@ -59,10 +59,7 @@ impl Client {
         let mut write = Default::default();
         let mut before = None;
         let mut selected = None;
-        let attempted = context.wait(context.dispatch_deadline(), RECOVER, async {
-            context.phase(OperationPhase::Checking);
-            guard = Some(self.connection.mutation_lock.lock().await);
-            self.observe_control_identity().await?;
+        let attempted = context.dispatch_write(self, &mut guard, RECOVER, async {
             let generation = self.system_status().await?.start_time.ok_or(Error::InvalidConfiguration {
                 reason: "the selected engine did not report its start time",
             })?;
@@ -237,10 +234,7 @@ impl Client {
         let mut marker_present = None;
         let attempt =
             context
-                .wait(context.dispatch_deadline(), REPAIR, async {
-                    context.phase(OperationPhase::Checking);
-                    guarded = Some(self.connection.mutation_lock.lock().await);
-                    self.observe_control_identity().await?;
+                .dispatch_write(self, &mut guarded, REPAIR, async {
                     let generation = self.system_status().await?.start_time.ok_or(
                         Error::InvalidConfiguration {
                             reason: "the selected instance did not report its start time",

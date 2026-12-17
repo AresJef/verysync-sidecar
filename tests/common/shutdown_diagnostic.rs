@@ -60,7 +60,10 @@ mod macos {
             // into this initialized bounded buffer. No all-process scan occurs.
             let bytes =
                 unsafe { libc::proc_listpids(2, root as u32, pids.as_mut_ptr().cast(), capacity) };
-            if bytes <= 0 || bytes >= capacity || bytes as usize % std::mem::size_of::<i32>() != 0 {
+            if bytes <= 0
+                || bytes >= capacity
+                || !(bytes as usize).is_multiple_of(std::mem::size_of::<i32>())
+            {
                 return result;
             }
             result.complete = true;

@@ -491,12 +491,20 @@ impl ManagedInstance {
                     .await;
                 if let Err(source) = first {
                     let delay = retry_delay(attempt.operation_id());
-                    let decision =
-                        client.decide_upgrade_read_retry(retry, dispatch_deadline, delay, &source);
-                    admission_retry = Some(decision);
-                    if decision != ReadRetryDecision::Permitted {
-                        return Err(source);
-                    }
+                    let executor = match crate::internal::retry::ReadRetryExecutor::reserve(
+                        client,
+                        retry,
+                        dispatch_deadline,
+                        delay,
+                        &source,
+                    ) {
+                        Ok(executor) => executor,
+                        Err(decision) => {
+                            admission_retry = Some(decision);
+                            return Err(source);
+                        }
+                    };
+                    admission_retry = Some(ReadRetryDecision::Permitted);
                     first_admission_failure = Some(source);
                     context.phase(OperationPhase::WaitingToRetry);
                     context
@@ -505,7 +513,8 @@ impl ManagedInstance {
                             self.require_control_generation(&generation)?;
                             admission_attempts = 2;
                             context.phase(OperationPhase::Checking);
-                            self.observe_owned_control_identity()
+                            executor
+                                .owned_identity(self)
                                 .await
                                 .map_err(classify_control_read_trust)
                         })

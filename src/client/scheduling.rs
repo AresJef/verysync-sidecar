@@ -151,10 +151,7 @@ impl Client {
         let mut no_write = None;
         let original =
             context
-                .wait(context.dispatch_deadline(), WRITE, async {
-                    context.phase(OperationPhase::Checking);
-                    guard = Some(self.connection.mutation_lock.lock().await);
-                    self.observe_control_identity().await?;
+                .dispatch_write(self, &mut guard, WRITE, async {
                     let generation = self.system_status().await?.start_time.ok_or(
                         Error::InvalidConfiguration {
                             reason: "the selected instance did not report its start time",
@@ -216,9 +213,8 @@ impl Client {
             report.current_need = Some(need);
         }
         if let Some((path, generation)) = selected.filter(|_| write.dispatched && !refused) {
-            context.phase(OperationPhase::Verifying);
             let observed = context
-                .wait(context.deadline, CHECK, async {
+                .verify_write(CHECK, async {
                     let interval = Duration::from_millis(250);
                     let mut remaining_reads = later_reads;
                     loop {

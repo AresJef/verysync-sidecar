@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use fs2::FileExt;
+use crate::internal::fs_safe;
 use serde::{Deserialize, Serialize};
 
 use super::native;
@@ -157,7 +157,7 @@ impl UnsealedStaging {
                 let leaf = path.join(name);
                 let file = native::open_download_removal(&leaf)?;
                 if name == REGISTRATION {
-                    FileExt::try_lock_exclusive(&file)?;
+                    fs_safe::try_lock_exclusive(&file)?;
                 }
                 let seen = native::observed_file_stamp(&file)?;
                 if seen.identity != identity || seen.links != links {
@@ -290,7 +290,7 @@ impl DownloadStaging {
         let path = directory.join(PART);
         let mut lease = native::create_private(&directory.join(REGISTRATION))?;
         owned.marker = Some(native::observed_file_stamp(&lease)?.identity);
-        lease.try_lock_exclusive()?;
+        fs_safe::try_lock_exclusive(&lease)?;
         let file = native::create_private(&path)?;
         let payload = native::observed_file_stamp(&file)?.identity;
         owned.payload = Some(payload);
@@ -506,13 +506,11 @@ fn checked_admission(parent: &Path, path: &Path, for_removal: bool) -> io::Resul
     } else {
         native::open_existing_private_writable(&registration_path)?
     };
-    if let Err(source) = FileExt::try_lock_exclusive(&lease) {
-        if source.kind() == io::ErrorKind::WouldBlock
-            || source.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-        {
+    if let Err(source) = fs_safe::try_lock_exclusive(&lease) {
+        if matches!(source, std::fs::TryLockError::WouldBlock) {
             return Ok(Admission::Preserve(DownloadStagingState::Active, None));
         }
-        return Err(source);
+        return Err(source.into());
     }
     let control = native::observed_file_stamp(&lease)?;
     if control.links != 1 || control.bytes > MAX_REGISTRATION {

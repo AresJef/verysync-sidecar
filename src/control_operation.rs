@@ -413,7 +413,7 @@ impl ControlOperationReceipt {
         })?;
         let receipt = Self(ReceiptData {
             schema_version: SCHEMA_VERSION,
-            operation_id: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            operation_id: crate::internal::hex_digest::encode_lower(&bytes),
             device_id,
             version_fingerprint: version_fingerprint(version),
             started_at_unix_millis: milliseconds(

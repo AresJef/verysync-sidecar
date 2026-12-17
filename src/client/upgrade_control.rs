@@ -7,10 +7,9 @@ use crate::{
     OperationPhase, ReadRetryDecision, ResponseDiagnostic, Result, UpgradeAction, UpgradeDispatch,
     UpgradeOperationResult, UpgradeOutcome, UpgradeQueryReport,
 };
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Seek},
+    io::Seek,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -54,18 +53,21 @@ impl Client {
         let result = self
             .read_kernel_release(context, first_deadline, &attempt)
             .await;
-        let delay = retry_delay(attempt.operation_id());
-        let retry_decision = result
-            .as_ref()
-            .err()
-            .map(|error| self.decide_upgrade_read_retry(retry, deadline, delay, error));
-        if retry_decision != Some(ReadRetryDecision::Permitted) {
-            return Ok(UpgradeQueryReport {
-                first_failed_attempt: None,
-                retry_decision,
-                final_attempt: attempt.finish(result, |_| UpgradeOutcome::Queried),
-            });
-        }
+        let delay = super::retry_delay(attempt.operation_id());
+        let reservation = result.as_ref().err().map(|error| {
+            crate::internal::retry::ReadRetryExecutor::reserve(self, retry, deadline, delay, error)
+        });
+        let executor = match reservation {
+            Some(Ok(executor)) => executor,
+            other => {
+                return Ok(UpgradeQueryReport {
+                    first_failed_attempt: None,
+                    retry_decision: other.and_then(|r| r.err()),
+                    final_attempt: attempt.finish(result, |_| UpgradeOutcome::Queried),
+                })
+            }
+        };
+        let retry_decision = Some(ReadRetryDecision::Permitted);
         let next = attempt.repeat_read();
         let initial = attempt.finish(result, |_| UpgradeOutcome::Queried);
         let first_failed_attempt = initial.result.err().map(|source| FailedUpgradeRead {
@@ -80,7 +82,7 @@ impl Client {
             })
             .await;
         let result = match delay {
-            Ok(()) => self.read_kernel_release(context, deadline, &next).await,
+            Ok(()) => executor.kernel_release(context, deadline, &next).await,
             Err(error) => Err(error),
         };
         Ok(UpgradeQueryReport {
@@ -90,27 +92,7 @@ impl Client {
         })
     }
 
-    pub(crate) fn decide_upgrade_read_retry(
-        &self,
-        enabled: bool,
-        deadline: tokio::time::Instant,
-        delay: Duration,
-        error: &Error,
-    ) -> ReadRetryDecision {
-        if !enabled {
-            ReadRetryDecision::Disabled
-        } else if !retryable_read(error) {
-            ReadRetryDecision::CauseNotEligible
-        } else if deadline.saturating_duration_since(tokio::time::Instant::now()) <= delay {
-            ReadRetryDecision::InsufficientTime
-        } else if !self.read_retry_budget.take() {
-            ReadRetryDecision::SharedBudgetExhausted
-        } else {
-            ReadRetryDecision::Permitted
-        }
-    }
-
-    async fn read_kernel_release(
+    pub(crate) async fn read_kernel_release(
         &self,
         context: &OperationContext,
         deadline: tokio::time::Instant,
@@ -443,33 +425,6 @@ impl Client {
     }
 }
 
-pub(crate) fn retry_delay(operation_id: [u8; 16]) -> Duration {
-    Duration::from_millis(5 + u64::from(operation_id[0] & 0x0f))
-}
-
-fn retryable_read(error: &Error) -> bool {
-    use std::{error::Error as _, io::ErrorKind};
-    match error {
-        Error::Timeout { .. } => true,
-        Error::Transport { source, .. } if source.is_connect() => {
-            let mut cause = source.source();
-            while let Some(error) = cause {
-                if let Some(io) = error.downcast_ref::<std::io::Error>() {
-                    return matches!(
-                        io.kind(),
-                        ErrorKind::ConnectionRefused
-                            | ErrorKind::ConnectionReset
-                            | ErrorKind::ConnectionAborted
-                    );
-                }
-                cause = error.source();
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
 pub(super) fn classify_release_unavailable(error: Error) -> Error {
     match error {
         Error::Http { response } if crate::upgrades::is_missing_release(&response) => {
@@ -545,21 +500,9 @@ fn prepare_archive(path: &Path, len: u64, sha: [u8; 32]) -> Result<File> {
             reason: "upgrade input is not a matching regular archive",
         });
     }
-    let mut hash = Sha256::new();
-    let mut total = 0u64;
-    let mut buffer = [0; 65536];
-    loop {
-        let read = file.read(&mut buffer).map_err(io)?;
-        if read == 0 {
-            break;
-        }
-        total += read as u64;
-        if total > len {
-            break;
-        }
-        hash.update(&buffer[..read]);
-    }
-    if total != len || <[u8; 32]>::from(hash.finalize()) != sha {
+    let (total, digest) =
+        crate::internal::hex_digest::sha256_file_bounded(&mut file, len).map_err(io)?;
+    if total != len || digest != sha {
         return Err(Error::ProgramRejected {
             reason: "upgrade archive does not match its fixed SHA-256",
         });

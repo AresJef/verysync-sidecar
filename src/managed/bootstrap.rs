@@ -75,68 +75,7 @@ fn persisted_file(state: &Path, name: &str) -> Result<bool> {
     }
 }
 
-const APP_DISABLED: &str = "verysync:\n  auto_startup: false\n";
-const APP_LOCAL_DISABLED: &str = "verysync:\n  auto_startup: false\n  local_api_enabled: false\n";
-const APP_LOCAL_ENABLED: &str = "verysync:\n  auto_startup: false\n  local_api_enabled: true\n";
-
-fn prepare_app_settings(state: &Path, local_api: Option<bool>) -> Result<()> {
-    if local_api.is_none() && !cfg!(windows) {
-        return Ok(());
-    }
-    let path = state.join("appconf.yaml");
-    let existing = if persisted_file(state, "appconf.yaml")? {
-        let mut text = String::new();
-        native::open_private(&path, true)
-            .map_err(|e| io_error("read app settings", e))?
-            .take(4097)
-            .read_to_string(&mut text)
-            .map_err(|e| io_error("read app settings", e))?;
-        if !matches!(
-            text.as_str(),
-            "auto_startup: false\n" | APP_DISABLED | APP_LOCAL_DISABLED | APP_LOCAL_ENABLED
-        ) {
-            return Err(Error::ManagedFailure {
-                reason:
-                    "app settings are not a known library-generated file; they were not replaced",
-            });
-        }
-        Some(text)
-    } else {
-        None
-    };
-    let desired = match local_api {
-        Some(true) => APP_LOCAL_ENABLED,
-        Some(false) => APP_LOCAL_DISABLED,
-        None => match existing.as_deref() {
-            Some(APP_LOCAL_ENABLED) => APP_LOCAL_ENABLED,
-            Some(APP_LOCAL_DISABLED) => APP_LOCAL_DISABLED,
-            _ => APP_DISABLED,
-        },
-    };
-    if existing.as_deref() == Some(desired) {
-        return Ok(());
-    }
-    // Only the exact legacy SDK file is migrated. Unknown/native license data
-    // never enter this replacement path. StateLease excludes another SDK owner.
-    let mut entropy = [0; 16];
-    getrandom::fill(&mut entropy).map_err(|_| Error::ManagedFailure {
-        reason: "app settings temporary identity failed",
-    })?;
-    let nonce: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
-    let scratch = Scratch(state.join(format!(".verysync-sidecar-appconf-{nonce}.tmp")));
-    let mut output = native::create_private(&scratch.0)
-        .map_err(|e| io_error("create private app settings", e))?;
-    output
-        .write_all(desired.as_bytes())
-        .map_err(|e| io_error("write app settings", e))?;
-    output
-        .sync_all()
-        .map_err(|e| io_error("persist app settings", e))?;
-    drop(output);
-    fs::rename(&scratch.0, &path).map_err(|e| io_error("replace owned app settings", e))?;
-    Ok(())
-}
-
+use super::appconf::prepare_app_settings;
 pub(super) fn open_selected_program(path: &Path) -> Result<(PathBuf, File)> {
     #[cfg(windows)]
     let resolved = dunce::canonicalize(path);
@@ -317,7 +256,7 @@ pub(super) fn prepare_bound(
         getrandom::fill(&mut entropy).map_err(|_| Error::ManagedFailure {
             reason: "secure credential generation failed",
         })?;
-        let password: String = entropy.iter().map(|b| format!("{b:02x}")).collect();
+        let password: String = crate::internal::hex_digest::encode_lower(&entropy);
         cli(
             &binary,
             state,
@@ -420,13 +359,6 @@ pub(super) fn read_persisted_identity(path: &Path) -> Result<DeviceId> {
     DeviceId::parse(&text)
 }
 
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 fn cli(
     binary: &Path,
     state: &Path,
@@ -498,13 +430,7 @@ pub(super) fn cli_capture_positional(
         })
     };
     active()?;
-    let mut entropy = [0; 16];
-    getrandom::fill(&mut entropy).map_err(|_| Error::ManagedFailure {
-        reason: "temporary capture identity failed",
-    })?;
-    let nonce: String = entropy.iter().map(|b| format!("{b:02x}")).collect();
-    let scratch = Scratch(state.join(format!(".verysync-sidecar-cli-{nonce}.tmp")));
-    let capture = native::create_private(&scratch.0)
+    let (scratch, capture) = crate::internal::fs_safe::PrivateStage::create(state)
         .map_err(|e| io_error("create private CLI capture", e))?;
     let mut command = command(binary, state);
     command.args(args).arg("--home").arg(state);
@@ -582,7 +508,8 @@ pub(super) fn cli_capture_positional(
         tree_stopped: true,
     });
     let mut bytes = Vec::new();
-    native::open_private(&scratch.0, true)
+    scratch
+        .reopen()
         .map_err(|e| io_error("read private CLI result", e))?
         .take(65537)
         .read_to_end(&mut bytes)
@@ -794,22 +721,8 @@ fn configure(
     rmpv::encode::write_value(&mut encoded, &root).map_err(|_| Error::ManagedFailure {
         reason: "configuration encoding failed",
     })?;
-    let mut entropy = [0; 16];
-    getrandom::fill(&mut entropy).map_err(|_| Error::ManagedFailure {
-        reason: "configuration temporary identity failed",
-    })?;
-    let nonce: String = entropy.iter().map(|b| format!("{b:02x}")).collect();
-    let scratch = Scratch(state.join(format!(".verysync-sidecar-config-{nonce}.tmp")));
-    let mut output = native::create_private(&scratch.0)
-        .map_err(|e| io_error("create atomic configuration update", e))?;
-    output
-        .write_all(&encoded)
-        .map_err(|e| io_error("write atomic configuration update", e))?;
-    output
-        .sync_all()
-        .map_err(|e| io_error("persist atomic configuration update", e))?;
-    drop(output);
-    fs::rename(&scratch.0, &path)
+    crate::internal::fs_safe::PrivateStage::write(&path, &encoded)
+        .and_then(|stage| stage.replace(&path))
         .map_err(|e| io_error("atomically replace owned configuration", e))?;
     Ok((key, outbound_proxy))
 }
@@ -846,12 +759,12 @@ mod tests {
         prepare_app_settings(lease.path(), Some(true))?;
         assert_eq!(
             fs::read_to_string(&path).map_err(|e| io_error("read app settings", e))?,
-            APP_LOCAL_ENABLED
+            "verysync:\n  auto_startup: false\n  local_api_enabled: true\n"
         );
         prepare_app_settings(lease.path(), Some(false))?;
         assert_eq!(
             fs::read_to_string(&path).map_err(|e| io_error("read app settings", e))?,
-            APP_LOCAL_DISABLED
+            "verysync:\n  auto_startup: false\n  local_api_enabled: false\n"
         );
         let custom = b"verysync:\n  local_api_enabled: true\n  caller_owned_setting: preserve-me\n";
         fs::write(&path, custom).map_err(|e| io_error("write custom app settings", e))?;

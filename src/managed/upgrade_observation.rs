@@ -512,14 +512,7 @@ fn fixed_program_digest(
 }
 
 fn decode_digest(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 || !hex.is_ascii() {
-        return None;
-    }
-    let mut digest = [0; 32];
-    for (i, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(digest)
+    crate::internal::hex_digest::decode_fixed(hex)
 }
 
 #[cfg(test)]

@@ -40,10 +40,7 @@ impl Client {
         let mut native_reset = None;
         let result =
             context
-                .wait(context.dispatch_deadline(), CHANGE, async {
-                    context.phase(OperationPhase::Checking);
-                    guard = Some(self.connection.mutation_lock.lock().await);
-                    self.observe_control_identity().await?;
+                .dispatch_write(self, &mut guard, CHANGE, async {
                     let generation = self.system_status().await?.start_time.ok_or(
                         Error::InvalidConfiguration {
                             reason: "the selected instance did not report its start time",
@@ -122,9 +119,8 @@ impl Client {
             report.current = matched;
         }
         if let Some((generation, path)) = scope.filter(|_| write.dispatched && !refused) {
-            context.phase(OperationPhase::Verifying);
             let observed = context
-                .wait(context.deadline, READ, async {
+                .verify_write(READ, async {
                     self.verify_ignore_scope(folder, path.as_ref(), &generation)
                         .await?;
                     let (current, matches) = match change {

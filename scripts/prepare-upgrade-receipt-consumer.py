@@ -70,7 +70,6 @@ def prepare(args):
         # These helpers are copied only for test witnesses. The SDK under
         # test remains the separately unpacked Cargo dependency.
         required = [
-            package / "src" / "timestamps.rs",
             package / "examples" / "common" / "owned_shutdown.rs",
             *sorted((package / "examples" / "acceptance_pair").glob("*.rs")),
         ]
@@ -112,14 +111,13 @@ name = "verysync-upgrade-receipt-consumer"
 version = "0.0.0"
 edition = "2021"
 resolver = "3"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [features]
 engine-tests = []
 {feature}
 [dependencies]
 verysync-sidecar = {{path = "../{package.name}", version = "={identity['version']}"}}
-fs2 = "0.4.3"
 rmpv = "1.3.1"
 serde_json = "1.0.154"
 sha2 = "0.10.9"

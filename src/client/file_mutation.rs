@@ -139,10 +139,7 @@ impl Client {
         let mut before = None;
         let mut admission = None;
         let result = context
-            .wait(context.dispatch_deadline(), operation, async {
-                context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
-                self.observe_control_identity().await?;
+            .dispatch_write(self, &mut guard, operation, async {
                 let generation = self
                     .system_status()
                     .await?
@@ -495,10 +492,7 @@ impl Client {
         let mut generation = None;
         let mut guard = None;
         let attempted = context
-            .wait(context.dispatch_deadline(), DELETE, async {
-                context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
-                self.observe_control_identity().await?;
+            .dispatch_write(self, &mut guard, DELETE, async {
                 let start = self
                     .system_status()
                     .await?
@@ -546,9 +540,8 @@ impl Client {
             };
         }
         if let Some(generation) = generation.filter(|_| report.outcome == Outcome::Unconfirmed) {
-            context.phase(OperationPhase::Verifying);
             let observed = context
-                .wait(context.deadline, VERIFY, async {
+                .verify_write(VERIFY, async {
                     self.check_resource_generation(&generation).await?;
                     let remaining = self.optional_resource(path).await?;
                     self.check_resource_generation(&generation).await?;

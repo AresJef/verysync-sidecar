@@ -1,13 +1,52 @@
 //! Exact disconnect observations and bounded, value-redacted native event ordering.
 use serde_json::{json, Value};
 use std::time::SystemTime;
-#[path = "../../src/timestamps.rs"]
-mod wire_timestamps;
+fn parse_rfc3339(value: &str) -> Option<jiff::Timestamp> {
+    let bytes = value.as_bytes();
+    if !(20..=128).contains(&bytes.len())
+        || !bytes.is_ascii()
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes.get(17..19) == Some(b"60")
+        || [0..4, 5..7, 8..10, 11..13, 14..16, 17..19]
+            .iter()
+            .any(|part| !bytes[part.clone()].iter().all(u8::is_ascii_digit))
+    {
+        return None;
+    }
+    // Jiff also accepts richer ISO/Temporal forms. Keep the native wire domain
+    // explicit, and let Jiff validate the actual calendar and UTC offset.
+    let mut suffix = &bytes[19..];
+    if suffix.first() == Some(&b'.') {
+        let digits = suffix[1..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if !(1..=9).contains(&digits) {
+            return None;
+        }
+        suffix = &suffix[1 + digits..];
+    }
+    if suffix != b"Z"
+        && suffix != b"z"
+        && !(suffix.len() == 6
+            && matches!(suffix[0], b'+' | b'-')
+            && suffix[3] == b':'
+            && suffix[1..3].iter().all(u8::is_ascii_digit)
+            && suffix[4..6].iter().all(u8::is_ascii_digit)
+            && (suffix[1] - b'0') * 10 + suffix[2] - b'0' <= 23
+            && (suffix[4] - b'0') * 10 + suffix[5] - b'0' <= 59)
+    {
+        return None;
+    }
+    value.parse().ok()
+}
 
 fn event_time(event: &Value) -> Option<jiff::Timestamp> {
-    event["time"]
-        .as_str()
-        .and_then(wire_timestamps::parse_rfc3339)
+    event["time"].as_str().and_then(parse_rfc3339)
 }
 
 pub(super) fn has_disconnect_event(

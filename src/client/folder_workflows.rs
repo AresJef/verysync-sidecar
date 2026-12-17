@@ -112,9 +112,8 @@ impl Client {
         if permission_refused(report.write, report.original.as_ref()) {
             report.outcome = FolderConfigurationOutcome::Rejected;
         } else if report.write.dispatched {
-            context.phase(OperationPhase::Verifying);
             let verified = context
-                .wait(context.deadline, CHECK_REGISTERED, async {
+                .verify_write(CHECK_REGISTERED, async {
                     let registered = self.current_registration(id).await?;
                     let Some(registered) = registered else {
                         return Ok((None, false));
@@ -218,10 +217,7 @@ impl Client {
         let mut previous = None;
         let mut mutation_guard = None;
         let attempt = context
-            .wait(write_deadline, CHANGE, async {
-                context.phase(OperationPhase::Checking);
-                mutation_guard = Some(self.connection.mutation_lock.lock().await);
-                self.observe_control_identity().await?;
+            .dispatch_write(self, &mut mutation_guard, CHANGE, async {
                 let current = self.folder(folder).await?;
                 self.system_status().await?;
                 if patch.matches(&current) {

@@ -47,8 +47,9 @@ impl Client {
         &self,
         credentials: &OfficialAccountCredentials,
     ) -> Result<OfficialAccountChange> {
-        let body =
-            serde_json::json!({"username":credentials.username,"password":credentials.password});
+        let body = serde_json::to_value(credentials).map_err(|_| Error::InvalidConfiguration {
+            reason: "cannot encode official account credentials",
+        })?;
         self.change_official_account(
             reqwest::Method::POST,
             "rest/account/login",
@@ -119,9 +120,11 @@ impl Client {
             AccountRequest::Login(credentials) => (
                 reqwest::Method::POST,
                 "rest/account/login",
-                Some(
-                    serde_json::json!({"username":credentials.username,"password":credentials.password}),
-                ),
+                Some(serde_json::to_value(credentials).map_err(|_| {
+                    Error::InvalidConfiguration {
+                        reason: "cannot encode official account credentials",
+                    }
+                })?),
                 LoggedIn,
                 "log in to native official account",
             ),

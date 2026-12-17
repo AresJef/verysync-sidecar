@@ -1,13 +1,13 @@
 //! Immutable program generations with a cross-process preparation lock and atomic index.
 
 use super::{download, native, PROGRAM_CACHE_MARKER};
+use crate::internal::{fs_safe, hex_digest::encode_lower as hex};
 use crate::{DownloadOptions, Error, LocalProgram, OfficialProgram, Result};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::Read,
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -175,7 +175,7 @@ pub(super) struct CacheLease {
 }
 impl Drop for CacheLease {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
+        let _ = fs_safe::unlock(&self.file);
     }
 }
 enum Lookup {
@@ -259,17 +259,10 @@ fn lookup(
     })?;
     loop {
         check(&cancelled, deadline)?;
-        match file.try_lock_exclusive() {
+        match fs_safe::try_lock_exclusive(&file) {
             Ok(()) => break,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || fs2::lock_contended_error()
-                        .raw_os_error()
-                        .is_some_and(|code| e.raw_os_error() == Some(code)) =>
-            {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            Err(e) => return Err(io("lock cache preparation", e)),
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(io("lock cache preparation", e.into())),
         }
     }
     let lease = Arc::new(CacheLease {
@@ -385,47 +378,29 @@ fn commit(
     let details = prepared.program().path().with_file_name(GENERATION_RECORD);
     // Keep provenance when the current index moves to a later generation.
     // The prepared generation remains disposable if either write fails.
-    let mut detail_file =
-        native::create_private(&details).map_err(|e| io("create immutable cache provenance", e))?;
-    detail_file
-        .write_all(&data)
-        .and_then(|()| detail_file.sync_all())
+    fs_safe::PrivateStage::write(&details, &data)
+        .and_then(|stage| stage.publish_new(&details))
         .map_err(|e| io("persist immutable cache provenance", e))?;
-    drop(detail_file);
-    let temporary = lease.directory.join(format!("index-{}.part", random_id()?));
-    let result = (|| {
-        let mut file =
-            native::create_private(&temporary).map_err(|e| io("create partial cache index", e))?;
-        file.write_all(&data)
-            .map_err(|e| io("write cache index", e))?;
-        file.sync_all()
-            .map_err(|e| io("sync complete cache index", e))?;
-        drop(file);
-        check(cancelled, deadline)?;
-        fs::rename(&temporary, &lease.index).map_err(|e| io("commit complete cache index", e))?;
-        // No await/cancellation boundary between publishing the pointer and retaining
-        // its immutable generation. The native owner finishes this transaction.
-        prepared.retain_in_cache();
-        Ok(CachedProgram {
-            program: prepared.program().clone(),
-            asset,
-            status: CacheStatus::Downloaded,
-        })
-    })();
-    let _ = fs::remove_file(temporary);
-    result
+    let index_stage = fs_safe::PrivateStage::write(&lease.index, &data)
+        .map_err(|e| io("stage complete cache index", e))?;
+    check(cancelled, deadline)?;
+    index_stage
+        .replace(&lease.index)
+        .map_err(|e| io("commit complete cache index", e))?;
+    // Retain the generation without an intervening cancellation point.
+    prepared.retain_in_cache();
+    Ok(CachedProgram {
+        program: prepared.program().clone(),
+        asset,
+        status: CacheStatus::Downloaded,
+    })
 }
 fn valid_generation(name: &str) -> bool {
     name.strip_prefix("generation-")
         .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 fn random_id() -> Result<String> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|_| rejected("native randomness unavailable"))?;
-    Ok(hex(&bytes))
-}
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    fs_safe::nonce().map_err(|_| rejected("native randomness unavailable"))
 }
 fn rejected(reason: &'static str) -> Error {
     Error::CacheRejected { reason }

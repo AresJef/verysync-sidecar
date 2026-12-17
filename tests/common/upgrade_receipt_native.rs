@@ -432,7 +432,7 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
         .read(true)
         .write(true)
         .open(core.state_directory().join(".verysync-sidecar-lease"))?;
-    fs2::FileExt::try_lock_exclusive(&locked)?;
+    std::fs::File::try_lock(&locked)?;
     let busy = core
         .observe_upgrade_program(&attempt.receipt, Duration::from_secs(2))
         .await?;
@@ -440,7 +440,7 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
         busy.comparison,
         UpgradeProgramMatch::Unconfirmed(UpgradeProgramUncertainty::WriterNotFinished)
     );
-    fs2::FileExt::unlock(&locked)?;
+    std::fs::File::unlock(&locked)?;
     drop(locked);
     receipt_event(
         "cli-partial",

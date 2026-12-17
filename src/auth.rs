@@ -21,7 +21,7 @@ impl ApiKey {
         getrandom::fill(&mut bytes).map_err(|_| Error::InvalidCredential {
             reason: "secure API key generation failed",
         })?;
-        let value: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let value: String = crate::internal::hex_digest::encode_lower(&bytes);
         Self::new(&value)
     }
 

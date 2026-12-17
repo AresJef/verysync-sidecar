@@ -35,10 +35,7 @@ impl Client {
         let mut selected = None;
         let mut existed_before = None;
         let result = context
-            .wait(context.dispatch_deadline(), CREATE, async {
-                context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
-                self.observe_control_identity().await?;
+            .dispatch_write(self, &mut guard, CREATE, async {
                 let generation =
                     self.system_status()
                         .await?
@@ -133,9 +130,8 @@ impl Client {
             observation_error: None,
         };
         if let Some((generation, mount)) = selected.filter(|_| write.dispatched && !refused) {
-            context.phase(OperationPhase::Verifying);
             let verified = context
-                .wait(context.deadline, VERIFY, async {
+                .verify_write(VERIFY, async {
                     self.require_configuration_generation(&generation).await?;
                     let found = self.directory_exists(&target, mount.as_ref()).await?;
                     self.require_configuration_generation(&generation).await?;

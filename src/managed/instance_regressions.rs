@@ -11,13 +11,8 @@ fn source(binary_variable: &str, sha_variable: &str) -> TestResult<LocalProgram>
     let program =
         std::env::var_os(binary_variable).ok_or("an isolated test program is required")?;
     let digest = std::env::var(sha_variable)?;
-    let mut sha = [0; 32];
-    if digest.len() != 64 {
-        return Err("an explicit test program SHA-256 is required".into());
-    }
-    for (index, byte) in sha.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16)?;
-    }
+    let sha = crate::internal::hex_digest::decode_fixed(&digest)
+        .ok_or("an explicit test program SHA-256 is required")?;
     Ok(LocalProgram::new(program)?.expected_sha256(sha))
 }
 
@@ -408,7 +403,7 @@ async fn deep_repair_macos_state_and_backup_refuse_inherited_read_grants() -> Te
         serde_json::json!({
             "destination":destination, "entries":0, "permission_kind":"PermissionDenied",
             "source":source.to_string(), "display":error.to_string(), "debug":format!("{error:?}"),
-            "manifest_sha256":manifest.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "manifest_sha256":crate::internal::hex_digest::encode_lower(&manifest),
             "sample_sha256":format!("{expected_sample:x}"), "verified_content":"data/sample.bin",
             "original_preserved":true, "reopened_and_restored":true, "parent_acl_preserved":true
         })

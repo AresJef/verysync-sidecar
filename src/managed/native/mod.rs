@@ -3,23 +3,23 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(super) use unix::*;
+pub(crate) use unix::*;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(super) use windows::*;
+pub(crate) use windows::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-pub(in crate::managed) struct FileIdentity {
+pub(crate) struct FileIdentity {
     volume: u64,
     file: [u8; 16],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
-pub(in crate::managed) struct FileStamp {
-    pub(in crate::managed) identity: FileIdentity,
+pub(crate) struct FileStamp {
+    pub(crate) identity: FileIdentity,
     pub(in crate::managed) bytes: u64,
-    pub(in crate::managed) links: u64,
+    pub(crate) links: u64,
     modified: [i64; 2],
     changed: [i64; 2],
 }

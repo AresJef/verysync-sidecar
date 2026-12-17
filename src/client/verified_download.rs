@@ -356,30 +356,9 @@ where
     }
 }
 
-fn windows_sharing_retry_delay(error: &Error, retries: usize) -> Option<Duration> {
-    #[cfg(windows)]
-    {
-        sharing_retry_delay(error, retries)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (error, retries);
-        None
-    }
-}
-
-#[cfg(any(windows, test))]
-fn sharing_retry_delay(error: &Error, retries: usize) -> Option<Duration> {
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    const DELAYS_MS: [u64; 8] = [10, 20, 40, 80, 160, 320, 640, 1000];
-    if matches!(error, Error::LocalIo { source, .. }
-        if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
-    {
-        return DELAYS_MS.get(retries).copied().map(Duration::from_millis);
-    }
-    None
-}
-
+#[cfg(test)]
+use crate::internal::fs_safe::sharing_retry_delay;
+use crate::internal::fs_safe::windows_sharing_retry_delay;
 async fn read_refused_download(response: &mut Response, limit: usize) -> Result<Error> {
     let status = response.status().as_u16();
     let mut bytes = Vec::new();
@@ -478,14 +457,7 @@ async fn verify_staged_bytes(
 }
 
 pub(super) fn decode_sha256(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 || !text.is_ascii() {
-        return None;
-    }
-    let mut digest = [0; 32];
-    for (index, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(digest)
+    crate::internal::hex_digest::decode_fixed(text)
 }
 
 fn rejected(reason: &'static str) -> Error {
@@ -908,7 +880,7 @@ mod publication_tests {
             (0..8)
                 .map(|attempt| windows_sharing_retry_delay(&sharing, attempt).unwrap())
                 .sum::<Duration>(),
-            Duration::from_millis(2270)
+            Duration::from_millis(2385)
         );
         #[cfg(not(windows))]
         assert_eq!(windows_sharing_retry_delay(&sharing, 0), None);

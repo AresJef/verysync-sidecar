@@ -465,9 +465,13 @@ impl GuiSession {
                 reason: "GUI login requires a Tokio runtime with I/O and timers",
             })
             .map_err(before_login)?;
-        let (http, base) =
-            crate::client::management_http(&options.endpoint, options.timeout, &options.transport)
-                .map_err(before_login)?;
+        let (http, base) = crate::internal::http::EndpointClientConfig {
+            endpoint: &options.endpoint,
+            timeout: options.timeout,
+            transport: &options.transport,
+        }
+        .build()
+        .map_err(before_login)?;
         let root = crate::client::send_checked(
             "read GUI CSRF cookie",
             http.get(base.clone()),

@@ -336,12 +336,12 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
             .open(cancelled_helper.join(".verysync-sidecar-lease"))?;
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                match fs2::FileExt::try_lock_exclusive(&fence) {
+                match std::fs::File::try_lock(&fence) {
                     Ok(()) => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(std::fs::TryLockError::WouldBlock) => {
                         tokio::time::sleep(Duration::from_millis(10)).await
                     }
-                    Err(e) => return Err(e),
+                    Err(std::fs::TryLockError::Error(e)) => return Err(e),
                 }
             }
             Ok::<_, std::io::Error>(())
@@ -588,9 +588,13 @@ async fn actual_windows_native_browser_preserves_data_and_cancels_observed_owned
                 .read(true)
                 .write(true)
                 .open(cancelled_helper.join(".verysync-sidecar-lease"))?;
-            if fs2::FileExt::try_lock_exclusive(&lease).is_ok() {
-                fs2::FileExt::unlock(&lease)?;
-                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+            match lease.try_lock() {
+                Ok(()) => {
+                    std::fs::File::unlock(&lease)?;
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

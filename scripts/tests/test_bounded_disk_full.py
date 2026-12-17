@@ -16,6 +16,39 @@ SPEC.loader.exec_module(DRIVER)
 
 
 class BoundedDiskContracts(unittest.TestCase):
+    def test_driver_passes_absolute_interpreter_and_owned_mount(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            args = ["driver", "--parent", folder, "--evidence-dir", folder, "--toolchain", "1.89.0"]
+            with patch.object(sys, "argv", args), patch.object(DRIVER, "OwnedVolume") as owned, \
+                    patch.object(DRIVER.subprocess, "run") as run, patch.object(DRIVER.shutil, "which", return_value="cargo"):
+                volume = owned.return_value
+                volume.mount = root / "bounded"
+                volume.nonce = "a" * 64
+                volume.attach.return_value = {}
+                volume.cleanup_verified = True
+                run.return_value.returncode = 0
+                self.assertEqual(DRIVER.main(), 0)
+                env = run.call_args.kwargs["env"]
+                self.assertTrue(Path(env["VERYSYNC_TEST_PYTHON"]).is_absolute())
+                self.assertEqual(env["VERYSYNC_TEST_PYTHON"], sys.executable)
+                self.assertEqual(env["VERYSYNC_TEST_BOUNDED_FS"], str(volume.mount))
+                self.assertEqual(env["VERYSYNC_TEST_BOUNDED_FS_NONCE"], volume.nonce)
+
+    def test_live_capacity_query(self):
+        import re
+        source = (Path(__file__).resolve().parents[2] / "tests/disk_full_engine.rs").read_text()
+        sample = re.search(r'const SAMPLE\s*:\s*&str\s*=\s*"([^"]+)"', source).group(1)
+        with tempfile.TemporaryDirectory(prefix="disk usage ") as folder:
+            result = subprocess.run([sys.executable, "-I", "-S", "-c", sample, folder],
+                                    check=True, stdout=subprocess.PIPE)
+            self.assertLessEqual(len(result.stdout), 256)
+            total, free = json.loads(result.stdout)
+            self.assertEqual(total, DRIVER.shutil.disk_usage(folder).total)
+            self.assertIs(type(free), int)
+            self.assertTrue(0 <= free <= total)
+
+
     def test_local_invocation_cannot_provision_a_filesystem(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

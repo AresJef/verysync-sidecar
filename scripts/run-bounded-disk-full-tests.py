@@ -255,6 +255,7 @@ def main():
     try:
         report["filesystem"] = volume.attach()
         env = os.environ.copy()
+        env["VERYSYNC_TEST_PYTHON"] = sys.executable
         env["VERYSYNC_TEST_BOUNDED_FS"] = str(volume.mount)
         env["VERYSYNC_TEST_BOUNDED_FS_NONCE"] = volume.nonce
         command = [sys.executable, str(Path(__file__).with_name("run-isolated-engine-tests.py")),

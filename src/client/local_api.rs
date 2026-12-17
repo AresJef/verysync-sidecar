@@ -1,5 +1,5 @@
 //! Explicit native Local-API connections; GUI API-key authentication is separate.
-use super::{management_http, Connection, RequestAuthorization};
+use super::{Connection, RequestAuthorization};
 use crate::{
     DeviceId, EngineVersion, Error, InstanceInfo, ManagementEndpoint, ManagementTransport,
     RawRequest, RawResponse, RequestEffect, Result, SystemStatus, VersionCompatibility,
@@ -123,7 +123,12 @@ impl LocalApiClient {
         tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
             reason: "a Tokio runtime with I/O and timers enabled is required",
         })?;
-        let (http, base) = management_http(&options.endpoint, options.timeout, &options.transport)?;
+        let (http, base) = crate::internal::http::EndpointClientConfig {
+            endpoint: &options.endpoint,
+            timeout: options.timeout,
+            transport: &options.transport,
+        }
+        .build()?;
         let connection = Connection {
             http,
             base,

@@ -1,7 +1,7 @@
 //! Application-owned receipt retention. This tool never connects to an engine.
 
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+use std::fs::TryLockError;
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
@@ -179,11 +179,14 @@ fn lock(root: &Path, exclusive: bool) -> ExampleResult<File> {
     }
     let file = OpenOptions::new().read(true).write(exclusive).open(path)?;
     let admitted = if exclusive {
-        FileExt::try_lock_exclusive(&file)
+        file.try_lock()
     } else {
-        FileExt::try_lock_shared(&file)
+        file.try_lock_shared()
     };
-    if admitted.is_err() {
+    if let Err(error) = admitted {
+        if let TryLockError::Error(source) = error {
+            return Err(source.into());
+        }
         return Err(
             "The receipt store is in use. Keep the selected receipt and try again later.".into(),
         );

@@ -33,12 +33,7 @@ impl DownloadStagingToken {
     }
 
     fn hex<'a>(&self, buffer: &'a mut [u8; 32]) -> &'a str {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        for (byte, pair) in self.0.iter().zip(buffer.chunks_exact_mut(2)) {
-            pair[0] = HEX[usize::from(byte >> 4)];
-            pair[1] = HEX[usize::from(byte & 0x0f)];
-        }
-        std::str::from_utf8(buffer).expect("hex digits are ASCII")
+        crate::internal::hex_digest::encode_into(&self.0, buffer)
     }
 }
 

@@ -1273,18 +1273,15 @@ async fn copying_partial(path: &std::path::Path, full: u64) -> TestResult {
     .await?
 }
 async fn released_copy_lease(path: &std::path::Path) -> TestResult {
-    use fs2::FileExt;
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(path)?;
-            match file.try_lock_exclusive() {
+            match file.try_lock() {
                 Ok(()) => return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(()),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.raw_os_error() == Some(33) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(e) => return Err(e.into()),
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

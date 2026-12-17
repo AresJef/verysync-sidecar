@@ -410,7 +410,7 @@ fn options() -> OpenOptions {
     options
 }
 
-pub(in crate::managed) fn open_private(path: &Path, read_only: bool) -> io::Result<File> {
+pub(crate) fn open_private(path: &Path, read_only: bool) -> io::Result<File> {
     let mut options = options();
     options.read(true);
     if !read_only {
@@ -485,7 +485,7 @@ pub(in crate::managed) fn remove_download_entry(
     Ok(())
 }
 
-pub(in crate::managed) fn create_private(path: &Path) -> io::Result<File> {
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     let file = options()
         .read(true)
         .write(true)
@@ -531,7 +531,7 @@ pub(in crate::managed) fn open_observed_resource(path: &Path, directory: bool) -
     Ok(file)
 }
 
-pub(in crate::managed) fn observed_file_stamp(file: &File) -> io::Result<super::FileStamp> {
+pub(crate) fn observed_file_stamp(file: &File) -> io::Result<super::FileStamp> {
     use windows_sys::Win32::Storage::FileSystem::{
         FileBasicInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
         FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_STANDARD_INFO,

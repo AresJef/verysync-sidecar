@@ -325,10 +325,7 @@ impl Client {
         let mut chosen = None;
         let mut observations = Vec::new();
         let attempted = context
-            .wait(context.dispatch_deadline(), WRITE, async {
-                context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
-                self.observe_control_identity().await?;
+            .dispatch_write(self, &mut guard, WRITE, async {
                 let generation = self.system_status().await?.start_time.ok_or_else(|| {
                     restore_precondition("the selected instance did not report its start time")
                 })?;
@@ -421,9 +418,8 @@ impl Client {
         if let Some((path, base, generation, resources)) =
             chosen.filter(|_| write.dispatched && !refused)
         {
-            context.phase(OperationPhase::Verifying);
             let observed = context
-                .wait(context.deadline, CHECK, async {
+                .verify_write(CHECK, async {
                     self.verify_restore_scope(folder, &path, &base, &generation)
                         .await?;
                     let mut observed = Vec::with_capacity(resources.len());
@@ -712,10 +708,7 @@ impl Client {
         let mut unchanged = None;
         let attempted =
             context
-                .wait(context.dispatch_deadline(), CHANGE, async {
-                    context.phase(OperationPhase::Checking);
-                    guard = Some(self.connection.mutation_lock.lock().await);
-                    self.observe_control_identity().await?;
+                .dispatch_write(self, &mut guard, CHANGE, async {
                     let generation = self.system_status().await?.start_time.ok_or(
                         Error::InvalidConfiguration {
                             reason: "the selected engine did not report its start time",

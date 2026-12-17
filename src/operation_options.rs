@@ -1,12 +1,4 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    fmt,
-    future::Future,
-    io,
-    pin::Pin,
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
-};
+use std::{fmt, future::Future, io, pin::Pin, sync::Arc, time::Duration};
 
 use tokio::{
     sync::{mpsc, watch},
@@ -14,9 +6,9 @@ use tokio::{
 };
 
 use crate::{
-    operation_diagnostics::DiagnosticRun, DeviceId, DownloadStagingToken, Error,
-    LocalSyncRunReceipt, OperationDiagnosticCause, OperationDiagnosticEventKind,
-    OperationDiagnosticWrite, OperationDiagnostics, Result, UpgradeCheckpoint,
+    operation_diagnostics::DiagnosticRun, DownloadStagingToken, Error, LocalSyncRunReceipt,
+    OperationDiagnosticCause, OperationDiagnosticEventKind, OperationDiagnosticWrite,
+    OperationDiagnostics, Result, UpgradeCheckpoint,
 };
 
 type SaveUpgrade =
@@ -86,49 +78,6 @@ pub struct ManagementWriteEvidence {
     pub status: Option<u16>,
     /// Whether the SDK obtained the complete bounded response.
     pub response_complete: bool,
-}
-
-#[derive(Default)]
-pub(crate) struct ReadRetryBudget(Mutex<VecDeque<Instant>>);
-
-impl ReadRetryBudget {
-    const WINDOW: Duration = Duration::from_secs(1);
-
-    pub(crate) fn for_device(id: &DeviceId) -> Arc<Self> {
-        static BUDGETS: OnceLock<Mutex<HashMap<DeviceId, Arc<ReadRetryBudget>>>> = OnceLock::new();
-        let budgets = BUDGETS.get_or_init(Mutex::default);
-        let mut budgets = budgets.lock().unwrap_or_else(|error| error.into_inner());
-        let now = Instant::now();
-        // Keep short-lived reservations across independently opened handles.
-        // Retire inactive entries after the same rolling window.
-        budgets.retain(|_, budget| {
-            Arc::strong_count(budget) > 1
-                || budget
-                    .0
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .back()
-                    .is_some_and(|used| now.duration_since(*used) < Self::WINDOW)
-        });
-        Arc::clone(budgets.entry(id.clone()).or_default())
-    }
-
-    pub(crate) fn take(&self) -> bool {
-        const LIMIT: usize = 4;
-        let mut recent = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        let now = Instant::now();
-        while recent
-            .front()
-            .is_some_and(|oldest| now.duration_since(*oldest) >= Self::WINDOW)
-        {
-            recent.pop_front();
-        }
-        if recent.len() >= LIMIT {
-            return false;
-        }
-        recent.push_back(now);
-        true
-    }
 }
 
 /// Per-call options for a high-level business operation.

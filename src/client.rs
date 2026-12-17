@@ -58,6 +58,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 
+pub(crate) use crate::internal::retry::retry_delay;
 use crate::{
     ApiKey, CreateFolderOptions, DeviceId, Error, FolderConfig, FolderId, FolderPatch,
     FolderRemoval, FolderStatus, FolderUpdate, ManagementEndpoint, PathStyle, ResponseDiagnostic,
@@ -79,7 +80,6 @@ pub use local_api::{
     LocalApiHistoryPage, LocalApiHistoryRecord, LocalApiPeer, LocalApiScanAcknowledgement,
     LocalApiUpgradeAcknowledgement,
 };
-pub(crate) use upgrade_control::retry_delay;
 
 /// The policy applied to an engine version during connection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -246,12 +246,21 @@ pub struct Client {
     connection: Connection,
     instance: InstanceInfo,
     transient_read_retries: bool,
-    read_retry_budget: Arc<crate::operation_options::ReadRetryBudget>,
+    pub(crate) read_retry_budget: Arc<crate::internal::retry::ReadRetryBudget>,
     #[cfg(all(test, feature = "engine-tests"))]
     shutdown_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+// Release verification audits the package-version expansion at this site.
+pub(crate) fn management_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().user_agent(concat!("verysync-sidecar/", env!("CARGO_PKG_VERSION")))
+}
+
 impl Client {
+    pub(crate) async fn acquire_mutation_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.connection.mutation_lock.lock().await
+    }
+
     /// Enable bounded transient reads for eligible high-level operations on this
     /// handle and its clones. Legacy requests retain their single-attempt behavior.
     /// All opted-in handles for the authenticated device in this process can
@@ -260,7 +269,7 @@ impl Client {
     /// to disable the extra read for one call.
     pub fn with_transient_read_retries(mut self) -> Self {
         self.read_retry_budget =
-            crate::operation_options::ReadRetryBudget::for_device(&self.instance.device_id);
+            crate::internal::retry::ReadRetryBudget::for_device(&self.instance.device_id);
         self.transient_read_retries = true;
         self
     }
@@ -674,7 +683,12 @@ impl Client {
         tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
             reason: "a Tokio runtime with I/O and timers enabled is required",
         })?;
-        let (http, base) = management_http(&options.endpoint, options.timeout, &options.transport)?;
+        let (http, base) = crate::internal::http::EndpointClientConfig {
+            endpoint: &options.endpoint,
+            timeout: options.timeout,
+            transport: &options.transport,
+        }
+        .build()?;
         let connection = Connection {
             http,
             base,
@@ -721,7 +735,7 @@ impl Client {
         Ok(Self {
             connection,
             transient_read_retries: false,
-            read_retry_budget: Arc::new(crate::operation_options::ReadRetryBudget::default()),
+            read_retry_budget: Arc::new(crate::internal::retry::ReadRetryBudget::default()),
             #[cfg(all(test, feature = "engine-tests"))]
             shutdown_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             instance: InstanceInfo {
@@ -1135,56 +1149,10 @@ fn validate_folder_item_id(id: &FolderId) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn management_http(
-    endpoint: &ManagementEndpoint,
-    timeout: Duration,
-    transport: &crate::ManagementTransport,
-) -> Result<(reqwest::Client, Url)> {
-    let builder = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .connect_timeout(timeout.min(Duration::from_secs(5)))
-        .timeout(timeout)
-        .user_agent(concat!("verysync-sidecar/", env!("CARGO_PKG_VERSION")));
-    let builder = transport.apply(builder, endpoint)?;
-    let (builder, base) = if let Some(socket) = endpoint.socket_path() {
-        #[cfg(unix)]
-        {
-            (
-                builder.unix_socket(socket),
-                Url::parse("http://localhost/").map_err(|_| Error::InvalidEndpoint {
-                    reason: "internal socket base URL",
-                })?,
-            )
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = socket;
-            return Err(Error::UnsupportedTransport {
-                transport: "Unix-domain sockets on this platform",
-            });
-        }
-    } else {
-        let url = endpoint
-            .http_url()
-            .ok_or(Error::InvalidEndpoint {
-                reason: "missing HTTP base URL",
-            })?
-            .clone();
-        #[cfg(not(feature = "tls"))]
-        if url.scheme() == "https" {
-            return Err(Error::UnsupportedTransport {
-                transport: "HTTPS requires the tls feature",
-            });
-        }
-        (builder, url)
-    };
-    let http = builder
-        .build()
-        .map_err(|e| transport_error("build management client", e))?;
-    Ok((http, base))
-}
+pub(crate) use crate::internal::http::{
+    send_bounded, send_bounded_reporting_headers, send_bounded_with_status,
+};
+use crate::internal::http::{send_bounded_observing_headers, transport_error};
 
 impl<Authorization: RequestAuthorization> Connection<Authorization> {
     async fn send_workflow_write(
@@ -1194,23 +1162,14 @@ impl<Authorization: RequestAuthorization> Connection<Authorization> {
         context: &crate::operation_options::OperationContext,
         evidence: &mut crate::ManagementWriteEvidence,
     ) -> Result<RawResponse> {
-        evidence.dispatched = true;
-        context.phase(crate::OperationPhase::Submitting);
-        context.note_diagnostic_write(crate::OperationDiagnosticWrite::Management);
-        let response = send_bounded_observing_headers(
+        crate::internal::workflow::submit(
             operation,
             request,
-            true,
             self.response_limit,
-            |status| {
-                evidence.status = Some(status);
-                context.note_diagnostic_response(status, false);
-            },
+            context,
+            evidence,
         )
-        .await?;
-        evidence.response_complete = true;
-        context.note_diagnostic_response(response.status, true);
-        checked_response(operation, response, true)
+        .await
     }
 
     async fn get_json<T: DeserializeOwned>(
@@ -1331,86 +1290,6 @@ impl<Authorization: RequestAuthorization> Connection<Authorization> {
     }
 }
 
-pub(crate) async fn send_bounded(
-    operation: &'static str,
-    request: reqwest::RequestBuilder,
-    mutation: bool,
-    response_limit: usize,
-) -> Result<RawResponse> {
-    send_bounded_with_status(operation, request, mutation, response_limit)
-        .await
-        .map_err(|failure| failure.error)
-}
-
-pub(crate) struct BoundedResponseFailure {
-    pub(crate) status: Option<u16>,
-    pub(crate) error: Error,
-}
-
-pub(crate) async fn send_bounded_with_status(
-    operation: &'static str,
-    request: reqwest::RequestBuilder,
-    mutation: bool,
-    response_limit: usize,
-) -> std::result::Result<RawResponse, BoundedResponseFailure> {
-    let mut status = None;
-    send_bounded_reporting_headers(operation, request, mutation, response_limit, &mut status)
-        .await
-        .map_err(|error| BoundedResponseFailure { status, error })
-}
-
-pub(super) async fn send_bounded_reporting_headers(
-    operation: &'static str,
-    request: reqwest::RequestBuilder,
-    mutation: bool,
-    response_limit: usize,
-    response_status: &mut Option<u16>,
-) -> Result<RawResponse> {
-    send_bounded_observing_headers(operation, request, mutation, response_limit, |status| {
-        *response_status = Some(status);
-    })
-    .await
-}
-
-async fn send_bounded_observing_headers(
-    operation: &'static str,
-    request: reqwest::RequestBuilder,
-    mutation: bool,
-    response_limit: usize,
-    observe_headers: impl FnOnce(u16),
-) -> Result<RawResponse> {
-    let uncertain = |source| mutation_error(operation, mutation, source);
-    let mut response = request
-        .send()
-        .await
-        .map_err(|error| uncertain(transport_error(operation, error)))?;
-    let status = response.status().as_u16();
-    observe_headers(status);
-    let headers = response
-        .headers()
-        .iter()
-        .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
-        .collect();
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| uncertain(transport_error(operation, error)))?
-    {
-        if chunk.len() > response_limit.saturating_sub(body.len()) {
-            return Err(uncertain(Error::ResponseTooLarge {
-                limit: response_limit,
-            }));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(RawResponse {
-        status,
-        headers,
-        body,
-    })
-}
-
 pub(crate) async fn send_checked(
     operation: &'static str,
     request: reqwest::RequestBuilder,
@@ -1483,7 +1362,7 @@ pub(crate) fn checked_response(
     })
 }
 
-fn mutation_error(operation: &'static str, mutation: bool, source: Error) -> Error {
+pub(crate) fn mutation_error(operation: &'static str, mutation: bool, source: Error) -> Error {
     if mutation {
         Error::MutationOutcomeUnknown {
             operation,
@@ -1494,32 +1373,7 @@ fn mutation_error(operation: &'static str, mutation: bool, source: Error) -> Err
     }
 }
 
-pub(crate) fn workflow_write_result<T>(
-    operation: &'static str,
-    evidence: crate::ManagementWriteEvidence,
-    result: Result<T>,
-) -> Result<T> {
-    result.map_err(|source| {
-        let uncertain = evidence.dispatched
-            && matches!(
-                source,
-                Error::Timeout { .. } | Error::OperationWaitCancelled { .. }
-            );
-        mutation_error(operation, uncertain, source)
-    })
-}
-
-fn transport_error(operation: &'static str, error: reqwest::Error) -> Error {
-    if error.is_timeout() {
-        Error::Timeout { operation }
-    } else {
-        Error::Transport {
-            operation,
-            source: error.without_url(),
-        }
-    }
-}
-
+pub(crate) use crate::internal::workflow::workflow_write_result;
 fn nonempty_metadata<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<String, D::Error> {

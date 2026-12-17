@@ -608,21 +608,15 @@ fn runtime_shutdown_cleans_cache_files_and_releases_its_native_lease() -> TestRe
         .write(true)
         .open(lock)?;
     loop {
-        match fs2::FileExt::try_lock_exclusive(&file) {
+        match std::fs::File::try_lock(&file) {
             Ok(()) => break,
-            Err(error)
-                if std::time::Instant::now() < deadline
-                    && (error.kind() == std::io::ErrorKind::WouldBlock
-                        || fs2::lock_contended_error()
-                            .raw_os_error()
-                            .is_some_and(|code| error.raw_os_error() == Some(code))) =>
-            {
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10))
             }
             Err(error) => return Err(error.into()),
         }
     }
-    fs2::FileExt::unlock(&file)?;
+    std::fs::File::unlock(&file)?;
     drop(file);
     println!(
         "public Rust cache runtime cancellation evidence: {}",

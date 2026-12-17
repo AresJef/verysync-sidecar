@@ -5,8 +5,8 @@ use super::{
     state, verify_tree, worker, Control, CopyRole, StateCopyKind, StateCopyRecoveryWitness,
     COPY_OWNER, INCOMPLETE,
 };
+use crate::internal::fs_safe;
 use crate::{DeviceId, Result};
-use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
@@ -307,8 +307,8 @@ fn admit(path: &Path, kind: StateCopyKind, replacement_device: Option<&DeviceId>
 fn removal_lease(path: &Path, kind: StateCopyKind) -> Result<File> {
     let lease = native::open_movable_copy_lock(&path.join(lease_name(kind)))
         .map_err(|error| io_error("open the private state-copy cleanup lease", error))?;
-    FileExt::try_lock_exclusive(&lease)
-        .map_err(|error| io_error("reserve the private state copy for cleanup", error))?;
+    fs_safe::try_lock_exclusive(&lease)
+        .map_err(|error| io_error("reserve the private state copy for cleanup", error.into()))?;
     Ok(lease)
 }
 
@@ -474,10 +474,8 @@ fn remove_copy(
 ) -> Result<()> {
     // First take the checked copy out of the ordinary namespace. Never erase
     // a replacement found at the old path, including after an interrupted cleanup.
-    let mut token = [0; 16];
-    getrandom::fill(&mut token)
+    let tag = fs_safe::nonce()
         .map_err(|_| rejected("could not identify the private cleanup workspace"))?;
-    let tag: String = token.iter().map(|byte| format!("{byte:02x}")).collect();
     let quarantine = parent.join(format!(".verysync-copy-cleanup-{tag}"));
     let moved = quarantine.join("copy");
     native::create_directory(&quarantine)

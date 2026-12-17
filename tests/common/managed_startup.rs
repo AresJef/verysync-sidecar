@@ -134,8 +134,12 @@ async fn wait_state_available(state: &Path) -> TestResult {
             .read(true)
             .write(true)
             .open(state.join(".verysync-sidecar-lease"))?;
-        if fs2::FileExt::try_lock_exclusive(&lease).is_ok() {
-            return Ok(());
+        match lease.try_lock() {
+            Ok(()) => {
+                return Ok(());
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
         if Instant::now() >= deadline {
             return Err("cleanup did not release its private state lease".into());

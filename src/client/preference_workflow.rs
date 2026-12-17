@@ -98,10 +98,7 @@ impl Client {
         let mut unchanged = None;
         let attempted =
             context
-                .wait(context.dispatch_deadline(), WRITE, async {
-                    context.phase(OperationPhase::Checking);
-                    guard = Some(self.connection.mutation_lock.lock().await);
-                    self.observe_control_identity().await?;
+                .dispatch_write(self, &mut guard, WRITE, async {
                     let generation = self.system_status().await?.start_time.ok_or(
                         Error::InvalidConfiguration {
                             reason: "the selected instance did not report its start time",

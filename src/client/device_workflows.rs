@@ -91,10 +91,7 @@ impl Client {
         };
         let mut guard = None;
         let attempt = context
-            .wait(dispatch, CHANGE, async {
-                context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
-                self.observe_control_identity().await?;
+            .dispatch_write(self, &mut guard, CHANGE, async {
                 let body = if let Some(create) = create {
                     self.prepare_device_creation(create).await?
                 } else {
@@ -136,9 +133,8 @@ impl Client {
             {
                 report.outcome = Outcome::Rejected;
             } else if report.write.dispatched {
-                context.phase(OperationPhase::Verifying);
                 let observed = context
-                    .wait(context.deadline, READ, async {
+                    .verify_write(READ, async {
                         self.observe_control_identity().await?;
                         let current = match self.device(device).await {
                             Ok(current) => {
@@ -179,9 +175,8 @@ impl Client {
             )
         }) {
             report.expected_connection_observed = Some(false);
-            context.phase(OperationPhase::Verifying);
             let observed = context
-                .wait(context.deadline, PEER, async {
+                .verify_write(PEER, async {
                     loop {
                         self.system_status().await?;
                         let mut snapshot = self.connections().await?;

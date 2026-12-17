@@ -56,10 +56,7 @@ impl Client {
         let mut write = ManagementWriteEvidence::default();
         let mut selected_before = None;
         let result = context
-            .wait(context.dispatch_deadline(), RESOLVE, async {
-                context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
-                self.observe_control_identity().await?;
+            .dispatch_write(self, &mut guard, RESOLVE, async {
                 let start = self.system_status().await?.start_time.ok_or_else(|| {
                     invalid("the Local Sync instance did not report its start time")
                 })?;
@@ -124,9 +121,8 @@ impl Client {
             observation_error: None,
         };
         if let (Some(generation), Ok(Some(ack))) = (generation, &report.original) {
-            context.phase(OperationPhase::Verifying);
             let checked = context
-                .wait(context.deadline, RECHECK, async {
+                .verify_write(RECHECK, async {
                     self.require_local_sync_generation(&generation).await?;
                     let current = self.confirm_current_preview(ack).await?;
                     let selected = self
@@ -353,9 +349,8 @@ impl Client {
         if let Some((generation, started)) =
             before.filter(|_| outcome == Outcome::Unconfirmed && write.dispatched)
         {
-            context.phase(OperationPhase::Verifying);
             let result = context
-                .wait(context.deadline, CHECK_CONTROL, async {
+                .verify_write(CHECK_CONTROL, async {
                     loop {
                         self.require_local_sync_generation(&generation).await?;
                         let status = self.exact_local_sync_operation(job, operation).await?;
@@ -448,10 +443,7 @@ impl Client {
         let mut before = HashSet::new();
         let mut generation = None;
         let submission = context
-            .wait(deadline, REGISTER, async {
-                context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
-                self.observe_control_identity().await?;
+            .dispatch_write(self, &mut guard, REGISTER, async {
                 let start =
                     self.system_status().await?.start_time.ok_or_else(|| {
                         invalid("the selected engine did not report its start time")
@@ -510,9 +502,8 @@ impl Client {
         {
             report.outcome = Outcome::Rejected;
         } else if write.dispatched {
-            context.phase(OperationPhase::Verifying);
             let completion = context
-                .wait(context.deadline, VERIFY, async {
+                .verify_write(VERIFY, async {
                     let start = generation.as_deref().ok_or_else(|| {
                         invalid("the original engine generation was not recorded")
                     })?;
@@ -602,10 +593,7 @@ impl Client {
         let mut selected = None;
         let mut unchanged = None;
         let attempted = context
-            .wait(context.dispatch_deadline(), SUBMIT, async {
-                context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
-                self.observe_control_identity().await?;
+            .dispatch_write(self, &mut guard, SUBMIT, async {
                 let generation =
                     self.system_status().await?.start_time.ok_or_else(|| {
                         invalid("the selected engine did not report its start time")
@@ -698,9 +686,8 @@ impl Client {
             remove: patch.is_none(),
         };
         if let Some(generation) = selected.filter(|_| write.dispatched && !refused) {
-            context.phase(OperationPhase::Verifying);
             let verified = context
-                .wait(context.deadline, READ, async {
+                .verify_write(READ, async {
                     self.require_configuration_generation(&generation).await?;
                     let current = self.read_selected_local_sync_job(id).await?;
                     let matched = patch
@@ -779,10 +766,7 @@ impl Client {
         let mut write = Default::default();
         let mut selected = None;
         let result = context
-            .wait(context.dispatch_deadline(), REPAIR, async {
-                context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
-                self.observe_control_identity().await?;
+            .dispatch_write(self, &mut guard, REPAIR, async {
                 let generation =
                     self.system_status().await?.start_time.ok_or_else(|| {
                         invalid("the selected engine did not report its start time")
@@ -847,9 +831,8 @@ impl Client {
             observation_error: None,
         };
         if let Some(generation) = selected.filter(|_| write.dispatched && !refused) {
-            context.phase(OperationPhase::Verifying);
             let observed = context
-                .wait(context.deadline, VERIFY, async {
+                .verify_write(VERIFY, async {
                     self.require_configuration_generation(&generation).await?;
                     let current = self.local_sync_job(id).await?;
                     if local_job_document(&current)? != original_job {
@@ -1045,9 +1028,7 @@ impl Client {
         context: &OperationContext,
         report: &mut LocalSyncRunReport,
     ) {
-        context.phase(OperationPhase::Verifying);
-        let result = context
-            .wait(context.deadline, CHECK_RUN, async {
+        let result = context.verify_write(CHECK_RUN, async {
                 let terminal = loop {
                     let run = self.local_sync_run_in_generation(
                         &receipt.job, receipt.generation_sha256.as_ref()
@@ -1270,9 +1251,8 @@ impl Client {
             observation_error: None,
         };
         if let Ok(operation) = &report.initial {
-            context.phase(OperationPhase::Verifying);
             let result = context
-                .wait(context.deadline, CHECK_PREVIEW, async {
+                .verify_write(CHECK_PREVIEW, async {
                     loop {
                         let status = self.local_sync_status(job).await?;
                         if status

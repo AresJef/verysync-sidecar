@@ -358,10 +358,7 @@ impl Client {
                 .resource_checksum(path, ResourceChecksum::Sha256)
                 .await
                 .map_err(|e| mutation_error(operation, true, e))?;
-            let expected = sha256
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
+            let expected = crate::internal::hex_digest::encode_lower(&sha256);
             if !remote.eq_ignore_ascii_case(&expected) {
                 return Err(mutation_error(
                     operation,

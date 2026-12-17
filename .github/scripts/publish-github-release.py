@@ -21,7 +21,7 @@ from release_domains import compute_release_digest
 
 NATIVE_TARGETS = frozenset(f"{system}-{arch}-standard" for system in ("macos", "windows", "linux")
                            for arch in ("amd64", "arm64"))
-QUALITY_JOBS = frozenset(("Minimum Rust 1.85", "Format, build, lint and docs"))
+QUALITY_JOBS = frozenset(("Minimum Rust 1.89", "Format, build, lint and docs"))
 ACTION_WORKFLOWS = {
     "quality": "quality.yml",
     "hygiene": "repo-hygiene.yml",
@@ -38,7 +38,7 @@ STABLE = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
 PLATFORM_CLEANUP_STEP = "Require exact owned-executable cleanup"
 CANDIDATE_ACTION_JOBS = {
     "quality": {
-        "Minimum Rust 1.85": ("Install MSRV",),
+        "Minimum Rust 1.89": ("Install MSRV",),
         "Format, build, lint and docs": ("Install Rust", "Audit locked dependencies against current RustSec advisories",),
     },
     "hygiene": {"hygiene": ("Test repository checks", "Check repository and history")},

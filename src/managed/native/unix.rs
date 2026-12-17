@@ -243,7 +243,10 @@ fn macos_group_stopped(group: libc::pid_t) -> io::Result<bool> {
             Err(error)
         };
     }
-    if bytes < 0 || bytes >= capacity || bytes as usize % std::mem::size_of::<i32>() != 0 {
+    if bytes < 0
+        || bytes >= capacity
+        || !(bytes as usize).is_multiple_of(std::mem::size_of::<i32>())
+    {
         return Err(io::Error::other("private group observation was incomplete"));
     }
     for pid in pids
@@ -374,7 +377,7 @@ fn check_private_control(file: &File) -> io::Result<()> {
     check_file_acl(file, &metadata)
 }
 
-pub(in crate::managed) fn open_private(path: &Path, read_only: bool) -> io::Result<File> {
+pub(crate) fn open_private(path: &Path, read_only: bool) -> io::Result<File> {
     let mut options = options();
     options.read(true);
     if !read_only {
@@ -435,7 +438,7 @@ pub(in crate::managed) fn remove_download_entry(
     Ok(())
 }
 
-pub(in crate::managed) fn create_private(path: &Path) -> io::Result<File> {
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     let file = options()
         .write(true)
         .read(true)
@@ -498,7 +501,7 @@ pub(in crate::managed) fn open_observed_resource(path: &Path, directory: bool) -
     Ok(file)
 }
 
-pub(in crate::managed) fn observed_file_stamp(file: &File) -> io::Result<super::FileStamp> {
+pub(crate) fn observed_file_stamp(file: &File) -> io::Result<super::FileStamp> {
     let metadata = file.metadata()?;
     let mut id = [0; 16];
     id[..8].copy_from_slice(&metadata.ino().to_le_bytes());

@@ -5,7 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use fs2::FileExt;
+use crate::internal::fs_safe;
 
 use super::{io_error, native};
 use crate::{Error, Result};
@@ -92,9 +92,9 @@ impl Drop for StateLease {
         // boundary, while an inherited copy must never unlock its parent's lease.
         if self.owner_process == std::process::id() {
             if let Some(lock) = &self.engine_lock {
-                let _ = FileExt::unlock(lock);
+                let _ = fs_safe::unlock(lock);
             }
-            let _ = FileExt::unlock(&self._file);
+            let _ = fs_safe::unlock(&self._file);
         }
     }
 }
@@ -155,14 +155,12 @@ impl StateLease {
         {
             return Err(Error::UnmanagedState);
         }
-        file.try_lock_exclusive().map_err(|error| {
-            if error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33) {
-                Error::ManagedStateInUse {
-                    lock: crate::ManagedStateLock::LibraryLease,
-                }
-            } else {
-                io_error("lock private state", error)
-            }
+        fs_safe::try_lock_exclusive(&file).map_err(|error| {
+            lock_error(
+                error,
+                crate::ManagedStateLock::LibraryLease,
+                "lock private state",
+            )
         })?;
         if marker_present()? {
             let mut input = native::open_private(&marker, true)
@@ -197,14 +195,12 @@ impl StateLease {
         let engine_lock = if engine_lock_exists {
             let lock = native::open_owned_lock(&engine_lock_path)
                 .map_err(|e| io_error("open upstream state lock", e))?;
-            lock.try_lock_exclusive().map_err(|error| {
-                if error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33) {
-                    Error::ManagedStateInUse {
-                        lock: crate::ManagedStateLock::EngineLock,
-                    }
-                } else {
-                    io_error("check upstream state lock", error)
-                }
+            fs_safe::try_lock_exclusive(&lock).map_err(|error| {
+                lock_error(
+                    error,
+                    crate::ManagedStateLock::EngineLock,
+                    "check upstream state lock",
+                )
             })?;
             Some(lock)
         } else {
@@ -304,7 +300,7 @@ impl StateLease {
     pub(super) fn release_engine_lock_for_spawn(&mut self) {
         if let Some(lock) = self.engine_lock.take() {
             if self.owner_process == std::process::id() {
-                let _ = FileExt::unlock(&lock);
+                let _ = fs_safe::unlock(&lock);
             }
         }
     }
@@ -319,12 +315,12 @@ impl StateLease {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(io_error("observe owned engine state release", error)),
             };
-            match lock.try_lock_exclusive() {
+            match fs_safe::try_lock_exclusive(&lock) {
                 Ok(()) => return Ok(()),
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.raw_os_error() == Some(33) => {}
-                Err(error) => return Err(io_error("observe owned engine lock release", error)),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(error) => {
+                    return Err(io_error("observe owned engine lock release", error.into()))
+                }
             }
             drop(lock);
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -401,15 +397,19 @@ impl StoppedProgramObservation {
 }
 
 fn lock_for_observation(file: &File, lock: crate::ManagedStateLock) -> Result<()> {
-    FileExt::try_lock_shared(file).map_err(|error| {
-        if error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33) {
-            Error::ManagedStateInUse { lock }
-        } else {
-            io_error("lock existing state for observation", error)
-        }
-    })
+    fs_safe::try_lock_shared(file)
+        .map_err(|error| lock_error(error, lock, "lock existing state for observation"))
 }
-
+fn lock_error(
+    error: std::fs::TryLockError,
+    lock: crate::ManagedStateLock,
+    operation: &'static str,
+) -> Error {
+    match error {
+        std::fs::TryLockError::WouldBlock => Error::ManagedStateInUse { lock },
+        std::fs::TryLockError::Error(source) => io_error(operation, source),
+    }
+}
 fn read_generation(path: &Path) -> Result<GenerationRecord> {
     let file = native::open_private(&path.join(GENERATION), true)
         .map_err(|e| io_error("open stopped state record", e))?;
@@ -428,6 +428,15 @@ fn read_generation(path: &Path) -> Result<GenerationRecord> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_io_failure_is_not_contention() {
+        let error = lock_error(
+            std::fs::TryLockError::Error(io::Error::from_raw_os_error(33)),
+            crate::ManagedStateLock::LibraryLease,
+            "lock private state",
+        );
+        assert!(matches!(error,Error::LocalIo{source,..} if source.raw_os_error()==Some(33)));
+    }
 
     #[test]
     fn first_owner_and_contender_observe_an_initializing_lease() -> Result<()> {
@@ -436,8 +445,8 @@ mod tests {
         native::create_directory(&path).map_err(|e| io_error("make owned test state", e))?;
         let file = native::open_private(&path.join(LEASE), false)
             .map_err(|e| io_error("make the initializing lease", e))?;
-        file.try_lock_exclusive()
-            .map_err(|e| io_error("hold the initializing lease", e))?;
+        fs_safe::try_lock_exclusive(&file)
+            .map_err(|e| io_error("hold the initializing lease", e.into()))?;
         assert!(matches!(
             StateLease::acquire(&path),
             Err(Error::ManagedStateInUse {
@@ -445,7 +454,7 @@ mod tests {
             })
         ));
         assert!(!path.join(MARKER).exists());
-        FileExt::unlock(&file).map_err(|e| io_error("release the initializing lease", e))?;
+        fs_safe::unlock(&file).map_err(|e| io_error("release the initializing lease", e))?;
         drop(file);
         let first = StateLease::acquire(&path)?;
         assert!(matches!(
@@ -571,7 +580,7 @@ mod tests {
         drop(owner);
         let next = StateLease::acquire(&path)?;
         assert!(
-            inherited.try_lock_exclusive().is_err(),
+            fs_safe::try_lock_exclusive(&inherited).is_err(),
             "old duplicate must not bypass the next owner"
         );
         drop(next);
@@ -597,7 +606,7 @@ mod tests {
             StateLease::acquire(&path),
             Err(Error::ManagedStateInUse { .. })
         ));
-        FileExt::unlock(&inherited).map_err(|e| io_error("release test duplicate", e))?;
+        fs_safe::unlock(&inherited).map_err(|e| io_error("release test duplicate", e))?;
         let _next = StateLease::acquire(&path)?;
         Ok(())
     }
@@ -622,9 +631,8 @@ mod tests {
         owner.release_engine_lock_for_spawn();
         let probe = native::open_owned_lock(&path.join("verysync.lock"))
             .map_err(|e| io_error("reopen upstream probe", e))?;
-        probe
-            .try_lock_exclusive()
-            .map_err(|e| io_error("check upstream release", e))?;
+        fs_safe::try_lock_exclusive(&probe)
+            .map_err(|e| io_error("check upstream release", e.into()))?;
         drop(inherited);
         Ok(())
     }
@@ -641,8 +649,8 @@ mod tests {
         );
         let held = native::create_private(&path.join("verysync.lock"))
             .map_err(|e| io_error("create release test lock", e))?;
-        held.try_lock_exclusive()
-            .map_err(|e| io_error("hold release test lock", e))?;
+        fs_safe::try_lock_exclusive(&held)
+            .map_err(|e| io_error("hold release test lock", e.into()))?;
         assert!(matches!(
             lease.confirm_engine_released(Instant::now() + Duration::from_millis(20)),
             Err(Error::Timeout {
@@ -714,8 +722,8 @@ mod tests {
         drop(StateLease::acquire(&path)?);
         let held = native::create_private(&path.join("verysync.lock"))
             .map_err(|e| io_error("create test engine lock", e))?;
-        held.try_lock_exclusive()
-            .map_err(|e| io_error("hold test engine lock", e))?;
+        fs_safe::try_lock_exclusive(&held)
+            .map_err(|e| io_error("hold test engine lock", e.into()))?;
         assert!(matches!(
             StateLease::acquire(&path),
             Err(Error::ManagedStateInUse {

@@ -712,14 +712,13 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         assert!(terminated.tree_stopped && terminated.state_released && terminated.forced);
         if let Err(error) = core.restart(Duration::from_secs(30)).await {
             for name in [".verysync-sidecar-lease", "verysync.lock"] {
-                use fs2::FileExt;
                 let file = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(root.join("core").join(name))?;
                 eprintln!(
                     "private restart lock {name}: {:?}",
-                    file.try_lock_exclusive().map_err(|e| e.kind())
+                    file.try_lock().map_err(|e| std::io::Error::from(e).kind())
                 );
             }
             return Err(error.into());
