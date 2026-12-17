@@ -5,9 +5,11 @@ on:
   pull_request:
     paths:
       - '.github/workflows/windows-sdk-wire.yml'
-      - 'scripts/prepare-test-engine.py'
+      - 'tests/fixtures/prepare_engine.rs'
+      - '.github/scripts/verify-owned-processes.py'
       - '.github/diagnostics/hyperv-wire/**'
-      - 'src/network*.rs'
+      - 'src/client/**'
+      - 'src/admin/**'
       - 'src/network/**'
 
 permissions:
@@ -30,15 +32,15 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -qq --no-install-recommends grub-common grub-efi-amd64-bin xorriso mtools cpio musl-tools squashfs-tools kmod zstd
-          rustup toolchain install 1.85.0 --profile minimal
-          rustup target add --toolchain 1.85.0 x86_64-unknown-linux-musl
-      - name: Build guest counterpart with Rust 1.85 and the locked SDK tree
+          rustup toolchain install 1.89.0 --profile minimal
+          rustup target add --toolchain 1.89.0 x86_64-unknown-linux-musl
+      - name: Build guest counterpart with Rust 1.89 and the locked SDK tree
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           cp .github/diagnostics/hyperv-wire/paired_wire.rs examples/paired_wire_diagnostic.rs
-          cargo +1.85.0 build --locked --no-default-features --target x86_64-unknown-linux-musl --example paired_wire_diagnostic
+          cargo +1.89.0 build --locked --no-default-features --target x86_64-unknown-linux-musl --example paired_wire_diagnostic
       - name: Produce the private-test-application-only ISO and record its exact bytes
         id: emit
         run: |
@@ -66,10 +68,10 @@ jobs:
         shell: pwsh
         id: build
         run: |
-          rustup toolchain install 1.85.0-x86_64-pc-windows-msvc --profile minimal
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot prepare the fixed Rust 1.85 toolchain' }
+          rustup toolchain install 1.89.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot prepare the fixed Rust 1.89 toolchain' }
           Copy-Item .github/diagnostics/hyperv-wire/paired_wire.rs examples/paired_wire_diagnostic.rs
-          cargo +1.85.0-x86_64-pc-windows-msvc build --locked --example paired_wire_diagnostic
+          cargo +1.89.0-x86_64-pc-windows-msvc build --locked --example paired_wire_diagnostic
           if ($LASTEXITCODE -ne 0) { throw 'Native sender could not be compiled' }
           $sha = (Get-FileHash target/debug/examples/paired_wire_diagnostic.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
@@ -100,9 +102,13 @@ jobs:
       - name: Explicitly prepare both fixed official images without publishing either
         shell: pwsh
         run: |
-          python -B scripts/prepare-test-engine.py prepare --package windows-amd64-standard --parent $env:RUNNER_TEMP --github-env $env:GITHUB_ENV
+          rustup toolchain install 1.89.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot install the host compiler' }
+          rustc +1.89.0-x86_64-pc-windows-msvc -vV
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the host compiler' }
+          cargo +1.89.0-x86_64-pc-windows-msvc run --example prepare_engine --features engine-tests,download --locked -- --package windows-amd64-standard --parent $env:RUNNER_TEMP --github-env $env:GITHUB_ENV
           if ($LASTEXITCODE -ne 0) { throw 'Cannot produce the fixed Windows program' }
-          $receipt = (python -B scripts/prepare-test-engine.py prepare --package linux-amd64-standard --parent $env:RUNNER_TEMP)
+          $receipt = (cargo +1.89.0-x86_64-pc-windows-msvc run --example prepare_engine --features engine-tests,download --locked -- --package linux-amd64-standard --parent $env:RUNNER_TEMP)
           if ($LASTEXITCODE -ne 0) { throw 'Cannot produce the fixed private guest program' }
           $image = $receipt | ConvertFrom-Json
           if ($image.binary_sha256 -ne '770324d3411bf6ff7d18109ba5fa1e5057056b5e93441f29185b50895f55693a') { throw 'Fixed guest program mismatch' }
@@ -121,5 +127,5 @@ jobs:
         if: always() && env.VERYSYNC_TEST_BINARY != ''
         shell: pwsh
         run: |
-          python -B scripts/prepare-test-engine.py check-cleanup
+          python -B .github/scripts/verify-owned-processes.py check-cleanup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

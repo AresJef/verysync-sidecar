@@ -25,6 +25,13 @@ RESOURCE = REQUIRED | {
     "scripts/darwin_owned_reader.py", "scripts/macos-observer-activity.py",
     "scripts/prepare-test-engine.py", "scripts/run-isolated-engine-tests.py",
     "scripts/resource-test-requirements.txt",
+    ".github/scripts/measure-native-resources.py", ".github/scripts/collect-native-resources.py",
+    ".github/scripts/preflight-native-resources.py", ".github/scripts/report-native-resources.py",
+    ".github/scripts/check-native-resource-profile.py", ".github/scripts/darwin-owned-sample.c",
+    ".github/scripts/darwin_owned_reader.py", ".github/scripts/macos-observer-activity.py",
+    ".github/scripts/verify-owned-processes.py", ".github/scripts/run-isolated-engine-tests.py",
+    ".github/scripts/resource-test-requirements.txt",
+    "tests/fixtures/prepare_engine.rs", "releases/verysync-upgrade-test-source-v2.33.1.json",
 }
 RESOURCE_PREFIXES = ("src/", "tests/common/", ".github/resource-intel-bounds/")
 

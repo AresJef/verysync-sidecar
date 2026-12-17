@@ -376,7 +376,7 @@ def main():
         p.error("use the checked-out Intel contract")
     if load(args.contract)["protocol_version"] != 35:
         p.error("expected Intel protocol v35")
-    metrics_file = args.source / "scripts/measure-native-resources.py"
+    metrics_file = args.source / ".github/scripts/measure-native-resources.py"
     sys.path.insert(0, str(metrics_file.parent))
     spec = importlib.util.spec_from_file_location("periodic_resource_metrics", metrics_file)
     args.metrics = importlib.util.module_from_spec(spec)

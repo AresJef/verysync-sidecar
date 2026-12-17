@@ -456,7 +456,7 @@ async fn inventory(binary: &Path) -> TestResult<Vec<u32>> {
         let output = Command::new(python)
             .arg(
                 crate::test_scripts::directory()
-                    .join("prepare-test-engine.py"),
+                    .join("verify-owned-processes.py"),
             )
             .arg("list-owned-processes")
             .env("VERYSYNC_TEST_BINARY", binary)

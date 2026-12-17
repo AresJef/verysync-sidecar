@@ -41,7 +41,7 @@ class NativeShards(unittest.TestCase):
             self.assertNotIn(marker, workflow.replace("test_ldap_tls_fixture.py", "") + source + json.dumps(self.data))
         self.assertEqual(workflow.count("test_ldap_tls_fixture.py"), 1)
         self.assertLess(workflow.index("prepare-storage-test-environment.py"), workflow.index("test_ldap_tls_fixture.py"))
-        self.assertIn('"$VERYSYNC_STORAGE_TEST_PYTHON" -B -m unittest discover -s scripts/tests -p test_ldap_tls_fixture.py', workflow)
+        self.assertIn('"$VERYSYNC_STORAGE_TEST_PYTHON" -B -m unittest discover -s .github/scripts/venv_tests -p test_ldap_tls_fixture.py', workflow)
         for platform in self.data["platforms"]:
             cases = self.cases(platform["package"], "core-lifecycle")
             ldap, = [c for c in cases if c["target"] == "ldap_trusted_ca_engine"]
@@ -189,7 +189,7 @@ class NativeShards(unittest.TestCase):
             self.assertLess(native.index("uses: actions/checkout@"),
                             native.index("uses: ./.github/actions/prepare-native-shard"))
             self.assertIn('if: always() && matrix.upgrade_source\n'
-                          '        run: python scripts/prepare-test-engine.py check-cleanup --upgrade-source', native)
+                          '        run: python .github/scripts/verify-owned-processes.py check-cleanup --upgrade-source', native)
             for field in ("package", "rust", "storage_peer", "test_examples", "control_consumer",
                           "upgrade_source", "upgrade_consumer"):
                 self.assertIn("          " + field + ": ${{ matrix." + field + " }}\n", native)
@@ -220,7 +220,7 @@ class NativeShards(unittest.TestCase):
                 continue
             self.assertIn("      fail-fast: false", job)
             self.assertIn("    runs-on: ${{ matrix.runner }}", job)
-            self.assertIn("        if: always()\n        run: python scripts/prepare-test-engine.py check-cleanup\n", job)
+            self.assertIn("        if: always()\n        run: python .github/scripts/verify-owned-processes.py check-cleanup\n", job)
             if key in matrices:
                 profiles = matrices[key]
             else:
@@ -455,11 +455,11 @@ class NativeShards(unittest.TestCase):
             for shard in self.data["shards"]:
                 platform, cases = NATIVE.select(self.data, package, shard["id"])
                 with patch.object(NATIVE.subprocess, "run") as build:
-                    NATIVE.precompile(cases, "1.85.0", platform["os"], temp)
+                    NATIVE.precompile(cases, "1.89.0", platform["os"], temp)
                 groups = {}
                 for call in build.call_args_list:
                     argv = call.args[0]
-                    self.assertEqual(argv[:6], ["cargo", "+1.85.0", "test", "--no-run", "--locked", "--offline"])
+                    self.assertEqual(argv[:6], ["cargo", "+1.89.0", "test", "--no-run", "--locked", "--offline"])
                     self.assertTrue(call.kwargs["check"])
                     features = argv[argv.index("--features") + 1] if "--features" in argv else None
                     key = call.kwargs["cwd"], features
@@ -494,13 +494,13 @@ class NativeShards(unittest.TestCase):
             with patch.object(NATIVE.subprocess, "run", side_effect=[None] * index + [failure]) as build, \
                     patch.object(NATIVE, "run_case") as run:
                 with self.assertRaises(subprocess.CalledProcessError):
-                    NATIVE.run_shard(platform, cases, "1.85.0", Path("temp"))
+                    NATIVE.run_shard(platform, cases, "1.89.0", Path("temp"))
                 self.assertEqual(build.call_count, index + 1)
                 run.assert_not_called()
         with patch.object(NATIVE.subprocess, "run") as build, patch.object(
                 NATIVE, "run_case", side_effect=failure) as run:
             with self.assertRaises(subprocess.CalledProcessError):
-                NATIVE.run_shard(platform, cases, "1.85.0", Path("temp"))
+                NATIVE.run_shard(platform, cases, "1.89.0", Path("temp"))
             self.assertEqual(build.call_count, 4)
             run.assert_called_once()
 
@@ -512,7 +512,7 @@ class NativeShards(unittest.TestCase):
                 evidence.mkdir()
                 n = case["expected_passed"]
                 (evidence / "upgrade-engine.log").write_text(f"running {n} tests\n" + summary(n))
-                NATIVE.run_case(case, platform, "1.85.0", Path(root), evidence)
+                NATIVE.run_case(case, platform, "1.89.0", Path(root), evidence)
             recovery, verify, blocked = [call.args[0] for call in run.call_args_list]
             self.assertIn("--upgrade-process-trace", recovery)
             self.assertIn("--verify", verify)

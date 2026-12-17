@@ -3,7 +3,7 @@
   "version": 35,
   "status": "FROZEN_BEFORE_FORMAL_COLLECTION",
   "engine_version": "v2.33.2",
-  "rust_release": "1.85.0",
+  "rust_release": "1.89.0",
   "interval_ms": 10,
   "scenarios": {
     "idle": {

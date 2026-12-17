@@ -32,19 +32,19 @@ jobs:
           cargo +1.89.0 fetch --locked
       - name: Freeze and bound the candidate archive
         run: |
-          python3 -B scripts/prepare-control-reliability-consumer.py --toolchain 1.89.0 \
+          python3 -B .github/scripts/prepare-control-reliability-consumer.py --toolchain 1.89.0 \
             --package-only --reopen-receipt --work "$RUNNER_TEMP/package-work" --evidence "$RUNNER_TEMP/frozen"
           python3 -B .github/scripts/publish-github-release.py --check-archive-bounds "$RUNNER_TEMP/frozen/candidate.crate"
       - name: Prepare and self-test the pinned API checker
         run: |
-          python3 -B scripts/prepare-api-compatibility-tool.py --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV"
+          python3 -B .github/scripts/prepare-api-compatibility-tool.py --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV"
       - name: Require detection of controlled API removals
         run: |
-          python3 -B scripts/check-api-compatibility-tool.py --checker "$VERYSYNC_SEMVER_CHECKER" \
+          python3 -B .github/scripts/check-api-compatibility-tool.py --checker "$VERYSYNC_SEMVER_CHECKER" \
             --cargo "$(command -v cargo)" --evidence "$RUNNER_TEMP/selftest"
       - name: Self-check the candidate and fetch locked migration dependencies
         run: |
-          python3 -B scripts/check-control-candidate-compatibility.py \
+          python3 -B .github/scripts/check-control-candidate-compatibility.py \
             --candidate "$RUNNER_TEMP/frozen/candidate.crate" --identity "$RUNNER_TEMP/frozen/package.json" \
             --self-check --release-type patch --checker "$VERYSYNC_SEMVER_CHECKER" \
             --cargo "$(command -v cargo)" --parent "$RUNNER_TEMP" --evidence "$RUNNER_TEMP/api-self"
@@ -69,7 +69,7 @@ jobs:
           for profile in minimal default all; do
             settings="$RUNNER_TEMP/$profile.env"
             proof="$RUNNER_TEMP/proof-$profile"
-            python3 -B scripts/prepare-control-reliability-consumer.py --toolchain 1.89.0 --reopen-receipt \
+            python3 -B .github/scripts/prepare-control-reliability-consumer.py --toolchain 1.89.0 --reopen-receipt \
               --candidate "$RUNNER_TEMP/frozen/candidate.crate" --candidate-identity "$RUNNER_TEMP/frozen/package.json" \
               --work "$RUNNER_TEMP/work-$profile" --evidence "$proof" --github-env "$settings" --profile "$profile"
             (
@@ -105,14 +105,14 @@ jobs:
                 acknowledged_then_overwritten_independently acknowledged_with_failed_diagnostic_log; do
                 grep -Fq "\"scenario\":\"$scenario\"" "$proof/control_reliability_engine.log"
               done
-              python3 -B scripts/check-control-corrections-output.py --listener "$VERYSYNC_TEST_RECOVERY_EXAMPLE" \
+              python3 -B .github/scripts/check-consumer-storage-order.py output --listener "$VERYSYNC_TEST_RECOVERY_EXAMPLE" \
                 --preview "$VERYSYNC_TEST_PREVIEW_EXAMPLE" | tee "$proof/output.jsonl"
               grep -F '"case": "C-preview-only"' "$proof/output.jsonl"
             )
           done
-      - name: Verify storage cancellation on the frozen default consumer
+      - name: Verify consumer storage order and cancellation on the frozen default consumer
         run: |
-          python3 -B scripts/check-control-corrections-storage.py --consumer-work "$RUNNER_TEMP/work-default" \
+          python3 -B .github/scripts/check-consumer-storage-order.py storage --consumer-work "$RUNNER_TEMP/work-default" \
             --consumer-build "$RUNNER_TEMP/proof-default/build.json" --crate "$RUNNER_TEMP/frozen/candidate.crate" \
             --output "$RUNNER_TEMP/storage" --toolchain 1.89.0
       - name: Compile the 32-bit library including native TLS dependencies

@@ -30,16 +30,21 @@ jobs:
         with:
           persist-credentials: false
       - name: Install MSRV
-        run: rustup toolchain install 1.85.0 --profile minimal
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Exercise offline preparation and exact archive retention
+        run: |
+          cargo +1.89.0 test --example prepare_engine --features engine-tests,download --locked
+          cargo +1.89.0 build --example prepare_engine --features engine-tests,download --locked
+          python3 -B -S .github/scripts/test_prepare_engine.py target/debug/examples/prepare_engine
       - name: Check every in-scope fixed archive through the public Rust API
-        run: cargo +1.85.0 test --features engine-tests,download --test download_catalog --locked -- --nocapture
+        run: cargo +1.89.0 test --features engine-tests,download --test download_catalog --locked -- --nocapture
       - name: Expand the native shard manifest
         id: plan
         run: python3 -B .github/scripts/run-native-shard.py --matrix >> "$GITHUB_OUTPUT"
       - name: Freeze the shared consumer archive
         run: |
-          cargo +1.85.0 fetch --locked
-          python3 scripts/prepare-control-reliability-consumer.py --toolchain 1.85.0 --package-only --reopen-receipt \
+          cargo +1.89.0 fetch --locked
+          python3 .github/scripts/prepare-control-reliability-consumer.py --toolchain 1.89.0 --package-only --reopen-receipt \
             --work "$RUNNER_TEMP/package-work" --evidence "$RUNNER_TEMP/frozen-package"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -76,10 +81,10 @@ jobs:
           python -B .github/scripts/run-native-shard.py --platform "${{ matrix.package }}" --shard "${{ matrix.shard }}"
       - name: Check owned engine cleanup
         if: always()
-        run: python scripts/prepare-test-engine.py check-cleanup
+        run: python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Check previous engine cleanup
         if: always() && matrix.upgrade_source
-        run: python scripts/prepare-test-engine.py check-cleanup --upgrade-source
+        run: python .github/scripts/verify-owned-processes.py check-cleanup --upgrade-source
 
   native-macos-wave1:
     needs: artifact-catalog
@@ -111,10 +116,10 @@ jobs:
           python -B .github/scripts/run-native-shard.py --platform "${{ matrix.package }}" --shard "${{ matrix.shard }}"
       - name: Check owned engine cleanup
         if: always()
-        run: python scripts/prepare-test-engine.py check-cleanup
+        run: python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Check previous engine cleanup
         if: always() && matrix.upgrade_source
-        run: python scripts/prepare-test-engine.py check-cleanup --upgrade-source
+        run: python .github/scripts/verify-owned-processes.py check-cleanup --upgrade-source
       - name: Remove the short private Unix socket directory
         if: always() && env.VERYSYNC_SHORT_TMPDIR != ''
         shell: bash
@@ -154,10 +159,10 @@ jobs:
           python -B .github/scripts/run-native-shard.py --platform "${{ matrix.package }}" --shard "${{ matrix.shard }}"
       - name: Check owned engine cleanup
         if: always()
-        run: python scripts/prepare-test-engine.py check-cleanup
+        run: python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Check previous engine cleanup
         if: always() && matrix.upgrade_source
-        run: python scripts/prepare-test-engine.py check-cleanup --upgrade-source
+        run: python .github/scripts/verify-owned-processes.py check-cleanup --upgrade-source
       - name: Remove the short private Unix socket directory
         if: always() && env.VERYSYNC_SHORT_TMPDIR != ''
         shell: bash
@@ -182,7 +187,7 @@ jobs:
       run:
         shell: bash
     env:
-      TEST_TOOLCHAIN: 1.85.0
+      TEST_TOOLCHAIN: 1.89.0
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -196,17 +201,17 @@ jobs:
           cargo +"$TEST_TOOLCHAIN" fetch --locked
       - name: Explicitly prepare fixed private Linux core
         run: >-
-          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}"
+          cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}"
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
       - name: Compile and identify the exact host test as the normal runner
         run: >-
-          python scripts/host-test-cargo.py prepare --case privileged_native_watch_limit_is_raised_then_independently_restored --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/host-test-cargo.py prepare --case privileged_native_watch_limit_is_raised_then_independently_restored --toolchain "$TEST_TOOLCHAIN"
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
       - name: Run only the prebuilt pinned privileged case and restore the VM setting
         env:
           VERYSYNC_TEST_ALLOW_HOST_CONFIGURATION: github-actions-isolated-linux-vm
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --cargo "$VERYSYNC_HOST_TEST_CARGO_SHIM" --test-target host_control_engine
           --test-filter privileged_native_watch_limit_is_raised_then_independently_restored
           --evidence-dir "${{ runner.temp }}/vs-host-watch-limit-positive"
@@ -216,14 +221,14 @@ jobs:
           --watch-limit-log "$RUNNER_TEMP/vs-host-watch-limit-positive/host-control-engine.log"
       - name: Prepare a separate sleep inhibitor receipt
         run: >-
-          python scripts/host-test-cargo.py prepare --case linux_sleep_inhibitor_cases::native::privileged_native_linux_sleep_inhibitor_tracks_transfer_and_releases --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/host-test-cargo.py prepare --case linux_sleep_inhibitor_cases::native::privileged_native_linux_sleep_inhibitor_tracks_transfer_and_releases --toolchain "$TEST_TOOLCHAIN"
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
       - name: Observe actual owned logind locks during real transfer and release
         env:
           VERYSYNC_TEST_ALLOW_HOST_CONFIGURATION: github-actions-isolated-linux-vm
           VERYSYNC_TEST_ALLOW_SLEEP_INHIBITOR: github-actions-isolated-linux-vm
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --cargo "$VERYSYNC_HOST_TEST_CARGO_SHIM" --test-target host_control_engine
           --test-filter linux_sleep_inhibitor_cases::native::privileged_native_linux_sleep_inhibitor_tracks_transfer_and_releases
           --evidence-dir "${{ runner.temp }}/vs-linux-sleep-inhibitor-positive"
@@ -258,11 +263,11 @@ jobs:
             )
             export PATH="$tool_dir/unpacked/usr/bin:$PATH"
           fi
-          python scripts/run-native-copy-range-test.py --toolchain "$TEST_TOOLCHAIN" \
+          python .github/scripts/run-native-copy-range-test.py --toolchain "$TEST_TOOLCHAIN" \
             --evidence-dir "$RUNNER_TEMP/vs-native-copy-range"
       - name: Require exact owned-core cleanup
         if: always()
-        run: python scripts/prepare-test-engine.py check-cleanup
+        run: python .github/scripts/verify-owned-processes.py check-cleanup
 
   windows-browser-integration:
     name: Windows browser integration (${{ matrix.package }})
@@ -282,7 +287,7 @@ jobs:
       run:
         shell: bash
     env:
-      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
+      TEST_TOOLCHAIN: 1.89.0-${{ matrix.rust }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -296,14 +301,14 @@ jobs:
           cargo +"$TEST_TOOLCHAIN" fetch --locked
       - name: Require controlled protocol dispatch and original association restoration
         run: >-
-          python scripts/probe-windows-browser-associations.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/probe-windows-browser-associations.py --toolchain "$TEST_TOOLCHAIN"
           --evidence-dir "${{ runner.temp }}/vs-browser-association-pilot"
           --use-effective-progid
 
       - name: Prepare the exact fixed private core for the SDK browser case
         id: browser_fixed_core
         run: >-
-          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}"
+          cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}"
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
       - name: Require actual Windows SDK browser effects and native-root cancellation
         run: |
@@ -313,10 +318,10 @@ jobs:
           cargo = shutil.which('cargo')
           if cargo is None:
               raise ValueError('explicit Cargo executable unavailable')
-          subprocess.run([sys.executable, 'scripts/run-windows-browser-tests.py', '--cargo', cargo,
+          subprocess.run([sys.executable, '.github/scripts/run-windows-browser-tests.py', '--cargo', cargo,
                           '--toolchain', os.environ['TEST_TOOLCHAIN'], '--evidence-dir',
                           str(Path(os.environ['RUNNER_TEMP']) / 'vs-windows-sdk-browser')], check=True)
           PYINNER
       - name: Require exact fixed-core cleanup after the Windows browser result
         if: always()
-        run: python scripts/prepare-test-engine.py check-cleanup
+        run: python .github/scripts/verify-owned-processes.py check-cleanup

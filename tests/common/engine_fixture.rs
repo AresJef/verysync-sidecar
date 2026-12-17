@@ -760,7 +760,7 @@ mod fixture_unit_tests {
     fn exact_program_inventory() -> super::TestResult<Vec<u32>> {
         let python = crate::test_scripts::python();
         let output = std::process::Command::new(python)
-            .arg(crate::test_scripts::directory().join("prepare-test-engine.py"))
+            .arg(crate::test_scripts::directory().join("verify-owned-processes.py"))
             .arg("list-owned-processes")
             .output()?;
         if !output.status.success() {

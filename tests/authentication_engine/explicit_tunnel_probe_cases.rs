@@ -13,7 +13,7 @@ async fn owned_auxiliary_listeners(addresses: &[SocketAddr]) -> TestResult {
         loop {
             let output = tokio::task::spawn_blocking(|| {
                 std::process::Command::new(crate::test_scripts::python())
-                    .arg(crate::test_scripts::directory().join("prepare-test-engine.py"))
+                    .arg(crate::test_scripts::directory().join("verify-owned-processes.py"))
                     .arg("list-owned-listeners")
                     .output()
             })

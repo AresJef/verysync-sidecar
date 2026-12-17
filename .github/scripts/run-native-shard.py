@@ -331,7 +331,7 @@ def run_case(case, platform, toolchain, temp, evidence):
     trace = temp / "s29-native-trace"
     python = sys.executable
     if kind == "windows_managed_permissions":
-        result = subprocess.run(["pwsh", "-File", "scripts/run-windows-managed-permissions.ps1",
+        result = subprocess.run(["pwsh", "-File", ".github/scripts/run-windows-managed-permissions.ps1",
                                  "-Toolchain", toolchain], env=env, stdout=subprocess.PIPE,
                                 text=True, encoding="utf-8", errors="replace")
         print(result.stdout, flush=True)
@@ -372,7 +372,7 @@ def run_case(case, platform, toolchain, temp, evidence):
                 args += ["--upgrade-consumer", str(consumer)]
             if kind == "upgrade_recovery_consumer":
                 args += ["--upgrade-process-trace", str(trace)]
-        subprocess.run([python, "scripts/" + script, "--toolchain", toolchain, *args,
+        subprocess.run([python, ".github/scripts/" + script, "--toolchain", toolchain, *args,
                         "--evidence-dir", str(evidence)], env=env, check=True)
         if "--serve-controlled-upgrade-metadata" in args:
             check_controlled_metadata(json.loads((evidence / "proxy-observations.json").read_text(encoding="utf-8")))
@@ -384,7 +384,7 @@ def run_case(case, platform, toolchain, temp, evidence):
             receipt = json.loads((evidence / "bounded-filesystem-result.json").read_text())
             require(receipt["cleanup_verified"] is True, "bounded volume cleanup missing")
         if kind == "upgrade_recovery_consumer":
-            subprocess.run([python, "scripts/trace-upgrade-recovery.py", "--verify",
+            subprocess.run([python, ".github/scripts/trace-upgrade-recovery.py", "--verify",
                             "--trace", str(trace / "intermediate.json"), "--log", str(log),
                             "--output", str(evidence / "independent-process-witness.json"),
                             "--scoped-trace", str(evidence / "owned-process-events.json")], check=True)
@@ -392,7 +392,7 @@ def run_case(case, platform, toolchain, temp, evidence):
     if target == "configuration_engine" and platform["os"] == "windows":
         windows_sleep(output)
     if case.get("check_cleanup"):
-        subprocess.run([python, "scripts/prepare-test-engine.py", "check-cleanup"], check=True)
+        subprocess.run([python, ".github/scripts/verify-owned-processes.py", "check-cleanup"], check=True)
 
 
 def run_shard(platform, cases, toolchain, temp):

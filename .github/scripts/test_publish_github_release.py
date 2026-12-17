@@ -205,11 +205,11 @@ class Planning(unittest.TestCase):
             remote.assert_not_called()
 
     def test_dynamic_consumer_version(self):
-        guide = load(ROOT / "scripts/verify-first-success.py")
+        guide = load(ROOT / ".github/scripts/verify-first-success.py")
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "Cargo.toml").write_text('[package]\nversion = "3.4.5"\n')
-            args = SimpleNamespace(cargo="cargo", toolchain="1.85.0", work=root, source=root, evidence=root)
+            args = SimpleNamespace(cargo="cargo", toolchain="1.89.0", work=root, source=root, evidence=root)
             def simulate(command, *args, **kwargs):
                 if "new" in command:
                     command[-1].mkdir()

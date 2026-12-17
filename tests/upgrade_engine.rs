@@ -1496,7 +1496,7 @@ async fn exact_program_pids(program: &std::path::Path) -> TestResult<Vec<u32>> {
     tokio::task::spawn_blocking(move || {
         let python = crate::test_scripts::python();
         let output = std::process::Command::new(python)
-            .arg(crate::test_scripts::directory().join("prepare-test-engine.py"))
+            .arg(crate::test_scripts::directory().join("verify-owned-processes.py"))
             .arg("list-owned-processes")
             .env("VERYSYNC_TEST_BINARY", program)
             .output()?;

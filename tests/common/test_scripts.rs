@@ -7,7 +7,7 @@ pub fn directory() -> PathBuf {
     std::env::var_os("VERYSYNC_TEST_SCRIPTS_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts"))
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/scripts"))
 }
 
 /// Explicit interpreter for witnesses that forbid ambient executables.

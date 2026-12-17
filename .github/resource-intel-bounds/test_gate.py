@@ -88,7 +88,7 @@ class IntelEvidence(unittest.TestCase):
 
     def test_attempt_two_replays_all_six_cycles_and_records_the_actual_run(self):
         root = Path(__file__).resolve().parents[2]
-        spec = importlib.util.spec_from_file_location("metrics", root / "scripts/measure-native-resources.py")
+        spec = importlib.util.spec_from_file_location("metrics", root / ".github/scripts/measure-native-resources.py")
         metrics = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(metrics)
         with patch.dict(os.environ, GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2"):

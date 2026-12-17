@@ -49,7 +49,7 @@ CANDIDATE_ACTION_JOBS = {
             "Require detection of controlled API removals",
             "Self-check the candidate and fetch locked migration dependencies",
             "Build clean MSRV consumers and exercise packaged examples",
-            "Verify storage cancellation on the frozen default consumer",
+            "Verify consumer storage order and cancellation on the frozen default consumer",
             "Compile the 32-bit library including native TLS dependencies",
         ),
     },
@@ -100,7 +100,7 @@ CANDIDATE_ACTION_JOBS = {
     "windows_amd64_packets": {
         "Build exact diskless Linux SDK peer and separate capture": (
             "Verify the receiver drains queued traffic and rejects kernel drops",
-            "Build guest counterpart with Rust 1.85 and the locked SDK tree",
+            "Build guest counterpart with Rust 1.89 and the locked SDK tree",
             "Produce the private-test-application-only ISO and record its exact bytes",
         ),
         "Build the exact native Windows Rust sender": ("Build the same SDK source on native Windows AMD64",),

@@ -36,20 +36,20 @@ runs:
         trap 'rmdir "$root"' EXIT
         [[ -d "$root" && ! -L "$root" ]] || exit 1
         chmod 0700 "$root"
-        TMPDIR="$root" python -B -c 'import runpy; runpy.run_path("scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
+        TMPDIR="$root" python -B -c 'import runpy; runpy.run_path(".github/scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
         printf 'TMPDIR=%s\nVERYSYNC_SHORT_TMPDIR=%s\n' "$root" "$root" >> "$GITHUB_ENV"
         trap - EXIT
     - name: Check extraction and exact process inventory contracts
       if: inputs.test_examples == 'true'
       shell: bash
       run: |
-        python -m unittest discover -s scripts/tests -p test_prepare_test_engine.py
-        python -m unittest discover -s scripts/tests -p test_prepare_test_examples.py
-        python -m unittest discover -s scripts/tests -p test_run_isolated_engine_tests.py
+        python -m unittest discover -s .github/scripts -p test_verify_owned_processes.py
+        python -m unittest discover -s .github/scripts -p test_prepare_test_examples.py
+        python -m unittest discover -s .github/scripts -p test_run_isolated_engine_tests.py
     - name: Install native Rust toolchain
       shell: bash
       env:
-        TEST_TOOLCHAIN: 1.85.0-${{ inputs.rust }}
+        TEST_TOOLCHAIN: 1.89.0-${{ inputs.rust }}
       run: |
         rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
         printf 'TEST_TOOLCHAIN=%s\n' "$TEST_TOOLCHAIN" >> "$GITHUB_ENV"
@@ -62,7 +62,7 @@ runs:
     - name: Explicitly prepare fixed official test engine
       shell: bash
       run: >-
-        python scripts/prepare-test-engine.py prepare
+        cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked --
         --package "${{ inputs.package }}"
         --parent "${{ runner.temp }}"
         --github-env "${{ github.env }}"
@@ -80,16 +80,18 @@ runs:
         VERYSYNC_STORAGE_BASE_PYTHON: ${{ steps.storage_tools_python.outputs.python-path }}
       shell: bash
       run: >-
-        python scripts/prepare-storage-test-environment.py
+        python .github/scripts/prepare-storage-test-environment.py
         --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
     - name: Check LDAP certificate contracts with private peer tools
       if: inputs.storage_peer == 'true' && inputs.test_examples == 'true'
       shell: bash
-      run: '"$VERYSYNC_STORAGE_TEST_PYTHON" -B -m unittest discover -s scripts/tests -p test_ldap_tls_fixture.py'
+      run: |
+        "$VERYSYNC_STORAGE_TEST_PYTHON" -B -m unittest discover -s .github/scripts/venv_tests -p test_ldap_tls_fixture.py
+        "$VERYSYNC_STORAGE_TEST_PYTHON" -B -m unittest discover -s .github/scripts/venv_tests -p test_management_tls.py
     - name: Prepare examples
       if: inputs.test_examples == 'true'
       shell: bash
-      run: python scripts/prepare-test-examples.py --toolchain "$TEST_TOOLCHAIN" --github-env "$GITHUB_ENV"
+      run: python .github/scripts/prepare-test-examples.py --toolchain "$TEST_TOOLCHAIN" --github-env "$GITHUB_ENV"
     - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v4
       if: inputs.control_consumer == 'true' || inputs.upgrade_consumer == 'true'
       with:
@@ -99,7 +101,7 @@ runs:
       if: inputs.control_consumer == 'true'
       shell: bash
       run: >-
-        python scripts/prepare-control-reliability-consumer.py --toolchain "$TEST_TOOLCHAIN" --reopen-receipt
+        python .github/scripts/prepare-control-reliability-consumer.py --toolchain "$TEST_TOOLCHAIN" --reopen-receipt
         --candidate "$RUNNER_TEMP/frozen-package/candidate.crate"
         --candidate-identity "$RUNNER_TEMP/frozen-package/package.json"
         --work "$RUNNER_TEMP/control-consumer" --evidence "$RUNNER_TEMP/control-build" --github-env "$GITHUB_ENV"
@@ -107,13 +109,13 @@ runs:
       if: inputs.upgrade_source == 'true'
       shell: bash
       run: |
-        python scripts/prepare-test-engine.py prepare --upgrade-source --package "${{ inputs.package }}" \
+        cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --upgrade-source --package "${{ inputs.package }}" \
           --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV"
     - name: Prepare independent upgrade consumer
       if: inputs.upgrade_consumer == 'true'
       shell: bash
       run: |
-        python scripts/prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" --sdk-completion \
+        python .github/scripts/prepare-upgrade-receipt-consumer.py --toolchain "$TEST_TOOLCHAIN" --sdk-completion \
           --work "$RUNNER_TEMP/upgrade-package-consumer" --identity "$RUNNER_TEMP/frozen-package/package.json" \
           --crate "$RUNNER_TEMP/frozen-package/candidate.crate"
     - name: Prepare Linux process observer

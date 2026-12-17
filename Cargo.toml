@@ -308,3 +308,8 @@ required-features = ["engine-tests", "tls"]
 name = "self_hosted_upgrade"
 path = "examples/self_hosted_upgrade.rs"
 required-features = ["download"]
+
+[[example]]
+name = "prepare_engine"
+path = "tests/fixtures/prepare_engine.rs"
+required-features = ["engine-tests", "download"]

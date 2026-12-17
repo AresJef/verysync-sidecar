@@ -30,10 +30,10 @@ jobs:
           set -e -o pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -z "$(git status --porcelain)"
-          rustup toolchain install 1.85.0 --profile minimal
-          cargo +1.85.0 fetch --locked
-          cargo +1.85.0 package --no-verify --locked --offline --target-dir "$RUNNER_TEMP/pr-package-a"
-          cargo +1.85.0 package --no-verify --locked --offline --target-dir "$RUNNER_TEMP/pr-package-b"
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 fetch --locked
+          cargo +1.89.0 package --no-verify --locked --offline --target-dir "$RUNNER_TEMP/pr-package-a"
+          cargo +1.89.0 package --no-verify --locked --offline --target-dir "$RUNNER_TEMP/pr-package-b"
           cmp "$RUNNER_TEMP/pr-package-a/package/verysync-sidecar-${{ steps.version.outputs.value }}.crate" \
             "$RUNNER_TEMP/pr-package-b/package/verysync-sidecar-${{ steps.version.outputs.value }}.crate"
           cd "$RUNNER_TEMP/pr-package-a/package"
@@ -66,7 +66,7 @@ jobs:
       run:
         shell: bash
     env:
-      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
+      TEST_TOOLCHAIN: 1.89.0-${{ matrix.rust }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -83,25 +83,25 @@ jobs:
         run: |
           set -e -o pipefail
           mkdir "$RUNNER_TEMP/production-evidence" "$RUNNER_TEMP/pr-inputs"
-          python -m pip install -r scripts/resource-test-requirements.txt
-          python -m unittest discover -s scripts/tests -p 'test_sample_production_resources.py'
+          python -m pip install -r .github/scripts/resource-test-requirements.txt
+          python -m unittest discover -s .github/scripts/venv_tests -p 'test_sample_production_resources.py'
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
           rustc +"$TEST_TOOLCHAIN" -vV | tee "$RUNNER_TEMP/production-evidence/rust-version.txt"
           cargo +"$TEST_TOOLCHAIN" fetch --locked
-          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}" \
+          cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}" \
             --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" \
             | tee "$RUNNER_TEMP/production-evidence/engine.json"
           python -c 'import hashlib,pathlib,sys; root=pathlib.Path(sys.argv[1]); expected=(root/"SHA256SUMS").read_text().split()[0]; assert hashlib.sha256((root/"verysync-sidecar-${{ needs.package.outputs.version }}.crate").read_bytes()).hexdigest()==expected' "$RUNNER_TEMP/pr-package"
-          python scripts/prepare-production-run.py --commit "$GITHUB_SHA" --toolchain "$TEST_TOOLCHAIN" \
+          python .github/scripts/prepare-production-run.py --commit "$GITHUB_SHA" --toolchain "$TEST_TOOLCHAIN" \
             --package "$RUNNER_TEMP/pr-package/verysync-sidecar-${{ needs.package.outputs.version }}.crate" \
             --work "$RUNNER_TEMP/pr-build" --export-workload "$RUNNER_TEMP/pr-inputs/driver" \
             | tee "$RUNNER_TEMP/production-evidence/candidate.json"
       - name: Check the packaged workload and backup repository before calibration
         run: |
           set -e -o pipefail
-          python scripts/run-production-reliability.py --scope smoke --root "$RUNNER_TEMP/pr-smoke" \
+          python .github/scripts/run-production-reliability.py --scope smoke --root "$RUNNER_TEMP/pr-smoke" \
             --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
-          python scripts/check-production-continuity.py "$RUNNER_TEMP/pr-smoke" \
+          python .github/scripts/check-production-continuity.py "$RUNNER_TEMP/pr-smoke" \
             --output "$RUNNER_TEMP/production-evidence/smoke.json"
       - name: Check Windows staging rollback and repeat the concurrent downloads
         if: runner.os == 'Windows'
@@ -118,25 +118,25 @@ jobs:
           done
           grep -F 'staging retry native control: os_code=32 attempts=2 private_cleanup=true' \
             "$RUNNER_TEMP/production-evidence/download_staging.log"
-          python scripts/run-production-reliability.py --scope smoke --root "$RUNNER_TEMP/pr-windows-repeat" \
+          python .github/scripts/run-production-reliability.py --scope smoke --root "$RUNNER_TEMP/pr-windows-repeat" \
             --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
-          python scripts/check-production-continuity.py "$RUNNER_TEMP/pr-windows-repeat" \
+          python .github/scripts/check-production-continuity.py "$RUNNER_TEMP/pr-windows-repeat" \
             --output "$RUNNER_TEMP/production-evidence/windows-repeat.json"
       - name: Establish three comparable idle windows before formal collection
         run: |
           set -e -o pipefail
-          python scripts/run-production-reliability.py --scope calibration --root "$RUNNER_TEMP/pr-calibration" \
+          python .github/scripts/run-production-reliability.py --scope calibration --root "$RUNNER_TEMP/pr-calibration" \
             --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
-          python scripts/check-production-continuity.py "$RUNNER_TEMP/pr-calibration" \
+          python .github/scripts/check-production-continuity.py "$RUNNER_TEMP/pr-calibration" \
             --output "$RUNNER_TEMP/production-evidence/calibration.json"
       - name: Confirm exact calibration exit and collect original receipts
         if: always() && env.VERYSYNC_TEST_BINARY != ''
         run: |
           set -e -o pipefail
           cleanup_code=0
-          python scripts/prepare-test-engine.py check-cleanup \
+          python .github/scripts/verify-owned-processes.py check-cleanup \
             | tee "$RUNNER_TEMP/production-evidence/program-cleanup.log" || cleanup_code=$?
-          python scripts/collect-production-run-evidence.py \
+          python .github/scripts/collect-production-run-evidence.py \
             --input "$RUNNER_TEMP/pr-smoke" --input "$RUNNER_TEMP/pr-calibration" \
             --input "$RUNNER_TEMP/pr-windows-repeat" --output "$RUNNER_TEMP/production-evidence"
           exit "$cleanup_code"
@@ -182,7 +182,7 @@ jobs:
       run:
         shell: bash
     env:
-      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
+      TEST_TOOLCHAIN: 1.89.0-${{ matrix.rust }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -215,24 +215,25 @@ jobs:
           assert all(origin[key] == os.environ[key] for key in ("GITHUB_SHA", "GITHUB_RUN_ID"))
           assert 1 <= int(origin["GITHUB_RUN_ATTEMPT"]) <= int(os.environ["GITHUB_RUN_ATTEMPT"])
           PY
-          python -m pip install -r scripts/resource-test-requirements.txt
-          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}" \
+          python -m pip install -r .github/scripts/resource-test-requirements.txt
+          rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
+          cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}" \
             --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV" | tee "$out/engine.json"
-          python scripts/prepare-production-run.py --commit "$GITHUB_SHA" --toolchain "$TEST_TOOLCHAIN" \
+          python .github/scripts/prepare-production-run.py --commit "$GITHUB_SHA" --toolchain "$TEST_TOOLCHAIN" \
             --package "$RUNNER_TEMP/pr-package/verysync-sidecar-${{ needs.package.outputs.version }}.crate" \
             --work "$RUNNER_TEMP/pr-build" --restore-workload "$RUNNER_TEMP/pr-inputs/driver" \
             | tee "$out/candidate.json"
-          python scripts/check-production-continuity.py "$baseline/pr-calibration" \
+          python .github/scripts/check-production-continuity.py "$baseline/pr-calibration" \
             --output "$out/calibration.json"
           cmp "$baseline/calibration.json" "$out/calibration.json"
           cp "$baseline/origin.json" "$out/calibration-origin.json"
       - name: Run the same SDK host and main official engine through eight complete rounds
         run: |
           set -e -o pipefail
-          python scripts/run-production-reliability.py --scope hosted --root "$RUNNER_TEMP/pr-hosted" \
+          python .github/scripts/run-production-reliability.py --scope hosted --root "$RUNNER_TEMP/pr-hosted" \
             --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json" \
             --calibration-identity "$RUNNER_TEMP/pr-inputs/baseline/pr-calibration/identity.json"
-          python scripts/check-production-continuity.py "$RUNNER_TEMP/pr-hosted" \
+          python .github/scripts/check-production-continuity.py "$RUNNER_TEMP/pr-hosted" \
             --baseline "$RUNNER_TEMP/pr-inputs/baseline/pr-calibration" \
             --output "$RUNNER_TEMP/production-evidence/hosted.json"
       - name: Confirm exact program exit and collect bounded original receipts
@@ -240,9 +241,9 @@ jobs:
         run: |
           set -e -o pipefail
           cleanup_code=0
-          python scripts/prepare-test-engine.py check-cleanup \
+          python .github/scripts/verify-owned-processes.py check-cleanup \
             | tee "$RUNNER_TEMP/production-evidence/program-cleanup.log" || cleanup_code=$?
-          python scripts/collect-production-run-evidence.py \
+          python .github/scripts/collect-production-run-evidence.py \
             --input "$RUNNER_TEMP/pr-inputs/baseline/pr-calibration" \
             --input "$RUNNER_TEMP/pr-hosted" \
             --output "$RUNNER_TEMP/production-evidence"

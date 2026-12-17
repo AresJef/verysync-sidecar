@@ -7,13 +7,11 @@ on:
       - .github/workflows/release.yml
       - .github/scripts/**
       - .github/native-shards.json
-      - scripts/verify-first-success.py
   pull_request:
     paths:
       - .github/workflows/release.yml
       - .github/scripts/**
       - .github/native-shards.json
-      - scripts/verify-first-success.py
   workflow_dispatch:
     inputs:
       metadata_json:
@@ -56,11 +54,11 @@ jobs:
           ref: ${{ github.sha }}
       - name: Prepare the locked reference package toolchain
         run: |
-          rustup toolchain install 1.85.0 --profile minimal
-          cargo +1.85.0 fetch --locked
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 fetch --locked
       - name: Verify exact registry artifact, publisher, accepted source and native jobs
         env:
-          RUSTUP_TOOLCHAIN: 1.85.0
+          RUSTUP_TOOLCHAIN: 1.89.0
           RELEASE_METADATA_JSON: ${{ inputs.metadata_json }}
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .github/scripts/publish-github-release.py --publish

@@ -11,13 +11,14 @@ on:
       - tests/common/**
       - tests/fixtures/resource-protocol.json
       - releases/verysync-v2.33.2*.json
-      - scripts/*native-resources*
-      - scripts/check-native-resource-profile.py
-      - scripts/darwin*
-      - scripts/macos-observer-activity.py
-      - scripts/prepare-test-engine.py
-      - scripts/run-isolated-engine-tests.py
-      - scripts/resource-test-requirements.txt
+      - .github/scripts/*native-resources*
+      - .github/scripts/check-native-resource-profile.py
+      - .github/scripts/darwin*
+      - .github/scripts/macos-observer-activity.py
+      - tests/fixtures/prepare_engine.rs
+      - .github/scripts/verify-owned-processes.py
+      - .github/scripts/run-isolated-engine-tests.py
+      - .github/scripts/resource-test-requirements.txt
       - .github/resource-intel-bounds/**
       - .github/scripts/release_domains.py
       - .github/workflows/resource-collection.yml
@@ -57,7 +58,7 @@ jobs:
       run:
         shell: bash
     env:
-      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
+      TEST_TOOLCHAIN: 1.89.0-${{ matrix.rust }}
       RESOURCE_PROFILE: ${{ matrix.package }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -74,55 +75,55 @@ jobs:
           trap 'rmdir "$root"' EXIT
           [[ -d "$root" && ! -L "$root" ]] || exit 1
           chmod 0700 "$root"
-          TMPDIR="$root" python -B -c 'import runpy; runpy.run_path("scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
+          TMPDIR="$root" python -B -c 'import runpy; runpy.run_path(".github/scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
           printf 'TMPDIR=%s\nVERYSYNC_SHORT_TMPDIR=%s\n' "$root" "$root" >> "$GITHUB_ENV"
           trap - EXIT
       - name: Install fixed explicit measurement dependency and native MSRV
         run: |
-          python -m pip install -r scripts/resource-test-requirements.txt
+          python -m pip install -r .github/scripts/resource-test-requirements.txt
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
           rustc +"$TEST_TOOLCHAIN" -vV
           cargo +"$TEST_TOOLCHAIN" fetch --locked
       - name: Verify frozen preparation inputs before preparing the engine
         run: >-
-          python scripts/preflight-native-resources.py --check-source
+          python .github/scripts/preflight-native-resources.py --check-source
           --protocol tests/fixtures/resource-protocol.json --toolchain "$TEST_TOOLCHAIN"
           --cargo "$(python -c 'import shutil; print(shutil.which("cargo"))')"
       - name: Verify measurement quality and complete-group contracts
         run: |
-          python -m unittest discover -s scripts/tests -p 'test_resource_*.py'
-          python -m unittest discover -s scripts/tests -p 'test_macos_observer_activity.py'
+          python -m unittest discover -s .github/scripts -p 'test_resource_*.py'
+          python -m unittest discover -s .github/scripts -p 'test_macos_observer_activity.py'
       - name: Build the frozen Darwin snapshot helper
         if: runner.os == 'macOS'
         run: |
           library="$RUNNER_TEMP/verysync-darwin-owned-sample.dylib"
-          xcrun clang -O2 -Wall -Wextra -Werror -dynamiclib scripts/darwin-owned-sample.c -o "$library"
+          xcrun clang -O2 -Wall -Wextra -Werror -dynamiclib .github/scripts/darwin-owned-sample.c -o "$library"
           printf 'VERYSYNC_DARWIN_METRICS_LIBRARY=%s\n' "$library" >> "$GITHUB_ENV"
       - name: Explicitly prepare this profile's fixed private core
         run: >-
-          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}"
+          cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}"
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
       - name: Retain actual counter resolution and balanced timer wakeup calibration
         run: >-
-          python scripts/measure-native-resources.py --stage calibration --timer-calibration
+          python .github/scripts/measure-native-resources.py --stage calibration --timer-calibration
           --evidence-dir "${{ runner.temp }}/vs-resource-clock-calibration"
       - name: Build the exact release workload before acquisition
         run: cargo +"$TEST_TOOLCHAIN" test --release --no-run --features engine-tests,download --test resource_usage_engine --locked
       - name: Require complete fresh-process preparation on this actual profile
         run: |
-          python scripts/preflight-native-resources.py \
+          python .github/scripts/preflight-native-resources.py \
             --protocol tests/fixtures/resource-protocol.json --toolchain "$TEST_TOOLCHAIN" \
             --cargo "$(python -c 'import shutil; print(shutil.which("cargo"))')" \
             --evidence-dir "${{ runner.temp }}/vs-resource-v35-pretrial"
       - name: Collect four formal and two independent original-order cycles
         run: |
-          python scripts/collect-native-resources.py --stage all \
+          python .github/scripts/collect-native-resources.py --stage all \
             --protocol tests/fixtures/resource-protocol.json --toolchain "$TEST_TOOLCHAIN" \
             --cargo "$(python -c 'import shutil; print(shutil.which("cargo"))')" \
             --evidence-dir "${{ runner.temp }}/vs-frozen-resource-v35"
       - name: Require frozen resource limits and exact candidate identity
         run: |
-          python scripts/check-native-resource-profile.py --profile "${{ matrix.package }}" \
+          python .github/scripts/check-native-resource-profile.py --profile "${{ matrix.package }}" \
             --protocol tests/fixtures/resource-protocol.json \
             --collection "${{ runner.temp }}/vs-frozen-resource-v35" \
             --preparation "${{ runner.temp }}/vs-resource-v35-pretrial" \
@@ -131,7 +132,7 @@ jobs:
             --engine-sha256 "$VERYSYNC_TEST_BINARY_SHA256"
       - name: Confirm no exact task-owned test core remains
         if: always()
-        run: python scripts/prepare-test-engine.py check-cleanup
+        run: python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Preserve sanitized raw measurements and immutable group records
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -178,7 +179,7 @@ jobs:
       run:
         shell: bash
     env:
-      TEST_TOOLCHAIN: 1.85.0-x86_64-apple-darwin
+      TEST_TOOLCHAIN: 1.89.0-x86_64-apple-darwin
       RESOURCE_PROFILE: macos-amd64-standard
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -195,36 +196,36 @@ jobs:
           trap 'rmdir "$root"' EXIT
           [[ -d "$root" && ! -L "$root" ]] || exit 1
           chmod 0700 "$root"
-          TMPDIR="$root" python -B -c 'import runpy; runpy.run_path("scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
+          TMPDIR="$root" python -B -c 'import runpy; runpy.run_path(".github/scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
           printf 'TMPDIR=%s\nVERYSYNC_SHORT_TMPDIR=%s\n' "$root" "$root" >> "$GITHUB_ENV"
           trap - EXIT
       - name: Install fixed explicit measurement dependency and native MSRV
         run: |
-          python -m pip install -r scripts/resource-test-requirements.txt
+          python -m pip install -r .github/scripts/resource-test-requirements.txt
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
           rustc +"$TEST_TOOLCHAIN" -vV
           cargo +"$TEST_TOOLCHAIN" fetch --locked
       - name: Verify frozen preparation inputs before preparing the engine
         run: >-
-          python scripts/preflight-native-resources.py --check-source
+          python .github/scripts/preflight-native-resources.py --check-source
           --protocol tests/fixtures/resource-protocol.json --toolchain "$TEST_TOOLCHAIN"
           --cargo "$(python -c 'import shutil; print(shutil.which("cargo"))')"
       - name: Verify measurement quality and complete-group contracts
         run: |
-          python -m unittest discover -s scripts/tests -p 'test_resource_*.py'
-          python -m unittest discover -s scripts/tests -p 'test_macos_observer_activity.py'
+          python -m unittest discover -s .github/scripts -p 'test_resource_*.py'
+          python -m unittest discover -s .github/scripts -p 'test_macos_observer_activity.py'
       - name: Build the frozen Darwin snapshot helper
         run: |
           library="$RUNNER_TEMP/verysync-darwin-owned-sample.dylib"
-          xcrun clang -O2 -Wall -Wextra -Werror -dynamiclib scripts/darwin-owned-sample.c -o "$library"
+          xcrun clang -O2 -Wall -Wextra -Werror -dynamiclib .github/scripts/darwin-owned-sample.c -o "$library"
           printf 'VERYSYNC_DARWIN_METRICS_LIBRARY=%s\n' "$library" >> "$GITHUB_ENV"
       - name: Explicitly prepare this profile's fixed private core
         run: >-
-          python scripts/prepare-test-engine.py prepare --package "macos-amd64-standard"
+          cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "macos-amd64-standard"
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
       - name: Retain actual counter resolution and balanced timer wakeup calibration
         run: >-
-          python scripts/measure-native-resources.py --stage calibration --timer-calibration
+          python .github/scripts/measure-native-resources.py --stage calibration --timer-calibration
           --evidence-dir "${{ runner.temp }}/vs-resource-clock-calibration"
       - name: Build the exact release workload before acquisition
         run: cargo +"$TEST_TOOLCHAIN" test --release --no-run --features engine-tests,download --test resource_usage_engine --locked
@@ -240,7 +241,7 @@ jobs:
         run: bash .github/resource-intel-bounds/run.sh verify
       - name: Confirm no exact task-owned test core remains
         if: always()
-        run: python scripts/prepare-test-engine.py check-cleanup
+        run: python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Remove the exact Intel observer build directory
         if: always() && env.VERYSYNC_INTEL_BOUNDS_BUILD != ''
         run: bash .github/resource-intel-bounds/run.sh cleanup

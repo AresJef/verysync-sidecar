@@ -857,7 +857,7 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
         .original?;
     let python = crate::test_scripts::python();
     let cleanup = std::process::Command::new(python)
-        .arg(crate::test_scripts::directory().join("prepare-test-engine.py"))
+        .arg(crate::test_scripts::directory().join("verify-owned-processes.py"))
         .arg("check-cleanup")
         .env("VERYSYNC_TEST_BINARY", &copy)
         .output()?;

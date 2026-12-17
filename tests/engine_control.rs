@@ -193,7 +193,7 @@ async fn two_private_instances_have_separate_identity_authentication_and_cleanup
         "fixtures must not share API keys"
     );
 
-    let helper = crate::test_scripts::directory().join("prepare-test-engine.py");
+    let helper = crate::test_scripts::directory().join("verify-owned-processes.py");
     let python = crate::test_scripts::python();
     let cleanup_probe = std::process::Command::new(python)
         .arg(helper)

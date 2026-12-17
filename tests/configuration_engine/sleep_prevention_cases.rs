@@ -242,7 +242,7 @@ async fn confirm_sleep_role_cleanup(program: &Path) -> TestResult {
         .ok_or("explicit private Python process inventory required")?;
     let output = tokio::task::spawn_blocking(move || {
         std::process::Command::new(python)
-            .arg(crate::test_scripts::directory().join("prepare-test-engine.py"))
+            .arg(crate::test_scripts::directory().join("verify-owned-processes.py"))
             .arg("check-cleanup")
             .env("VERYSYNC_TEST_BINARY", program)
             .output()

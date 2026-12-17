@@ -2,15 +2,22 @@ name: Additional platform acceptance
 
 on:
   workflow_dispatch:
+    inputs:
+      tier:
+        description: Include extended emulated targets in full runs
+        type: choice
+        default: core
+        options: [core, full]
   pull_request:
     paths:
       - '.github/workflows/platform-matrix.yml'
-      - 'scripts/prepare-test-engine.py'
-      - 'scripts/probes/**'
-      - 'scripts/cargo-mips-std.py'
-      - 'scripts/calibrate-arm-core.py'
-      - 'scripts/run-isolated-engine-tests.py'
-      - 'scripts/prepare-test-examples.py'
+      - 'tests/fixtures/prepare_engine.rs'
+      - '.github/scripts/verify-owned-processes.py'
+      - '.github/scripts/probes/**'
+      - '.github/scripts/cargo-mips-std.py'
+      - '.github/scripts/calibrate-arm-core.py'
+      - '.github/scripts/run-isolated-engine-tests.py'
+      - '.github/scripts/prepare-test-examples.py'
       - 'releases/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -39,7 +46,7 @@ jobs:
           - target: x86_64-win7-windows-msvc
             machine: 34404
     env:
-      TEST_TOOLCHAIN: 1.85.0-x86_64-pc-windows-msvc
+      TEST_TOOLCHAIN: 1.89.0-x86_64-pc-windows-msvc
       LEGACY_RUST_TARGET: ${{ matrix.target }}
       LEGACY_PE_MACHINE: ${{ matrix.machine }}
     defaults:
@@ -119,7 +126,7 @@ jobs:
       run:
         shell: bash
     env:
-      TEST_TOOLCHAIN: 1.85.0-${{ matrix.rust }}
+      TEST_TOOLCHAIN: 1.89.0-${{ matrix.rust }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -152,14 +159,14 @@ jobs:
           rustc +"$TEST_TOOLCHAIN" --print cfg
       - name: Check exact extraction, selection and isolated-runner contracts
         run: |
-          python -m unittest discover -s scripts/tests -p test_prepare_test_engine.py
-          python -m unittest discover -s scripts/tests -p test_prepare_test_examples.py
-          python -m unittest discover -s scripts/tests -p test_run_isolated_engine_tests.py
+          python -m unittest discover -s .github/scripts -p test_verify_owned_processes.py
+          python -m unittest discover -s .github/scripts -p test_prepare_test_examples.py
+          python -m unittest discover -s .github/scripts -p test_run_isolated_engine_tests.py
       - name: Fetch locked dependencies before isolated execution
         run: cargo +"$TEST_TOOLCHAIN" fetch --locked
       - name: Explicitly prepare the matching fixed 32-bit official core
         run: >-
-          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}"
+          cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}"
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
       - name: Compile all public targets and execute synthetic contracts in 32-bit Rust
         run: |
@@ -167,43 +174,43 @@ jobs:
           cargo +"$TEST_TOOLCHAIN" test --lib --test client_contract --test transport_contract --test managed_contract --test events_contract --test devices_contract --test invitations_contract --test network_contract --test sync_observation_contract --test releases --locked
       - name: Explicitly build every required controller example
         run: >-
-          python scripts/prepare-test-examples.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/prepare-test-examples.py --toolchain "$TEST_TOOLCHAIN"
           --github-env "$GITHUB_ENV"
       - name: Verify real management and synthetic file effects
         # The following suites also execute manage_owned, not just library tests.
         id: native_engine_control
         continue-on-error: true
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --test-target engine_control --evidence-dir "${{ runner.temp }}/vs-x86-control"
       - name: Verify actual startup, cancellation, shutdown and state reuse
         id: native_managed_instance
         continue-on-error: true
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --test-target managed_instance --evidence-dir "${{ runner.temp }}/vs-x86-managed"
       - name: Verify real owned-host exit and exact process containment
         id: native_managed_lifetime
         continue-on-error: true
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --test-target managed_lifetime --evidence-dir "${{ runner.temp }}/vs-x86-lifetime"
       - name: Verify actual peer pause, resume and removal effects
         id: native_devices
         continue-on-error: true
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --test-target devices --evidence-dir "${{ runner.temp }}/vs-x86-devices"
       - name: Verify actual synthetic key-based sharing
         id: native_sharing
         continue-on-error: true
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --test-target sharing --evidence-dir "${{ runner.temp }}/vs-x86-sharing"
       - name: Require exact owned-executable cleanup
         id: native_cleanup
         if: always()
-        run: python scripts/prepare-test-engine.py check-cleanup
+        run: python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Require every compatibility execution outcome
         if: always()
         env:
@@ -244,7 +251,7 @@ jobs:
       run:
         shell: bash
     env:
-      TEST_TOOLCHAIN: 1.85.0
+      TEST_TOOLCHAIN: 1.89.0
       CARGO_BUILD_TARGET: ${{ matrix.rust }}
       QEMU_CPU: ${{ matrix.cpu }}
       CARGO_PROFILE_DEV_OPT_LEVEL: '3'
@@ -327,7 +334,7 @@ jobs:
           import json, os, pathlib, re, subprocess
           root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'vs-arm-emulator'
           probe = root / 'qemu-argv-probe'
-          source = pathlib.Path('scripts/probes/qemu_argv.rs')
+          source = pathlib.Path('.github/scripts/probes/qemu_argv.rs')
           subprocess.run(['rustc', '+' + os.environ['TEST_TOOLCHAIN'], '--edition=2021',
                           '--target', os.environ['CARGO_BUILD_TARGET'], '-C',
                           'linker=' + os.environ['CROSS_COMPILER'] + '-gcc',
@@ -359,14 +366,14 @@ jobs:
           PYPROBE
       - name: Explicitly prepare only the selected fixed ARM core
         run: >-
-          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}"
+          env -u CARGO_BUILD_TARGET cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}"
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
       - name: Verify private metadata terminal and bounded calibration contracts
-        run: python -m unittest discover -s scripts/tests -p test_calibrate_arm_core.py
+        run: python -m unittest discover -s .github/scripts -p test_calibrate_arm_core.py
       - name: Calibrate the fixed core on bounded explicit CPU models before SDK tests
-        run: python scripts/calibrate-arm-core.py
+        run: python .github/scripts/calibrate-arm-core.py
       - name: Require exact cleanup immediately after version calibration
-        run: python scripts/prepare-test-engine.py check-cleanup
+        run: python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Compile the actual ARM test executables with default TLS enabled
         run: >-
           cargo +"$TEST_TOOLCHAIN" test --features engine-tests
@@ -374,30 +381,30 @@ jobs:
           --no-run --locked
       - name: Explicitly build every required example for the actual ARM target
         run: >-
-          python scripts/prepare-test-examples.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/prepare-test-examples.py --toolchain "$TEST_TOOLCHAIN"
           --github-env "$GITHUB_ENV"
       - name: Verify real public Rust management and synthetic file effects under emulation
         id: emulated_engine_control
         continue-on-error: true
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --test-target engine_control --evidence-dir "${{ runner.temp }}/vs-arm-control"
       - name: Verify actual owned startup, cancellation, shutdown and state reuse under emulation
         id: emulated_managed_instance
         continue-on-error: true
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --test-target managed_instance --evidence-dir "${{ runner.temp }}/vs-arm-managed"
       - name: Require positive owned-core inventory and actual public host-exit effects
         id: emulated_managed_lifetime
         continue-on-error: true
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --test-target managed_lifetime --evidence-dir "${{ runner.temp }}/vs-arm-lifetime"
       - name: Require exact owned-executable cleanup
         id: emulated_cleanup
         if: always()
-        run: python scripts/prepare-test-engine.py check-cleanup
+        run: python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Require all selected emulated outcomes and positive-inventory cases
         if: always()
         env:
@@ -415,6 +422,7 @@ jobs:
           PY
 
   other-emulated:
+    if: github.event_name != 'workflow_dispatch' || inputs.tier == 'full'
     name: ${{ matrix.package }} (QEMU user emulation)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -504,7 +512,7 @@ jobs:
       run:
         shell: bash
     env:
-      TEST_TOOLCHAIN: 1.85.0
+      TEST_TOOLCHAIN: 1.89.0
       CARGO_BUILD_TARGET: ${{ matrix.rust }}
       QEMU_CPU: ${{ matrix.cpu }}
       QEMU_BINARY: ${{ matrix.emulator }}
@@ -530,12 +538,12 @@ jobs:
         run: |
           python - <<'PYSTD'
           import os, pathlib
-          adapter = pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'scripts/cargo-mips-std.py'
+          adapter = pathlib.Path(os.environ['GITHUB_WORKSPACE']) / '.github/scripts/cargo-mips-std.py'
           if not adapter.is_file() or adapter.is_symlink():
               raise RuntimeError('the explicit checked-out custom-std adapter is missing')
           with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
               for key, value in {'RUSTC_BOOTSTRAP': '1',
-                                 'VERYSYNC_TEST_CUSTOM_STD': 'rust185-mips-bootstrap',
+                                 'VERYSYNC_TEST_CUSTOM_STD': 'rust189-mips-bootstrap',
                                  'VERYSYNC_CARGO': str(adapter)}.items():
                   output.write(key + '=' + value + chr(10))
           PYSTD
@@ -726,7 +734,7 @@ jobs:
           rustc +"$TEST_TOOLCHAIN" -vV
           rustc +"$TEST_TOOLCHAIN" --print cfg --target "$CARGO_BUILD_TARGET"
           cargo +"$TEST_TOOLCHAIN" fetch --locked
-      - name: Install exact Rust 1.85 source for the explicit custom-std candidate
+      - name: Install exact Rust 1.89 source for the explicit custom-std candidate
         if: matrix.custom_std == true
         run: |
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal --component rust-src
@@ -739,10 +747,10 @@ jobs:
                                                         '--print', 'sysroot'], text=True).strip())
           source_lock = sysroot / 'lib/rustlib/src/rust/library/Cargo.lock'
           digest = hashlib.sha256(source_lock.read_bytes()).hexdigest()
-          if digest != 'aa34aebc09586809bf72b16b62114d811baba843bb8296c10f07c90e4e5b8e31':
-              raise RuntimeError('the exact frozen Rust 1.85 standard-library source lock must match')
+          if digest != '9649746aa908c1bcb22ecc1d40f51ef5830cb4834ef2c31d8997fce3bd101684':
+              raise RuntimeError('the exact frozen Rust 1.89 standard-library source lock must match')
           root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'vs-linux-emulator'
-          info = {'rust_source_version': '1.85.0', 'source_lock_sha256': digest,
+          info = {'rust_source_version': '1.89.0', 'source_lock_sha256': digest,
                   'mode': 'explicit RUSTC_BOOTSTRAP=1 -Zbuild-std custom candidate',
                   'stock_precompiled_std': False, 'official_stable_build_std_claim': False}
           (root / 'custom-std-identity.json').write_text(json.dumps(info, indent=2) + chr(10))
@@ -758,7 +766,7 @@ jobs:
           subprocess.run(['rustc', '+' + os.environ['TEST_TOOLCHAIN'], '--edition=2021',
                           '--target', os.environ['CARGO_BUILD_TARGET'], '-C',
                           'linker=' + os.environ['TARGET_CC'],
-                          'scripts/probes/qemu_argv.rs', '-o', str(probe)], check=True, timeout=120)
+                          '.github/scripts/probes/qemu_argv.rs', '-o', str(probe)], check=True, timeout=120)
           emulator = root / os.environ['QEMU_BINARY']
           arguments = ['argv-canary', '--test-threads=1', '--nocapture']
           results = []
@@ -785,7 +793,7 @@ jobs:
         if: matrix.custom_std == true
         run: |
           ulimit -c 0
-          python -m unittest discover -s scripts/tests -p test_cargo_mips_std.py
+          python -m unittest discover -s .github/scripts -p test_cargo_mips_std.py
           python - <<'PYMIPS'
           import hashlib, json, os, pathlib, subprocess, sys
           root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'vs-linux-emulator'
@@ -798,7 +806,7 @@ jobs:
           for name, source in [('qemu-argv-probe', 'qemu_argv.rs'),
                                ('qemu-unwind-probe', 'qemu_unwind.rs')]:
               lines += ['[[bin]]', 'name=' + json.dumps(name),
-                        'path=' + json.dumps(str(checkout / 'scripts/probes' / source))]
+                        'path=' + json.dumps(str(checkout / '.github/scripts/probes' / source))]
           manifest.write_text(chr(10).join(lines) + chr(10))
           toolchain = '+' + os.environ['TEST_TOOLCHAIN']
           subprocess.run(['cargo', toolchain, 'generate-lockfile', '--manifest-path', str(manifest)], check=True)
@@ -850,14 +858,14 @@ jobs:
           PYMIPS
       - name: Explicitly prepare the fixed official target core and record ELF ABI
         run: |
-          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}" --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
+          env -u CARGO_BUILD_TARGET cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}" --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
       - name: Record official executable headers without executing bundled integration samples
         run: ${{ matrix.compiler }}-readelf -h -l -A --version-info "$VERYSYNC_TEST_BINARY"
       - name: Verify bounded private metadata contracts and the exact fixed CPU
         run: |
-          python -m unittest discover -s scripts/tests -p test_calibrate_arm_core.py
-          python scripts/calibrate-arm-core.py
-          python scripts/prepare-test-engine.py check-cleanup
+          python -m unittest discover -s .github/scripts -p test_calibrate_arm_core.py
+          python .github/scripts/calibrate-arm-core.py
+          python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Verify standalone Rust unwinding before any PPC SDK panic case
         if: matrix.package == 'linux-ppc64le-standard'
         run: |
@@ -871,7 +879,7 @@ jobs:
                           'linker=' + os.environ['TARGET_CC'], '-C', 'opt-level=3',
                           '-C', 'debuginfo=2', '-C', 'panic=unwind',
                           '-C', 'debug-assertions=yes', '-C', 'overflow-checks=yes',
-                          'scripts/probes/qemu_unwind.rs', '-o', str(probe)], check=True, timeout=120)
+                          '.github/scripts/probes/qemu_unwind.rs', '-o', str(probe)], check=True, timeout=120)
           emulator = root / os.environ['QEMU_BINARY']
           requested = os.environ['QEMU_CPU']
           results = []
@@ -904,12 +912,12 @@ jobs:
       - name: Compile default-TLS SDK test executables and public controller examples
         run: |
           "$VERYSYNC_CARGO" +"$TEST_TOOLCHAIN" test --features engine-tests --test engine_control --test managed_instance --test managed_lifetime --no-run --locked
-          python scripts/prepare-test-examples.py --cargo "$VERYSYNC_CARGO" --toolchain "$TEST_TOOLCHAIN" --github-env "$GITHUB_ENV"
+          python .github/scripts/prepare-test-examples.py --cargo "$VERYSYNC_CARGO" --toolchain "$TEST_TOOLCHAIN" --github-env "$GITHUB_ENV"
       - name: Require actual private management readiness before the MIPS suites
         id: mips_management_prerequisite
         if: matrix.custom_std == true
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --cargo "$VERYSYNC_CARGO" --test-target engine_control
           --test-filter connect_auth_version_and_identity_through_the_public_api
           --evidence-dir "${{ runner.temp }}/vs-mips-management-prerequisite"
@@ -917,24 +925,24 @@ jobs:
         id: emulated_engine_control
         continue-on-error: true
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --cargo "$VERYSYNC_CARGO" --test-target engine_control --evidence-dir "${{ runner.temp }}/vs-other-control"
       - name: Verify actual startup, cancellation, shutdown and state reuse
         id: emulated_managed_instance
         continue-on-error: true
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --cargo "$VERYSYNC_CARGO" --test-target managed_instance --evidence-dir "${{ runner.temp }}/vs-other-managed"
       - name: Require positive core inventory and actual owned host-exit effects
         id: emulated_managed_lifetime
         continue-on-error: true
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --cargo "$VERYSYNC_CARGO" --test-target managed_lifetime --evidence-dir "${{ runner.temp }}/vs-other-lifetime"
       - name: Require exact owned-executable cleanup
         id: emulated_cleanup
         if: always()
-        run: python scripts/prepare-test-engine.py check-cleanup
+        run: python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Require all selected emulated outcomes and positive-inventory cases
         if: always()
         env:

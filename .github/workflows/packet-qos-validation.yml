@@ -3,13 +3,16 @@ name: Owned TCP packet-class effects
 on:
   pull_request:
     paths:
-      - src/configuration.rs
+      - tests/fixtures/prepare_engine.rs
+      - .github/scripts/verify-owned-processes.py
+      - src/admin/**
+      - src/client/**
       - tests/host_control_engine.rs
-      - tests/common/packet_qos_cases.rs
-      - scripts/observe-owned-tcp-qos.py
-      - scripts/host-test-cargo.py
-      - scripts/tests/test_owned_tcp_qos.py
-      - scripts/tests/test_host_test_cargo.py
+      - tests/host_control_engine/packet_qos_cases.rs
+      - .github/scripts/observe-owned-tcp-qos.py
+      - .github/scripts/host-test-cargo.py
+      - .github/scripts/test_owned_tcp_qos.py
+      - .github/scripts/test_host_test_cargo.py
       - .github/workflows/packet-qos-validation.yml
   workflow_dispatch:
 
@@ -41,7 +44,7 @@ jobs:
       run:
         shell: bash
     env:
-      TEST_TOOLCHAIN: 1.85.0
+      TEST_TOOLCHAIN: 1.89.0
       VERYSYNC_TEST_ALLOW_PACKET_CAPTURE: github-actions-owned-loopback-headers
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -55,19 +58,19 @@ jobs:
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
           cargo +"$TEST_TOOLCHAIN" fetch --locked
           python -c 'import os,sys; print("VERYSYNC_TEST_PACKET_PYTHON="+sys.executable, file=open(os.environ["GITHUB_ENV"], "a"))'
-          python -B -m unittest discover -s scripts/tests -p test_owned_tcp_qos.py
+          python -B -m unittest discover -s .github/scripts -p test_owned_tcp_qos.py
       - name: Explicitly prepare this profile's private fixed core
         run: >-
-          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}"
+          cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}"
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
       - name: Compile and pin the unelevated native case
         run: >-
-          python scripts/host-test-cargo.py prepare
+          python .github/scripts/host-test-cargo.py prepare
           --case packet_qos_cases::native_packet_class_marks_owned_tcp_data_and_retains_real_files
           --toolchain "$TEST_TOOLCHAIN" --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
       - name: Observe owned data headers during real authenticated transfers
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --cargo "$VERYSYNC_HOST_TEST_CARGO_SHIM" --test-target host_control_engine
           --test-filter packet_qos_cases::native_packet_class_marks_owned_tcp_data_and_retains_real_files
           --evidence-dir "${{ runner.temp }}/vs-owned-packet-class"
@@ -88,7 +91,7 @@ jobs:
           PY
       - name: Require exact owned-core cleanup
         if: always() && env.VERYSYNC_TEST_BINARY != ''
-        run: python scripts/prepare-test-engine.py check-cleanup
+        run: python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Retain sanitized native evidence without packets or private state
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -118,7 +121,7 @@ jobs:
       run:
         shell: bash
     env:
-      TEST_TOOLCHAIN: 1.85.0
+      TEST_TOOLCHAIN: 1.89.0
       VERYSYNC_TEST_ALLOW_PACKET_CAPTURE: github-actions-owned-loopback-headers
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -132,19 +135,19 @@ jobs:
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
           cargo +"$TEST_TOOLCHAIN" fetch --locked
           python -c 'import os,sys; print("VERYSYNC_TEST_PACKET_PYTHON="+sys.executable, file=open(os.environ["GITHUB_ENV"], "a"))'
-          python -B -m unittest discover -s scripts/tests -p test_owned_tcp_qos.py
+          python -B -m unittest discover -s .github/scripts -p test_owned_tcp_qos.py
       - name: Explicitly prepare this profile's private fixed core
         run: >-
-          python scripts/prepare-test-engine.py prepare --package "${{ matrix.package }}"
+          cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}"
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
       - name: Compile and pin the unelevated native case
         run: >-
-          python scripts/host-test-cargo.py prepare
+          python .github/scripts/host-test-cargo.py prepare
           --case packet_qos_cases::native_ipv6_packet_class_marks_owned_tcp_data_and_retains_real_files
           --toolchain "$TEST_TOOLCHAIN" --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
       - name: Observe owned data headers during real authenticated transfers
         run: >-
-          python scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --cargo "$VERYSYNC_HOST_TEST_CARGO_SHIM" --test-target host_control_engine
           --test-filter packet_qos_cases::native_ipv6_packet_class_marks_owned_tcp_data_and_retains_real_files
           --evidence-dir "${{ runner.temp }}/vs-owned-ipv6-packet-class"
@@ -166,7 +169,7 @@ jobs:
           PY
       - name: Require exact owned-core cleanup
         if: always() && env.VERYSYNC_TEST_BINARY != ''
-        run: python scripts/prepare-test-engine.py check-cleanup
+        run: python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Retain sanitized native evidence without packets or private state
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

@@ -207,7 +207,7 @@ async fn exact_owned_listener_snapshot() -> TestResult<serde_json::Value> {
         .ok_or("explicit private listener observer Python required")?;
     let output = tokio::task::spawn_blocking(move || {
         std::process::Command::new(python)
-            .arg(crate::test_scripts::directory().join("prepare-test-engine.py"))
+            .arg(crate::test_scripts::directory().join("verify-owned-processes.py"))
             .arg("list-owned-listeners")
             .output()
     })

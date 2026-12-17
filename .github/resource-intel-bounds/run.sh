@@ -24,7 +24,7 @@ case "$1" in
             shasum -a 256 "$harness/intel-contract.json"
         } > "$evidence/host.txt"
         xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -dynamiclib \
-            "$harness/read-peak.c" scripts/darwin-owned-sample.c -o "$build/peak.dylib"
+            "$harness/read-peak.c" .github/scripts/darwin-owned-sample.c -o "$build/peak.dylib"
         xcrun clang -std=c11 -O2 -Wall -Wextra -Werror "$harness/probe/rss_worker.c" -o "$build/rss-worker"
         test "$(/usr/bin/lipo -archs "$build/rss-worker")" = x86_64
         test "$(/usr/bin/lipo -archs "$build/peak.dylib")" = x86_64

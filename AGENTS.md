@@ -55,7 +55,7 @@ Use the [Quality workflow](.github/workflows/quality.yml) as the sole source of 
 From the worktree root in a POSIX shell, run `export RUSTDOCFLAGS="-D warnings"`.
 Run every verification step in workflow order for both `QUALITY_JOBS`, first
 `Format, build, lint and docs` on Rust `1.99.1`, then `Minimum Rust 1.85` on Rust `1.85.0`.
-The [dependency audit](scripts/run-dependency-audit.py) needs network access. Set `RUNNER_TEMP`
+The [dependency audit](.github/scripts/run-dependency-audit.py) needs network access. Set `RUNNER_TEMP`
 to a private directory under this tree's `target/` or a private temporary root.
 Offline, mark the audit unrun and Quality incomplete.
 

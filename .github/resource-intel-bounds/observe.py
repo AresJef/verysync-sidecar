@@ -162,7 +162,7 @@ def main():
     parser.add_argument("--cargo", type=Path, required=True)
     parser.add_argument("--toolchain", required=True)
     args = parser.parse_args()
-    scripts = args.source / "scripts"
+    scripts = args.source / ".github/scripts"
     sys.path.insert(0, str(scripts))
     sampler_file = scripts / "measure-native-resources.py"
     spec = importlib.util.spec_from_file_location("frozen_v33_observer", sampler_file)

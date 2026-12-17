@@ -59,7 +59,7 @@ impl StartupCase {
 fn inventory_blocking(binary: &Path) -> TestResult<Vec<u32>> {
     let python = crate::test_scripts::python();
     let output = Command::new(python)
-        .arg(crate::test_scripts::directory().join("prepare-test-engine.py"))
+        .arg(crate::test_scripts::directory().join("verify-owned-processes.py"))
         .arg("list-owned-processes")
         .env("VERYSYNC_TEST_BINARY", binary)
         .output()?;
