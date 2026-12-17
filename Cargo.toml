@@ -303,3 +303,8 @@ required-features = ["engine-tests"]
 name = "control_reliability_engine"
 path = "tests/control_reliability_engine.rs"
 required-features = ["engine-tests", "tls"]
+
+[[example]]
+name = "self_hosted_upgrade"
+path = "examples/self_hosted_upgrade.rs"
+required-features = ["download"]

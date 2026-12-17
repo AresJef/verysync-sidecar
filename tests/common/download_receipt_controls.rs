@@ -9,10 +9,11 @@ use std::{
 };
 use tokio::sync::oneshot;
 use verysync_sidecar::{
-    Client, DownloadStagingId, DownloadStagingToken, Error, OperationDiagnosticCause,
-    OperationDiagnosticEvent, OperationDiagnosticEventKind, OperationDiagnosticSnapshot,
-    OperationDiagnostics, OperationOptions, PathStyle, ResourcePath, ResourceVolumeId,
-    VerifiedDownloadOptions,
+    files::ResourcePath, files::ResourceVolumeId, files::VerifiedDownloadOptions,
+    managed::DownloadStagingId, operation::DownloadStagingToken,
+    operation::OperationDiagnosticCause, operation::OperationDiagnosticEvent,
+    operation::OperationDiagnosticEventKind, operation::OperationDiagnosticSnapshot,
+    operation::OperationDiagnostics, Client, Error, OperationOptions, PathStyle,
 };
 
 const DATA: &[u8] = b"abc";
@@ -98,7 +99,7 @@ impl<'a> ControlReceipt<'a> {
         server: ScriptedServer,
         root: &Path,
         output: &Path,
-        result: &verysync_sidecar::Result<verysync_sidecar::VerifiedDownloadReport>,
+        result: &verysync_sidecar::Result<verysync_sidecar::files::VerifiedDownloadReport>,
         diagnostics: &OperationDiagnostics,
     ) -> TestResult<(Value, usize)> {
         let elapsed = self.started.elapsed();
@@ -166,6 +167,7 @@ async fn download_receipt_retains_a_real_error_before_the_body_assertion() -> Te
     let budget = Duration::from_secs(3);
     let receipt = ControlReceipt::begin("missing-parent", budget)?;
     let result = client
+        .files()
         .download_file_and_verify(&remote()?, &output, limits(budget, &diagnostics))
         .await;
     let (row, requests) = receipt
@@ -223,7 +225,9 @@ async fn download_receipt_retains_real_timeouts_before_and_during_body() -> Test
         )?;
         let path = remote()?;
         let transfer =
-            client.download_file_and_verify(&path, &output, limits(budget, &diagnostics));
+            client
+                .files()
+                .download_file_and_verify(&path, &output, limits(budget, &diagnostics));
         tokio::pin!(transfer);
         let result = if during {
             tokio::select! {
@@ -266,6 +270,7 @@ async fn download_receipt_distinguishes_response_length_from_bytes_written_and_s
     let budget = Duration::from_secs(3);
     let receipt = ControlReceipt::begin("truncated-body", budget)?;
     let result = client
+        .files()
         .download_file_and_verify(&remote()?, &output, limits(budget, &diagnostics))
         .await;
     let (row, requests) = receipt
@@ -308,7 +313,9 @@ async fn download_receipt_retains_success_and_cleanup_failure_separately() -> Te
         let path = remote()?;
         let receipt = ControlReceipt::begin(label, budget)?;
         let download =
-            client.download_file_and_verify(&path, &output, limits(budget, &diagnostics));
+            client
+                .files()
+                .download_file_and_verify(&path, &output, limits(budget, &diagnostics));
         tokio::pin!(download);
         let obstacle = if obstruction {
             tokio::select! {
@@ -388,6 +395,7 @@ async fn download_receipt_preserves_an_outer_validation_error_and_unknown_sdk_co
     let budget = Duration::from_secs(1);
     let receipt = ControlReceipt::begin("outer-validation", budget)?;
     let result = client
+        .files()
         .download_file_and_verify(
             &remote()?,
             Path::new("relative-out"),
@@ -479,6 +487,7 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
     let budget = Duration::from_secs(8);
     let receipt = ControlReceipt::begin("native-windows-os32-before-body", budget)?;
     let result = client
+        .files()
         .download_file_and_verify(&remote()?, &output, limits(budget, &diagnostics))
         .await;
     let sentinel_intact = fs::read(&sentinel)
@@ -583,6 +592,7 @@ async fn download_receipt_witness_ordinary_baseline() -> TestResult {
     let budget = Duration::from_secs(8);
     let receipt = ControlReceipt::begin("windows-witness-ordinary", budget)?;
     let result = client
+        .files()
         .download_file_and_verify(&remote()?, &target, limits(budget, &diagnostics))
         .await;
     let (row, requests) = receipt
@@ -641,6 +651,7 @@ async fn download_receipt_public_download_succeeds_with_diagnostics_disabled() -
     let server = ScriptedServer::start(replies(DATA, true)).await?;
     let client = Client::connect(server.options()?).await?;
     let report = client
+        .files()
         .download_file_and_verify(
             &remote()?,
             &target,
@@ -744,6 +755,7 @@ async fn download_receipt_recovery_prefix_reads_the_same_rolled_back_operation()
     let client = Client::connect(server.options()?).await?;
     let diagnostics = OperationDiagnostics::new();
     let report = client
+        .files()
         .download_file_and_verify(
             &remote()?,
             &output,
@@ -893,8 +905,11 @@ async fn download_receipt_windows_same_call_recovery_after_rollback() -> TestRes
     let remote_path = remote()?;
     let receipt = ControlReceipt::begin("native-windows-same-call-recovery", budget)?;
     let deadline = Instant::now() + budget;
-    let download =
-        client.download_file_and_verify(&remote_path, &output, limits(budget, &diagnostics));
+    let download = client.files().download_file_and_verify(
+        &remote_path,
+        &output,
+        limits(budget, &diagnostics),
+    );
     tokio::pin!(download);
 
     let observe = async {

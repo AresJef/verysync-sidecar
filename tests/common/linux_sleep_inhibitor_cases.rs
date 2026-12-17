@@ -71,7 +71,12 @@ mod native {
     use super::*;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
-    use verysync_sidecar::*;
+    use verysync_sidecar::{
+        admin::GeneralOptionsPatch, devices::CreateDeviceOptions, devices::DeviceAdvancedPatch,
+        devices::DeviceCompression, devices::DevicePatch, folders::BandwidthPatch,
+        folders::FolderState, folders::JoinFolderOptions, network::DeviceTransport,
+        network::NetworkPatch, *,
+    };
 
     fn credential_bytes(core: &ManagedInstance) -> TestResult<Vec<Vec<u8>>> {
         ["key.pem", "cert.pem"]
@@ -172,7 +177,13 @@ mod native {
     async fn listener(core: &ManagedInstance) -> TestResult<std::net::SocketAddr> {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                for status in core.client().listener_status().await?.into_values() {
+                for status in core
+                    .client()
+                    .network()
+                    .listener_status()
+                    .await?
+                    .into_values()
+                {
                     for text in status.lan_addresses {
                         if let Some(address) = text
                             .strip_prefix("tcp://")
@@ -201,6 +212,7 @@ mod native {
             loop {
                 let ab = a
                     .client()
+                    .network()
                     .connections()
                     .await?
                     .connections
@@ -208,6 +220,7 @@ mod native {
                     .is_some_and(|x| x.connected);
                 let ba = b
                     .client()
+                    .network()
                     .connections()
                     .await?
                     .connections
@@ -258,8 +271,12 @@ mod native {
         let bid = b.client().instance().device_id.clone();
         for client in [a.client(), b.client()] {
             client
-                .update_network_configuration(
-                    &NetworkPatch::default().reconnection_interval_seconds(5),
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Network(
+                        &NetworkPatch::default().reconnection_interval_seconds(5),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
                 )
                 .await?;
         }
@@ -269,7 +286,8 @@ mod native {
             (b.client(), &aid, vec!["dynamic".into()]),
         ] {
             client
-                .create_device(
+                .devices()
+                .create(
                     &CreateDeviceOptions::new(id.clone()).settings(
                         DevicePatch::default()
                             .addresses(addresses)
@@ -283,33 +301,55 @@ mod native {
                 .await?;
         }
         a.client()
-            .update_bandwidth_configuration(
-                &BandwidthPatch::default()
-                    .max_send_kib_per_second(1024)
-                    .limit_in_lan(true),
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                    &BandwidthPatch::default()
+                        .max_send_kib_per_second(1024)
+                        .limit_in_lan(true),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
             .await?;
-        let keys = a.client().generate_share().await?;
-        let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-        let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+        let keys = a.client().folders().generate_share().await?;
+        let rw = a
+            .client()
+            .folders()
+            .validate_share_key(&keys.read_write_key)
+            .await?;
+        let ro = b
+            .client()
+            .folders()
+            .validate_share_key(&keys.read_only_key)
+            .await?;
         let af = a
             .client()
-            .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+            .folders()
+            .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
             .await?;
         let bf = b
             .client()
-            .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+            .folders()
+            .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
             .await?;
         a.client()
-            .share_folder_with(&af.configuration.id, &bid)
+            .folders()
+            .share_with(&af.configuration.id, &bid)
             .await?;
         b.client()
-            .share_folder_with(&bf.configuration.id, &aid)
+            .folders()
+            .share_with(&bf.configuration.id, &aid)
             .await?;
-        a.client().resume_folder(&af.configuration.id).await?;
-        b.client().resume_folder(&bf.configuration.id).await?;
-        let before_a = a.client().configuration().await?;
-        let before_b = b.client().configuration().await?;
+        a.client()
+            .folders()
+            .set_paused(&af.configuration.id, false)
+            .await?;
+        b.client()
+            .folders()
+            .set_paused(&bf.configuration.id, false)
+            .await?;
+        let before_a = a.client().admin().configuration().await?;
+        let before_b = b.client().admin().configuration().await?;
         let credentials_a = credential_bytes(&a)?;
         let credentials_b = credential_bytes(&b)?;
         let mut samples: Vec<(PathBuf, Vec<u8>)> = Vec::new();
@@ -317,27 +357,48 @@ mod native {
             for client in [a.client(), b.client()] {
                 assert!(
                     client
-                        .update_general_options(
-                            &GeneralOptionsPatch::default().disable_system_sleep_on_sync(enabled)
+                        .admin()
+                        .change_preferences(
+                            verysync_sidecar::admin::PreferenceChange::General(
+                                &GeneralOptionsPatch::default()
+                                    .disable_system_sleep_on_sync(enabled)
+                            ),
+                            verysync_sidecar::OperationOptions::new(
+                                std::time::Duration::from_secs(30)
+                            )
                         )
                         .await?
                         .requested_fields_match
                 );
             }
-            b.restart(Duration::from_secs(30)).await?;
+            b.restart(
+                None,
+                verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            )
+            .await?
+            .transition
+            .expect("restart must reach authenticated readiness");
             let address = listener(&b).await?;
             a.client()
-                .update_device(
+                .devices()
+                .update(
                     &bid,
                     &DevicePatch::default().addresses(vec![format!("tcp://{address}")]),
                 )
                 .await?;
-            a.restart(Duration::from_secs(30)).await?;
+            a.restart(
+                None,
+                verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            )
+            .await?
+            .transition
+            .expect("restart must reach authenticated readiness");
             connection_pair(&a, &b, true).await?;
             assert_eq!(a.client().instance().device_id, aid);
             assert_eq!(b.client().instance().device_id, bid);
             assert_eq!(
                 b.client()
+                    .admin()
                     .general_options()
                     .await?
                     .disable_system_sleep_on_sync,
@@ -350,13 +411,21 @@ mod native {
                 .map(|i| ((i * 73 + i / 251 + index * 41) % 251) as u8)
                 .collect();
             std::fs::write(source.join(&name), &bytes)?;
-            a.client().request_scan(&af.configuration.id).await?;
+            a.client()
+                .folders()
+                .request_scan(&af.configuration.id)
+                .await?;
             let mut observed_active = false;
             let mut observed_assertion = false;
             let mut known_helpers = Vec::new();
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
-                    let state = b.client().folder_status(&bf.configuration.id).await?.state;
+                    let state = b
+                        .client()
+                        .folders()
+                        .status(&bf.configuration.id)
+                        .await?
+                        .state;
                     let observation = observe_sleep(b.process_id(), known_helpers.clone()).await?;
                     known_helpers.extend(observation.helpers.iter().copied());
                     known_helpers.sort_unstable();
@@ -428,13 +497,18 @@ mod native {
                 credential_bytes(core)? == *credentials,
                 "owned native credentials changed"
             );
-            let after = core.client().configuration().await?;
+            let after = core.client().admin().configuration().await?;
             for section in ["gui", "folders", "defaults", "ldap"] {
                 assert!(before.native_document()[section] == after.native_document()[section]);
             }
         }
         for core in [&mut a, &mut b] {
-            let exit = core.shutdown(Duration::from_secs(10)).await?;
+            let exit = core
+                .shutdown(verysync_sidecar::OperationOptions::new(
+                    Duration::from_secs(10),
+                ))
+                .await?
+                .original?;
             assert!(
                 exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0)
             );

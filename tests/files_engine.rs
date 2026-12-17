@@ -5,7 +5,9 @@ mod managed_fixture;
 mod resource_fixture;
 use managed_fixture::{options, TestResult};
 use std::time::Duration;
-use verysync_sidecar::{Error, ManagedInstance, ResourceChecksum, ResourcePath, TargetPath};
+use verysync_sidecar::{
+    files::ResourceChecksum, files::ResourcePath, Error, ManagedInstance, TargetPath,
+};
 
 #[tokio::test]
 async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -> TestResult {
@@ -26,15 +28,15 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
         directory.join("line\nbreak.txt"),
         b"native Unix newline filename",
     )?;
-    let volumes = core.client().resource_volumes().await?;
+    let volumes = core.client().files().resource_volumes().await?;
     assert!(!volumes.is_empty());
     let (_, mount, _) = resource_fixture::owned_base(&core, &volumes)?;
     assert!(!format!("{volumes:?}").contains(root.to_str().ok_or("temporary root encoding")?));
     let style = TargetPath::local(&directory).style();
-    let info = core.client().resource_info(&mount).await?;
+    let info = core.client().files().resource_info(&mount).await?;
     assert!(info.is_dir && info.items.is_some());
     let folder = mount.clone().child("web-samples")?;
-    let listing = core.client().resource_info(&folder).await?;
+    let listing = core.client().files().resource_info(&folder).await?;
     assert!(listing.is_dir);
     let items = listing.items.ok_or("actual directory entries missing")?;
     assert_eq!(items.len(), if cfg!(unix) { 4 } else { 3 });
@@ -43,7 +45,7 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
         assert!(items.iter().any(|v| v.name == name && !v.is_dir));
     }
     let target = folder.clone().child("sample.txt")?;
-    let file = core.client().resource_info(&target).await?;
+    let file = core.client().files().resource_info(&target).await?;
     assert!(
         !file.is_dir
             && file.size == payload.len() as u64
@@ -51,6 +53,7 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
     );
     let unicode = core
         .client()
+        .files()
         .resource_info(&folder.clone().child("二 空格 %2e%2e %.txt")?)
         .await?;
     assert_eq!(unicode.name, "二 空格 %2e%2e %.txt");
@@ -62,6 +65,7 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
     {
         let control = core
             .client()
+            .files()
             .resource_info(&folder.clone().child("line\nbreak.txt")?)
             .await
             .inspect_err(|_| {
@@ -75,6 +79,7 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
     }
     let empty = core
         .client()
+        .files()
         .resource_info(&folder.clone().child("empty")?)
         .await?;
     assert!(empty.is_dir && empty.items.as_ref().is_some_and(Vec::is_empty));
@@ -83,9 +88,9 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
         (ResourceChecksum::Sha1,"192ccffad1fc72569389c7e2ebddcf4f0b3c9c99"),
         (ResourceChecksum::Sha256,"fbfc8ad9ba112cfd114e0870df05213dd82ebd1b3665a05654225e6d16b6a20b"),
         (ResourceChecksum::Sha512,"e6f799463a7ac695b3b54b78ac6ef0a10ecf8c8576724256d4bae783576a284981b3ef7beff721dd509338956a6ed0cefacf9d9196fd148bfa50b5e4e101d86b"),
-    ]{assert_eq!(core.client().resource_checksum(&target,algorithm).await?,expected);}
+    ]{assert_eq!(core.client().files().resource_checksum(&target,algorithm).await?,expected);}
     assert!(
-        matches!(core.client().resource_info(&folder.clone().child("missing")?).await,Err(Error::Http{response})if response.status()==404)
+        matches!(core.client().files().resource_info(&folder.clone().child("missing")?).await,Err(Error::Http{response})if response.status()==404)
     );
     assert!(folder.clone().child("..").is_err());
     let wrong_style = if style == verysync_sidecar::PathStyle::Unix {
@@ -95,6 +100,7 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
     };
     assert!(matches!(
         core.client()
+            .files()
             .resource_info(&ResourcePath::root(mount.volume().clone(), wrong_style))
             .await,
         Err(Error::InvalidPath { .. })
@@ -105,7 +111,12 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
         std::fs::read(directory.join("二 空格 %2e%2e %.txt"))?,
         b"literal Unicode percent data"
     );
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -130,24 +141,36 @@ async fn public_native_thumbnails_read_actual_image_content_and_preserve_sources
     std::fs::create_dir(&selected_cache)?;
     let selected = core
         .client()
-        .update_system_preferences(
-            &verysync_sidecar::SystemPreferencesPatch::default()
-                .thumbnail_enabled(true)
-                .thumbnail_cache_directory(verysync_sidecar::NativePathSelection::Path(
-                    TargetPath::local(selected_cache.clone()),
-                )),
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::System(
+                &verysync_sidecar::admin::SystemPreferencesPatch::default()
+                    .thumbnail_enabled(true)
+                    .thumbnail_cache_directory(verysync_sidecar::admin::NativePathSelection::Path(
+                        TargetPath::local(selected_cache.clone()),
+                    )),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(selected.requested_fields_match);
-    core.restart(Duration::from_secs(30)).await?;
-    let selected_after_restart = core.client().system_preferences().await?;
+    assert!(selected
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
+    let selected_after_restart = core.client().admin().system_preferences().await?;
     assert!(selected_after_restart.thumbnail_enabled);
     assert!(matches!(selected_after_restart.thumbnail_cache_directory,
-        verysync_sidecar::NativePathSelection::Path(ref path)
+        verysync_sidecar::admin::NativePathSelection::Path(ref path)
             if path.to_protocol().ok() == selected_cache.to_str()));
     assert!(thumbnail_cache_files(&selected_cache)?.is_empty());
     let profile = std::fs::canonicalize(core.state_directory().join("profile"))?;
-    let volumes = core.client().resource_volumes().await?;
+    let volumes = core.client().files().resource_volumes().await?;
     let (_, mount, _) = resource_fixture::owned_base(&core, &volumes)?;
     let base = mount;
     let mut previews = Vec::new();
@@ -257,6 +280,7 @@ async fn public_native_thumbnails_read_actual_image_content_and_preserve_sources
         std::fs::write(profile.join(name), source)?;
         let result = core
             .client()
+            .files()
             .resource_thumbnail(&base.clone().child(name)?)
             .await?;
         assert!(result.media_type().starts_with("image/"));
@@ -269,6 +293,7 @@ async fn public_native_thumbnails_read_actual_image_content_and_preserve_sources
     assert_ne!(previews[0], previews[1]);
     assert!(core
         .client()
+        .files()
         .resource_thumbnail(&base.child("absent.png")?)
         .await
         .is_err());
@@ -289,24 +314,49 @@ async fn public_native_thumbnails_read_actual_image_content_and_preserve_sources
     for (_, bytes) in &cache_files {
         assert_eq!(raster_dimensions(bytes)?, (128, 128));
     }
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(thumbnail_cache_files(&selected_cache)?, cache_files);
     let disabled = core
         .client()
-        .update_system_preferences(
-            &verysync_sidecar::SystemPreferencesPatch::default()
-                .thumbnail_enabled(false)
-                .thumbnail_cache_directory(verysync_sidecar::NativePathSelection::Default),
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::System(
+                &verysync_sidecar::admin::SystemPreferencesPatch::default()
+                    .thumbnail_enabled(false)
+                    .thumbnail_cache_directory(
+                        verysync_sidecar::admin::NativePathSelection::Default,
+                    ),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(disabled.requested_fields_match);
-    core.restart(Duration::from_secs(30)).await?;
+    assert!(disabled
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(thumbnail_cache_files(&selected_cache)?, cache_files);
     assert_eq!(core.client().system_status().await?.device_id, identity);
     for (name, source) in [("red %.png", IMAGE_0), ("blue 二.png", IMAGE_1)] {
         assert_eq!(std::fs::read(profile.join(name))?, source);
     }
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -399,12 +449,13 @@ fn raster_dimensions(bytes: &[u8]) -> TestResult<(u32, u32)> {
 async fn public_owned_resource_volume_probe_reads_only_the_exact_private_sample() -> TestResult {
     let root = tempfile::Builder::new().prefix("vfp-").tempdir()?.keep();
     let mut core = ManagedInstance::start(options(&root.join("c"))?).await?;
-    let volumes = core.client().resource_volumes().await?;
+    let volumes = core.client().files().resource_volumes().await?;
     let (profile, base, _) = resource_fixture::owned_base(&core, &volumes)?;
     let sample = b"explicit owned volume probe bytes";
     std::fs::write(profile.join("owned-volume-probe.txt"), sample)?;
     let info = core
         .client()
+        .files()
         .resource_info(&base.clone().child("owned-volume-probe.txt")?)
         .await?;
     assert!(
@@ -414,6 +465,7 @@ async fn public_owned_resource_volume_probe_reads_only_the_exact_private_sample(
     );
     let missing = core
         .client()
+        .files()
         .resource_info(&base.clone().child("missing-owned-probe")?)
         .await;
     let missing_status = match missing {
@@ -422,7 +474,12 @@ async fn public_owned_resource_volume_probe_reads_only_the_exact_private_sample(
         Ok(_) => return Err("missing sample unexpectedly present".into()),
     };
     assert!(missing_status == 404 || missing_status == 403);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(

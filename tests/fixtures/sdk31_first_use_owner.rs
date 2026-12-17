@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     }
     .await;
-    let exit = core.shutdown(Duration::from_secs(20)).await?;
+    let exit = core.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(20))).await?.original?;
     if exit.forced || exit.code != Some(0) || !exit.tree_stopped || !exit.state_released {
         return Err("The synthetic engine did not confirm a normal exit.".into());
     }

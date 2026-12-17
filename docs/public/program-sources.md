@@ -7,8 +7,8 @@ continues to accept a caller-selected local program. Downloading and preparing
 an official selection is a separate explicitly requested operation.
 
 ```rust
-use verysync_sidecar::{BuildVariant, EngineSource, OfficialProgram, PinnedVersion,
-    ProgramArchitecture, ProgramOs, ProgramTarget, Result};
+use verysync_sidecar::{releases::BuildVariant, managed::EngineSource, OfficialProgram, PinnedVersion,
+    releases::ProgramArchitecture, releases::ProgramOs, ProgramTarget, Result};
 
 fn choose() -> Result<EngineSource> {
     let version = PinnedVersion::new("v2.33.2")?;

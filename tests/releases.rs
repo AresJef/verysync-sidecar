@@ -1,7 +1,8 @@
 //! Pure source selection; no runtime, download or executable inspection.
 use verysync_sidecar::{
-    official_programs, ArchiveFormat, BuildVariant, EngineSource, LocalProgram, OfficialProgram,
-    PinnedVersion, ProgramArchitecture, ProgramOs, ProgramTarget,
+    managed::EngineSource, releases::official_programs, releases::ArchiveFormat,
+    releases::BuildVariant, releases::ProgramArchitecture, releases::ProgramOs, LocalProgram,
+    OfficialProgram, PinnedVersion, ProgramTarget,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -100,7 +101,7 @@ fn unknown_versions_and_combinations_fail_without_io_or_runtime() -> TestResult 
 
 #[test]
 fn caller_pins_are_canonical_and_do_not_extend_the_catalog() -> TestResult {
-    use verysync_sidecar::PinnedProgramSpec;
+    use verysync_sidecar::releases::PinnedProgramSpec;
     let spec = PinnedProgramSpec {
         version: "v2.33.3".into(),
         target: ProgramTarget::new(

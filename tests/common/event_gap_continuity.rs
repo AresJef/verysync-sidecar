@@ -125,10 +125,16 @@ async fn reports_each_gap_of_a_bounded_tail_on_each_management_source() -> TestR
         let options = fast()?.queue_capacity(1)?.batch_limit(3)?;
         let mut stream = match &source {
             EventSource::Standard => client.subscribe_events(options).await?,
-            EventSource::Disk => client.subscribe_disk_events(options).await?,
+            EventSource::Disk => {
+                client
+                    .subscribe_events(options.source(verysync_sidecar::sync::EventSource::Disk)?)
+                    .await?
+            }
             EventSource::Filtered(filter) => {
                 client
-                    .subscribe_filtered_events(filter.clone(), options)
+                    .subscribe_events(options.source(
+                        verysync_sidecar::sync::EventSource::Filtered(filter.clone()),
+                    )?)
                     .await?
             }
             _ => unreachable!(),

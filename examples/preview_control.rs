@@ -4,9 +4,11 @@ use serde::Deserialize;
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, ControlSubmission, DeviceId, Error, FolderId, FolderPatch,
-    GuiListenAddress, GuiListenerPatch, ManagementEndpoint, ManagementTransport, SettingsChange,
-    SettingsField, SettingsFieldState, SettingsStepResult, SettingsTarget, SettingsValue,
+    admin::GuiListenAddress, admin::GuiListenerPatch, folders::FolderPatch,
+    operation::ControlSubmission, operation::SettingsChange, operation::SettingsField,
+    operation::SettingsFieldState, operation::SettingsStepResult, operation::SettingsTarget,
+    operation::SettingsValue, ApiKey, Client, ConnectOptions, DeviceId, Error, FolderId,
+    ManagementEndpoint, ManagementTransport,
 };
 
 const USAGE: &str = "Usage: preview_control [--help]\n\
@@ -189,7 +191,7 @@ async fn run(reader: &mut impl BufRead) -> std::result::Result<bool, &'static st
         });
     }
     let preview = client
-        .preview_settings_changes(&changes)
+        .preview_settings(&changes)
         .await
         .map_err(|_| "No settings were changed. Check that the selected resources can be read.")?;
     match preview.steps().len() {

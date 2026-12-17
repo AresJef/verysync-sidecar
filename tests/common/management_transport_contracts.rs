@@ -4,7 +4,8 @@ use super::*;
 #[tokio::test]
 async fn gui_proxy_version_errors_omit_reflected_proxy_authentication() -> TestResult {
     use verysync_sidecar::{
-        DeviceId, GuiCredentials, GuiLoginOptions, GuiSession, ManagementProxy, ManagementTransport,
+        admin::GuiCredentials, admin::GuiLoginOptions, admin::GuiSession, DeviceId,
+        ManagementProxy, ManagementTransport,
     };
     let server=ScriptedServer::start(vec![
         Reply {headers:"Set-Cookie: CSRF-Token-AAAAAAA=private-csrf; Path=/prefix/\r\n".into(),..Reply::json(serde_json::json!({}))},
@@ -26,6 +27,7 @@ async fn gui_proxy_version_errors_omit_reflected_proxy_authentication() -> TestR
         .transport(transport),
     )
     .await
+    .map_err(verysync_sidecar::Error::from)
     .err()
     .ok_or("GUI version refusal expected")?;
     assert!(matches!(failure, Error::IncompatibleVersion { .. }));
@@ -126,7 +128,10 @@ async fn explicit_management_proxy_is_used_and_retained_by_key_reconnection() ->
         .transport(transport),
     )
     .await?;
-    let reconnected = client.reconnect_with_api_key(ApiKey::new(KEY)?).await?;
+    let reconnected = client
+        .admin()
+        .reconnect_with_api_key(ApiKey::new(KEY)?)
+        .await?;
     assert_eq!(reconnected.instance().device_id.as_str(), ID);
     let requests = server.finish().await?;
     assert_eq!(requests.len(), 4);

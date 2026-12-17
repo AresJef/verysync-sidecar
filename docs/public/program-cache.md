@@ -11,8 +11,8 @@ marker atomically rather than relying on a guessed startup delay.
 ```rust,no_run
 # #[cfg(feature = "download")]
 # async fn resolve(root: std::path::PathBuf) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{BuildVariant, CachePolicy, ProgramCache, OfficialProgram,
-    PinnedVersion, ProgramArchitecture, ProgramOs, ProgramTarget};
+use verysync_sidecar::{releases::BuildVariant, managed::CachePolicy, ProgramCache, OfficialProgram,
+    PinnedVersion, releases::ProgramArchitecture, releases::ProgramOs, ProgramTarget};
 
 let asset = OfficialProgram::select(&PinnedVersion::new("v2.33.2")?,
     ProgramTarget::new(ProgramOs::Linux, ProgramArchitecture::Amd64,

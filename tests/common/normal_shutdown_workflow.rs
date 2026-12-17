@@ -131,13 +131,14 @@ async fn exercise_shutdown(late: bool) -> TestResult {
     } else {
         Duration::from_secs(4)
     };
-    let result = core.shutdown_and_verify(OperationOptions::new(overall));
+    let result = core.shutdown(OperationOptions::new(overall));
     let report = tokio::select! {
         result = result => result?,
         ended = &mut server => { ended??; return Err("private shutdown witness stopped early".into()); },
     };
     use verysync_sidecar::{
-        OperationCompletion, OperationDispatch, OperationNextStep, OperationReply,
+        operation::OperationDispatch, operation::OperationNextStep, operation::OperationReply,
+        OperationCompletion,
     };
     let summary = report.operation_summary();
     assert_eq!(summary.dispatch, OperationDispatch::Dispatched);
@@ -183,7 +184,7 @@ async fn exercise_shutdown(late: bool) -> TestResult {
         assert_eq!(direct.system_status().await?.device_id, device);
         // Explicit fixture cleanup through the original direct endpoint,
         // after the call has returned. This is outside the observed operation.
-        direct.request_shutdown().await?;
+        direct.admin().request_shutdown().await?;
         let exit = tokio::time::timeout(Duration::from_secs(15), core.wait_for_exit()).await??;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
@@ -202,7 +203,12 @@ async fn exercise_shutdown(late: bool) -> TestResult {
         .observe_control_exit(&original, Duration::from_secs(1))
         .await;
     assert!(matches!(replaced, Err(Error::ManagedFailure { .. })));
-    let exit = replacement.shutdown(Duration::from_secs(15)).await?;
+    let exit = replacement
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(15),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     drop(replacement);
     root.close()?;

@@ -62,7 +62,7 @@ free-form version text received through a credentialed proxy, since a proxy can
 reflect even encoded credentials. Explicit returned metadata and response-body
 accessors remain private caller-controlled data and must be handled accordingly.
 
-The selected policy is retained by `Client::reconnect_with_api_key()`, credential
+The selected policy is retained by `client.admin().reconnect_with_api_key()`, credential
 rotation and same-endpoint GUI reload reconciliation. Cloned clients and GUI
 sessions retain their constructed transport. Additional certificates are supplied as bytes; this API does not open a
 caller-selected certificate-file path. Normal platform root loading remains

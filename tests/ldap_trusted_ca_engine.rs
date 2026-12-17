@@ -7,8 +7,8 @@ mod managed_fixture;
 use managed_fixture::{options, TestResult};
 use std::{path::PathBuf, time::Duration};
 use verysync_sidecar::{
-    Error, GuiAuthMode, GuiCredentials, GuiLoginOptions, GuiSession, LdapPatch, LdapTransport,
-    ManagedInstance,
+    admin::GuiAuthMode, admin::GuiCredentials, admin::GuiLoginOptions, admin::GuiSession,
+    admin::LdapPatch, admin::LdapTransport, Error, ManagedInstance,
 };
 
 fn require_private_fixture() -> TestResult<PathBuf> {
@@ -44,9 +44,11 @@ async fn positive(root: &Path, peer: &LdapService, host: &str) -> TestResult {
     let sentinel = root.join("sentinel.bin");
     std::fs::write(&sentinel, b"strict trusted LDAP keeps bytes")?;
     let localhost = peer.address.replacen("127.0.0.1:", host, 1);
-    assert!(
-        core.client()
-            .update_ldap_configuration(
+    assert!(core
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Ldap(
                 &LdapPatch::default()
                     .address(localhost.clone())
                     .bind_dn("uid=%s,dc=example,dc=test")
@@ -54,10 +56,12 @@ async fn positive(root: &Path, peer: &LdapService, host: &str) -> TestResult {
                     .insecure_skip_verify(false)
                     .search_base_dn("")
                     .search_filter("")
-            )
-            .await?
-            .requested_fields_match
-    );
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
         .await?;
     let login = GuiLoginOptions::new(core.client().endpoint().clone(), peer.credentials.clone())
@@ -74,7 +78,8 @@ async fn positive(root: &Path, peer: &LdapService, host: &str) -> TestResult {
             .expected_device_id(id.clone())
             .request_timeout(Duration::from_secs(5))?,
         )
-        .await,
+        .await
+        .map_err(verysync_sidecar::Error::from),
     );
     let before = peer
         .observations()?
@@ -84,11 +89,22 @@ async fn positive(root: &Path, peer: &LdapService, host: &str) -> TestResult {
     core.set_gui_auth_mode(&GuiAuthMode::Static, Duration::from_secs(10))
         .await?;
     core.client()
-        .update_ldap_configuration(&LdapPatch::default().address(peer.address.clone()))
-        .await?;
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Ldap(
+                &LdapPatch::default().address(peer.address.clone()),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?
+        .original?;
     core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
         .await?;
-    denied(GuiSession::login(login.clone()).await);
+    denied(
+        GuiSession::login(login.clone())
+            .await
+            .map_err(verysync_sidecar::Error::from),
+    );
     let wrong_host = peer.observations()?;
     assert_eq!(
         wrong_host
@@ -103,14 +119,28 @@ async fn positive(root: &Path, peer: &LdapService, host: &str) -> TestResult {
     core.set_gui_auth_mode(&GuiAuthMode::Static, Duration::from_secs(10))
         .await?;
     core.client()
-        .update_ldap_configuration(&LdapPatch::default().address(localhost))
-        .await?;
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Ldap(
+                &LdapPatch::default().address(localhost),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?
+        .original?;
     core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
         .await?;
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert!(
         !core
             .client()
+            .admin()
             .ldap_configuration()
             .await?
             .insecure_skip_verify
@@ -128,7 +158,12 @@ async fn positive(root: &Path, peer: &LdapService, host: &str) -> TestResult {
         .iter()
         .any(|row| row["operation"] == "bindRequest" && row["encrypted"] == false));
     assert_eq!(std::fs::read(sentinel)?, b"strict trusted LDAP keeps bytes");
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     Ok(())
 }
@@ -148,18 +183,24 @@ async fn refusal(
         let tls_host = tls_peer.address.replacen("127.0.0.1:", host, 1);
         let selected_tls = core
             .client()
-            .update_ldap_configuration(
-                &LdapPatch::default()
-                    .address(tls_host)
-                    .bind_dn("uid=%s,dc=example,dc=test")
-                    .transport(LdapTransport::Tls)
-                    .insecure_skip_verify(false)
-                    .search_base_dn("")
-                    .search_filter(""),
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Ldap(
+                    &LdapPatch::default()
+                        .address(tls_host)
+                        .bind_dn("uid=%s,dc=example,dc=test")
+                        .transport(LdapTransport::Tls)
+                        .insecure_skip_verify(false)
+                        .search_base_dn("")
+                        .search_filter(""),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
             .await?;
-        assert!(selected_tls.requested_fields_match);
-        let strict_tls = core.client().ldap_configuration().await?;
+        assert!(selected_tls
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        let strict_tls = core.client().admin().ldap_configuration().await?;
         assert!(!strict_tls.insecure_skip_verify && strict_tls.transport == LdapTransport::Tls);
         core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
             .await?;
@@ -184,18 +225,22 @@ async fn refusal(
             .await?;
     }
     let host = peer.address.replacen("127.0.0.1:", host, 1);
-    assert!(
-        core.client()
-            .update_ldap_configuration(
+    assert!(core
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Ldap(
                 &LdapPatch::default()
                     .bind_dn("uid=%s,dc=example,dc=test")
                     .address(host)
                     .transport(transport.clone())
                     .insecure_skip_verify(false)
-            )
-            .await?
-            .requested_fields_match
-    );
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
         .await?;
     let result = GuiSession::login(
@@ -203,7 +248,8 @@ async fn refusal(
             .expected_device_id(id.clone())
             .request_timeout(Duration::from_secs(5))?,
     )
-    .await;
+    .await
+    .map_err(verysync_sidecar::Error::from);
     denied(result);
     let observed = peer.observations()?;
     if transport == LdapTransport::StartTls {
@@ -217,14 +263,19 @@ async fn refusal(
     assert!(!observed
         .iter()
         .any(|r| r["operation"] == "tlsHandshake" || r["operation"] == "bindRequest"));
-    let policy = core.client().ldap_configuration().await?;
+    let policy = core.client().admin().ldap_configuration().await?;
     assert!(!policy.insecure_skip_verify && policy.transport == transport);
     assert_eq!(core.client().system_status().await?.device_id, id);
     assert_eq!(
         std::fs::read(&sentinel)?,
         b"strict StartTLS preserves caller data"
     );
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     if transport == LdapTransport::StartTls {
         let diagnostic = String::from_utf8_lossy(exit.diagnostic.body_bytes());

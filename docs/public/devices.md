@@ -1,22 +1,22 @@
 # Device configuration
 
 Device removal changes the registration without requesting file deletion. Use
-`disconnect_and_remove_device()` when you also need to observe the connection
-close before removing the registration. With `remove_device()`, verify the
+`devices().remove()` when you also need to observe the connection
+close before removing the registration. With `devices().remove()`, verify the
 returned configuration and check the connection separately. VerySync can
 accept a device again while its sharing key is still valid.
 
-`Client::devices()` and `Client::device()` read the configured identities, including
-the local identity. `device_defaults()` reads the engine's current creation
+`client.devices().list()` and `client.devices().get()` read the configured identities, including
+the local identity. `devices().defaults()` reads the engine's current creation
 template. A template can have an empty identity; a configured `DeviceConfig`
 always contains a parsed `DeviceId`. Unmodeled configuration and defaults remain
 available through `extra` and are omitted from ordinary debug output.
 
 ```no_run
-use verysync_sidecar::{Client, CreateDeviceOptions, DeviceCompression, DeviceId, DevicePatch};
+use verysync_sidecar::{Client, devices::CreateDeviceOptions, devices::DeviceCompression, DeviceId, devices::DevicePatch};
 
 # async fn configure(client: &Client, peer: DeviceId) -> verysync_sidecar::Result<()> {
-let created = client.create_device(
+let created = client.devices().create(
     &CreateDeviceOptions::new(peer.clone()).settings(
         DevicePatch::default()
             .name("Dedicated peer")
@@ -26,9 +26,9 @@ let created = client.create_device(
     ),
 ).await?;
 assert!(created.requested_fields_match);
-let resumed = client.resume_device(&peer).await?;
+let resumed = client.devices().set_paused(&peer, false).await?;
 assert!(!resumed.configuration.paused);
-let removal = client.remove_device(&peer).await?;
+let removal = client.devices().remove(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct, verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
 assert!(removal.configuration_absent);
 assert!(removal.remaining_folder_associations.is_empty());
 # Ok(())
@@ -44,7 +44,7 @@ compression ratio or throughput guarantee.
 Creation reads the actual defaults and preserves unspecified fields. It refuses
 an existing ID before the upstream POST, which is an upsert. Client clones share
 a mutation lock, but separate clients and external writers must coordinate.
-`update_device()` sends only explicit fields, rechecks the authenticated target
+`devices().update()` sends only explicit fields, rechecks the authenticated target
 identity, and requires the remote ID to exist. Empty patches are rejected. These
 remote-device mutations protect the connected instance's own identity.
 
@@ -54,13 +54,13 @@ disconnection, or completed synchronization. Device pause is independent of
 folder and instance pause. The engine can also update peer names on connection
 according to its separate name policy.
 
-`create_device_and_verify`, `update_device_and_verify`, and
-`set_device_pause_and_verify` report the write and subsequent configuration
+`devices().create_and_verify`, `devices().update_and_verify`, and
+`devices().set_paused_and_verify` report the write and subsequent configuration
 separately. An update that already matches can return without writing. Read
 the report's connection observation to see whether that peer was connected
 when the core was queried.
 
-`remove_device()` sends a single exact-ID DELETE with no deletion body or flag.
+`devices().remove()` sends a single exact-ID DELETE with no deletion body or flag.
 It then reads one configuration snapshot for device absence and remaining folder
 associations. The library does not access local data paths. Local file retention
 and actual disconnect behavior require independent native validation; another
@@ -87,7 +87,7 @@ that distinction. Ordinary diagnostics omit upstream payload values.
 
 ## Explicitly disconnect before deleting a registration
 
-`disconnect_and_remove_device(&peer, timeout)` separately expresses a stronger
+`devices().remove(&peer, timeout)` separately expresses a stronger
 operation: patch only this peer's pause field, require a present native connection
 entry reporting `connected=false`, then issue one DELETE and return its actual
 configuration snapshot. A missing connection row is not invented as a disconnected
@@ -98,7 +98,7 @@ paused or deleted; after a submitted modification, errors retain an unknown-outc
 wrapper. Callers must reconcile state before retrying.
 
 This explicit operation does not revoke shared keys or promise the peer remains
-disconnected after deletion. The original `remove_device()` remains a single
+disconnected after deletion. The original `devices().remove()` remains a single
 DELETE without an implicit pause or rejection policy. Native acceptance of these
 two semantics is recorded separately. The disconnect requirement belongs to the
 explicit operation and still requires actual connection observation and retained
@@ -157,7 +157,7 @@ remained present when the receiver configured the address.
 [Native workflow](https://github.com/AresJef/verysync-sidecar/actions/runs/44292513846)
 
 ```no_run
-use verysync_sidecar::{Client, DeviceAdvancedPatch, DeviceId, DevicePatch};
+use verysync_sidecar::{Client, devices::DeviceAdvancedPatch, DeviceId, devices::DevicePatch};
 
 async fn choose_peer_preferences(
     client: &Client,
@@ -169,7 +169,7 @@ async fn choose_peer_preferences(
             .max_request_kib(4096)
             .auto_accept_folders(false),
     )?;
-    let actual = client.update_device(peer, &patch).await?;
+    let actual = client.devices().update(peer, &patch).await?;
     // Inspect actual.configuration and actual.requested_fields_match.
     Ok(())
 }
@@ -177,7 +177,7 @@ async fn choose_peer_preferences(
 
 Network-rule syntax is interpreted by the target. The SDK bounds the submitted
 list and text without resolving addresses or changing the controller's routes.
-An explicit `ignored_folders()` selection replaces the whole selected peer's
+An explicit `folders().ignored_folders()` selection replaces the whole selected peer's
 list; use the existing single-offer ignore/unignore operations to preserve other
 entries automatically. Unknown ignored-record fields are retained.
 
@@ -192,12 +192,12 @@ source inheritance.
 ## Recover a device-removal result after an interruption
 
 Use a private receipt if your application might lose the reply or exit during
-removal. Prepare the exact remote ID with `Client::prepare_device_removal()`.
-Use `prepare_device_disconnect_and_remove()` if you first need VerySync to
+removal. Prepare the exact remote ID with `client.devices().prepare_removal()`.
+Use `devices().prepare_removal()` if you first need VerySync to
 report that the peer has disconnected. That form can pause the peer once.
 An absent connection entry does not confirm a disconnect.
 
-Pass the single-use preparation to `execute_device_removal_persisted()`.
+Pass the single-use preparation to `devices().execute_removal()`.
 The save callback records the intent before the operation and a checkpoint
 before each possible write. If a save fails, the operation stops before the
 next write. An earlier pause may already have taken effect. Save the returned

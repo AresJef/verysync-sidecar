@@ -39,7 +39,7 @@ fn private_receipt(path: &std::path::Path, value: &serde_json::Value) -> Result 
 }
 
 async fn serve(instance: &ManagedInstance, root: &std::path::Path, ttl: Duration) -> Result {
-    let configuration = instance.client().configuration().await?;
+    let configuration = instance.client().admin().configuration().await?;
     let document = configuration.native_document();
     let key = document
         .pointer("/gui/apiKey")
@@ -151,10 +151,17 @@ async fn main() -> Result {
     // The SDK authenticates the selected fresh identity after binding; a port
     // race is a startup failure, never permission to adopt another instance.
     drop(listener);
-    let mut instance = ManagedInstance::start(options).await?;
+    let mut instance = ManagedInstance::start(options)
+        .await
+        .map_err(verysync_sidecar::Error::from)?;
     let served = serve(&instance, &root, Duration::from_secs(ttl)).await;
     // Always request normal shutdown, including receipt/stdout/input failures.
-    let exit = instance.shutdown(Duration::from_secs(30)).await?;
+    let exit = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(30),
+        ))
+        .await?
+        .original?;
     if exit.code != Some(0)
         || exit.signal.is_some()
         || exit.forced

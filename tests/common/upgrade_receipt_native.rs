@@ -17,12 +17,14 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, CreateFolderOptions, Error, FolderId,
-    KernelInstallationOutcome, KernelReadinessOutcome, KernelUpgradeCommand, LocalProgram,
-    ManagedInstance, ManagedOptions, ManagementEndpoint, OperationCompletion, OperationDispatch,
-    OperationNextStep, OperationObservation, OperationOptions, OperationReply, TargetPath,
-    UpgradeCheckpointStage, UpgradeDispatch, UpgradeOutcome, UpgradeProgramMatch,
-    UpgradeProgramUncertainty, UpgradeReceipt, VersionPolicy,
+    folders::CreateFolderOptions, managed::KernelInstallationOutcome,
+    managed::KernelReadinessOutcome, managed::KernelUpgradeCommand,
+    managed::UpgradeCheckpointStage, managed::UpgradeDispatch, managed::UpgradeOutcome,
+    managed::UpgradeProgramMatch, managed::UpgradeProgramUncertainty, managed::UpgradeReceipt,
+    operation::OperationDispatch, operation::OperationNextStep, operation::OperationObservation,
+    operation::OperationReply, ApiKey, Client, ConnectOptions, Error, FolderId, LocalProgram,
+    ManagedInstance, ManagedOptions, ManagementEndpoint, OperationCompletion, OperationOptions,
+    TargetPath, VersionPolicy,
 };
 
 #[path = "sdk31_upgrade_process_contracts.rs"]
@@ -319,7 +321,7 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
         b"s29 synthetic old sample",
     )?;
     let premature = core
-        .run_cli_upgrade_with_receipt(KernelUpgradeCommand::Provider, Duration::from_secs(1))
+        .run_cli_upgrade(KernelUpgradeCommand::Provider, None, Duration::from_secs(1))
         .await?;
     assert_eq!(premature.receipt.outcome(), UpgradeOutcome::NotSubmitted);
     assert_eq!(premature.receipt.dispatch(), UpgradeDispatch::Preparing);
@@ -327,7 +329,12 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
         premature.result,
         Err(Error::ManagedFailure { .. })
     ));
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
 
     let file =
@@ -397,9 +404,9 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
         serde_json::json!({"old_sha256":hex(old), "target_sha256":hex(target), "owned_device":identity}),
     )?;
     let attempt = core
-        .run_cli_upgrade_with_target_receipt(
+        .run_cli_upgrade(
             KernelUpgradeCommand::FromUrl(url),
-            &asset,
+            Some(&asset),
             Duration::from_secs(25),
         )
         .await?;
@@ -476,7 +483,13 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
     }
     std::fs::remove_file(&program)?;
     std::fs::rename(saved, &program)?;
-    core.restart(Duration::from_secs(25)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(25)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(core.client().instance().device_id, identity);
     let changed = core
         .observe_upgrade_program(&attempt.receipt, Duration::from_secs(1))
@@ -490,7 +503,12 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
         "changed-owner-control",
         serde_json::json!({"rejected":true}),
     )?;
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     assert!(exact_program_pids(&program).await?.is_empty());
     assert_eq!(hash(&program)?, old);
@@ -824,9 +842,12 @@ async fn native_business_install_reports_verified_target_after_lost_reply() -> T
         report.installation.receipt.operation_id()
     );
     let reopened = UpgradeReceipt::decode(&report.installation.receipt.encode()?)?;
-    let current = settings
-        .observe_current_upgrade_program(&reopened, Duration::from_secs(5))
-        .await?;
+    let current = verysync_sidecar::managed::observe_current_upgrade_program(
+        &settings,
+        &reopened,
+        Duration::from_secs(5),
+    )
+    .await?;
     assert_eq!(current.comparison, UpgradeProgramMatch::Target);
     assert_eq!(current.current_sha256, Some(target));
     assert_eq!(current.original_outcome, UpgradeOutcome::Unknown);
@@ -979,7 +1000,7 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
             // Model an unanswered request which did not reach the engine; stop
             // the fixture separately so the SDK can observe a settled program.
             // This independent fixture client has its own mutation lock.
-            fixture_control.request_shutdown().await?;
+            fixture_control.admin().request_shutdown().await?;
             tokio::time::timeout(Duration::from_secs(8), async {
                 while !fixture_exit.exited()? {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1163,12 +1184,13 @@ async fn native_business_upgrade_and_ready_reuses_owned_data_and_same_device() -
     let saved = hash(&sample)?;
     let id = FolderId::parse("s30-upgrade-retained")?;
     core.client()
-        .create_folder(&CreateFolderOptions::new(
+        .folders()
+        .create(&CreateFolderOptions::new(
             id.clone(),
             TargetPath::local(&path),
         ))
         .await?;
-    let before = core.client().folder(&id).await?;
+    let before = core.client().folders().get(&id).await?;
     let prep_file = root.path().join("prepared-storage-1.json");
     let path_for_storage = prep_file.clone();
     let options = OperationOptions::new(Duration::from_secs(45)).save_upgrade_checkpoints(
@@ -1224,7 +1246,7 @@ async fn native_business_upgrade_and_ready_reuses_owned_data_and_same_device() -
         core.client().version().await?.version,
         target.version().as_str()
     );
-    let after = core.client().folder(&id).await?;
+    let after = core.client().folders().get(&id).await?;
     assert_eq!(after.id, before.id);
     assert_eq!(after.path, before.path);
     assert_eq!(hash(&sample)?, saved);
@@ -1243,7 +1265,12 @@ async fn native_business_upgrade_and_ready_reuses_owned_data_and_same_device() -
     );
     assert!(!zero.sdk_start_attempted);
     assert_eq!(core.control_generation(), ready);
-    let ended = core.shutdown(Duration::from_secs(15)).await?;
+    let ended = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(15),
+        ))
+        .await?
+        .original?;
     assert!(ended.tree_stopped && ended.state_released && !ended.forced);
     assert!(exact_program_pids(&program).await?.is_empty());
     drop(core);
@@ -1429,7 +1456,7 @@ async fn native_business_install_exercises_preflight_response_and_live_writer_bo
     .await?;
     let verified: TestResult = async {
         let target = baseline_asset()?;
-        let wrong_target = verysync_sidecar::official_programs()?.into_iter()
+        let wrong_target = verysync_sidecar::releases::official_programs()?.into_iter()
             .find(|asset| asset.target().os() != target.target().os())
             .ok_or("nonmatching official profile missing")?;
         let archive = PathBuf::from(std::env::var_os("VERYSYNC_TEST_ARCHIVE").ok_or("fixed archive missing")?);
@@ -1503,7 +1530,12 @@ async fn native_business_install_exercises_preflight_response_and_live_writer_bo
         Ok(())
     }.await;
     behavior.store(0, Ordering::SeqCst);
-    let stopped = core.shutdown(Duration::from_secs(15)).await?;
+    let stopped = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(15),
+        ))
+        .await?
+        .original?;
     assert!(stopped.tree_stopped && stopped.state_released && !stopped.forced);
     assert!(exact_program_pids(&executable).await?.is_empty());
     service.abort();
@@ -1663,7 +1695,12 @@ async fn native_business_install_timed_out_checkpoint_cannot_replace_the_final_r
     assert_eq!(uploads.load(Ordering::SeqCst), 0);
     assert_eq!(core.control_generation(), previous);
     assert_eq!(hash(&program)?, digest);
-    let ended = core.shutdown(Duration::from_secs(10)).await?;
+    let ended = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(ended.tree_stopped && ended.state_released && !ended.forced);
     assert!(exact_program_pids(&program).await?.is_empty());
     relay.abort();
@@ -1757,8 +1794,11 @@ async fn native_same_attempt_observes_replacement_after_upload_reply_loss() -> T
         "before-dispatch",
         serde_json::json!({"old_sha256":hex(old), "target_sha256":hex(target), "owned_device":identity}),
     )?;
-    let pending =
-        core.upload_kernel_upgrade_with_target_receipt(archive, &asset, Duration::from_secs(30));
+    let pending = core.upload_kernel_upgrade(
+        archive,
+        &asset,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    );
     let attempt = tokio::select! {
         result = pending => result?,
         end = &mut server => { end??; return Err("private witness stopped before caller returned".into()); }
@@ -1806,9 +1846,9 @@ async fn native_same_attempt_observes_replacement_after_upload_reply_loss() -> T
     assert_eq!(updated.program_info().version, "v2.33.2");
     assert_eq!(updated.client().instance().device_id, identity);
     let equal = updated
-        .run_cli_upgrade_with_target_receipt(
+        .run_cli_upgrade(
             KernelUpgradeCommand::Provider,
-            &asset,
+            Some(&asset),
             Duration::from_secs(2),
         )
         .await?;
@@ -1823,7 +1863,12 @@ async fn native_same_attempt_observes_replacement_after_upload_reply_loss() -> T
         "identical-target-control",
         serde_json::json!({"rejected_before_dispatch":true}),
     )?;
-    let exit = updated.shutdown(Duration::from_secs(10)).await?;
+    let exit = updated
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     assert!(exact_program_pids(&program).await?.is_empty());
     assert_eq!(requests.load(Ordering::SeqCst), 1);
@@ -1845,11 +1890,16 @@ async fn stopped_cli_blocked_check_preserves_actual_nonzero_exit_with_no_install
     let (mut core, settings, program) = owned_old(root.path(), false).await?;
     let digest = hash(&program)?;
     let original = core.client().instance().device_id.clone();
-    let ended = core.shutdown(Duration::from_secs(10)).await?;
+    let ended = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(ended.tree_stopped && ended.state_released && !ended.forced && ended.code == Some(0));
     let before = hash(&settings.state_directory().join("setting.dat"))?;
     let attempt = core
-        .run_cli_upgrade_with_receipt(KernelUpgradeCommand::Check, Duration::from_secs(20))
+        .run_cli_upgrade(KernelUpgradeCommand::Check, None, Duration::from_secs(20))
         .await?;
     let exit = attempt.result?;
     assert_eq!(exit.code, Some(1));
@@ -1869,7 +1919,7 @@ async fn stopped_cli_blocked_check_preserves_actual_nonzero_exit_with_no_install
         before
     );
     let refused = core
-        .run_cli_upgrade_with_receipt(KernelUpgradeCommand::Provider, Duration::from_secs(3))
+        .run_cli_upgrade(KernelUpgradeCommand::Provider, None, Duration::from_secs(3))
         .await?;
     assert_eq!(refused.receipt.outcome(), UpgradeOutcome::NotSubmitted);
     assert!(matches!(refused.result, Err(Error::ManagedFailure { .. })));
@@ -1882,9 +1932,20 @@ async fn stopped_cli_blocked_check_preserves_actual_nonzero_exit_with_no_install
             "program_and_configuration_unchanged":true, "no_retry_after_lost_backup_eligibility":true
         }),
     )?;
-    core.restart(Duration::from_secs(25)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(25)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(core.client().instance().device_id, original);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     assert!(exact_program_pids(&program).await?.is_empty());
     root.close()?;

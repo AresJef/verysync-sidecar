@@ -53,6 +53,11 @@ jobs:
           echo '3b72ddcd6f28dbdfee7fd3153c318321a645efdb5aa76cd4957c5765834638bb  0.1.1.crate' | shasum -a 256 -c -
           tar -xzf 0.1.1.crate
           cargo +1.99.1 fetch --manifest-path verysync-sidecar-0.1.1/Cargo.toml --locked
+          cd "$GITHUB_WORKSPACE"
+          python3 -B .github/scripts/check-migration-reconciliation.py \
+            --baseline "$RUNNER_TEMP/0.1.1.crate" --candidate "$RUNNER_TEMP/frozen/candidate.crate" \
+            --guide docs/public/migration-0.1-to-0.2.md --checker "$VERYSYNC_SEMVER_CHECKER" \
+            --evidence "$RUNNER_TEMP/migration"
       - name: Build clean MSRV consumers and exercise packaged examples
         run: |
           set -u

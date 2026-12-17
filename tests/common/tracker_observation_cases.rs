@@ -1,6 +1,6 @@
 //! Explicit official tracker registration and controlled disconnect observations.
 use super::*;
-use verysync_sidecar::TransportPatch;
+use verysync_sidecar::network::TransportPatch;
 
 #[tokio::test]
 async fn native_tracker_registers_and_exposes_controlled_disconnect() -> TestResult {
@@ -34,7 +34,7 @@ async fn native_tracker_registers_and_exposes_controlled_disconnect() -> TestRes
     std::fs::write(&sentinel, bytes)?;
     let mut core = ManagedInstance::start(options(&root.join("state"))?).await?;
     let identity = core.client().instance().device_id.clone();
-    let original = core.client().transport_configuration().await?;
+    let original = core.client().network().transport_configuration().await?;
     assert!(
         !original.tracker_enabled
             && !original.nat_enabled
@@ -42,12 +42,12 @@ async fn native_tracker_registers_and_exposes_controlled_disconnect() -> TestRes
             && !original.relays_enabled
             && !original.tcp_punch_enabled
     );
-    let network = core.client().network_configuration().await?;
+    let network = core.client().network().network_configuration().await?;
     assert!(!network.global_announce_enabled && !network.local_announce_enabled);
-    let disabled = core.client().transport_status().await?;
+    let disabled = core.client().network().transport_status().await?;
     assert_eq!(disabled.tracker.connection_state, "disabled");
-    assert!(core.client().folders().await?.is_empty());
-    let before = core.client().configuration().await?;
+    assert!(core.client().folders().list().await?.is_empty());
+    let before = core.client().admin().configuration().await?;
     let state = core.state_directory().to_path_buf();
     let credentials = [
         std::fs::read(state.join("key.pem"))?,
@@ -55,32 +55,64 @@ async fn native_tracker_registers_and_exposes_controlled_disconnect() -> TestRes
     ];
     let changed = core
         .client()
-        .update_transport_configuration(&TransportPatch::default().tracker(true))
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Transport(
+                &TransportPatch::default().tracker(true),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
         .await?;
-    assert!(changed.requested_fields_match && changed.configuration.tracker_enabled);
+    let Some(verysync_sidecar::admin::PreferenceReadback::Transport(changed_settings)) =
+        &changed.current
+    else {
+        panic!("missing Transport readback");
+    };
     assert!(
-        changed.configuration.extra == original.extra,
+        changed
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed)
+            && changed_settings.tracker_enabled
+    );
+    assert!(
+        changed_settings.extra == original.extra,
         "unrelated transport fields changed"
     );
     let mut enabled_document = before.native_document().clone();
     enabled_document["options"]["trackerEnabled"] = serde_json::json!(true);
     assert!(
-        core.client().configuration().await?.native_document() == &enabled_document,
+        core.client()
+            .admin()
+            .configuration()
+            .await?
+            .native_document()
+            == &enabled_document,
         "unrelated enabled configuration changed"
     );
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert!(
         core.client().instance().device_id == identity,
         "owned identity changed"
     );
     assert!(
-        core.client().configuration().await?.native_document() == &enabled_document,
+        core.client()
+            .admin()
+            .configuration()
+            .await?
+            .native_document()
+            == &enabled_document,
         "unrelated enabled configuration changed"
     );
     let start = tokio::time::Instant::now();
     tokio::time::timeout_at(start + Duration::from_secs(30), async {
         loop {
-            let status = core.client().transport_status().await?;
+            let status = core.client().network().transport_status().await?;
             let native_state = status
                 .tracker
                 .extra
@@ -136,7 +168,7 @@ async fn native_tracker_registers_and_exposes_controlled_disconnect() -> TestRes
     let cut_ack_ms = cut.elapsed().as_millis();
     tokio::time::timeout_at(deadline, async {
         loop {
-            let tracker = core.client().transport_status().await?.tracker;
+            let tracker = core.client().network().transport_status().await?.tracker;
             let error = tracker
                 .extra
                 .get("connectError")
@@ -152,23 +184,38 @@ async fn native_tracker_registers_and_exposes_controlled_disconnect() -> TestRes
     let failure_ms = cut.elapsed().as_millis();
     let changed = core
         .client()
-        .update_transport_configuration(&TransportPatch::default().tracker(false))
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Transport(
+                &TransportPatch::default().tracker(false),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
         .await?;
-    assert!(changed.requested_fields_match);
-    core.restart(Duration::from_secs(30)).await?;
+    assert!(changed
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert!(
         core.client().instance().device_id == identity,
         "owned identity changed"
     );
     assert_eq!(
         core.client()
+            .network()
             .transport_status()
             .await?
             .tracker
             .connection_state,
         "disabled"
     );
-    let after = core.client().configuration().await?;
+    let after = core.client().admin().configuration().await?;
     assert!(
         before.native_document() == after.native_document(),
         "original full configuration was not restored"
@@ -180,8 +227,13 @@ async fn native_tracker_registers_and_exposes_controlled_disconnect() -> TestRes
         );
     }
     assert_eq!(std::fs::read(&sentinel)?, bytes);
-    assert!(core.client().folders().await?.is_empty());
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    assert!(core.client().folders().list().await?.is_empty());
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.code == Some(0) && !exit.forced && exit.tree_stopped && exit.state_released);
     std::fs::remove_dir_all(root)?;
     println!(

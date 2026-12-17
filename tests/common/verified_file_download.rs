@@ -16,9 +16,9 @@ use tokio::{
     sync::oneshot,
 };
 use verysync_sidecar::{
-    Client, ConnectOptions, ManagedInstance, ManagementEndpoint, OperationCompletion,
-    OperationOptions, RawMethod, RawRequest, RequestEffect, ResourceArchiveFormat,
-    ResourceTransferOptions, VerifiedDownloadOptions,
+    files::ResourceArchiveFormat, files::ResourceTransferOptions, files::VerifiedDownloadOptions,
+    raw::RawMethod, raw::RawRequest, raw::RequestEffect, Client, ConnectOptions, ManagedInstance,
+    ManagementEndpoint, OperationCompletion, OperationOptions,
 };
 
 const TOTAL: u64 = 2 * 1024 * 1024 + 17;
@@ -311,7 +311,9 @@ fn limits(resume: bool) -> VerifiedDownloadOptions {
 
 #[tokio::test]
 async fn verified_download_native_resumes_only_matching_versions() -> TestResult {
-    use verysync_sidecar::{OperationDispatch, OperationNextStep, OperationObservation};
+    use verysync_sidecar::{
+        operation::OperationDispatch, operation::OperationNextStep, operation::OperationObservation,
+    };
     let root = tempfile::Builder::new().prefix("vsdl-").tempdir()?;
     let mut core = ManagedInstance::start(options(&root.path().join("c"))?).await?;
     let result: TestResult = async {
@@ -340,7 +342,7 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
             let start = Instant::now();
             let first = witness
                 .client
-                .download_file_and_verify(&resource, &destination, limits(enable))
+                .files().download_file_and_verify(&resource, &destination, limits(enable))
                 .await?;
             assert_eq!(first.source_sha256, Some(expected), "{label}: {first:?}");
             let mut restarted = false;
@@ -354,7 +356,7 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
                     restarted = true;
                     report = witness
                         .client
-                        .download_file_and_verify(&resource, &destination, limits(false))
+                        .files().download_file_and_verify(&resource, &destination, limits(false))
                         .await?;
                     assert_eq!(report.data_requests, 1);
                 } else {
@@ -470,7 +472,7 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
                 .await?;
         let report = witness
             .client
-            .download_file_and_verify(
+            .files().download_file_and_verify(
                 &resource,
                 &destination,
                 VerifiedDownloadOptions::new(TOTAL, OperationOptions::new(Duration::from_secs(3)))
@@ -495,7 +497,12 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
         Ok(())
     }
     .await;
-    let exit = core.shutdown(Duration::from_secs(15)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(15),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     root.close()?;
     println!("Verified single-file owned exit and fixture removal: true");
@@ -503,7 +510,7 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
 }
 
 fn assert_retained_prefix(
-    report: &verysync_sidecar::VerifiedDownloadReport,
+    report: &verysync_sidecar::files::VerifiedDownloadReport,
     pattern: &[u8],
 ) -> TestResult {
     let retained = report
@@ -525,7 +532,7 @@ async fn verified_download_native_empty_zip_and_preflight() -> TestResult {
         fs::create_dir(profile.join("archive-source"))?;
         fs::write(profile.join("archive-source").join("only"), b"synthetic")?;
         let archive = root.path().join("original.zip");
-        core.client().download_resource_archive(
+        core.client().files().download_resource_archive(
             &volume.clone().child("archive-source")?, ResourceArchiveFormat::Zip,
             &archive, &ResourceTransferOptions::default(),
         ).await?;
@@ -533,7 +540,7 @@ async fn verified_download_native_empty_zip_and_preflight() -> TestResult {
         for (name, data) in [("empty", b"".as_slice()), ("valid.zip", archive.as_slice())] {
             fs::write(profile.join(name), data)?;
             let destination = root.path().join(name);
-            let report = core.client().download_file_and_verify(
+            let report = core.client().files().download_file_and_verify(
                 &volume.clone().child(name)?, &destination, limits(true),
             ).await?;
             assert_eq!(report.completion(), OperationCompletion::Completed, "{name}: {report:?}");
@@ -541,7 +548,7 @@ async fn verified_download_native_empty_zip_and_preflight() -> TestResult {
             assert_eq!(fs::read(destination)?, data);
         }
         let absent = root.path().join("disallowed");
-        let directory = core.client().download_file_and_verify(
+        let directory = core.client().files().download_file_and_verify(
             &volume.clone().child("archive-source")?, &absent, limits(true),
         ).await?;
         assert_eq!(directory.data_requests, 0);
@@ -549,7 +556,7 @@ async fn verified_download_native_empty_zip_and_preflight() -> TestResult {
         assert!(!absent.exists());
         let sentinel = root.path().join("already-exists");
         fs::write(&sentinel, b"keep")?;
-        let existed = core.client().download_file_and_verify(
+        let existed = core.client().files().download_file_and_verify(
             &volume.clone().child("valid.zip")?, &sentinel, limits(true),
         ).await?;
         assert_eq!(existed.data_requests, 0);
@@ -557,13 +564,13 @@ async fn verified_download_native_empty_zip_and_preflight() -> TestResult {
         let (_cancel, cancelled) = tokio::sync::watch::channel(true);
         let cancellation = VerifiedDownloadOptions::new(TOTAL, OperationOptions::new(Duration::from_secs(12)).cancel_wait_on(cancelled)).resume_once();
         let file = volume.child("valid.zip")?;
-        let wrong_digest = core.client().download_file_and_verify(
+        let wrong_digest = core.client().files().download_file_and_verify(
             &file, &absent, limits(true).expected_sha256([0; 32]),
         ).await?;
         assert_eq!(wrong_digest.data_requests, 0);
         assert_eq!(wrong_digest.completion(), OperationCompletion::GoalNotMet);
         assert!(!absent.exists());
-        let cancelled = core.client().download_file_and_verify(
+        let cancelled = core.client().files().download_file_and_verify(
             &file, &absent, cancellation,
         ).await?;
         assert_eq!(cancelled.data_requests, 0);
@@ -572,7 +579,12 @@ async fn verified_download_native_empty_zip_and_preflight() -> TestResult {
         println!("Verified single-file readback: empty=true archive_file=true directory_zero_data=true existing_unchanged=true digest_mismatch_zero_data=true cancelled_zero_data=true");
         Ok(())
     }.await;
-    let exit = core.shutdown(Duration::from_secs(15)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(15),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     root.close()?;
     println!("Verified single-file basic fixture owned exit and removal: true");
@@ -583,12 +595,12 @@ async fn verified_download_native_empty_zip_and_preflight() -> TestResult {
 pub(super) async fn continuous_download_faults(
     core: &ManagedInstance,
     profile: &std::path::Path,
-    volume: &verysync_sidecar::ResourcePath,
+    volume: &verysync_sidecar::files::ResourcePath,
     root: &std::path::Path,
 ) -> TestResult<serde_json::Value> {
     use verysync_sidecar::{
-        inspect_download_staging, reclaim_download_staging, DownloadStagingReclaim,
-        DownloadStagingState,
+        managed::inspect_download_staging, managed::reclaim_download_staging,
+        managed::DownloadStagingReclaim, managed::DownloadStagingState,
     };
 
     let source = profile.join(SOURCE);
@@ -612,6 +624,7 @@ pub(super) async fn continuous_download_faults(
         let (cancel, signal) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(async move {
             client
+                .files()
                 .download_file_and_verify(
                     &resource,
                     &destination,
@@ -694,6 +707,7 @@ pub(super) async fn continuous_download_faults(
         TransferWitness::start(core, source.clone(), root.to_owned(), FirstFault::Close).await?;
     let report = witness
         .client
+        .files()
         .download_file_and_verify(&remote, &output, limits(true))
         .await?;
     let traffic = witness.finish().await?;

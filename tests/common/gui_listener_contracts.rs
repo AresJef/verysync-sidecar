@@ -12,7 +12,7 @@ fn identity() -> Reply {
 #[tokio::test]
 async fn listener_timeout_keeps_unknown_and_explicit_readback_can_show_applied_or_unchanged(
 ) -> TestResult {
-    use verysync_sidecar::{DeviceId, GuiListenerPatch, GuiSocketPermissions};
+    use verysync_sidecar::{admin::GuiListenerPatch, admin::GuiSocketPermissions, DeviceId};
     for applied in [false, true] {
         let mut delayed = Reply::json(serde_json::json!({}));
         delayed.delay = Duration::from_secs(3);
@@ -25,6 +25,8 @@ async fn listener_timeout_keeps_unknown_and_explicit_readback_can_show_applied_o
             identity(),
             identity(),
             Reply::json(gui()),
+            version(),
+            identity(),
             delayed,
             version(),
             identity(),
@@ -35,24 +37,29 @@ async fn listener_timeout_keeps_unknown_and_explicit_readback_can_show_applied_o
         let client =
             Client::connect(server.options()?.request_timeout(Duration::from_secs(2))?).await?;
         let result = client
-            .update_gui_listener(
-                &GuiListenerPatch::default()
-                    .unix_socket_permissions(GuiSocketPermissions::Mode(0o600)),
+            .admin()
+            .execute_gui_listener_change(
+                client.admin().prepare_gui_listener_change(
+                    &GuiListenerPatch::default()
+                        .unix_socket_permissions(GuiSocketPermissions::Mode(0o600)),
+                )?,
+                None,
             )
-            .await;
+            .await
+            .result;
         assert!(
             matches!(result, Err(Error::MutationOutcomeUnknown { source, .. })
             if matches!(*source, Error::Timeout { .. }))
         );
         let explicit =
             Client::connect(server.options()?.expected_device_id(DeviceId::parse(ID)?)).await?;
-        let actual = explicit.gui_listener().await?;
+        let actual = explicit.admin().gui_listener().await?;
         assert_eq!(
             actual.unix_socket_permissions == GuiSocketPermissions::Mode(0o600),
             applied
         );
         let requests = server.finish().await?;
-        assert_eq!(requests.len(), 9);
+        assert_eq!(requests.len(), 11);
         assert_eq!(
             requests
                 .iter()
@@ -60,7 +67,7 @@ async fn listener_timeout_keeps_unknown_and_explicit_readback_can_show_applied_o
                 .count(),
             1
         );
-        assert!(requests[5..]
+        assert!(requests[7..]
             .iter()
             .all(|request| request.starts_with("GET ")));
     }
@@ -69,23 +76,30 @@ async fn listener_timeout_keeps_unknown_and_explicit_readback_can_show_applied_o
 #[tokio::test]
 async fn listener_write_preserves_scope_and_acknowledgement_does_not_invent_reconnect() -> TestResult
 {
-    use verysync_sidecar::{GuiListenAddress, GuiListenerPatch};
+    use verysync_sidecar::{admin::GuiListenAddress, admin::GuiListenerPatch};
     let server = ScriptedServer::start(vec![
         version(),
         identity(),
         identity(),
         Reply::json(gui()),
+        version(),
+        identity(),
         Reply::json(serde_json::json!({})),
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
     let update = client
-        .update_gui_listener(
-            &GuiListenerPatch::default()
-                .address(GuiListenAddress::tcp("[::1]:42392")?)
-                .use_tls(true),
+        .admin()
+        .execute_gui_listener_change(
+            client.admin().prepare_gui_listener_change(
+                &GuiListenerPatch::default()
+                    .address(GuiListenAddress::tcp("[::1]:42392")?)
+                    .use_tls(true),
+            )?,
+            None,
         )
-        .await?;
+        .await
+        .result?;
     assert_eq!(update.acknowledgement.status(), 200);
     assert!(!update.requested_fields_match(&update.previous_configuration));
     assert_eq!(update.previous_configuration.extra()["futurePrivate"], KEY);
@@ -96,7 +110,7 @@ async fn listener_write_preserves_scope_and_acknowledgement_does_not_invent_reco
         .get("password")
         .is_none());
     let requests = server.finish().await?;
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 7);
     let writes: Vec<_> = requests
         .iter()
         .filter(|r| r.starts_with("PATCH "))
@@ -114,7 +128,7 @@ async fn listener_write_preserves_scope_and_acknowledgement_does_not_invent_reco
 #[tokio::test]
 async fn listener_failed_write_or_changed_identity_never_becomes_an_automatic_retry() -> TestResult
 {
-    use verysync_sidecar::GuiListenerPatch;
+    use verysync_sidecar::admin::GuiListenerPatch;
     for changed in [false, true] {
         let mut replies = vec![
             version(),
@@ -126,6 +140,8 @@ async fn listener_failed_write_or_changed_identity_never_becomes_an_automatic_re
         if !changed {
             replies.extend([
                 Reply::json(gui()),
+                version(),
+                identity(),
                 Reply {
                     status: 200,
                     body: b"{\"error\":\"private rejected\"}".to_vec(),
@@ -137,8 +153,15 @@ async fn listener_failed_write_or_changed_identity_never_becomes_an_automatic_re
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let result = client
-            .update_gui_listener(&GuiListenerPatch::default().enabled(false))
-            .await;
+            .admin()
+            .execute_gui_listener_change(
+                client
+                    .admin()
+                    .prepare_gui_listener_change(&GuiListenerPatch::default().enabled(false))?,
+                None,
+            )
+            .await
+            .result;
         if changed {
             assert!(matches!(result, Err(Error::IdentityMismatch { .. })));
         } else {
@@ -158,14 +181,16 @@ async fn listener_failed_write_or_changed_identity_never_becomes_an_automatic_re
 }
 #[tokio::test]
 async fn listener_unknown_readbacks_stay_private_and_invalid_patches_do_not_send() -> TestResult {
-    use verysync_sidecar::{GuiListenAddress, GuiListenerPatch, GuiSocketPermissions};
+    use verysync_sidecar::{
+        admin::GuiListenAddress, admin::GuiListenerPatch, admin::GuiSocketPermissions,
+    };
     let mut native = gui();
     native["address"] = format!("unknown-{KEY}").into();
     native["unixSocketPermissions"] = KEY.into();
     let server =
         ScriptedServer::start(vec![version(), identity(), identity(), Reply::json(native)]).await?;
     let client = Client::connect(server.options()?).await?;
-    let config = client.gui_listener().await?;
+    let config = client.admin().gui_listener().await?;
     assert!(config.address.unknown_native().is_some());
     assert!(matches!(
         config.unix_socket_permissions,
@@ -177,7 +202,7 @@ async fn listener_unknown_readbacks_stay_private_and_invalid_patches_do_not_send
         GuiListenerPatch::default().address(config.address),
         GuiListenerPatch::default().unix_socket_permissions(GuiSocketPermissions::Mode(u16::MAX)),
     ] {
-        assert!(client.update_gui_listener(&patch).await.is_err());
+        assert!(client.admin().prepare_gui_listener_change(&patch).is_err());
     }
     for invalid in [
         "http://host:123/",
@@ -204,7 +229,7 @@ async fn listener_missing_or_malformed_required_fields_are_not_default_settings(
                 .await?;
         let client = Client::connect(server.options()?).await?;
         assert!(matches!(
-            client.gui_listener().await,
+            client.admin().gui_listener().await,
             Err(Error::InvalidConfiguration { .. })
         ));
         assert_eq!(server.finish().await?.len(), 4);
@@ -215,7 +240,8 @@ async fn listener_missing_or_malformed_required_fields_are_not_default_settings(
 #[tokio::test]
 async fn windows_listener_refuses_unix_socket_changes_without_sending_requests() -> TestResult {
     use verysync_sidecar::{
-        GuiListenAddress, GuiListenerPatch, GuiSocketPermissions, PathStyle, TargetPath,
+        admin::GuiListenAddress, admin::GuiListenerPatch, admin::GuiSocketPermissions, PathStyle,
+        TargetPath,
     };
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"windows","arch":"amd64"})),
@@ -232,7 +258,7 @@ async fn windows_listener_refuses_unix_socket_changes_without_sending_requests()
         GuiListenerPatch::default().unix_socket_permissions(GuiSocketPermissions::Mode(0o600)),
     ] {
         assert!(matches!(
-            client.update_gui_listener(&patch).await,
+            client.admin().prepare_gui_listener_change(&patch),
             Err(Error::InvalidConfiguration { .. })
         ));
     }

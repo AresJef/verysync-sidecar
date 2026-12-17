@@ -162,7 +162,7 @@ async fn tunnel_probe_uses_canonical_route_and_keeps_negative_native_data_privat
         ])
         .await?;
         let client = Client::connect(server.options()?).await?;
-        let result = client.probe_device_tunnel(&peer).await;
+        let result = client.network().probe_device_tunnel(&peer).await;
         if matches!(shape, "missing" | "wrong-peer") {
             assert!(matches!(result, Err(Error::MutationOutcomeUnknown { .. })));
         } else {
@@ -205,10 +205,12 @@ async fn tunnel_probe_refuses_changed_local_identity_and_absent_or_self_peers() 
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         assert!(client
+            .network()
             .probe_device_tunnel(&DeviceId::parse(ID)?)
             .await
             .is_err());
         let failure = client
+            .network()
             .probe_device_tunnel(&peer)
             .await
             .err()
@@ -226,7 +228,7 @@ async fn tunnel_probe_refuses_changed_local_identity_and_absent_or_self_peers() 
 
 #[test]
 fn tunnel_device_settings_are_explicit_and_missing_readback_stays_missing() -> TestResult {
-    use verysync_sidecar::{DeviceConfig, DevicePatch};
+    use verysync_sidecar::{devices::DeviceConfig, devices::DevicePatch};
     let patch = DevicePatch::default()
         .allow_tunnel(false)
         .remote_gui_port(42391)?;
@@ -248,7 +250,7 @@ fn tunnel_device_settings_are_explicit_and_missing_readback_stays_missing() -> T
 #[tokio::test]
 async fn license_expiry_absence_zero_null_container_and_identity_changes_remain_distinct(
 ) -> TestResult {
-    use verysync_sidecar::{LicenseEntries, LicenseExpiry, LicenseStatus};
+    use verysync_sidecar::{admin::LicenseEntries, admin::LicenseExpiry, admin::LicenseStatus};
     let null: LicenseStatus = serde_json::from_value(serde_json::json!({"licenses":null}))?;
     assert!(matches!(null.licenses(), Some(LicenseEntries::Null)));
     let status: LicenseStatus = serde_json::from_value(
@@ -279,6 +281,7 @@ async fn license_expiry_absence_zero_null_container_and_identity_changes_remain_
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
+            .admin()
             .fetch_licenses()
             .await
             .err()
@@ -305,14 +308,14 @@ async fn license_expiry_absence_zero_null_container_and_identity_changes_remain_
 #[tokio::test]
 async fn license_metadata_preserves_native_collection_shapes_and_explicit_expiry_reference(
 ) -> TestResult {
-    use verysync_sidecar::{LicenseEntries, LicenseExpiry};
+    use verysync_sidecar::{admin::LicenseEntries, admin::LicenseExpiry};
     for collection in [
         serde_json::json!([{ "subject":"Pro","expire":10,"issued_at":1,"trial":true,"futurePrivate":KEY}]),
         serde_json::json!({KEY:{"subject":"Pro","expire":10,"issued_at":1,"trial":true,"futurePrivate":KEY}}),
     ] {
         let server=ScriptedServer::start(vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),Reply::json(serde_json::json!({"myID":ID})),Reply::json(serde_json::json!({"myID":ID,"myLicense":{"licenses":collection,"futurePrivate":KEY}}))]).await?;
         let client = Client::connect(server.options()?).await?;
-        let status = client.license_status().await?;
+        let status = client.admin().license_status().await?;
         assert_eq!(status.extra()["futurePrivate"], KEY);
         let record = match status.licenses().ok_or("license collection absent")? {
             LicenseEntries::List(v) => &v[0],
@@ -334,7 +337,7 @@ async fn license_metadata_preserves_native_collection_shapes_and_explicit_expiry
 
 #[tokio::test]
 async fn license_refresh_and_trial_are_separate_single_changing_get_requests() -> TestResult {
-    use verysync_sidecar::LicenseRequestKind;
+    use verysync_sidecar::admin::LicenseRequestKind;
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
     let status = || Reply::json(serde_json::json!({"myID":ID,"myLicense":{}}));
     let server = ScriptedServer::start(vec![
@@ -349,11 +352,11 @@ async fn license_refresh_and_trial_are_separate_single_changing_get_requests() -
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let refresh = client.fetch_licenses().await?;
+    let refresh = client.admin().fetch_licenses().await?;
     assert_eq!(refresh.request, LicenseRequestKind::Refresh);
     assert!(refresh.status.licenses().is_none());
     assert!(!format!("{refresh:?}").contains(KEY));
-    let trial = client.request_pro_trial().await?;
+    let trial = client.admin().request_pro_trial().await?;
     assert_eq!(trial.request, LicenseRequestKind::ProTrial);
     assert!(trial.status.licenses().is_none());
     let requests = server.finish().await?;
@@ -373,7 +376,9 @@ async fn license_refresh_and_trial_are_separate_single_changing_get_requests() -
 #[tokio::test]
 async fn license_business_reports_record_type_and_never_repeat_a_lost_request() -> TestResult {
     use serde_json::json;
-    use verysync_sidecar::{LicenseRequestKind, OperationOptions, ProLicenseObservation};
+    use verysync_sidecar::{
+        admin::LicenseRequestKind, admin::ProLicenseObservation, OperationOptions,
+    };
     let observe = |license| Reply::json(json!({"myID":ID,"myLicense":license}));
     let free = json!({"licenses":[]});
     for (command, http, after, expected, processed) in [
@@ -429,6 +434,7 @@ async fn license_business_reports_record_type_and_never_repeat_a_lost_request() 
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let report = client
+            .admin()
             .request_license_and_verify(command, 100, OperationOptions::new(Duration::from_secs(3)))
             .await?;
         assert_eq!(
@@ -458,7 +464,7 @@ async fn license_business_reports_record_type_and_never_repeat_a_lost_request() 
 #[tokio::test]
 async fn audit_workflow_reports_empty_snapshot_only_after_complete_verified_read() -> TestResult {
     use serde_json::json;
-    use verysync_sidecar::{AuditHistoryResetOutcome as Outcome, OperationOptions};
+    use verysync_sidecar::{files::AuditHistoryResetOutcome as Outcome, OperationOptions};
     let identity = || Reply::json(json!({"myID":ID}));
     for (before, native, after, want) in [
         (0, 200, None, Outcome::AlreadyEmpty),
@@ -495,6 +501,7 @@ async fn audit_workflow_reports_empty_snapshot_only_after_complete_verified_read
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let report = client
+            .files()
             .reset_audit_history_and_verify(OperationOptions::new(Duration::from_secs(3)))
             .await?;
         assert_eq!(report.outcome, want, "{report:?}");
@@ -526,8 +533,9 @@ async fn verified_upload_observes_destination_after_lost_reply_without_replaying
     use serde_json::json;
     use sha2::{Digest, Sha256};
     use verysync_sidecar::{
-        OperationNextStep, OperationObservation, OperationOptions, OperationReply, PathStyle,
-        ResourcePath, ResourceUploadConflict, ResourceVolumeId, VerifiedUploadOutcome,
+        files::ResourcePath, files::ResourceUploadConflict, files::ResourceVolumeId,
+        files::VerifiedUploadOutcome, operation::OperationNextStep,
+        operation::OperationObservation, operation::OperationReply, OperationOptions, PathStyle,
     };
     let root = tempfile::tempdir()?;
     let source = root.path().join("sample.bin");
@@ -579,6 +587,7 @@ async fn verified_upload_observes_destination_after_lost_reply_without_replaying
         )
         .child("sample.bin")?;
         let report = client
+            .files()
             .upload_file_and_verify(
                 &remote,
                 &source,
@@ -631,7 +640,7 @@ async fn license_missing_metadata_bad_ack_and_explicit_nested_errors_never_becom
         .await?;
         let client = Client::connect(server.options()?).await?;
         assert!(matches!(
-            client.license_status().await,
+            client.admin().license_status().await,
             Err(Error::InvalidResponse { .. })
         ));
         assert_eq!(server.finish().await?.len(), 3);
@@ -649,6 +658,7 @@ async fn license_missing_metadata_bad_ack_and_explicit_nested_errors_never_becom
         .await?;
         let client = Client::connect(server.options()?).await?;
         let e = client
+            .admin()
             .fetch_licenses()
             .await
             .err()
@@ -663,7 +673,8 @@ async fn license_missing_metadata_bad_ack_and_explicit_nested_errors_never_becom
 #[tokio::test]
 async fn official_account_acknowledgement_is_separate_from_matching_observed_state() -> TestResult {
     use verysync_sidecar::{
-        OfficialAccountCredentials, OfficialAccountState, OfficialAccountStatus,
+        admin::OfficialAccountCredentials, admin::OfficialAccountState,
+        admin::OfficialAccountStatus,
     };
     let unknown: OfficialAccountStatus = serde_json::from_value(serde_json::json!({"uid":null}))?;
     assert_eq!(unknown.state(), OfficialAccountState::Unknown);
@@ -685,10 +696,11 @@ async fn official_account_acknowledgement_is_separate_from_matching_observed_sta
         let client = Client::connect(server.options()?).await?;
         let receipt = if login {
             client
+                .admin()
                 .login_official_account(&OfficialAccountCredentials::new("synthetic-account", KEY)?)
                 .await?
         } else {
-            client.logout_official_account().await?
+            client.admin().logout_official_account().await?
         };
         assert!(!receipt.expected_state_matches);
         assert_eq!(
@@ -709,8 +721,9 @@ async fn official_account_business_reports_keep_the_first_reply_and_check_the_se
 ) -> TestResult {
     use serde_json::json;
     use verysync_sidecar::{
-        OfficialAccountCredentials, OfficialAccountWorkflowOutcome as Outcome, OperationNextStep,
-        OperationObservation, OperationOptions, OperationReply,
+        admin::OfficialAccountCredentials, admin::OfficialAccountWorkflowOutcome as Outcome,
+        operation::OperationNextStep, operation::OperationObservation, operation::OperationReply,
+        OperationOptions,
     };
     let options = || OperationOptions::new(Duration::from_secs(3));
     let status = |account| Reply::json(json!({"myID":ID,"account":account}));
@@ -800,11 +813,13 @@ async fn official_account_business_reports_keep_the_first_reply_and_check_the_se
         let client = Client::connect(server.options()?).await?;
         let report = if case.contains("logout") {
             client
+                .admin()
                 .logout_official_account_and_verify(Some(99), options())
                 .await?
         } else {
             let expected = (case != "unanswered unspecified account").then_some(99);
             client
+                .admin()
                 .login_official_account_and_verify(&credentials, expected, options())
                 .await?
         };
@@ -846,7 +861,7 @@ async fn official_account_business_reports_keep_the_first_reply_and_check_the_se
 #[tokio::test]
 async fn official_account_identity_changes_prevent_writes_or_make_post_readback_unknown(
 ) -> TestResult {
-    use verysync_sidecar::OfficialAccountCredentials;
+    use verysync_sidecar::admin::OfficialAccountCredentials;
     let changed = ID.replacen('A', "B", 1);
     for after_write in [false, true] {
         let mut replies = vec![
@@ -863,6 +878,7 @@ async fn official_account_identity_changes_prevent_writes_or_make_post_readback_
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
+            .admin()
             .login_official_account(&OfficialAccountCredentials::new("synthetic-account", KEY)?)
             .await
             .err()
@@ -886,7 +902,7 @@ async fn official_account_identity_changes_prevent_writes_or_make_post_readback_
 #[tokio::test]
 async fn official_accounts_preserve_unknown_state_and_separate_single_login_and_logout(
 ) -> TestResult {
-    use verysync_sidecar::{OfficialAccountCredentials, OfficialAccountState};
+    use verysync_sidecar::{admin::OfficialAccountCredentials, admin::OfficialAccountState};
     let identity =
         |account: serde_json::Value| Reply::json(serde_json::json!({"myID":ID,"account":account}));
     let server = ScriptedServer::start(vec![
@@ -903,12 +919,12 @@ async fn official_accounts_preserve_unknown_state_and_separate_single_login_and_
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert_eq!(
-        client.official_account_status().await?.state(),
+        client.admin().official_account_status().await?.state(),
         OfficialAccountState::Unknown
     );
     let credentials = OfficialAccountCredentials::new(" user@example.invalid ", KEY)?;
     assert!(!format!("{credentials:?}").contains(KEY));
-    let login = client.login_official_account(&credentials).await?;
+    let login = client.admin().login_official_account(&credentials).await?;
     assert!(login.expected_state_matches);
     assert_eq!(login.status.state(), OfficialAccountState::LoggedIn);
     assert_eq!(login.status.user_id(), Some(42));
@@ -919,7 +935,7 @@ async fn official_accounts_preserve_unknown_state_and_separate_single_login_and_
             ["nativeAcknowledgement"],
         KEY
     );
-    let logout = client.logout_official_account().await?;
+    let logout = client.admin().logout_official_account().await?;
     assert!(logout.expected_state_matches);
     assert_eq!(logout.status.state(), OfficialAccountState::LoggedOut);
     let requests = server.finish().await?;
@@ -949,7 +965,7 @@ async fn official_accounts_preserve_unknown_state_and_separate_single_login_and_
 #[tokio::test]
 async fn official_account_nested_rejection_is_typed_and_malformed_ack_is_unknown_once() -> TestResult
 {
-    use verysync_sidecar::OfficialAccountCredentials;
+    use verysync_sidecar::admin::OfficialAccountCredentials;
     for malformed in [false, true] {
         let ack = if malformed {
             serde_json::json!({"error":{"code":"future-code","message":KEY}})
@@ -966,6 +982,7 @@ async fn official_account_nested_rejection_is_typed_and_malformed_ack_is_unknown
         let client = Client::connect(server.options()?).await?;
         let credentials = OfficialAccountCredentials::new("synthetic-account", KEY)?;
         let error = client
+            .admin()
             .login_official_account(&credentials)
             .await
             .err()
@@ -994,7 +1011,7 @@ async fn official_account_nested_rejection_is_typed_and_malformed_ack_is_unknown
 #[tokio::test]
 async fn official_account_missing_state_and_failed_post_readback_never_become_logout_success(
 ) -> TestResult {
-    use verysync_sidecar::OfficialAccountCredentials;
+    use verysync_sidecar::admin::OfficialAccountCredentials;
     assert!(OfficialAccountCredentials::new("", KEY).is_err());
     assert!(OfficialAccountCredentials::new("   ", KEY).is_err());
     assert!(OfficialAccountCredentials::new("user\n", KEY).is_err());
@@ -1014,7 +1031,7 @@ async fn official_account_missing_state_and_failed_post_readback_never_become_lo
         .await?;
         let client = Client::connect(server.options()?).await?;
         assert!(matches!(
-            client.official_account_status().await,
+            client.admin().official_account_status().await,
             Err(Error::InvalidResponse { .. })
         ));
         assert_eq!(server.finish().await?.len(), 3);
@@ -1029,7 +1046,7 @@ async fn official_account_missing_state_and_failed_post_readback_never_become_lo
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(
-        matches!(client.logout_official_account().await,Err(Error::MutationOutcomeUnknown{source,..}) if matches!(*source,Error::InvalidResponse{..}))
+        matches!(client.admin().logout_official_account().await,Err(Error::MutationOutcomeUnknown{source,..}) if matches!(*source,Error::InvalidResponse{..}))
     );
     assert_eq!(server.finish().await?.len(), 5);
     Ok(())
@@ -1038,7 +1055,9 @@ async fn official_account_missing_state_and_failed_post_readback_never_become_lo
 #[tokio::test]
 async fn system_preference_paths_keep_target_windows_syntax_and_explicit_native_defaults(
 ) -> TestResult {
-    use verysync_sidecar::{NativePathSelection, PathStyle, SystemPreferencesPatch, TargetPath};
+    use verysync_sidecar::{
+        admin::NativePathSelection, admin::SystemPreferencesPatch, PathStyle, TargetPath,
+    };
     for clear in [false, true] {
         let audit = if clear {
             ""
@@ -1047,13 +1066,14 @@ async fn system_preference_paths_keep_target_windows_syntax_and_explicit_native_
         };
         let cache = if clear { "" } else { r"C:\Native Cache" };
         let wire = serde_json::json!({"auditEnabled":false,"auditFile":audit,"thumnailEnabled":false,"thumnailCacheDir":cache,"userProxyEnabled":false,"userProxyAddress":"","futureSecret":KEY});
-        let server = ScriptedServer::start(vec![
-            Reply::json(serde_json::json!({"version":"v2.33.2","os":"windows","arch":"amd64"})),
-            Reply::json(serde_json::json!({"myID":ID})),
-            Reply::json(serde_json::json!({"myID":ID})),
-            Reply::json(serde_json::json!({})),
-            Reply::json(wire),
-        ])
+        let server = ScriptedServer::start({let mut replies=vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"windows","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+Reply::json(serde_json::json!({"version":"v2.33.2","os":"windows","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+generation_status(),
+Reply::json(serde_json::json!({"auditEnabled":false,"auditFile":"C:/before","thumnailEnabled":false,"thumnailCacheDir":"","userProxyEnabled":false,"userProxyAddress":"before.invalid:1080"})),
+generation_status(),
+Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply::json(wire),0,true));replies})
         .await?;
         let client = Client::connect(server.options()?).await?;
         let selection = |path: &str| {
@@ -1069,9 +1089,22 @@ async fn system_preference_paths_keep_target_windows_syntax_and_explicit_native_
         let patch = SystemPreferencesPatch::default()
             .event_audit_file(selection(audit)?)
             .thumbnail_cache_directory(selection(cache)?);
-        let update = client.update_system_preferences(&patch).await?;
-        assert!(update.requested_fields_match);
-        match &update.configuration.event_audit_file {
+        let update = client
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::System(&patch),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?;
+        let Some(verysync_sidecar::admin::PreferenceReadback::System(update_settings)) =
+            &update.current
+        else {
+            panic!("missing System readback");
+        };
+        assert!(update
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        match &update_settings.event_audit_file {
             NativePathSelection::Default => assert!(clear),
             NativePathSelection::Path(path) => {
                 assert!(!clear);
@@ -1080,7 +1113,7 @@ async fn system_preference_paths_keep_target_windows_syntax_and_explicit_native_
                 assert_eq!(path.to_protocol()?, audit);
             }
         }
-        assert_eq!(update.configuration.extra["futureSecret"], KEY);
+        assert_eq!(update_settings.extra["futureSecret"], KEY);
         assert!(!format!("{update:?}").contains(KEY));
         let requests = server.finish().await?;
         let writes: Vec<_> = requests
@@ -1105,7 +1138,7 @@ async fn system_preference_paths_keep_target_windows_syntax_and_explicit_native_
 #[tokio::test]
 async fn native_proxy_authorities_preserve_socks5_credentials_and_write_only_selected_fields(
 ) -> TestResult {
-    use verysync_sidecar::SystemPreferencesPatch;
+    use verysync_sidecar::admin::SystemPreferencesPatch;
     for authority in [
         "proxy.invalid:1080",
         "[::1]:1080",
@@ -1114,22 +1147,36 @@ async fn native_proxy_authorities_preserve_socks5_credentials_and_write_only_sel
     ] {
         let enabled = !authority.is_empty();
         let wire = serde_json::json!({"auditEnabled":false,"auditFile":"","thumnailEnabled":false,"thumnailCacheDir":"","userProxyEnabled":enabled,"userProxyAddress":authority,"futureSecret":KEY});
-        let server = ScriptedServer::start(vec![
-            Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
-            Reply::json(serde_json::json!({"myID":ID})),
-            Reply::json(serde_json::json!({"myID":ID})),
-            Reply::json(serde_json::json!({})),
-            Reply::json(wire),
-        ])
+        let server = ScriptedServer::start({let mut replies=vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+generation_status(),
+Reply::json(serde_json::json!({"auditEnabled":false,"auditFile":"C:/before","thumnailEnabled":false,"thumnailCacheDir":"","userProxyEnabled":false,"userProxyAddress":"before.invalid:1080"})),
+generation_status(),
+Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply::json(wire),0,true));replies})
         .await?;
         let client = Client::connect(server.options()?).await?;
         let patch = SystemPreferencesPatch::default()
             .proxy_enabled(enabled)
             .proxy_address(authority);
-        let result = client.update_system_preferences(&patch).await?;
-        assert!(result.requested_fields_match);
-        assert_eq!(result.configuration.proxy_address(), authority);
-        assert_eq!(result.configuration.extra["futureSecret"], KEY);
+        let result = client
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::System(&patch),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?;
+        let Some(verysync_sidecar::admin::PreferenceReadback::System(result_settings)) =
+            &result.current
+        else {
+            panic!("missing System readback");
+        };
+        assert!(result
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        assert_eq!(result_settings.proxy_address(), authority);
+        assert_eq!(result_settings.extra["futureSecret"], KEY);
         for debug in [format!("{patch:?}"), format!("{result:?}")] {
             assert!(
                 !debug.contains("private-user")
@@ -1160,7 +1207,9 @@ async fn native_proxy_authorities_preserve_socks5_credentials_and_write_only_sel
 #[tokio::test]
 async fn system_preferences_reject_wrong_target_paths_and_invalid_proxy_before_requests(
 ) -> TestResult {
-    use verysync_sidecar::{NativePathSelection, PathStyle, SystemPreferencesPatch, TargetPath};
+    use verysync_sidecar::{
+        admin::NativePathSelection, admin::SystemPreferencesPatch, PathStyle, TargetPath,
+    };
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"windows","arch":"amd64"})),
         Reply::json(serde_json::json!({"myID":ID})),
@@ -1171,7 +1220,13 @@ async fn system_preferences_reject_wrong_target_paths_and_invalid_proxy_before_r
         TargetPath::remote(PathStyle::Unix, "/private/audit")?,
     ));
     assert!(matches!(
-        client.update_system_preferences(&wrong).await,
+        client
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::System(&wrong),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await,
         Err(Error::InvalidPath { .. })
     ));
     for patch in [
@@ -1188,7 +1243,13 @@ async fn system_preferences_reject_wrong_target_paths_and_invalid_proxy_before_r
         SystemPreferencesPatch::default().proxy_address("http://proxy.invalid/?private=token"),
     ] {
         assert!(matches!(
-            client.update_system_preferences(&patch).await,
+            client
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::System(&patch),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                )
+                .await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
@@ -1199,20 +1260,21 @@ async fn system_preferences_reject_wrong_target_paths_and_invalid_proxy_before_r
 #[tokio::test]
 async fn gui_preferences_share_single_write_reload_reconciliation_without_copying_credentials(
 ) -> TestResult {
-    use verysync_sidecar::GuiPreferencesPatch;
+    use verysync_sidecar::admin::GuiPreferencesPatch;
     let version =
         || Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}));
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
     let gui = serde_json::json!({"enabled":true,"authMode":"static","user":KEY,"password":KEY,"apiKey":KEY,"metricsWithoutAuth":true,"theme":"private-theme","debugging":false,"insecureAdminAccess":false,"insecureSkipHostcheck":false,"insecureAllowFrameLoading":false,"sendBasicAuthPrompt":false,"sessionCookieDurationS":0,"sessionCookiePath":"/prefix","futureSecret":KEY});
-    let server = ScriptedServer::start(vec![
-        version(),
-        identity(),
-        identity(),
-        Reply::json(serde_json::json!({})),
-        version(),
-        identity(),
-        Reply::json(gui),
-    ])
+    let server = ScriptedServer::start({let mut replies=vec![version(),
+identity(),
+version(),
+identity(),
+generation_status(),
+Reply::json(serde_json::json!({"enabled":true,"authMode":"static","user":"","password":"","apiKey":KEY,"metricsWithoutAuth":false,"theme":"default","debugging":false,"insecureAdminAccess":false,"insecureSkipHostcheck":false,"insecureAllowFrameLoading":false,"sendBasicAuthPrompt":false,"sessionCookieDurationS":0,"sessionCookiePath":"/"})),
+generation_status(),
+Reply::json(serde_json::json!({})),
+version(),
+identity()]; replies.extend(preference_observation(Reply::json(gui),0,true));replies})
     .await?;
     let client = Client::connect(server.options()?).await?;
     let patch = GuiPreferencesPatch::default()
@@ -1221,14 +1283,27 @@ async fn gui_preferences_share_single_write_reload_reconciliation_without_copyin
         .session_cookie_path("/prefix");
     assert!(!format!("{patch:?}").contains("private-theme"));
     let update = client
-        .update_gui_preferences(&patch, Duration::from_secs(2))
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Gui(&patch),
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(2)),
+        )
         .await?;
-    assert!(update.requested_fields_match && update.write_acknowledged);
-    assert!(update.configuration.theme() == "private-theme");
+    let Some(verysync_sidecar::admin::PreferenceReadback::Gui(update_settings)) = &update.current
+    else {
+        panic!("missing Gui readback");
+    };
     assert!(
-        !update.configuration.extra.contains_key("apiKey")
-            && !update.configuration.extra.contains_key("password")
-            && !update.configuration.extra.contains_key("user")
+        update
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed)
+            && matches!(update.original, Ok(Some(_)))
+    );
+    assert!(update_settings.theme() == "private-theme");
+    assert!(
+        !update_settings.extra.contains_key("apiKey")
+            && !update_settings.extra.contains_key("password")
+            && !update_settings.extra.contains_key("user")
     );
     assert!(!format!("{update:?}").contains(KEY));
     let requests = server.finish().await?;
@@ -1253,7 +1328,7 @@ async fn gui_preferences_share_single_write_reload_reconciliation_without_copyin
 
 #[tokio::test]
 async fn gui_preferences_invalid_text_empty_patch_and_deadline_never_write() -> TestResult {
-    use verysync_sidecar::GuiPreferencesPatch;
+    use verysync_sidecar::admin::GuiPreferencesPatch;
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
         Reply::json(serde_json::json!({"myID":ID})),
@@ -1270,16 +1345,23 @@ async fn gui_preferences_invalid_text_empty_patch_and_deadline_never_write() -> 
     ] {
         assert!(matches!(
             client
-                .update_gui_preferences(&patch, Duration::from_secs(1))
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Gui(&patch),
+                    verysync_sidecar::OperationOptions::new(Duration::from_secs(1))
+                )
                 .await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
     assert!(matches!(
         client
-            .update_gui_preferences(
-                &GuiPreferencesPatch::default().metrics_without_auth(true),
-                Duration::ZERO
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Gui(
+                    &GuiPreferencesPatch::default().metrics_without_auth(true),
+                ),
+                verysync_sidecar::OperationOptions::new(Duration::ZERO)
             )
             .await,
         Err(Error::InvalidConfiguration { .. })
@@ -1291,26 +1373,37 @@ async fn gui_preferences_invalid_text_empty_patch_and_deadline_never_write() -> 
 #[tokio::test]
 async fn gui_preference_echoes_in_incompatible_version_are_redacted_after_the_single_write(
 ) -> TestResult {
-    use verysync_sidecar::GuiPreferencesPatch;
-    let server = ScriptedServer::start(vec![
-        Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
-        Reply::json(serde_json::json!({"myID":ID})),
-        Reply::json(serde_json::json!({"myID":ID})),
-        Reply::json(serde_json::json!({})),
-        Reply::json(
+    use verysync_sidecar::admin::GuiPreferencesPatch;
+    let server = ScriptedServer::start(vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+generation_status(),
+Reply::json(serde_json::json!({"enabled":true,"authMode":"static","user":"","password":"","apiKey":KEY,"metricsWithoutAuth":false,"theme":"default","debugging":false,"insecureAdminAccess":false,"insecureSkipHostcheck":false,"insecureAllowFrameLoading":false,"sendBasicAuthPrompt":false,"sessionCookieDurationS":0,"sessionCookiePath":"/"})),
+generation_status(),
+Reply::json(serde_json::json!({})),
+Reply::json(
             serde_json::json!({"version":"v9.9.9-private-theme","os":"linux","arch":"amd64"}),
-        ),
-    ])
+        )])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let error = client
-        .update_gui_preferences(
-            &GuiPreferencesPatch::default().theme("private-theme"),
-            Duration::from_secs(2),
+    let report = client
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Gui(
+                &GuiPreferencesPatch::default().theme("private-theme"),
+            ),
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(2)),
         )
-        .await
-        .expect_err("changed version cannot be reconciled");
-    assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
+        .await?;
+    assert_eq!(
+        report.completion(),
+        verysync_sidecar::OperationCompletion::Unconfirmed
+    );
+    assert!(report.original.is_ok());
+    let error = report
+        .observation_error
+        .expect("invalid readback must retain the cause");
     assert!(!format!("{error:?}").contains("private-theme"));
     assert_eq!(
         server
@@ -1327,27 +1420,51 @@ async fn gui_preference_echoes_in_incompatible_version_are_redacted_after_the_si
 #[tokio::test]
 async fn crash_preferences_keep_private_legacy_values_and_only_write_explicit_fields() -> TestResult
 {
-    use verysync_sidecar::CrashReportingPatch;
+    use verysync_sidecar::admin::CrashReportingPatch;
     let endpoint = format!("https://collector.invalid/newcrash?token={KEY}");
     let options = serde_json::json!({"urAccepted":3,"urSeen":3,"urUniqueId":KEY,"urURL":KEY,"urPostInsecurely":true,"urInitialDelayS":900,"crashReportingEnabled":false,"crURL":endpoint,"futureSecret":KEY});
-    let server = ScriptedServer::start(vec![
-        Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
-        Reply::json(serde_json::json!({"myID":ID})),
-        Reply::json(serde_json::json!({"myID":ID})),
-        Reply::json(serde_json::json!({})),
-        Reply::json(options),
-    ])
+    let server = ScriptedServer::start({
+        let mut replies = vec![
+            Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+            Reply::json(serde_json::json!({"myID":ID})),
+            Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+            Reply::json(serde_json::json!({"myID":ID})),
+            generation_status(),
+            Reply::json({
+                let mut prior = options.clone();
+                prior["crashReportingEnabled"] = true.into();
+                prior
+            }),
+            generation_status(),
+            Reply::json(serde_json::json!({})),
+        ];
+        replies.extend(preference_observation(Reply::json(options), 0, true));
+        replies
+    })
     .await?;
     let client = Client::connect(server.options()?).await?;
     let patch = CrashReportingPatch::default()
         .enabled(false)
         .url(endpoint.clone());
     assert!(!format!("{patch:?}").contains(KEY));
-    let updated = client.update_crash_reporting(&patch).await?;
-    assert!(updated.requested_fields_match);
-    assert_eq!(updated.configuration.usage_identifier(), KEY);
-    assert_eq!(updated.configuration.crash_report_url(), endpoint);
-    assert_eq!(updated.configuration.extra["futureSecret"], KEY);
+    let updated = client
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::CrashReporting(&patch),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?;
+    let Some(verysync_sidecar::admin::PreferenceReadback::CrashReporting(updated_settings)) =
+        &updated.current
+    else {
+        panic!("missing CrashReporting readback");
+    };
+    assert!(updated
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    assert_eq!(updated_settings.usage_identifier(), KEY);
+    assert_eq!(updated_settings.crash_report_url(), endpoint);
+    assert_eq!(updated_settings.extra["futureSecret"], KEY);
     assert!(!format!("{updated:?}").contains(KEY));
     let requests = server.finish().await?;
     let writes: Vec<_> = requests
@@ -1370,7 +1487,7 @@ async fn crash_preferences_keep_private_legacy_values_and_only_write_explicit_fi
 
 #[tokio::test]
 async fn invalid_crash_destinations_and_empty_changes_make_no_request() -> TestResult {
-    use verysync_sidecar::CrashReportingPatch;
+    use verysync_sidecar::admin::CrashReportingPatch;
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
         Reply::json(serde_json::json!({"myID":ID})),
@@ -1386,7 +1503,13 @@ async fn invalid_crash_destinations_and_empty_changes_make_no_request() -> TestR
         CrashReportingPatch::default().url("https://collector.invalid/\nprivate"),
     ] {
         assert!(matches!(
-            client.update_crash_reporting(&patch).await,
+            client
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::CrashReporting(&patch),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                )
+                .await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
@@ -1397,7 +1520,9 @@ async fn invalid_crash_destinations_and_empty_changes_make_no_request() -> TestR
 #[tokio::test]
 async fn general_options_preserve_native_integral_and_fractional_disk_values_and_disabled_progress(
 ) -> TestResult {
-    use verysync_sidecar::{DiskFreeRequirement, DiskSpaceUnit, GeneralOptionsPatch};
+    use verysync_sidecar::{
+        admin::DiskFreeRequirement, admin::DiskSpaceUnit, admin::GeneralOptionsPatch,
+    };
     for value in [1.0, 0.25] {
         let expected = DiskFreeRequirement::new(value, DiskSpaceUnit::Megabytes)?;
         let mut options = complete_configuration_fixture()["options"].clone();
@@ -1407,27 +1532,45 @@ async fn general_options_preserve_native_integral_and_fractional_disk_values_and
             serde_json::json!({"value":0.25,"unit":"MB"})
         };
         options["progressUpdateIntervalS"] = (-1).into();
-        let server = ScriptedServer::start(vec![
-            Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
-            Reply::json(serde_json::json!({"myID":ID})),
-            Reply::json(serde_json::json!({"myID":ID})),
-            Reply::json(serde_json::json!({})),
-            Reply::json(options),
-        ])
+        let server = ScriptedServer::start({
+            let mut replies = vec![
+                Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+                Reply::json(serde_json::json!({"myID":ID})),
+                Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+                Reply::json(serde_json::json!({"myID":ID})),
+                generation_status(),
+                Reply::json(complete_configuration_fixture()["options"].clone()),
+                generation_status(),
+                Reply::json(serde_json::json!({})),
+            ];
+            replies.extend(preference_observation(Reply::json(options), 0, true));
+            replies
+        })
         .await?;
         let client = Client::connect(server.options()?).await?;
         let updated = client
-            .update_general_options(
-                &GeneralOptionsPatch::default()
-                    .min_home_disk_free(expected.clone())
-                    .progress_update_interval_seconds(-1),
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
+                    &GeneralOptionsPatch::default()
+                        .min_home_disk_free(expected.clone())
+                        .progress_update_interval_seconds(-1),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
             .await?;
-        assert!(updated.requested_fields_match);
-        assert_eq!(updated.configuration.min_home_disk_free, Some(expected));
-        assert_eq!(updated.configuration.progress_update_interval_seconds, -1);
-        assert_eq!(updated.configuration.extra["futureSecret"], KEY);
-        let serialized = serde_json::to_value(&updated.configuration)?;
+        let Some(verysync_sidecar::admin::PreferenceReadback::General(updated_settings)) =
+            &updated.current
+        else {
+            panic!("missing General readback");
+        };
+        assert!(updated
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        assert_eq!(updated_settings.min_home_disk_free, Some(expected));
+        assert_eq!(updated_settings.progress_update_interval_seconds, -1);
+        assert_eq!(updated_settings.extra["futureSecret"], KEY);
+        let serialized = serde_json::to_value(updated_settings)?;
         assert!(serialized.get("trafficClass").is_none());
         assert_eq!(serialized["futureSecret"], KEY);
         assert!(!format!("{updated:?}").contains(KEY));
@@ -1454,7 +1597,9 @@ async fn general_options_preserve_native_integral_and_fractional_disk_values_and
 #[tokio::test]
 async fn invalid_general_options_are_refused_for_partial_and_full_snapshot_edits_before_write(
 ) -> TestResult {
-    use verysync_sidecar::{DiskFreeRequirement, DiskSpaceUnit, GeneralOptionsPatch};
+    use verysync_sidecar::{
+        admin::DiskFreeRequirement, admin::DiskSpaceUnit, admin::GeneralOptionsPatch,
+    };
     for value in [f64::NAN, f64::INFINITY, -1.0, 101.0] {
         assert!(DiskFreeRequirement::new(value, DiskSpaceUnit::Percent).is_err());
     }
@@ -1470,7 +1615,7 @@ async fn invalid_general_options_are_refused_for_partial_and_full_snapshot_edits
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let mut snapshot = client.configuration().await?;
+    let mut snapshot = client.admin().configuration().await?;
     for patch in [
         GeneralOptionsPatch::default().progress_update_interval_seconds(-2),
         GeneralOptionsPatch::default().min_home_disk_free(unknown),
@@ -1480,7 +1625,13 @@ async fn invalid_general_options_are_refused_for_partial_and_full_snapshot_edits
             Err(Error::InvalidConfiguration { .. })
         ));
         assert!(matches!(
-            client.update_general_options(&patch).await,
+            client
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(&patch),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                )
+                .await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
@@ -1490,18 +1641,37 @@ async fn invalid_general_options_are_refused_for_partial_and_full_snapshot_edits
 
 #[tokio::test]
 async fn ldap_patch_preserves_other_settings_and_never_selects_gui_mode() -> TestResult {
-    use verysync_sidecar::LdapPatch;
+    use verysync_sidecar::admin::LdapPatch;
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
-    let server=ScriptedServer::start(vec![
-        Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),identity(),identity(),Reply::json(serde_json::json!({})),
-        Reply::json(serde_json::json!({"address":"private-directory.invalid:389","bindDN":"uid=%s,dc=private","transport":"plain","insecureSkipVerify":false,"searchBaseDN":"","searchFilter":"(uid=%s)","futureSecret":KEY})),
-    ]).await?;
+    let server=ScriptedServer::start({let mut replies=vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+identity(),
+Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+identity(),
+generation_status(),
+Reply::json(serde_json::json!({"address":"","bindDN":"","transport":"plain","insecureSkipVerify":false,"searchBaseDN":"","searchFilter":""})),
+generation_status(),
+Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply::json(serde_json::json!({"address":"private-directory.invalid:389","bindDN":"uid=%s,dc=private","transport":"plain","insecureSkipVerify":false,"searchBaseDN":"","searchFilter":"(uid=%s)","futureSecret":KEY})),0,true));replies}).await?;
     let client = Client::connect(server.options()?).await?;
     let updated = client
-        .update_ldap_configuration(&LdapPatch::default().search_filter("(uid=%s)"))
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Ldap(
+                &LdapPatch::default().search_filter("(uid=%s)"),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
         .await?;
-    assert!(updated.requested_fields_match);
-    assert_eq!(updated.configuration.extra["futureSecret"], KEY);
+    assert!(updated
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    assert_eq!(
+        (match &updated.current {
+            Some(verysync_sidecar::admin::PreferenceReadback::Ldap(value)) => value,
+            _ => panic!("missing Ldap readback"),
+        })
+        .extra["futureSecret"],
+        KEY
+    );
     let debug = format!("{updated:?}");
     assert!(!debug.contains(KEY) && !debug.contains("private-directory"));
     let requests = server.finish().await?;
@@ -1526,7 +1696,7 @@ async fn ldap_patch_preserves_other_settings_and_never_selects_gui_mode() -> Tes
 
 #[tokio::test]
 async fn ldap_and_gui_mode_invalid_changes_are_rejected_before_any_write() -> TestResult {
-    use verysync_sidecar::{GuiAuthMode, LdapPatch, LdapTransport};
+    use verysync_sidecar::{admin::GuiAuthMode, admin::LdapPatch, admin::LdapTransport};
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
         Reply::json(serde_json::json!({"myID":ID})),
@@ -1541,12 +1711,19 @@ async fn ldap_and_gui_mode_invalid_changes_are_rejected_before_any_write() -> Te
         LdapPatch::default().transport(LdapTransport::Unknown(KEY.to_owned())),
     ] {
         assert!(matches!(
-            client.update_ldap_configuration(&patch).await,
+            client
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Ldap(&patch),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                )
+                .await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
     assert!(matches!(
         client
+            .admin()
             .set_gui_auth_mode(
                 &GuiAuthMode::Unknown(KEY.to_owned()),
                 Duration::from_secs(1)
@@ -1560,7 +1737,7 @@ async fn ldap_and_gui_mode_invalid_changes_are_rejected_before_any_write() -> Te
 
 #[tokio::test]
 async fn gui_session_uses_scoped_csrf_cookies_without_api_keys_and_verifies_logout() -> TestResult {
-    use verysync_sidecar::{GuiCredentials, GuiLoginOptions, GuiSession};
+    use verysync_sidecar::{admin::GuiCredentials, admin::GuiLoginOptions, admin::GuiSession};
     let csrf = "synthetic-private-csrf";
     let cookie = "synthetic-private-session";
     let root = Reply {
@@ -1655,7 +1832,9 @@ async fn gui_session_uses_scoped_csrf_cookies_without_api_keys_and_verifies_logo
 
 #[tokio::test]
 async fn gui_session_rejects_wrong_cookie_scope_before_password_submission() -> TestResult {
-    use verysync_sidecar::{DeviceId, GuiCredentials, GuiLoginOptions, GuiSession};
+    use verysync_sidecar::{
+        admin::GuiCredentials, admin::GuiLoginOptions, admin::GuiSession, DeviceId,
+    };
     for header in [
         "CSRF-Token-BBBBBBB=private; Path=/prefix/",
         "CSRF-Token-AAAAAAA=private; Domain=other.invalid",
@@ -1674,7 +1853,9 @@ async fn gui_session_rejects_wrong_cookie_scope_before_password_submission() -> 
         )
         .expected_device_id(DeviceId::parse(ID)?);
         assert!(matches!(
-            GuiSession::login(options).await,
+            GuiSession::login(options)
+                .await
+                .map_err(verysync_sidecar::Error::from),
             Err(Error::InvalidResponse { .. })
         ));
         assert_eq!(server.finish().await?.len(), 1);
@@ -1684,7 +1865,9 @@ async fn gui_session_rejects_wrong_cookie_scope_before_password_submission() -> 
 
 #[tokio::test]
 async fn gui_session_redacts_cookie_and_password_echoes_from_version_errors() -> TestResult {
-    use verysync_sidecar::{DeviceId, GuiCredentials, GuiLoginOptions, GuiSession};
+    use verysync_sidecar::{
+        admin::GuiCredentials, admin::GuiLoginOptions, admin::GuiSession, DeviceId,
+    };
     let server=ScriptedServer::start(vec![
         Reply {headers:"Set-Cookie: CSRF-Token-AAAAAAA=private-csrf-token; Path=/prefix/\r\n".to_owned(),..Reply::json(serde_json::json!({}))},
         Reply {status:204,body:vec![],headers:"Set-Cookie: sessionid-AAAAAAA=private-session-token; Path=/prefix/\r\n".to_owned(),delay:Duration::ZERO},
@@ -1695,7 +1878,10 @@ async fn gui_session_redacts_cookie_and_password_echoes_from_version_errors() ->
         GuiCredentials::new("hidden-gui-user", "hidden-gui-password")?,
     )
     .expected_device_id(DeviceId::parse(ID)?);
-    let error = GuiSession::login(options).await.unwrap_err();
+    let error = GuiSession::login(options)
+        .await
+        .map_err(verysync_sidecar::Error::from)
+        .unwrap_err();
     assert!(matches!(error, Error::IncompatibleVersion { .. }));
     let debug = format!("{error:?} {error}");
     for value in [
@@ -1713,7 +1899,7 @@ async fn gui_session_redacts_cookie_and_password_echoes_from_version_errors() ->
 #[tokio::test]
 async fn key_rotation_cancel_after_write_releases_lock_and_allows_explicit_recovery() -> TestResult
 {
-    use verysync_sidecar::FolderDefaultsPatch;
+    use verysync_sidecar::admin::FolderDefaultsPatch;
     const NEXT: &str = "synthetic-next-management-key";
     let version =
         || Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}));
@@ -1722,18 +1908,21 @@ async fn key_rotation_cancel_after_write_releases_lock_and_allows_explicit_recov
     let server=ScriptedServer::with_signal(vec![
         version(),identity(),identity(),Reply::json(serde_json::json!({})),
         Reply {delay:Duration::from_millis(250),..version()},
-        version(),identity(),identity(),Reply::json(serde_json::json!({})),
+        version(),identity(),version(),identity(),generation_status(),Reply::json(complete_configuration_fixture()["defaults"]["folder"].clone()),generation_status(),Reply::json(serde_json::json!({})),generation_status(),
         Reply::json(serde_json::json!({"label":"","paused":true,"rescanIntervalS":0,"fsWatcherEnabled":false})),
-    ],Some((5,sent))).await?;
+generation_status(),generation_status(),Reply::json(serde_json::json!({"configInSync":true})),generation_status()],Some((5,sent))).await?;
     let client = Client::connect(server.options()?).await?;
     {
-        let operation = client.rotate_api_key(ApiKey::new(NEXT)?, Duration::from_secs(5));
+        let operation = client
+            .admin()
+            .rotate_api_key(ApiKey::new(NEXT)?, Duration::from_secs(5));
         tokio::pin!(operation);
         tokio::select! {
             event=received => event?,
             _=&mut operation => return Err("credential operation finished before controlled pending read".into()),
         }
         let blocked = client
+            .admin()
             .rotate_api_key(
                 ApiKey::new("synthetic-other-management-key")?,
                 Duration::from_millis(50),
@@ -1743,13 +1932,23 @@ async fn key_rotation_cancel_after_write_releases_lock_and_allows_explicit_recov
         // Drop the operation after the server observed PATCH and the subsequent
         // pending read. No timeout estimate decides whether the write happened.
     }
-    let recovered = client.reconnect_with_api_key(ApiKey::new(NEXT)?).await?;
+    let recovered = client
+        .admin()
+        .reconnect_with_api_key(ApiKey::new(NEXT)?)
+        .await?;
     let update = tokio::time::timeout(
         Duration::from_secs(2),
-        recovered.update_folder_defaults(&FolderDefaultsPatch::default().paused(true)),
+        recovered.admin().change_preferences(
+            verysync_sidecar::admin::PreferenceChange::FolderDefaults(
+                &FolderDefaultsPatch::default().paused(true),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        ),
     )
     .await??;
-    assert!(update.requested_fields_match);
+    assert!(update
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     let requests = server.finish().await?;
     assert_eq!(
         requests
@@ -1788,6 +1987,7 @@ async fn key_rotation_new_identity_mismatch_is_unknown_and_never_retried() -> Te
     .await?;
     let client = Client::connect(server.options()?).await?;
     let error = client
+        .admin()
         .rotate_api_key(
             ApiKey::new("synthetic-next-management-key")?,
             Duration::from_secs(1),
@@ -1852,6 +2052,7 @@ async fn key_rotation_writes_once_reconciles_unknown_ack_and_preserves_version_p
         });
         let client = Client::connect(options).await?;
         let rotation = client
+            .admin()
             .rotate_api_key(ApiKey::new(NEXT)?, Duration::from_secs(2))
             .await?;
         assert_eq!(rotation.write_acknowledged, acknowledged);
@@ -1906,7 +2107,10 @@ async fn invalid_key_rotation_inputs_send_no_request() -> TestResult {
         ("short", Duration::from_secs(1)),
         ("synthetic-next-management-key", Duration::ZERO),
     ] {
-        let result = client.rotate_api_key(ApiKey::new(key)?, timeout).await;
+        let result = client
+            .admin()
+            .rotate_api_key(ApiKey::new(key)?, timeout)
+            .await;
         assert!(matches!(
             result,
             Err(Error::InvalidCredential { .. }) | Err(Error::InvalidConfiguration { .. })
@@ -1937,8 +2141,9 @@ fn complete_configuration_fixture() -> serde_json::Value {
 async fn verified_configuration_keeps_the_original_write_separate_from_the_current_values(
 ) -> TestResult {
     use verysync_sidecar::{
-        ConfigurationScope, GeneralOptionsPatch, OperationCompletion, OperationNextStep,
-        OperationObservation, OperationOptions, OperationReply,
+        admin::ConfigurationScope, admin::GeneralOptionsPatch, operation::OperationNextStep,
+        operation::OperationObservation, operation::OperationReply, OperationCompletion,
+        OperationOptions,
     };
     let version =
         || Reply::json(serde_json::json!({"version":"v2.33.2","os":"windows","arch":"amd64"}));
@@ -1998,9 +2203,10 @@ async fn verified_configuration_keeps_the_original_write_separate_from_the_curre
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
-        let mut snapshot = client.configuration().await?;
+        let mut snapshot = client.admin().configuration().await?;
         snapshot.set_general_options(&GeneralOptionsPatch::default().keep_temporaries_hours(25))?;
         let report = client
+            .admin()
             .save_configuration_and_verify(
                 &snapshot,
                 ConfigurationScope::Options,
@@ -2063,7 +2269,7 @@ async fn verified_configuration_keeps_the_original_write_separate_from_the_curre
 
 #[tokio::test]
 async fn full_save_preserves_native_values_and_rejects_stale_or_unknown_outcomes() -> TestResult {
-    use verysync_sidecar::GeneralOptionsPatch;
+    use verysync_sidecar::admin::GeneralOptionsPatch;
     for case in ["matching", "stale", "invalid-readback"] {
         let identity = || Reply::json(serde_json::json!({"myID":ID}));
         let original = complete_configuration_fixture();
@@ -2097,7 +2303,7 @@ async fn full_save_preserves_native_values_and_rejects_stale_or_unknown_outcomes
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
-        let mut snapshot = client.configuration().await?;
+        let mut snapshot = client.admin().configuration().await?;
         assert_eq!(snapshot.version(), 37);
         assert_eq!(snapshot.native_document(), &original);
         assert_eq!(
@@ -2110,7 +2316,7 @@ async fn full_save_preserves_native_values_and_rejects_stale_or_unknown_outcomes
         );
         assert!(!format!("{snapshot:?}").contains(KEY));
         snapshot.set_general_options(&GeneralOptionsPatch::default().keep_temporaries_hours(25))?;
-        let result = client.replace_configuration(&snapshot).await;
+        let result = client.admin().replace_configuration(&snapshot).await;
         match case {
             "matching" => {
                 let update = result?;
@@ -2155,7 +2361,7 @@ async fn full_configuration_cannot_be_saved_to_another_identity() -> TestResult 
     ])
     .await?;
     let client = Client::connect(first.options()?).await?;
-    let snapshot = client.configuration().await?;
+    let snapshot = client.admin().configuration().await?;
     assert_eq!(first.finish().await?.len(), 4);
     let other_id = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB";
     let other = ScriptedServer::start(vec![
@@ -2165,7 +2371,7 @@ async fn full_configuration_cannot_be_saved_to_another_identity() -> TestResult 
     .await?;
     let other_client = Client::connect(other.options()?).await?;
     assert!(matches!(
-        other_client.replace_configuration(&snapshot).await,
+        other_client.admin().replace_configuration(&snapshot).await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert_eq!(other.finish().await?.len(), 2);
@@ -2174,22 +2380,39 @@ async fn full_configuration_cannot_be_saved_to_another_identity() -> TestResult 
 
 #[tokio::test]
 async fn default_patch_readback_and_native_application_are_independent() -> TestResult {
-    use verysync_sidecar::FolderDefaultsPatch;
+    use verysync_sidecar::admin::FolderDefaultsPatch;
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
-    let server = ScriptedServer::start(vec![
-        Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
-        identity(), identity(), Reply::json(serde_json::json!({})),
-        Reply::json(serde_json::json!({"label":"another writer","paused":false,"rescanIntervalS":0,"fsWatcherEnabled":true,"secretKey":KEY})),
-        Reply::json(serde_json::json!({"configInSync":false,"private":KEY})),
-    ]).await?;
+    let server = ScriptedServer::start({let mut replies=vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+identity(),
+Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+identity(),
+generation_status(),
+Reply::json(complete_configuration_fixture()["defaults"]["folder"].clone()),
+generation_status(),
+Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply::json(serde_json::json!({"label":"another writer","paused":false,"rescanIntervalS":0,"fsWatcherEnabled":true,"secretKey":KEY})),0,true));replies.extend([Reply::json(serde_json::json!({"configInSync":false,"private":KEY}))]);replies}).await?;
     let client = Client::connect(server.options()?).await?;
     let update = client
-        .update_folder_defaults(&FolderDefaultsPatch::default().label("requested"))
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::FolderDefaults(
+                &FolderDefaultsPatch::default().label("requested"),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
         .await?;
-    assert!(!update.requested_fields_match);
-    assert_eq!(update.configuration.extra["secretKey"], KEY);
+    assert!(!update
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    assert_eq!(
+        (match &update.current {
+            Some(verysync_sidecar::admin::PreferenceReadback::FolderDefaults(value)) => value,
+            _ => panic!("missing FolderDefaults readback"),
+        })
+        .extra["secretKey"],
+        KEY
+    );
     assert!(!format!("{update:?}").contains(KEY));
-    let state = client.configuration_sync_state().await?;
+    let state = client.admin().configuration_sync_state().await?;
     assert!(!state.config_in_sync);
     assert!(!format!("{state:?}").contains(KEY));
     let requests = server.finish().await?;
@@ -2214,22 +2437,45 @@ async fn default_patch_readback_and_native_application_are_independent() -> Test
 
 #[tokio::test]
 async fn accepted_default_patch_with_invalid_readback_is_unknown_without_retry() -> TestResult {
-    use verysync_sidecar::FolderDefaultsPatch;
+    use verysync_sidecar::admin::FolderDefaultsPatch;
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
-    let server = ScriptedServer::start(vec![
-        Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
-        identity(),
-        identity(),
-        Reply::json(serde_json::json!({})),
-        Reply::json(serde_json::json!({"private":KEY})),
-    ])
+    let server = ScriptedServer::start({
+        let mut replies = vec![
+            Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+            identity(),
+            Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+            identity(),
+            generation_status(),
+            Reply::json(complete_configuration_fixture()["defaults"]["folder"].clone()),
+            generation_status(),
+            Reply::json(serde_json::json!({})),
+        ];
+        replies.extend(preference_observation(
+            Reply::json(serde_json::json!({"private":KEY})),
+            0,
+            false,
+        ));
+        replies
+    })
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let error = client
-        .update_folder_defaults(&FolderDefaultsPatch::default().paused(true))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
+    let report = client
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::FolderDefaults(
+                &FolderDefaultsPatch::default().paused(true),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?;
+    assert_eq!(
+        report.completion(),
+        verysync_sidecar::OperationCompletion::Unconfirmed
+    );
+    assert!(report.original.is_ok());
+    let error = report
+        .observation_error
+        .expect("invalid readback must retain the cause");
     assert!(!format!("{error:?} {error}").contains(KEY));
     assert_eq!(
         server
@@ -2245,7 +2491,7 @@ async fn accepted_default_patch_with_invalid_readback_is_unknown_without_retry()
 
 #[tokio::test]
 async fn index_reset_requires_explicit_scope_and_exact_native_ack_without_readback() -> TestResult {
-    use verysync_sidecar::{FolderId, IndexResetScope};
+    use verysync_sidecar::{admin::IndexResetScope, FolderId};
     for all in [false, true] {
         let identity = || Reply::json(serde_json::json!({"myID":ID}));
         let mut replies = vec![
@@ -2269,7 +2515,7 @@ async fn index_reset_requires_explicit_scope_and_exact_native_ack_without_readba
         replies.push(Reply::json(serde_json::json!({"ok":message,"private":KEY})));
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
-        let ack = client.request_index_reset(&scope).await?;
+        let ack = client.admin().request_index_reset(&scope).await?;
         assert_eq!(ack.scope, scope);
         assert!(ack.restart_expected);
         assert_eq!(ack.native_message(), message);
@@ -2295,7 +2541,7 @@ async fn index_reset_requires_explicit_scope_and_exact_native_ack_without_readba
 #[tokio::test]
 async fn index_reset_unknown_ack_is_unknown_once_and_missing_folder_never_resets_all() -> TestResult
 {
-    use verysync_sidecar::{FolderId, IndexResetScope};
+    use verysync_sidecar::{admin::IndexResetScope, FolderId};
     for body in [
         serde_json::json!({}),
         serde_json::json!({"ok":"other native action","private":KEY}),
@@ -2310,6 +2556,7 @@ async fn index_reset_unknown_ack_is_unknown_once_and_missing_folder_never_resets
         .await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
+            .admin()
             .request_index_reset(&IndexResetScope::AllFolders)
             .await
             .unwrap_err();
@@ -2336,6 +2583,7 @@ async fn index_reset_unknown_ack_is_unknown_once_and_missing_folder_never_resets
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
         client
+            .admin()
             .request_index_reset(&IndexResetScope::Folder(FolderId::parse("absent")?))
             .await,
         Err(Error::FolderNotFound { .. })
@@ -2351,7 +2599,7 @@ async fn index_reset_unknown_ack_is_unknown_once_and_missing_folder_never_resets
 #[tokio::test]
 async fn archive_restore_refuses_same_future_missing_or_unknown_target_clock_without_post(
 ) -> TestResult {
-    use verysync_sidecar::{FileVersionRestore, FolderId, PathStyle, TargetPath};
+    use verysync_sidecar::{files::FileVersionRestore, FolderId, PathStyle, TargetPath};
     for clock in [
         Some("2026-11-14T08:00:00+08:00"),
         Some("2026-11-13T23:59:59Z"),
@@ -2373,6 +2621,7 @@ async fn archive_restore_refuses_same_future_missing_or_unknown_target_clock_wit
             "2026-11-14T00:00:00Z",
         )?;
         let error = client
+            .files()
             .restore_file_versions(&FolderId::parse("private-restore")?, &[item])
             .await
             .unwrap_err();
@@ -2389,7 +2638,7 @@ async fn archive_restore_refuses_same_future_missing_or_unknown_target_clock_wit
 async fn directory_preflight_refuses_file_scope_and_oversized_inventory_without_post() -> TestResult
 {
     use verysync_sidecar::{
-        DirectoryVersionOrder, FolderId, PathStyle, TargetPath, VersionedDirectory,
+        files::DirectoryVersionOrder, files::VersionedDirectory, FolderId, PathStyle, TargetPath,
     };
     let id = FolderId::parse("bounded-native-restore")?;
     let version = serde_json::json!({"versionTime":"2026-11-14T00:00:00Z","modTime":"2026-11-13T00:00:00Z","size":3});
@@ -2427,6 +2676,7 @@ async fn directory_preflight_refuses_file_scope_and_oversized_inventory_without_
         let client = Client::connect(server.options()?).await?;
         assert!(matches!(
             client
+                .files()
                 .restore_directory_versions(&id, &scope, DirectoryVersionOrder::Oldest)
                 .await,
             Err(Error::ArchiveRestorePrecondition { .. })
@@ -2440,7 +2690,7 @@ async fn directory_preflight_refuses_file_scope_and_oversized_inventory_without_
 
 #[tokio::test]
 async fn cloned_profile_calls_wait_until_the_entire_previous_response_body_is_read() -> TestResult {
-    use verysync_sidecar::CoreProfileRequest;
+    use verysync_sidecar::admin::CoreProfileRequest;
     let gzip = vec![
         31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
@@ -2469,11 +2719,11 @@ async fn cloned_profile_calls_wait_until_the_entire_previous_response_body_is_re
     let cpu = CoreProfileRequest::Cpu {
         duration_seconds: 1,
     };
-    let first = tokio::spawn(async move { first_client.collect_core_profile(cpu).await });
+    let first = tokio::spawn(async move { first_client.admin().collect_core_profile(cpu).await });
     tokio::time::timeout(Duration::from_secs(5), body_ready).await??;
     let second = tokio::spawn(async move {
         let _ = competitor_started.send(());
-        second_client.collect_core_profile(cpu).await
+        second_client.admin().collect_core_profile(cpu).await
     });
     let (one, two) = tokio::try_join!(first, second)?;
     assert_eq!(one?.body_bytes(), gzip);
@@ -2488,7 +2738,7 @@ async fn cloned_profile_calls_wait_until_the_entire_previous_response_body_is_re
 
 #[tokio::test]
 async fn profiles_validate_duration_preserve_native_bytes_and_metrics_base_path() -> TestResult {
-    use verysync_sidecar::CoreProfileRequest;
+    use verysync_sidecar::admin::CoreProfileRequest;
     let gzip = vec![
         31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 43, 174, 204, 43, 201, 72, 45, 201, 76, 214, 45, 41, 74,
         204, 43, 46, 200, 47, 42, 209, 205, 78, 173, 4, 0, 65, 73, 34, 84, 23, 0, 0, 0,
@@ -2514,12 +2764,14 @@ async fn profiles_validate_duration_preserve_native_bytes_and_metrics_base_path(
     for duration_seconds in [0, 31, 255] {
         assert!(matches!(
             client
+                .admin()
                 .collect_core_profile(CoreProfileRequest::Cpu { duration_seconds })
                 .await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
     let profile = client
+        .admin()
         .collect_core_profile(CoreProfileRequest::Cpu {
             duration_seconds: 1,
         })
@@ -2527,7 +2779,7 @@ async fn profiles_validate_duration_preserve_native_bytes_and_metrics_base_path(
     assert_eq!(profile.body_bytes(), gzip);
     assert!(!format!("{profile:?}").contains(KEY));
     assert_eq!(profile.into_body_bytes(), gzip);
-    let snapshot = client.core_metrics().await?;
+    let snapshot = client.admin().core_metrics().await?;
     assert_eq!(snapshot.native_text(), metrics);
     assert!(!format!("{snapshot:?}").contains(KEY));
     assert_eq!(snapshot.into_native_text(), metrics);
@@ -2562,13 +2814,14 @@ async fn invalid_profile_success_is_unknown_once_and_metrics_html_is_not_a_snaps
     .await?;
     let client = Client::connect(server.options()?).await?;
     let error = client
-        .collect_core_profile(verysync_sidecar::CoreProfileRequest::Heap)
+        .admin()
+        .collect_core_profile(verysync_sidecar::admin::CoreProfileRequest::Heap)
         .await
         .unwrap_err();
     assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
     assert!(!format!("{error:?} {error}").contains(KEY));
     assert!(matches!(
-        client.core_metrics().await,
+        client.admin().core_metrics().await,
         Err(Error::InvalidResponse { .. })
     ));
     let requests = server.finish().await?;
@@ -2592,7 +2845,8 @@ async fn changed_profile_identity_prevents_native_profiling_request() -> TestRes
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
         client
-            .collect_core_profile(verysync_sidecar::CoreProfileRequest::Heap)
+            .admin()
+            .collect_core_profile(verysync_sidecar::admin::CoreProfileRequest::Heap)
             .await,
         Err(Error::IdentityMismatch { .. })
     ));
@@ -2602,7 +2856,9 @@ async fn changed_profile_identity_prevents_native_profiling_request() -> TestRes
 
 #[test]
 fn maintenance_schema_preserves_null_unknown_levels_and_redacts_private_data() -> TestResult {
-    use verysync_sidecar::{CoreErrorLog, CoreLogLevel, CoreLogLevels, CoreLogSnapshot};
+    use verysync_sidecar::{
+        admin::CoreErrorLog, admin::CoreLogLevel, admin::CoreLogLevels, admin::CoreLogSnapshot,
+    };
     let empty: CoreErrorLog =
         serde_json::from_value(serde_json::json!({"errors":null,"private":KEY}))?;
     assert!(empty.is_empty());
@@ -2637,7 +2893,7 @@ fn maintenance_schema_preserves_null_unknown_levels_and_redacts_private_data() -
 
 #[tokio::test]
 async fn maintenance_invalid_inputs_issue_no_requests() -> TestResult {
-    use verysync_sidecar::CoreLogLevel;
+    use verysync_sidecar::admin::CoreLogLevel;
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
         Reply::json(serde_json::json!({"myID":ID})),
@@ -2646,13 +2902,13 @@ async fn maintenance_invalid_inputs_issue_no_requests() -> TestResult {
     let client = Client::connect(server.options()?).await?;
     for message in ["".to_owned(), "bad\0message".to_owned(), "x".repeat(8193)] {
         assert!(matches!(
-            client.record_core_error(&message).await,
+            client.admin().record_core_error(&message).await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
     for stamp in ["", "bad\nvalue"] {
         assert!(matches!(
-            client.core_log(Some(stamp)).await,
+            client.admin().core_log(Some(stamp)).await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
@@ -2664,7 +2920,7 @@ async fn maintenance_invalid_inputs_issue_no_requests() -> TestResult {
         )]),
     ] {
         assert!(matches!(
-            client.set_core_log_levels(&levels).await,
+            client.admin().set_core_log_levels(&levels).await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
@@ -2684,14 +2940,19 @@ async fn maintenance_diagnostics_keep_remote_windows_paths_and_log_timestamp_que
         Reply::json(serde_json::json!({"messages":null})),
     ]).await?;
     let client = Client::connect(server.options()?).await?;
-    let diagnostic = client.core_diagnostics().await?;
+    let diagnostic = client.admin().core_diagnostics().await?;
     let path = &diagnostic.locations["confdir"];
     assert_eq!(path.style(), verysync_sidecar::PathStyle::Windows);
     assert_eq!(path.to_protocol()?, "Q:\\private\\二 %");
     assert!(path.local_path().is_none());
     assert_eq!(diagnostic.extra["private"], KEY);
     assert!(!format!("{diagnostic:?}").contains("Q:"));
-    assert!(client.core_log(Some(stamp)).await?.messages.is_none());
+    assert!(client
+        .admin()
+        .core_log(Some(stamp))
+        .await?
+        .messages
+        .is_none());
     let requests = server.finish().await?;
     let expected = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("since", stamp)
@@ -2729,6 +2990,7 @@ async fn maintenance_nonempty_ack_or_failed_readback_is_unknown_without_retry() 
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
+            .admin()
             .record_core_error("explicit synthetic message")
             .await
             .unwrap_err();
@@ -2761,7 +3023,7 @@ async fn maintenance_invalid_diagnostics_are_not_successful_empty_metadata() -> 
     ]).await?;
     let client = Client::connect(server.options()?).await?;
     for _ in 0..3 {
-        let error = client.core_diagnostics().await.unwrap_err();
+        let error = client.admin().core_diagnostics().await.unwrap_err();
         assert!(matches!(error, Error::InvalidResponse { .. }));
         assert!(!format!("{error:?} {error}").contains(KEY));
     }
@@ -2771,7 +3033,7 @@ async fn maintenance_invalid_diagnostics_are_not_successful_empty_metadata() -> 
 
 #[tokio::test]
 async fn maintenance_level_update_is_partial_and_returns_actual_ignored_readback() -> TestResult {
-    use verysync_sidecar::CoreLogLevel;
+    use verysync_sidecar::admin::CoreLogLevel;
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
     let levels = || {
         Reply::json(
@@ -2793,6 +3055,7 @@ async fn maintenance_level_update_is_partial_and_returns_actual_ignored_readback
     .await?;
     let client = Client::connect(server.options()?).await?;
     let update = client
+        .admin()
         .set_core_log_levels(&std::collections::BTreeMap::from([(
             "main".to_owned(),
             CoreLogLevel::Debug,
@@ -2824,7 +3087,7 @@ async fn maintenance_level_update_is_partial_and_returns_actual_ignored_readback
 #[tokio::test]
 async fn directory_version_restore_requires_explicit_root_and_native_items_body() -> TestResult {
     use verysync_sidecar::{
-        DirectoryVersionOrder, FolderId, PathStyle, TargetPath, VersionedDirectory,
+        files::DirectoryVersionOrder, files::VersionedDirectory, FolderId, PathStyle, TargetPath,
     };
     let identity = || Reply::json(serde_json::json!({"myID":ID,"nowTime":"2026-11-15T00:00:00Z"}));
     let id = FolderId::parse("directory versions")?;
@@ -2865,12 +3128,14 @@ async fn directory_version_restore_requires_explicit_root_and_native_items_body(
         let scope = VersionedDirectory::Path(TargetPath::remote(PathStyle::Unix, path)?);
         assert!(matches!(
             client
+                .files()
                 .restore_directory_versions(&id, &scope, DirectoryVersionOrder::Oldest)
                 .await,
             Err(Error::InvalidPath { .. })
         ));
     }
     let root = client
+        .files()
         .restore_directory_versions(
             &id,
             &VersionedDirectory::FolderRoot,
@@ -2881,6 +3146,7 @@ async fn directory_version_restore_requires_explicit_root_and_native_items_body(
     let scope = VersionedDirectory::Path(TargetPath::remote(PathStyle::Unix, "nested/二 %")?);
     assert!(!format!("{scope:?}").contains("nested"));
     let result = client
+        .files()
         .restore_directory_versions(&id, &scope, DirectoryVersionOrder::Newest)
         .await?;
     assert_eq!(result.error_count(), 1);
@@ -2913,7 +3179,7 @@ async fn directory_version_restore_requires_explicit_root_and_native_items_body(
 
 #[tokio::test]
 async fn audit_retention_reads_config_and_leaves_native_history_untouched() -> TestResult {
-    use verysync_sidecar::AuditHistoryRetention as Retention;
+    use verysync_sidecar::files::AuditHistoryRetention as Retention;
     for (settings, expected) in [
         (Some((false, 100)), Ok(Retention::Disabled)),
         (Some((true, 100)), Ok(Retention::Limited(100))),
@@ -2940,7 +3206,7 @@ async fn audit_retention_reads_config_and_leaves_native_history_untouched() -> T
         ])
         .await?;
         let client = Client::connect(fixture.options()?).await?;
-        match (client.audit_history_settings().await, expected) {
+        match (client.files().audit_history_settings().await, expected) {
             (Ok(settings), Ok(expected)) => {
                 assert_eq!(settings.retention(), expected);
                 println!("configured retention: {}", settings.retention());
@@ -2965,11 +3231,12 @@ async fn audit_retention_reads_config_and_leaves_native_history_untouched() -> T
 
 #[tokio::test]
 async fn audit_settings_report_ignored_enable_and_preserve_null_pages() -> TestResult {
-    use verysync_sidecar::AuditHistorySettings;
+    use verysync_sidecar::files::AuditHistorySettings;
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
     let server=ScriptedServer::start(vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),identity(),identity(),Reply::json(serde_json::json!({})),Reply::json(serde_json::json!({"folderHistoryEnabled":false,"folderHistoryMaxRecords":100000,"private":KEY})),identity(),Reply::json(serde_json::json!({"data":null,"error":null,"total":0}))]).await?;
     let client = Client::connect(server.options()?).await?;
     let update = client
+        .files()
         .set_audit_history_settings(AuditHistorySettings {
             enabled: true,
             maximum_records: 100000,
@@ -2978,11 +3245,11 @@ async fn audit_settings_report_ignored_enable_and_preserve_null_pages() -> TestR
     assert!(!update.requested_fields_match && !update.configuration.enabled);
     for (page, size) in [(0, 10), (1, 0), (1, 1001)] {
         assert!(matches!(
-            client.audit_history(page, size).await,
+            client.files().audit_history(page, size).await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
-    let page = client.audit_history(2, 10).await?;
+    let page = client.files().audit_history(2, 10).await?;
     assert!(page.records.is_none() && page.error.is_none() && page.total == 0);
     assert!(!format!("{page:?} {update:?}").contains(KEY));
     let requests = server.finish().await?;
@@ -3018,7 +3285,7 @@ async fn audit_reset_get_requires_identity_explicit_error_field_and_no_retry() -
         ])
         .await?;
         let client = Client::connect(server.options()?).await?;
-        let result = client.reset_audit_history().await;
+        let result = client.files().reset_audit_history().await;
         assert_eq!(result.is_ok(), valid);
         if let Err(error) = result {
             assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
@@ -3040,7 +3307,7 @@ async fn audit_reset_get_requires_identity_explicit_error_field_and_no_retry() -
 #[tokio::test]
 async fn version_policy_preserves_unknown_archive_settings_and_reports_stale_readback() -> TestResult
 {
-    use verysync_sidecar::{FolderId, FolderVersioningPolicy};
+    use verysync_sidecar::{files::FolderVersioningPolicy, FolderId};
     let id = FolderId::parse("version folder %")?;
     let versioning = serde_json::json!({"type":"simple","params":{"keep":"9","cleanoutDays":"7","vendor":KEY},"cleanupIntervalS":3600,"fsPath":KEY,"fsType":"basic","vendorSecret":KEY});
     let folder = |v: serde_json::Value| {
@@ -3060,6 +3327,7 @@ async fn version_policy_preserves_unknown_archive_settings_and_reports_stale_rea
     .await?;
     let client = Client::connect(server.options()?).await?;
     let result = client
+        .files()
         .set_folder_versioning(
             &id,
             FolderVersioningPolicy::Trashcan {
@@ -3073,6 +3341,7 @@ async fn version_policy_preserves_unknown_archive_settings_and_reports_stale_rea
     assert!(!format!("{result:?}").contains(KEY));
     assert!(matches!(
         client
+            .files()
             .set_folder_versioning(
                 &id,
                 FolderVersioningPolicy::Simple {
@@ -3106,8 +3375,8 @@ async fn version_policy_preserves_unknown_archive_settings_and_reports_stale_rea
 async fn extended_versioners_and_remote_archive_location_keep_unknowns_and_unknown_outcomes(
 ) -> TestResult {
     use verysync_sidecar::{
-        ExternalVersioningCommand, FolderId, FolderVersioningPolicy, PathStyle, TargetPath,
-        VersionArchiveLocation,
+        files::ExternalVersioningCommand, files::FolderVersioningPolicy,
+        files::VersionArchiveLocation, FolderId, PathStyle, TargetPath,
     };
     let id = FolderId::parse("archive-policy")?;
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
@@ -3151,6 +3420,7 @@ async fn extended_versioners_and_remote_archive_location_keep_unknowns_and_unkno
     .await?;
     let client = Client::connect(server.options()?).await?;
     let update = client
+        .files()
         .set_folder_versioning(
             &id,
             FolderVersioningPolicy::Staggered {
@@ -3164,22 +3434,28 @@ async fn extended_versioners_and_remote_archive_location_keep_unknowns_and_unkno
     assert_eq!(native.native_command(), command);
     assert!(!format!("{native:?}").contains(KEY));
     let update = client
+        .files()
         .set_folder_versioning(&id, FolderVersioningPolicy::External { command: native })
         .await?;
     assert!(update.requested_fields_match);
     let location =
         VersionArchiveLocation::BasicDirectory(TargetPath::remote(PathStyle::Windows, archive)?);
-    let update = client.set_version_archive_location(&id, &location).await?;
+    let update = client
+        .files()
+        .set_version_archive_location(&id, &location)
+        .await?;
     assert!(update.requested_fields_match);
     assert!(!format!("{update:?} {location:?}").contains(KEY));
     assert!(matches!(
         client
+            .files()
             .set_version_archive_location(&id, &VersionArchiveLocation::FolderDefault)
             .await,
         Err(Error::MutationOutcomeUnknown { .. })
     ));
     assert!(matches!(
         client
+            .files()
             .set_version_archive_location(
                 &id,
                 &VersionArchiveLocation::BasicDirectory(TargetPath::remote(
@@ -3199,6 +3475,7 @@ async fn extended_versioners_and_remote_archive_location_keep_unknowns_and_unkno
         assert!(ExternalVersioningCommand::new(text).is_err());
     }
     assert!(client
+        .files()
         .set_folder_versioning(
             &id,
             FolderVersioningPolicy::Staggered {
@@ -3236,7 +3513,7 @@ async fn extended_versioners_and_remote_archive_location_keep_unknowns_and_unkno
 
 #[tokio::test]
 async fn remote_version_archives_keep_native_uri_backend_and_private_policy() -> TestResult {
-    use verysync_sidecar::{FolderId, VersionArchiveLocation};
+    use verysync_sidecar::{files::VersionArchiveLocation, FolderId};
     for scheme in ["ftp", "sftp"] {
         let id = FolderId::parse("remote-archive")?;
         let uri =
@@ -3263,13 +3540,19 @@ async fn remote_version_archives_keep_native_uri_backend_and_private_policy() ->
         let client = Client::connect(server.options()?).await?;
         let location = VersionArchiveLocation::remote_uri(&uri)?;
         assert!(!format!("{location:?}").contains(KEY));
-        let update = client.set_version_archive_location(&id, &location).await?;
+        let update = client
+            .files()
+            .set_version_archive_location(&id, &location)
+            .await?;
         assert!(update.requested_fields_match);
         assert!(!format!("{update:?}").contains(KEY));
         let invalid =
             VersionArchiveLocation::RemoteUri(url::Url::parse("https://archive.invalid/")?);
         assert!(matches!(
-            client.set_version_archive_location(&id, &invalid).await,
+            client
+                .files()
+                .set_version_archive_location(&id, &invalid)
+                .await,
             Err(Error::InvalidConfiguration { .. })
         ));
         let requests = server.finish().await?;
@@ -3303,7 +3586,7 @@ async fn remote_version_archives_keep_native_uri_backend_and_private_policy() ->
 
 #[tokio::test]
 async fn exact_version_restore_encodes_native_map_and_retains_partial_errors() -> TestResult {
-    use verysync_sidecar::{FileVersionRestore, FolderId, PathStyle, TargetPath};
+    use verysync_sidecar::{files::FileVersionRestore, FolderId, PathStyle, TargetPath};
     let identity = || Reply::json(serde_json::json!({"myID":ID,"nowTime":"2026-11-15T00:00:00Z"}));
     let id = FolderId::parse("versions 中文")?;
     let server=ScriptedServer::start(vec![
@@ -3321,17 +3604,17 @@ async fn exact_version_restore_encodes_native_map_and_retains_partial_errors() -
     assert!(!format!("{item:?}").contains("nested"));
     for items in [vec![], vec![item.clone(), item.clone()]] {
         assert!(matches!(
-            client.restore_file_versions(&id, &items).await,
+            client.files().restore_file_versions(&id, &items).await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
     let bad =
         FileVersionRestore::new(TargetPath::remote(PathStyle::Unix, "../escape")?, timestamp)?;
     assert!(matches!(
-        client.restore_file_versions(&id, &[bad]).await,
+        client.files().restore_file_versions(&id, &[bad]).await,
         Err(Error::InvalidPath { .. })
     ));
-    let result = client.restore_file_versions(&id, &[item]).await?;
+    let result = client.files().restore_file_versions(&id, &[item]).await?;
     assert_eq!(result.error_count(), 1);
     assert_eq!(result.0["other.txt"].as_deref(), Some(KEY));
     assert!(!format!("{result:?}").contains(KEY));
@@ -3351,7 +3634,7 @@ async fn exact_version_restore_encodes_native_map_and_retains_partial_errors() -
 
 #[tokio::test]
 async fn malformed_version_restore_ack_is_unknown_and_is_never_retried() -> TestResult {
-    use verysync_sidecar::{FileVersionRestore, FolderId, PathStyle, TargetPath};
+    use verysync_sidecar::{files::FileVersionRestore, FolderId, PathStyle, TargetPath};
     let identity = || Reply::json(serde_json::json!({"myID":ID,"nowTime":"2026-11-15T00:00:00Z"}));
     let id = FolderId::parse("versioned")?;
     let server=ScriptedServer::start(vec![
@@ -3366,6 +3649,7 @@ async fn malformed_version_restore_ack_is_unknown_and_is_never_retried() -> Test
         "2026-11-14T00:00:00Z",
     )?;
     let error = client
+        .files()
         .restore_file_versions(&id, &[item])
         .await
         .unwrap_err();
@@ -3387,8 +3671,8 @@ async fn malformed_version_restore_ack_is_unknown_and_is_never_retried() -> Test
 async fn version_prefix_null_is_empty_while_malformed_shapes_and_timestamps_are_rejected(
 ) -> TestResult {
     use verysync_sidecar::{
-        ArchivedFileVersion, FileVersionRestore, FolderId, FolderVersionHistory, PathStyle,
-        TargetPath,
+        files::ArchivedFileVersion, files::FileVersionRestore, files::FolderVersionHistory,
+        FolderId, PathStyle, TargetPath,
     };
     assert!(
         serde_json::from_value::<FolderVersionHistory>(serde_json::Value::Null)?
@@ -3409,6 +3693,7 @@ async fn version_prefix_null_is_empty_while_malformed_shapes_and_timestamps_are_
     let server=ScriptedServer::start(vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),identity(),identity(),Reply::json(serde_json::json!({"folders":[{"id":id.as_str(),"path":"/synthetic","label":"","paused":false}]})),Reply::json(serde_json::Value::Null)]).await?;
     let client = Client::connect(server.options()?).await?;
     assert!(client
+        .files()
         .folder_versions(&id, Some(&TargetPath::remote(PathStyle::Unix, "a 二%")?))
         .await?
         .0
@@ -3423,7 +3708,7 @@ async fn version_prefix_null_is_empty_while_malformed_shapes_and_timestamps_are_
 #[tokio::test]
 async fn native_preview_preserves_binary_media_and_rejects_empty_or_non_image_success() -> TestResult
 {
-    use verysync_sidecar::{PathStyle, ResourcePath, ResourceVolumeId};
+    use verysync_sidecar::{files::ResourcePath, files::ResourceVolumeId, PathStyle};
     let reply = |body: Vec<u8>, headers: String| Reply {
         status: 200,
         body,
@@ -3451,15 +3736,15 @@ async fn native_preview_preserves_binary_media_and_rejects_empty_or_non_image_su
     let client = Client::connect(server.options()?).await?;
     let path = ResourcePath::root(ResourceVolumeId::parse("image-volume")?, PathStyle::Unix)
         .child("preview %.png")?;
-    let result = client.resource_thumbnail(&path).await?;
+    let result = client.files().resource_thumbnail(&path).await?;
     assert_eq!(result.body_bytes(), image);
     assert!(result.media_type().contains(KEY));
     assert!(!format!("{result:?}").contains(KEY));
     assert!(matches!(
-        client.resource_thumbnail(&path).await,
+        client.files().resource_thumbnail(&path).await,
         Err(Error::InvalidResponse { .. })
     ));
-    let error = client.resource_thumbnail(&path).await.unwrap_err();
+    let error = client.files().resource_thumbnail(&path).await.unwrap_err();
     assert!(!format!("{error:?} {error}").contains(KEY));
     assert!(matches!(error, Error::InvalidResponse { .. }));
     let requests = server.finish().await?;
@@ -3477,12 +3762,12 @@ async fn native_preview_preserves_binary_media_and_rejects_empty_or_non_image_su
 
 #[tokio::test]
 async fn unix_newline_resource_name_is_percent_encoded_without_normalization() -> TestResult {
-    use verysync_sidecar::{PathStyle, ResourcePath, ResourceVolumeId};
+    use verysync_sidecar::{files::ResourcePath, files::ResourceVolumeId, PathStyle};
     let server=ScriptedServer::start(vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),Reply::json(serde_json::json!({"myID":ID})),Reply::json(serde_json::json!({"myID":ID})),Reply::json(serde_json::json!({"path":"line\nbreak.txt","name":"line\nbreak.txt","size":4,"mode":420,"modified":"opaque","isDir":false}))]).await?;
     let client = Client::connect(server.options()?).await?;
     let path = ResourcePath::root(ResourceVolumeId::parse("mount")?, PathStyle::Unix)
         .child("line\nbreak.txt")?;
-    client.resource_info(&path).await?;
+    client.files().resource_info(&path).await?;
     assert!(server
         .finish()
         .await?
@@ -3515,12 +3800,17 @@ async fn known_provider_release_absence_is_typed_without_retry_or_erasing_other_
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(
-        matches!(client.check_kernel_upgrade().await,Err(Error::UpgradeReleaseUnavailable{response})if response.body_bytes()==missing)
+        matches!(client.upgrades().query_provider_once(std::time::Duration::from_secs(30)).await.and_then(|report| report.result),Err(Error::UpgradeReleaseUnavailable{response})if response.body_bytes()==missing)
     );
     assert!(
-        matches!(client.request_server_selected_upgrade().await,Err(Error::UpgradeReleaseUnavailable{response})if response.status()==500)
+        matches!(client.upgrades().request_provider_upgrade(std::time::Duration::from_secs(30)).await.and_then(|report| report.result),Err(Error::UpgradeReleaseUnavailable{response})if response.status()==500)
     );
-    let error = client.request_server_selected_upgrade().await.unwrap_err();
+    let error = client
+        .upgrades()
+        .request_provider_upgrade(std::time::Duration::from_secs(30))
+        .await
+        .and_then(|report| report.result)
+        .unwrap_err();
     assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
     assert!(!format!("{error:?} {error}").contains(KEY));
     assert_eq!(
@@ -3538,7 +3828,9 @@ async fn known_provider_release_absence_is_typed_without_retry_or_erasing_other_
 #[tokio::test]
 async fn resource_paths_are_encoded_once_and_missing_checksums_keep_private_diagnostics(
 ) -> TestResult {
-    use verysync_sidecar::{PathStyle, ResourceChecksum, ResourcePath, ResourceVolumeId};
+    use verysync_sidecar::{
+        files::ResourceChecksum, files::ResourcePath, files::ResourceVolumeId, PathStyle,
+    };
     let node = serde_json::json!({"path":"nested/二 ?%2e%2e.txt","name":"二 ?%2e%2e.txt","size":4,"mode":420,"modified":"unparsed-private-time","isDir":false,"checksums":{"sha256":"bad"},"private":KEY});
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
@@ -3552,6 +3844,7 @@ async fn resource_paths_are_encoded_once_and_missing_checksums_keep_private_diag
         .child("nested")?
         .child("二 ?%2e%2e.txt")?;
     let error = client
+        .files()
         .resource_checksum(&path, ResourceChecksum::Sha256)
         .await
         .unwrap_err();
@@ -3581,14 +3874,26 @@ async fn upgrade_metadata_requires_flags_and_redacts_unknown_values() -> TestRes
     let server = ScriptedServer::start(replies).await?;
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
-        client.check_kernel_upgrade().await,
+        client
+            .upgrades()
+            .query_provider_once(std::time::Duration::from_secs(30))
+            .await
+            .and_then(|report| report.result),
         Err(Error::InvalidResponse { .. })
     ));
     assert!(matches!(
-        client.check_kernel_upgrade().await,
+        client
+            .upgrades()
+            .query_provider_once(std::time::Duration::from_secs(30))
+            .await
+            .and_then(|report| report.result),
         Err(Error::InvalidResponse { .. })
     ));
-    let result = client.check_kernel_upgrade().await?;
+    let result = client
+        .upgrades()
+        .query_provider_once(std::time::Duration::from_secs(30))
+        .await
+        .and_then(|report| report.result)?;
     assert_eq!(result.extra["private"], KEY);
     assert!(!result.newer && !result.major_newer && !format!("{result:?}").contains(KEY));
     let requests = server.finish().await?;
@@ -3613,10 +3918,19 @@ async fn kernel_upgrade_unknown_ack_is_not_retried_and_fixed_ack_is_recognized()
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let error = client.request_server_selected_upgrade().await.unwrap_err();
+    let error = client
+        .upgrades()
+        .request_provider_upgrade(std::time::Duration::from_secs(30))
+        .await
+        .and_then(|report| report.result)
+        .unwrap_err();
     assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
     assert!(!format!("{error:?} {error}").contains(KEY));
-    client.request_server_selected_upgrade().await?;
+    client
+        .upgrades()
+        .request_provider_upgrade(std::time::Duration::from_secs(30))
+        .await
+        .and_then(|report| report.result)?;
     let requests = server.finish().await?;
     assert_eq!(
         requests
@@ -3636,7 +3950,7 @@ async fn invalid_fixed_archive_is_rejected_before_any_modifying_or_identity_requ
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let asset = verysync_sidecar::official_programs()?
+    let asset = verysync_sidecar::releases::official_programs()?
         .into_iter()
         .next()
         .ok_or("fixed asset missing")?;
@@ -3646,13 +3960,23 @@ async fn invalid_fixed_archive_is_rejected_before_any_modifying_or_identity_requ
     file.set_len(asset.archive_bytes())?;
     drop(file);
     assert!(matches!(
-        client.upload_kernel_upgrade(&path, &asset).await,
+        client
+            .upgrades()
+            .upload_archive(&path, &asset, std::time::Duration::from_secs(30))
+            .await
+            .and_then(|report| report.result),
         Err(Error::ProgramRejected { .. })
     ));
     assert!(matches!(
         client
-            .upload_kernel_upgrade("relative-archive", &asset)
-            .await,
+            .upgrades()
+            .upload_archive(
+                "relative-archive",
+                &asset,
+                std::time::Duration::from_secs(30)
+            )
+            .await
+            .and_then(|report| report.result),
         Err(Error::InvalidPath { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
@@ -3678,13 +4002,17 @@ async fn recovery_nonempty_ack_is_unknown_without_retry_and_pause_is_not_resumed
     let client = Client::connect(server.options()?).await?;
     let folder = FolderId::parse("recovery")?;
     let error = client
+        .folders()
         .request_override_remote_changes(&folder)
         .await
         .unwrap_err();
     assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
     assert!(!format!("{error:?} {error}").contains(KEY));
     assert!(matches!(
-        client.request_override_remote_changes(&folder).await,
+        client
+            .folders()
+            .request_override_remote_changes(&folder)
+            .await,
         Err(Error::FolderPaused { .. })
     ));
     let requests = server.finish().await?;
@@ -3722,11 +4050,21 @@ async fn recovery_guards_modes_and_marker_body_failure_is_not_success() -> TestR
     let client = Client::connect(server.options()?).await?;
     let folder = FolderId::parse("recovery ?%")?;
     assert!(matches!(
-        client.request_override_remote_changes(&folder).await,
+        client
+            .folders()
+            .request_override_remote_changes(&folder)
+            .await,
         Err(Error::InvalidConfiguration { .. })
     ));
-    client.request_revert_local_changes(&folder).await?;
-    let error = client.request_marker_repair(&folder).await.unwrap_err();
+    client
+        .folders()
+        .request_revert_local_changes(&folder)
+        .await?;
+    let error = client
+        .folders()
+        .request_marker_repair(&folder)
+        .await
+        .unwrap_err();
     assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
     assert!(!format!("{error:?} {error}").contains(KEY));
     let requests = server.finish().await?;
@@ -3741,8 +4079,8 @@ async fn recovery_guards_modes_and_marker_body_failure_is_not_success() -> TestR
 async fn selective_browse_presence_flags_opaque_cursor_and_destructive_intent_are_exact(
 ) -> TestResult {
     use verysync_sidecar::{
-        FolderId, PathStyle, SelectiveAction, SelectiveBrowseOptions, SelectiveScope,
-        SelectiveSearchOptions, TargetPath,
+        folders::SelectiveAction, folders::SelectiveBrowseOptions, folders::SelectiveScope,
+        folders::SelectiveSearchOptions, FolderId, PathStyle, TargetPath,
     };
     let folder =
         serde_json::json!({"id":"scope ?%","label":"synthetic","path":"/synthetic","paused":false});
@@ -3766,6 +4104,7 @@ async fn selective_browse_presence_flags_opaque_cursor_and_destructive_intent_ar
     let client = Client::connect(server.options()?).await?;
     let folder = FolderId::parse("scope ?%")?;
     let tree = client
+        .folders()
         .browse_selective(
             &folder,
             &SelectiveBrowseOptions::new(SelectiveScope::FolderRoot).levels(2),
@@ -3773,8 +4112,9 @@ async fn selective_browse_presence_flags_opaque_cursor_and_destructive_intent_ar
         .await?;
     assert_eq!(tree.entries.len(), 1);
     let options = SelectiveSearchOptions::new(format!("needle {KEY}"))?.limit(1);
-    let first = client.search_selective(&folder, &options).await?;
+    let first = client.folders().search_selective(&folder, &options).await?;
     let error = client
+        .folders()
         .search_selective(&folder, &options.after_cursor(first.next_cursor.unwrap()))
         .await
         .unwrap_err();
@@ -3782,11 +4122,13 @@ async fn selective_browse_presence_flags_opaque_cursor_and_destructive_intent_ar
     assert!(!format!("{error:?} {error}").contains(KEY));
     let target = SelectiveScope::Path(TargetPath::remote(PathStyle::Unix, "nested/二 ?%.bin")?);
     let error = client
+        .folders()
         .request_selection(&folder, &target, SelectiveAction::RemoveFromAll)
         .await
         .unwrap_err();
     assert!(matches!(error, Error::LicenseRequired { code: 3000, .. }));
     client
+        .folders()
         .browse_selective(
             &folder,
             &SelectiveBrowseOptions::new(SelectiveScope::FolderRoot).directories_only(true),
@@ -3799,7 +4141,11 @@ async fn selective_browse_presence_flags_opaque_cursor_and_destructive_intent_ar
             "../escape",
         )?)),
     ] {
-        assert!(client.browse_selective(&folder, &options).await.is_err());
+        assert!(client
+            .folders()
+            .browse_selective(&folder, &options)
+            .await
+            .is_err());
     }
     let requests = server.finish().await?;
     let targets: Vec<_> = requests
@@ -3837,7 +4183,7 @@ async fn selective_browse_presence_flags_opaque_cursor_and_destructive_intent_ar
 #[tokio::test]
 async fn known_license_envelope_is_not_http_success_and_raw_response_remains_explicit() -> TestResult
 {
-    use verysync_sidecar::{FolderId, RawMethod, RawRequest, RequestEffect};
+    use verysync_sidecar::{raw::RawMethod, raw::RawRequest, raw::RequestEffect, FolderId};
     let folder =
         serde_json::json!({"id":"scope","label":"synthetic","path":"/synthetic","paused":false});
     let license = serde_json::json!({"code":3000,"error":KEY});
@@ -3855,10 +4201,15 @@ async fn known_license_envelope_is_not_http_success_and_raw_response_remains_exp
     let client = Client::connect(server.options()?).await?;
     for error in [
         client
+            .folders()
             .request_scan(&FolderId::parse("scope")?)
             .await
             .unwrap_err(),
-        client.bandwidth_configuration().await.unwrap_err(),
+        client
+            .network()
+            .bandwidth_configuration()
+            .await
+            .unwrap_err(),
     ] {
         assert!(!format!("{error:?} {error}").contains(KEY));
         let Error::LicenseRequired { code, response } = error else {
@@ -3889,45 +4240,86 @@ async fn known_license_envelope_is_not_http_success_and_raw_response_remains_exp
 async fn scheduling_partial_bandwidth_and_priority_scope_preserve_protocol_and_failures(
 ) -> TestResult {
     use verysync_sidecar::{
-        BandwidthPatch, FolderId, FolderPullOrder, ListPage, PathStyle, TargetPath,
+        folders::BandwidthPatch, folders::FolderPullOrder, sync::ListPage, FolderId, PathStyle,
+        TargetPath,
     };
     let folder = serde_json::json!({"id":"scope /?%","label":"synthetic","path":"/synthetic","paused":false,"order":"alphabetic","secret":KEY});
     let options = serde_json::json!({"maxSendKbps":0,"maxRecvKbps":0,"limitBandwidthInLan":false,"secret":KEY});
-    let server=ScriptedServer::start(vec![
-        Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),Reply::json(serde_json::json!({"myID":ID})),
-        Reply::json(serde_json::json!({"myID":ID})),Reply::json(serde_json::json!({})),Reply::json(serde_json::json!({"myID":ID})),Reply::json(serde_json::json!({"options":options})),
-        Reply::json(serde_json::json!({"myID":ID})),Reply::json(serde_json::json!({"folders":[folder.clone()]})),Reply::json(serde_json::json!({})),Reply::json(serde_json::json!({"myID":ID})),Reply::json(serde_json::json!({"folders":[folder.clone()]})),
-        Reply::json(serde_json::json!({"myID":ID})),Reply::json(serde_json::json!({"folders":[folder.clone()]})),Reply::json(serde_json::json!({"progress":[],"queued":[{"name":"last ?%.bin","type":"FILE_INFO_TYPE_FILE","size":1}],"rest":[],"page":2,"perpage":3})),
-        Reply::json(serde_json::json!({"myID":ID})),Reply::json(serde_json::json!({"folders":[folder]})),Reply::json(serde_json::json!({"queued":[]})),
-    ]).await?;
+    let server=ScriptedServer::start({let mut replies=vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+generation_status(),
+Reply::json(options.clone()),
+generation_status(),
+Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply::json(serde_json::json!({"options":options})["options"].clone()),2,true));replies.extend([Reply::json(serde_json::json!({"myID":ID})),
+Reply::json(serde_json::json!({"folders":[folder.clone()]})),
+Reply::json(serde_json::json!({})),
+Reply::json(serde_json::json!({"myID":ID})),
+Reply::json(serde_json::json!({"folders":[folder.clone()]})),
+Reply::json(serde_json::json!({"myID":ID})),
+Reply::json(serde_json::json!({"folders":[folder.clone()]})),
+Reply::json(serde_json::json!({"progress":[],"queued":[{"name":"last ?%.bin","type":"FILE_INFO_TYPE_FILE","size":1}],"rest":[],"page":2,"perpage":3})),
+Reply::json(serde_json::json!({"myID":ID})),
+Reply::json(serde_json::json!({"folders":[folder]})),
+Reply::json(serde_json::json!({"queued":[]}))]);replies}).await?;
     let client = Client::connect(server.options()?).await?;
     let folder = FolderId::parse("scope /?%")?;
     let result = client
-        .update_bandwidth_configuration(&BandwidthPatch::default().max_send_kib_per_second(64))
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                &BandwidthPatch::default().max_send_kib_per_second(64),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
         .await?;
-    assert!(!result.requested_fields_match && result.configuration.max_send_kib_per_second == 0);
+    assert!(
+        !result
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed)
+            && (match &result.current {
+                Some(verysync_sidecar::admin::PreferenceReadback::Bandwidth(value)) => value,
+                _ => panic!("missing Bandwidth readback"),
+            })
+            .max_send_kib_per_second
+                == 0
+    );
     assert!(!format!("{result:?}").contains(KEY));
     let order = client
-        .set_folder_pull_order(&folder, &FolderPullOrder::LargestFirst)
+        .folders()
+        .set_pull_order(&folder, &FolderPullOrder::LargestFirst)
         .await?;
     assert!(!order.requested_order_match);
     assert_eq!(order.configuration.extra["secret"], KEY);
     assert!(!format!("{order:?}").contains(KEY));
     assert!(client
-        .set_folder_pull_order(&folder, &FolderPullOrder::Unknown(KEY.into()))
+        .folders()
+        .set_pull_order(&folder, &FolderPullOrder::Unknown(KEY.into()))
         .await
         .is_err());
     for patch in [
         BandwidthPatch::default(),
         BandwidthPatch::default().max_receive_kib_per_second(u32::MAX),
     ] {
-        assert!(client.update_bandwidth_configuration(&patch).await.is_err());
+        assert!(client
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Bandwidth(&patch),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await
+            .is_err());
     }
     let file = TargetPath::remote(PathStyle::Unix, "last ?%.bin")?;
     let page = ListPage::new(2, 3)?;
-    let need = client.prioritize_file(&folder, &file, page).await?;
+    let need = client
+        .folders()
+        .prioritize_file(&folder, &file, page)
+        .await?;
     assert_eq!(need.queued[0].name, "last ?%.bin");
     let error = client
+        .folders()
         .prioritize_file(&folder, &file, page)
         .await
         .unwrap_err();
@@ -3962,7 +4354,7 @@ async fn scheduling_partial_bandwidth_and_priority_scope_preserve_protocol_and_f
 #[tokio::test]
 async fn priority_refuses_paused_or_changed_targets_and_device_rates_do_not_overflow() -> TestResult
 {
-    use verysync_sidecar::{DeviceId, DevicePatch, FolderId, ListPage, TargetPath};
+    use verysync_sidecar::{devices::DevicePatch, sync::ListPage, DeviceId, FolderId, TargetPath};
     let remote = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB";
     let server=ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),Reply::json(serde_json::json!({"myID":ID})),
@@ -3974,15 +4366,16 @@ async fn priority_refuses_paused_or_changed_targets_and_device_rates_do_not_over
     let folder = FolderId::parse("scope")?;
     let page = ListPage::new(1, 10)?;
     assert!(matches!(
-        client.prioritize_file(&folder, &file, page).await,
+        client.folders().prioritize_file(&folder, &file, page).await,
         Err(Error::FolderPaused { .. })
     ));
     assert!(matches!(
-        client.prioritize_file(&folder, &file, page).await,
+        client.folders().prioritize_file(&folder, &file, page).await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert!(client
-        .update_device(
+        .devices()
+        .update(
             &DeviceId::parse(remote)?,
             &DevicePatch::default().max_send_kib_per_second(u32::MAX)
         )
@@ -3998,7 +4391,7 @@ async fn priority_refuses_paused_or_changed_targets_and_device_rates_do_not_over
 #[tokio::test]
 async fn ignore_http_success_parse_rejection_is_typed_and_get_preserves_stored_error() -> TestResult
 {
-    use verysync_sidecar::{FolderId, IgnorePatterns};
+    use verysync_sidecar::{folders::IgnorePatterns, FolderId};
     let folder = serde_json::json!({"id":"ignore ?%","label":"synthetic","path":"/synthetic","paused":false});
     let invalid = serde_json::json!({"ignore":[format!("[{KEY}")],"expanded":[],"error":format!("private parser {KEY}"),"future":KEY});
     let server = ScriptedServer::start(vec![
@@ -4016,6 +4409,7 @@ async fn ignore_http_success_parse_rejection_is_typed_and_get_preserves_stored_e
     let folder = FolderId::parse("ignore ?%")?;
     let rules = IgnorePatterns::new(vec![format!("[{KEY}")])?;
     let error = client
+        .folders()
         .set_ignore_patterns(&folder, &rules)
         .await
         .unwrap_err();
@@ -4025,7 +4419,7 @@ async fn ignore_http_success_parse_rejection_is_typed_and_get_preserves_stored_e
     };
     assert_eq!(snapshot.patterns.as_deref(), Some(rules.patterns()));
     assert!(snapshot.parse_error.as_ref().unwrap().contains(KEY));
-    let actual = client.ignore_patterns(&folder).await?;
+    let actual = client.folders().ignore_patterns(&folder).await?;
     assert_eq!(actual.patterns.as_deref(), Some(rules.patterns()));
     assert!(actual.parse_error.is_some());
     assert!(!format!("{actual:?}").contains(KEY));
@@ -4039,7 +4433,7 @@ async fn ignore_http_success_parse_rejection_is_typed_and_get_preserves_stored_e
 #[tokio::test]
 async fn ignore_failed_readback_is_unknown_and_reset_restores_defaults_without_empty_body(
 ) -> TestResult {
-    use verysync_sidecar::{FolderId, IgnorePatterns};
+    use verysync_sidecar::{folders::IgnorePatterns, FolderId};
     let folder =
         serde_json::json!({"id":"scope","label":"synthetic","path":"/synthetic","paused":false});
     let empty = serde_json::json!({"ignore":null,"expanded":[],"error":null});
@@ -4069,12 +4463,13 @@ async fn ignore_failed_readback_is_unknown_and_reset_restores_defaults_without_e
     let client = Client::connect(server.options()?).await?;
     let folder = FolderId::parse("scope")?;
     let error = client
+        .folders()
         .set_ignore_patterns(&folder, &IgnorePatterns::new(Vec::new())?)
         .await
         .unwrap_err();
     assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
     assert!(!format!("{error:?} {error}").contains(KEY));
-    let reset = client.reset_ignore_patterns(&folder).await?;
+    let reset = client.folders().reset_ignore_patterns(&folder).await?;
     assert_eq!(reset.patterns.unwrap(), vec!["*.tmp"]);
     let requests = server.finish().await?;
     let posts: Vec<_> = requests.iter().filter(|r| r.starts_with("POST ")).collect();
@@ -4090,7 +4485,7 @@ async fn ignore_failed_readback_is_unknown_and_reset_restores_defaults_without_e
 #[tokio::test]
 async fn scan_scopes_encode_repeated_subpaths_and_refuse_invalid_or_changed_targets() -> TestResult
 {
-    use verysync_sidecar::{FolderId, FolderScanPatch, PathStyle, TargetPath};
+    use verysync_sidecar::{folders::FolderScanPatch, FolderId, PathStyle, TargetPath};
     let folder = serde_json::json!({"id":"scope /?%","label":"synthetic","path":"/synthetic","paused":false});
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
@@ -4111,7 +4506,7 @@ async fn scan_scopes_encode_repeated_subpaths_and_refuse_invalid_or_changed_targ
         vec![TargetPath::remote(PathStyle::Windows, "relative")?],
     ] {
         assert!(matches!(
-            client.request_scan_subpaths(&folder, &paths).await,
+            client.sync().request_scan_subpaths(&folder, &paths).await,
             Err(Error::InvalidPath { .. })
         ));
     }
@@ -4124,19 +4519,22 @@ async fn scan_scopes_encode_repeated_subpaths_and_refuse_invalid_or_changed_targ
     ] {
         assert!(matches!(
             client
-                .update_folder_scan_configuration(&folder, &patch)
+                .sync()
+                .update_scan_configuration(&folder, &patch)
                 .await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
     assert!(client
-        .update_folder_scan_configuration(
+        .sync()
+        .update_scan_configuration(
             &FolderId::parse("..")?,
             &FolderScanPatch::default().watcher(false)
         )
         .await
         .is_err());
     client
+        .sync()
         .request_scan_subpaths(
             &folder,
             &[
@@ -4145,9 +4543,9 @@ async fn scan_scopes_encode_repeated_subpaths_and_refuse_invalid_or_changed_targ
             ],
         )
         .await?;
-    client.request_all_scans().await?;
+    client.sync().request_all_scans().await?;
     assert!(matches!(
-        client.request_all_scans().await,
+        client.sync().request_all_scans().await,
         Err(Error::IdentityMismatch { .. })
     ));
     let requests = server.finish().await?;
@@ -4171,7 +4569,7 @@ async fn scan_scopes_encode_repeated_subpaths_and_refuse_invalid_or_changed_targ
 
 #[tokio::test]
 async fn scan_partial_patch_preserves_fields_and_unknown_outcome_is_not_retried() -> TestResult {
-    use verysync_sidecar::{FolderId, FolderScanPatch};
+    use verysync_sidecar::{folders::FolderScanPatch, FolderId};
     let folder = serde_json::json!({"id":"scope /?%","label":"synthetic","path":"/synthetic","paused":false,"rescanIntervalS":0,"fsWatcherEnabled":false,"fsWatcherDelayS":1.5,"fsWatcherTimeoutS":2,"scanProgressIntervalS":-1,"disableInitialScan":false,"futureSecret":KEY});
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
@@ -4194,13 +4592,15 @@ async fn scan_partial_patch_preserves_fields_and_unknown_outcome_is_not_retried(
     let client = Client::connect(server.options()?).await?;
     let folder = FolderId::parse("scope /?%")?;
     let changed = client
-        .update_folder_scan_configuration(&folder, &FolderScanPatch::default().watcher(true))
+        .sync()
+        .update_scan_configuration(&folder, &FolderScanPatch::default().watcher(true))
         .await?;
     assert!(!changed.requested_fields_match && !changed.configuration.watcher_enabled);
     assert_eq!(changed.configuration.extra["futureSecret"], KEY);
     assert!(!format!("{changed:?}").contains(KEY));
     let error = client
-        .update_folder_scan_configuration(
+        .sync()
+        .update_scan_configuration(
             &folder,
             &FolderScanPatch::default().rescan_interval_seconds(1),
         )
@@ -4244,12 +4644,14 @@ async fn scan_remote_windows_scope_uses_target_syntax_without_host_rewriting() -
     ] {
         assert!(matches!(
             client
+                .sync()
                 .request_scan_subpaths(&folder, &[TargetPath::remote(PathStyle::Windows, path)?])
                 .await,
             Err(Error::InvalidPath { .. })
         ));
     }
     client
+        .sync()
         .request_scan_subpaths(
             &folder,
             &[TargetPath::remote(PathStyle::Windows, r"folder\二 %.bin")?],
@@ -4267,7 +4669,7 @@ async fn scan_remote_windows_scope_uses_target_syntax_without_host_rewriting() -
 
 #[tokio::test]
 async fn sync_missing_folder_and_changed_target_do_not_return_empty_data() -> TestResult {
-    use verysync_sidecar::{FolderId, ListPage};
+    use verysync_sidecar::{sync::ListPage, FolderId};
     let different = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB";
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
@@ -4280,12 +4682,13 @@ async fn sync_missing_folder_and_changed_target_do_not_return_empty_data() -> Te
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
         client
+            .sync()
             .folder_need(&FolderId::parse("missing")?, ListPage::new(1, 2)?)
             .await,
         Err(Error::FolderNotFound { .. })
     ));
     assert!(matches!(
-        client.batch_folder_status().await,
+        client.sync().batch_folder_status().await,
         Err(Error::IdentityMismatch { .. })
     ));
     let requests = server.finish().await?;
@@ -4297,7 +4700,7 @@ async fn sync_missing_folder_and_changed_target_do_not_return_empty_data() -> Te
 
 #[tokio::test]
 async fn sync_pages_encode_exact_scope_and_reject_wrong_folder_or_malformed_lists() -> TestResult {
-    use verysync_sidecar::{FolderId, ListPage};
+    use verysync_sidecar::{sync::ListPage, FolderId};
     let id = FolderId::parse(&format!("scope 中文 /?% {KEY}"))?;
     let folder = serde_json::json!({"id":id.as_str(),"label":"synthetic","path":"/synthetic","paused":false});
     let server=ScriptedServer::start(vec![
@@ -4310,13 +4713,14 @@ async fn sync_pages_encode_exact_scope_and_reject_wrong_folder_or_malformed_list
     ]).await?;
     let client = Client::connect(server.options()?).await?;
     let error = client
+        .sync()
         .folder_errors(&id, ListPage::new(2, 3)?)
         .await
         .unwrap_err();
     assert!(matches!(error, Error::FolderIdentityMismatch { .. }));
     assert!(!format!("{error:?} {error}").contains(KEY));
     assert!(matches!(
-        client.folder_need(&id, ListPage::new(1, 2)?).await,
+        client.sync().folder_need(&id, ListPage::new(1, 2)?).await,
         Err(Error::InvalidResponse { .. })
     ));
     let requests = server.finish().await?;
@@ -4330,33 +4734,64 @@ async fn sync_pages_encode_exact_scope_and_reject_wrong_folder_or_malformed_list
 
 #[tokio::test]
 async fn transport_partial_settings_and_relay_unknown_write_are_separate_receipts() -> TestResult {
-    use verysync_sidecar::{RelayServerPatch, TransportPatch};
+    use verysync_sidecar::{network::RelayServerPatch, network::TransportPatch};
     let options = serde_json::json!({"trackerEnabled":false,"udpEnabled":false,"udpPort":12345,"natEnabled":false,"relaysEnabled":false,"tcpPunchEnabled":false,"stunServers":[],"customRelayAddresses":[],"natLeaseMinutes":60,"natRenewalMinutes":30,"natTimeoutSeconds":10,"futureSecret":KEY});
-    let server = ScriptedServer::start(vec![
-        Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
-        Reply::json(serde_json::json!({"myID":ID})),
-        Reply::json(serde_json::json!({"myID":ID})),
-        Reply::json(serde_json::json!({})),
-        Reply::json(serde_json::json!({"options":options})),
-        Reply::json(serde_json::json!({"myID":ID})),
-        Reply {
+    let server = ScriptedServer::start({let mut replies=vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+generation_status(),
+Reply::json(options.clone()),
+generation_status(),
+Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply::json(serde_json::json!({"options":options})["options"].clone()),2,true));replies.extend([Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+generation_status(),
+Reply::json(serde_json::json!({"enabled":false,"listen":"","statusAddr":"","public":false,"poolAddrs":"","natEnabled":false,"authEnabled":false,"token":"","providedBy":"","sessionLimitBps":0,"globalLimitBps":0,"networkTimeout":0,"pingInterval":0,"messageTimeout":0})),
+generation_status(),
+Reply {
             status: 500,
             body: KEY.as_bytes().to_vec(),
             headers: String::new(),
             delay: Duration::ZERO,
         },
-    ])
+generation_status(),
+Reply::json(serde_json::Value::Null),
+generation_status()]);replies})
     .await?;
     let client = Client::connect(server.options()?).await?;
     let changed = client
-        .update_transport_configuration(&TransportPatch::default().udp(true))
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Transport(
+                &TransportPatch::default().udp(true),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
         .await?;
-    assert!(!changed.requested_fields_match && !changed.configuration.udp_enabled);
-    assert_eq!(changed.configuration.extra["futureSecret"], KEY);
+    let Some(verysync_sidecar::admin::PreferenceReadback::Transport(changed_settings)) =
+        &changed.current
+    else {
+        panic!("missing Transport readback");
+    };
+    assert!(
+        !changed
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed)
+            && !changed_settings.udp_enabled
+    );
+    assert_eq!(changed_settings.extra["futureSecret"], KEY);
     assert!(!format!("{changed:?}").contains(KEY));
     let error = client
-        .update_relay_server_configuration(&RelayServerPatch::default().enabled(true))
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::RelayServer(
+                &RelayServerPatch::default().enabled(true),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
         .await
+        .unwrap()
+        .original
         .unwrap_err();
     assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
     assert!(!format!("{error:?}").contains(KEY));
@@ -4366,7 +4801,13 @@ async fn transport_partial_settings_and_relay_unknown_write_are_separate_receipt
         TransportPatch::default().stun_servers(vec!["bad\naddress".into()]),
     ] {
         assert!(matches!(
-            client.update_transport_configuration(&patch).await,
+            client
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Transport(&patch),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                )
+                .await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
@@ -4392,26 +4833,37 @@ async fn transport_partial_settings_and_relay_unknown_write_are_separate_receipt
 #[tokio::test]
 async fn relay_changed_readback_is_unknown_and_probe_never_follows_changed_identity() -> TestResult
 {
-    use verysync_sidecar::RelayServerPatch;
+    use verysync_sidecar::network::RelayServerPatch;
     let different = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB";
-    let server = ScriptedServer::start(vec![
-        Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
-        Reply::json(serde_json::json!({"myID":ID})),
-        Reply::json(serde_json::json!({"myID":ID})),
-        Reply::json(serde_json::json!({})),
-        Reply::json(serde_json::json!({"relayServer":null})),
-        Reply::json(serde_json::json!({"myID":different})),
-    ])
+    let server = ScriptedServer::start({let mut replies=vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+generation_status(),
+Reply::json(serde_json::json!({"enabled":true,"listen":"","statusAddr":"","public":false,"poolAddrs":"","natEnabled":false,"authEnabled":false,"token":"","providedBy":"","sessionLimitBps":0,"globalLimitBps":0,"networkTimeout":0,"pingInterval":0,"messageTimeout":0})),
+generation_status(),
+Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply::json(serde_json::json!({"relayServer":null})["relayServer"].clone()),0,false));replies.extend([Reply::json(serde_json::json!({"myID":different}))]);replies})
     .await?;
     let client = Client::connect(server.options()?).await?;
+    let report = client
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::RelayServer(
+                &RelayServerPatch::default().enabled(false),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?;
+    assert!(report.observation_error.is_some());
+    assert_eq!(
+        report.completion(),
+        verysync_sidecar::OperationCompletion::Unconfirmed
+    );
     assert!(matches!(
         client
-            .update_relay_server_configuration(&RelayServerPatch::default().enabled(false))
+            .network()
+            .probe_relay("relay://127.0.0.1:12345/")
             .await,
-        Err(Error::MutationOutcomeUnknown { .. })
-    ));
-    assert!(matches!(
-        client.probe_relay("relay://127.0.0.1:12345/").await,
         Err(Error::IdentityMismatch { .. })
     ));
     let requests = server.finish().await?;
@@ -4425,7 +4877,7 @@ async fn relay_changed_readback_is_unknown_and_probe_never_follows_changed_ident
 
 #[tokio::test]
 async fn explicit_relay_probe_preserves_unknown_result_and_redacts_sensitive_url() -> TestResult {
-    use verysync_sidecar::RelayProbeResult;
+    use verysync_sidecar::network::RelayProbeResult;
     let address = format!("relay://127.0.0.1:12345/?token={KEY}&id=synthetic-id");
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
@@ -4442,11 +4894,11 @@ async fn explicit_relay_probe_preserves_unknown_result_and_redacts_sensitive_url
         "relay://127.0.0.1:12345/#fragment",
     ] {
         assert!(matches!(
-            client.probe_relay(invalid).await,
+            client.network().probe_relay(invalid).await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
-    let probe = client.probe_relay(&address).await?;
+    let probe = client.network().probe_relay(&address).await?;
     assert_eq!(probe.result, RelayProbeResult::Unknown(KEY.into()));
     assert_eq!(probe.error.as_deref(), Some(KEY));
     assert_eq!(probe.extra["futureSecret"], KEY);
@@ -4461,28 +4913,42 @@ async fn explicit_relay_probe_preserves_unknown_result_and_redacts_sensitive_url
 
 #[tokio::test]
 async fn network_patch_preserves_partial_body_and_distinguishes_stale_readback() -> TestResult {
-    use verysync_sidecar::NetworkPatch;
+    use verysync_sidecar::network::NetworkPatch;
     let config = serde_json::json!({"options":{
         "listenAddresses":["tcp://127.0.0.1:12345"], "globalAnnounceServers":[],
         "globalAnnounceEnabled":false, "localAnnounceEnabled":false,
         "localAnnouncePort":21027,"localAnnounceMCAddr":"[ff12::8384]:21027",
         "reconnectionIntervalS":5,"futureSecret":KEY
     }});
-    let server = ScriptedServer::start(vec![
-        Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
-        Reply::json(serde_json::json!({"myID":ID})),
-        Reply::json(serde_json::json!({"myID":ID})),
-        Reply::json(serde_json::json!({})),
-        Reply::json(config),
-    ])
+    let server = ScriptedServer::start({let mut replies=vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+Reply::json(serde_json::json!({"myID":ID})),
+generation_status(),
+Reply::json(serde_json::json!({"listenAddresses":[],"globalAnnounceServers":[],"globalAnnounceEnabled":false,"localAnnounceEnabled":false,"localAnnouncePort":21027,"localAnnounceMCAddr":"[ff12::8384]:21027","reconnectionIntervalS":5})),
+generation_status(),
+Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply::json(config["options"].clone()),2,true));replies})
     .await?;
     let client = Client::connect(server.options()?).await?;
     let result = client
-        .update_network_configuration(&NetworkPatch::default().global_discovery(true))
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(
+                &NetworkPatch::default().global_discovery(true),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
         .await?;
-    assert!(!result.requested_fields_match);
-    assert!(!result.configuration.global_announce_enabled);
-    assert_eq!(result.configuration.extra["futureSecret"], KEY);
+    let Some(verysync_sidecar::admin::PreferenceReadback::Network(result_settings)) =
+        &result.current
+    else {
+        panic!("missing Network readback");
+    };
+    assert!(!result
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    assert!(!result_settings.global_announce_enabled);
+    assert_eq!(result_settings.extra["futureSecret"], KEY);
     assert!(!format!("{result:?}").contains(KEY));
     let requests = server.finish().await?;
     let patches: Vec<_> = requests
@@ -4499,7 +4965,7 @@ async fn network_patch_preserves_partial_body_and_distinguishes_stale_readback()
 
 #[tokio::test]
 async fn network_patch_rechecks_identity_and_never_retries_unknown_outcomes() -> TestResult {
-    use verysync_sidecar::NetworkPatch;
+    use verysync_sidecar::network::NetworkPatch;
     let different = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB";
     for failure in ["identity", "write", "readback"] {
         let mut replies = vec![
@@ -4507,29 +4973,52 @@ async fn network_patch_rechecks_identity_and_never_retries_unknown_outcomes() ->
             Reply::json(serde_json::json!({"myID":ID})),
             Reply::json(serde_json::json!({"myID":if failure=="identity" {different}else{ID}})),
         ];
+        replies.insert(2, version("v2.33.2"));
         if failure != "identity" {
+            replies.extend([generation_status(),Reply::json(serde_json::json!({"listenAddresses":[],"globalAnnounceServers":[],"globalAnnounceEnabled":false,"localAnnounceEnabled":false,"localAnnouncePort":21027,"localAnnounceMCAddr":"[ff12::8384]:21027","reconnectionIntervalS":5})),generation_status()]);
             replies.push(Reply {
                 status: if failure == "write" { 500 } else { 200 },
                 body: KEY.as_bytes().to_vec(),
                 headers: String::new(),
                 delay: Duration::ZERO,
             });
-            if failure == "readback" {
-                replies.push(Reply::json(serde_json::json!({"options":null})));
-            }
+            replies.extend(preference_observation(
+                Reply::json(serde_json::Value::Null),
+                0,
+                false,
+            ));
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
-        let error = client
-            .update_network_configuration(&NetworkPatch::default().global_discovery(true))
-            .await
-            .unwrap_err();
+        let report = client
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
+                    &NetworkPatch::default().global_discovery(true),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?;
         if failure == "identity" {
-            assert!(matches!(error, Error::IdentityMismatch { .. }));
+            assert!(matches!(
+                report.original,
+                Err(Error::IdentityMismatch { .. })
+            ));
         } else {
-            assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
+            assert_eq!(
+                report.completion(),
+                verysync_sidecar::OperationCompletion::Unconfirmed
+            );
+            if failure == "write" {
+                assert!(matches!(
+                    report.original,
+                    Err(Error::MutationOutcomeUnknown { .. })
+                ));
+            } else {
+                assert!(report.original.is_ok() && report.observation_error.is_some());
+            }
         }
-        assert!(!format!("{error:?}").contains(KEY));
+        assert!(!format!("{report:?}").contains(KEY));
         let requests = server.finish().await?;
         assert_eq!(
             requests.iter().filter(|r| r.starts_with("PATCH ")).count(),
@@ -4657,6 +5146,24 @@ impl ScriptedWire {
     fn snapshot(&self) -> ScriptedWireRows {
         self.0.lock().unwrap().clone()
     }
+}
+
+fn generation_status() -> Reply {
+    Reply::json(serde_json::json!({"myID":ID,"startTime":"synthetic-generation"}))
+}
+
+// The scoped GET is bracketed by generation checks. Only a decoded readback
+// leads to the independent application and runtime observations.
+fn preference_observation(current: Reply, runtime_reads: usize, decoded: bool) -> Vec<Reply> {
+    let mut replies = vec![generation_status(), current, generation_status()];
+    if decoded {
+        replies.push(generation_status());
+        for _ in 0..=runtime_reads {
+            replies.push(Reply::json(serde_json::json!({"configInSync":true})));
+        }
+        replies.push(generation_status());
+    }
+    replies
 }
 
 struct ScriptedServer {
@@ -4923,7 +5430,7 @@ async fn device_ignore_put_preserves_full_unknown_configuration_and_other_record
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    assert!(client.ignore_device(&peer).await?.is_ignored);
+    assert!(client.devices().ignore(&peer).await?.is_ignored);
     let requests = server.finish().await?;
     let puts: Vec<_> = requests.iter().filter(|v| v.starts_with("PUT ")).collect();
     assert_eq!(puts.len(), 1);
@@ -4955,7 +5462,7 @@ async fn device_ignore_failed_readback_is_unknown_and_does_not_retry_full_put() 
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let error = client.ignore_device(&peer).await.unwrap_err();
+    let error = client.devices().ignore(&peer).await.unwrap_err();
     assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
     assert!(!format!("{error:?} {error}").contains(KEY));
     assert_eq!(
@@ -4989,7 +5496,7 @@ async fn pending_route_http_and_schema_errors_are_never_empty_snapshots() -> Tes
         .await?;
         let client = Client::connect(server.options()?).await?;
         assert!(matches!(
-            client.pending_folders(None).await,
+            client.folders().pending_folders(None).await,
             Err(Error::Http { .. }) | Err(Error::InvalidResponse { .. })
         ));
         assert_eq!(server.finish().await?.len(), 3);
@@ -5012,7 +5519,7 @@ async fn candidate_pending_device_dismissal_is_exact_and_has_no_implicit_ignore(
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    assert!(client.dismiss_pending_device(&peer).await?.record_absent);
+    assert!(client.devices().dismiss_pending(&peer).await?.record_absent);
     let requests = server.finish().await?;
     let writes: Vec<_> = requests.iter().filter(|v| !v.starts_with("GET ")).collect();
     assert_eq!(writes.len(), 1);
@@ -5043,7 +5550,7 @@ async fn persistent_folder_ignore_preserves_other_entries_and_only_patches_that_
         Reply::json(serde_json::json!({})),
     ]).await?;
     let client = Client::connect(server.options()?).await?;
-    let result = client.ignore_folder_offer(&folder, &peer).await?;
+    let result = client.folders().ignore_offer(&folder, &peer).await?;
     assert!(result.is_ignored && result.pending_offer_absent);
     let requests = server.finish().await?;
     let writes: Vec<_> = requests
@@ -5063,7 +5570,7 @@ async fn persistent_folder_ignore_preserves_other_entries_and_only_patches_that_
 
 #[tokio::test]
 async fn device_creation_preserves_unknown_defaults_and_rejects_cloned_duplicates() -> TestResult {
-    use verysync_sidecar::{CreateDeviceOptions, DeviceId, DevicePatch};
+    use verysync_sidecar::{devices::CreateDeviceOptions, devices::DevicePatch, DeviceId};
     let peer = DeviceId::parse("BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB")?;
     let configured = serde_json::json!({"deviceID":peer.as_str(),"name":"Chosen peer","addresses":["dynamic"],"compression":"metadata","paused":true,"vendorDefault":{"retained":7}});
     let server = ScriptedServer::start(vec![
@@ -5079,9 +5586,15 @@ async fn device_creation_preserves_unknown_defaults_and_rejects_cloned_duplicate
     let client = Client::connect(server.options()?).await?;
     let options = CreateDeviceOptions::new(peer.clone())
         .settings(DevicePatch::default().name("Chosen peer").paused(true));
-    assert!(client.create_device(&options).await?.requested_fields_match);
+    assert!(
+        client
+            .devices()
+            .create(&options)
+            .await?
+            .requested_fields_match
+    );
     assert!(matches!(
-        client.clone().create_device(&options).await,
+        client.clone().devices().create(&options).await,
         Err(Error::DeviceAlreadyExists { .. })
     ));
     let requests = server.finish().await?;
@@ -5098,7 +5611,7 @@ async fn device_creation_preserves_unknown_defaults_and_rejects_cloned_duplicate
 
 #[tokio::test]
 async fn device_patch_reports_stale_values_and_rejects_wrong_target_before_write() -> TestResult {
-    use verysync_sidecar::{DeviceId, DevicePatch};
+    use verysync_sidecar::{devices::DevicePatch, DeviceId};
     let peer = DeviceId::parse("BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB")?;
     let configured = serde_json::json!({"deviceID":peer.as_str(),"name":"Old","addresses":["dynamic"],"compression":"metadata","paused":false});
     let server = ScriptedServer::start(vec![
@@ -5108,22 +5621,38 @@ async fn device_patch_reports_stale_values_and_rejects_wrong_target_before_write
         Reply::json(serde_json::json!({"devices":[configured.clone()]})),
         Reply::json(serde_json::Value::Null),
         Reply::json(serde_json::json!({"devices":[configured]})),
+        version("v2.33.2"),
         Reply::json(serde_json::json!({"myID":peer.as_str()})),
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(
         !client
-            .update_device(&peer, &DevicePatch::default().name("New"))
+            .devices()
+            .update(&peer, &DevicePatch::default().name("New"))
             .await?
             .requested_fields_match
     );
     assert!(matches!(
-        client.remove_device(&peer).await,
+        client
+            .devices()
+            .remove(
+                &peer,
+                verysync_sidecar::devices::DeviceRemovalMode::Direct,
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert!(matches!(
-        client.remove_device(&DeviceId::parse(ID)?).await,
+        client
+            .devices()
+            .remove(
+                &DeviceId::parse(ID)?,
+                verysync_sidecar::devices::DeviceRemovalMode::Direct,
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await,
         Err(Error::LocalDeviceProtected)
     ));
     let requests = server.finish().await?;
@@ -5151,9 +5680,13 @@ async fn device_delete_readback_failure_is_unknown_without_retry_or_file_flags()
     let server = ScriptedServer::start(vec![
         version("v2.33.2"),
         Reply::json(serde_json::json!({"myID":ID})),
+        version("v2.33.2"),
         Reply::json(serde_json::json!({"myID":ID})),
         Reply::json(serde_json::json!({"devices":[configured]})),
+        version("v2.33.2"),
+        Reply::json(serde_json::json!({"myID":ID})),
         Reply::json(serde_json::Value::Null),
+        Reply::json(serde_json::json!({"myID":ID})),
         Reply::json(
             serde_json::json!({"devices":[],"folders":[{"id":"sample","devices":"malformed"}]}),
         ),
@@ -5161,7 +5694,7 @@ async fn device_delete_readback_failure_is_unknown_without_retry_or_file_flags()
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(
-        matches!(client.remove_device(&peer).await,Err(Error::MutationOutcomeUnknown { source,.. }) if matches!(*source,Error::InvalidResponse { .. }))
+        matches!(client.devices().remove(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct, verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await,Err(Error::MutationOutcomeUnknown { source,.. }) if matches!(*source,Error::InvalidResponse { .. }))
     );
     let requests = server.finish().await?;
     let deletes: Vec<_> = requests
@@ -5327,7 +5860,7 @@ async fn management_reads_enforce_response_size_and_deadlines() -> TestResult {
 
 #[tokio::test]
 async fn status_reads_are_fresh_preserve_unknowns_and_encode_folder_ids() -> TestResult {
-    use verysync_sidecar::{FolderId, FolderState};
+    use verysync_sidecar::{folders::FolderState, FolderId};
     let server=ScriptedServer::start(vec![
         version(verysync_sidecar::BASELINE_ENGINE_VERSION),
         Reply::json(serde_json::json!({"myID":ID})),
@@ -5355,7 +5888,7 @@ async fn status_reads_are_fresh_preserve_unknowns_and_encode_folder_ids() -> Tes
     assert_eq!(reported_zero.memory_allocated_bytes, Some(0));
     assert_eq!(reported_zero.cpu_percent, Some(0.0));
     let id = FolderId::parse("folder /?&中文")?;
-    let status = client.folder_status(&id).await?;
+    let status = client.folders().status(&id).await?;
     assert_eq!(
         status.state,
         Some(FolderState::Unknown("future-hashing".to_owned()))
@@ -5396,7 +5929,7 @@ async fn fresh_status_rejects_invalid_metrics_and_changed_identity() -> TestResu
 
 #[tokio::test]
 async fn create_folder_preserves_defaults_and_never_posts_over_an_existing_id() -> TestResult {
-    use verysync_sidecar::{CreateFolderOptions, FolderId, PathStyle, TargetPath};
+    use verysync_sidecar::{folders::CreateFolderOptions, FolderId, PathStyle, TargetPath};
     let configured = serde_json::json!({"id":"test-folder","label":"New label","path":"/synthetic/folder","paused":true,"vendorDefault":{"retained":7},"secret":"sensitive-folder-secret"});
     let server=ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
@@ -5416,12 +5949,12 @@ async fn create_folder_preserves_defaults_and_never_posts_over_an_existing_id() 
     )
     .label("New label")
     .paused(true);
-    let created = client.create_folder(&options).await?;
+    let created = client.folders().create(&options).await?;
     assert_eq!(created.id, *options.id());
     assert_eq!(created.extra["vendorDefault"]["retained"], 7);
     assert!(!format!("{created:?}").contains("sensitive-folder-secret"));
     assert!(matches!(
-        client.create_folder(&options).await,
+        client.folders().create(&options).await,
         Err(Error::FolderAlreadyExists { .. })
     ));
     let requests = server.finish().await?;
@@ -5441,7 +5974,7 @@ async fn create_folder_preserves_defaults_and_never_posts_over_an_existing_id() 
 
 #[tokio::test]
 async fn modifying_request_failure_has_an_explicit_unknown_outcome_without_retry() -> TestResult {
-    use verysync_sidecar::{CreateFolderOptions, FolderId, PathStyle, TargetPath};
+    use verysync_sidecar::{folders::CreateFolderOptions, FolderId, PathStyle, TargetPath};
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
         Reply::json(serde_json::json!({"myID":ID})),
@@ -5461,7 +5994,7 @@ async fn modifying_request_failure_has_an_explicit_unknown_outcome_without_retry
         FolderId::parse("uncertain-folder")?,
         TargetPath::remote(PathStyle::Unix, "/synthetic/uncertain")?,
     );
-    let error = client.create_folder(&options).await.unwrap_err();
+    let error = client.folders().create(&options).await.unwrap_err();
     assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
     assert!(!format!("{error:?}").contains(KEY));
     assert!(!error.to_string().contains(KEY));
@@ -5479,7 +6012,7 @@ async fn modifying_request_failure_has_an_explicit_unknown_outcome_without_retry
 
 #[tokio::test]
 async fn folder_update_sends_only_requested_fields_and_reports_stale_readback() -> TestResult {
-    use verysync_sidecar::{FolderId, FolderPatch};
+    use verysync_sidecar::{folders::FolderPatch, FolderId};
     let id = FolderId::parse("folder 中文 /?#%")?;
     let before = serde_json::json!({"id":id.as_str(),"label":"Before","path":"/synthetic","paused":false,"unknown":{"keep":[1,2]},"secret":"synthetic-folder-key"});
     let mut after = before.clone();
@@ -5501,7 +6034,8 @@ async fn folder_update_sends_only_requested_fields_and_reports_stale_readback() 
     .await?;
     let client = Client::connect(server.options()?).await?;
     let result = client
-        .update_folder(&id, &FolderPatch::default().label("After"))
+        .folders()
+        .update(&id, &FolderPatch::default().label("After"))
         .await?;
     assert!(result.requested_fields_match);
     assert_eq!(
@@ -5509,20 +6043,23 @@ async fn folder_update_sends_only_requested_fields_and_reports_stale_readback() 
         serde_json::json!([1, 2])
     );
     assert!(!format!("{result:?}").contains("synthetic-folder-key"));
-    let pending = client.pause_folder(&id).await?;
+    let pending = client.folders().set_paused(&id, true).await?;
     assert!(!pending.requested_fields_match);
     assert!(!pending.configuration.paused);
     assert!(matches!(
-        client.resume_folder(&id).await,
+        client.folders().set_paused(&id, false).await,
         Err(Error::FolderNotFound { .. })
     ));
     assert!(matches!(
-        client.update_folder(&id, &FolderPatch::default()).await,
+        client.folders().update(&id, &FolderPatch::default()).await,
         Err(Error::InvalidConfiguration { .. })
     ));
     for unsafe_segment in [".", ".."] {
         assert!(matches!(
-            client.pause_folder(&FolderId::parse(unsafe_segment)?).await,
+            client
+                .folders()
+                .set_paused(&FolderId::parse(unsafe_segment)?, true)
+                .await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
@@ -5567,17 +6104,18 @@ async fn folder_remove_keep_files_checks_identity_existence_and_absence_readback
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let removed = client.remove_folder_keep_files(&id).await?;
+    let removed = client.folders().remove_keep_files(&id).await?;
     assert!(removed.configuration_absent);
     assert_eq!(removed.previous_configuration.id, id);
     assert_eq!(removed.previous_configuration.extra["unknown"]["keep"], 7);
     assert!(matches!(
-        client.remove_folder_keep_files(&id).await,
+        client.folders().remove_keep_files(&id).await,
         Err(Error::FolderNotFound { .. })
     ));
     assert!(matches!(
         client
-            .remove_folder_keep_files(&FolderId::parse("other")?)
+            .folders()
+            .remove_keep_files(&FolderId::parse("other")?)
             .await,
         Err(Error::IdentityMismatch { .. })
     ));
@@ -5625,7 +6163,8 @@ async fn unregister_acknowledgment_does_not_invent_absence_when_id_is_still_visi
     .await?;
     let client = Client::connect(server.options()?).await?;
     let result = client
-        .remove_folder_keep_files(&verysync_sidecar::FolderId::parse("still-visible")?)
+        .folders()
+        .remove_keep_files(&verysync_sidecar::FolderId::parse("still-visible")?)
         .await?;
     assert!(!result.configuration_absent);
     assert_eq!(
@@ -5699,7 +6238,7 @@ async fn unregister_reports_unknown_when_either_readback_identity_check_finds_a_
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         });
         let client = Client::connect(ConnectOptions::new(endpoint, ApiKey::new(KEY)?)).await?;
-        let error = client.remove_folder_keep_files(&id).await.unwrap_err();
+        let error = client.folders().remove_keep_files(&id).await.unwrap_err();
         let Error::MutationOutcomeUnknown {
             operation: "read back unregistered folder",
             source,
@@ -5768,7 +6307,8 @@ async fn unregister_readback_failure_remains_unknown_without_a_second_delete() -
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
-            .remove_folder_keep_files(&verysync_sidecar::FolderId::parse("retained")?)
+            .folders()
+            .remove_keep_files(&verysync_sidecar::FolderId::parse("retained")?)
             .await
             .unwrap_err();
         let operation = if acknowledged {
@@ -5881,11 +6421,14 @@ async fn error_contract_distinguishes_authentication_forbidden_and_body_failure(
     .await?;
     let client = Client::connect(server.options()?).await?;
     let id = verysync_sidecar::FolderId::parse("synthetic-error-folder")?;
-    let error = client.folder_status(&id).await.unwrap_err();
+    let error = client.folders().status(&id).await.unwrap_err();
     assert!(matches!(error, Error::Api { .. }));
     assert!(!format!("{error:?} {error}").contains(KEY));
-    let status = client.folder_status(&id).await?;
-    assert_eq!(status.state, Some(verysync_sidecar::FolderState::Error));
+    let status = client.folders().status(&id).await?;
+    assert_eq!(
+        status.state,
+        Some(verysync_sidecar::folders::FolderState::Error)
+    );
     assert_eq!(status.extra["error"], "legitimate status detail");
     server.finish().await?;
     Ok(())
@@ -5927,7 +6470,7 @@ async fn body_deadline_and_post_write_readback_failure_are_not_success_or_retry(
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let options = verysync_sidecar::CreateFolderOptions::new(
+    let options = verysync_sidecar::folders::CreateFolderOptions::new(
         verysync_sidecar::FolderId::parse("uncertain-readback")?,
         verysync_sidecar::TargetPath::remote(
             verysync_sidecar::PathStyle::Unix,
@@ -5935,7 +6478,7 @@ async fn body_deadline_and_post_write_readback_failure_are_not_success_or_retry(
         )?,
     );
     assert!(
-        matches!(client.create_folder(&options).await,Err(Error::MutationOutcomeUnknown { source,.. }) if matches!(*source,Error::InvalidResponse{..}))
+        matches!(client.folders().create(&options).await,Err(Error::MutationOutcomeUnknown { source,.. }) if matches!(*source,Error::InvalidResponse{..}))
     );
     assert_eq!(
         server
@@ -5951,7 +6494,7 @@ async fn body_deadline_and_post_write_readback_failure_are_not_success_or_retry(
 
 #[tokio::test]
 async fn raw_request_preserves_error_binary_headers_and_selected_origin() -> TestResult {
-    use verysync_sidecar::{RawMethod, RawRequest, RequestEffect};
+    use verysync_sidecar::{raw::RawMethod, raw::RawRequest, raw::RequestEffect};
     let destination = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     destination.set_nonblocking(true)?;
     let mut binary = vec![0, 255, 1];
@@ -6036,7 +6579,7 @@ async fn raw_request_preserves_error_binary_headers_and_selected_origin() -> Tes
 
 #[tokio::test]
 async fn raw_state_changing_get_requires_fresh_identity_before_sending() -> TestResult {
-    use verysync_sidecar::{RawMethod, RawRequest, RequestEffect};
+    use verysync_sidecar::{raw::RawMethod, raw::RawRequest, raw::RequestEffect};
     let different = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB";
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
@@ -6064,7 +6607,7 @@ async fn raw_state_changing_get_requires_fresh_identity_before_sending() -> Test
 
 #[tokio::test]
 async fn capabilities_report_is_a_snapshot_without_optional_feature_probes() -> TestResult {
-    use verysync_sidecar::{InstanceObservation, TargetValidation};
+    use verysync_sidecar::{capabilities::InstanceObservation, capabilities::TargetValidation};
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"arm64"})),
         Reply::json(serde_json::json!({"myID":ID})),
@@ -6103,7 +6646,8 @@ async fn capabilities_report_is_a_snapshot_without_optional_feature_probes() -> 
 async fn resource_download_rejects_wrong_ranges_and_preserves_partial_and_error_semantics(
 ) -> TestResult {
     use verysync_sidecar::{
-        PathStyle, ResourceByteRange, ResourcePath, ResourceTransferOptions, ResourceVolumeId,
+        files::ResourceByteRange, files::ResourcePath, files::ResourceTransferOptions,
+        files::ResourceVolumeId, PathStyle,
     };
     let body = |status, bytes: &[u8], headers: &str| Reply {
         status,
@@ -6159,7 +6703,10 @@ async fn resource_download_rejects_wrong_ranges_and_preserves_partial_and_error_
         } else {
             options.clone()
         };
-        let result = client.download_resource(&path, &output, range, &opts).await;
+        let result = client
+            .files()
+            .download_resource(&path, &output, range, &opts)
+            .await;
         if case == 3 {
             assert_eq!(
                 std::fs::read(&output)?,
@@ -6220,7 +6767,8 @@ async fn resource_download_rejects_wrong_ranges_and_preserves_partial_and_error_
 async fn resource_upload_keeps_unknown_ack_or_digest_outcomes_and_preflight_timeout_separate(
 ) -> TestResult {
     use verysync_sidecar::{
-        PathStyle, ResourcePath, ResourceTransferOptions, ResourceUploadConflict, ResourceVolumeId,
+        files::ResourcePath, files::ResourceTransferOptions, files::ResourceUploadConflict,
+        files::ResourceVolumeId, PathStyle,
     };
     let ack = |bytes: &[u8]| Reply {
         status: 200,
@@ -6247,10 +6795,11 @@ async fn resource_upload_keeps_unknown_ack_or_digest_outcomes_and_preflight_time
         deadline: Duration::from_secs(2),
     };
     assert!(
-        matches!(client.upload_resource(&path,&input,ResourceUploadConflict::RejectExisting,&options).await,
+        matches!(client.files().upload_resource(&path,&input,ResourceUploadConflict::RejectExisting,&options).await,
         Err(Error::MutationOutcomeUnknown{source,..}) if matches!(*source,Error::ResourceTransferRejected{..}))
     );
     let error = client
+        .files()
         .upload_resource(&path, &input, ResourceUploadConflict::Replace, &options)
         .await
         .unwrap_err();
@@ -6260,6 +6809,7 @@ async fn resource_upload_keeps_unknown_ack_or_digest_outcomes_and_preflight_time
     );
     assert!(matches!(
         client
+            .files()
             .upload_resource(
                 &path,
                 &input,
@@ -6295,7 +6845,9 @@ async fn resource_upload_keeps_unknown_ack_or_digest_outcomes_and_preflight_time
 #[tokio::test]
 async fn streamed_download_retains_real_partial_files_after_chunk_limit_and_transport_failure(
 ) -> TestResult {
-    use verysync_sidecar::{PathStyle, ResourcePath, ResourceTransferOptions, ResourceVolumeId};
+    use verysync_sidecar::{
+        files::ResourcePath, files::ResourceTransferOptions, files::ResourceVolumeId, PathStyle,
+    };
     for chunked in [false, true] {
         let root = tempfile::tempdir()?;
         let output = root.path().join("partial.bin");
@@ -6349,6 +6901,7 @@ async fn streamed_download_retains_real_partial_files_after_chunk_limit_and_tran
         let path = ResourcePath::root(ResourceVolumeId::parse("volume")?, PathStyle::Unix)
             .child("file")?;
         let error = client
+            .files()
             .download_resource(
                 &path,
                 &output,
@@ -6375,8 +6928,8 @@ async fn streamed_download_retains_real_partial_files_after_chunk_limit_and_tran
 async fn resource_selection_uses_root_route_and_nested_escaped_volume_relative_uris() -> TestResult
 {
     use verysync_sidecar::{
-        PathStyle, ResourceArchiveFormat, ResourcePath, ResourceTransferOptions, ResourceVolumeId,
-        TargetPath,
+        files::ResourceArchiveFormat, files::ResourcePath, files::ResourceTransferOptions,
+        files::ResourceVolumeId, PathStyle, TargetPath,
     };
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
     let archive = b"PK synthetic opaque archive payload";
@@ -6390,6 +6943,7 @@ async fn resource_selection_uses_root_route_and_nested_escaped_volume_relative_u
         .child("base 二 %,dir")?;
     let output = tempfile::tempdir()?.keep().join("selection.zip");
     let result = client
+        .files()
         .download_selected_resources(
             &base,
             &[
@@ -6424,7 +6978,8 @@ async fn resource_selection_uses_root_route_and_nested_escaped_volume_relative_u
 #[tokio::test]
 async fn resource_mutation_roots_and_cross_volume_ids_are_rejected_before_requests() -> TestResult {
     use verysync_sidecar::{
-        PathStyle, ResourceConflictPolicy, ResourceDeleteScope, ResourcePath, ResourceVolumeId,
+        files::ResourceConflictPolicy, files::ResourceDeleteScope, files::ResourcePath,
+        files::ResourceVolumeId, PathStyle,
     };
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
@@ -6437,39 +6992,44 @@ async fn resource_mutation_roots_and_cross_volume_ids_are_rejected_before_reques
     let other = ResourcePath::root(ResourceVolumeId::parse("other-volume")?, PathStyle::Unix)
         .child("file")?;
     assert!(matches!(
-        client.create_resource_directory(&root).await,
+        client.files().create_resource_directory(&root).await,
         Err(Error::InvalidPath { .. })
     ));
     assert!(matches!(
         client
+            .files()
             .delete_resource(&root, ResourceDeleteScope::RecursiveDirectory)
             .await,
         Err(Error::InvalidPath { .. })
     ));
     assert!(matches!(
-        client.write_resource_text(&root, "refused").await,
+        client.files().write_resource_text(&root, "refused").await,
         Err(Error::InvalidPath { .. })
     ));
     assert!(matches!(
         client
+            .files()
             .copy_resource(&root, &child, ResourceConflictPolicy::RejectExisting)
             .await,
         Err(Error::InvalidPath { .. })
     ));
     assert!(matches!(
         client
+            .files()
             .move_resource(&child, &root, ResourceConflictPolicy::RejectExisting)
             .await,
         Err(Error::InvalidPath { .. })
     ));
     assert!(matches!(
         client
+            .files()
             .copy_resource(&child, &other, ResourceConflictPolicy::RejectExisting)
             .await,
         Err(Error::ResourceMutationRejected { .. })
     ));
     assert!(matches!(
         client
+            .files()
             .move_resource(&child, &other, ResourceConflictPolicy::OverwriteAndMerge)
             .await,
         Err(Error::ResourceMutationRejected { .. })
@@ -6481,7 +7041,9 @@ async fn resource_mutation_roots_and_cross_volume_ids_are_rejected_before_reques
 #[tokio::test]
 async fn resource_copy_encodes_native_destination_uri_inside_query_and_reads_both_resources(
 ) -> TestResult {
-    use verysync_sidecar::{PathStyle, ResourceConflictPolicy, ResourcePath, ResourceVolumeId};
+    use verysync_sidecar::{
+        files::ResourceConflictPolicy, files::ResourcePath, files::ResourceVolumeId, PathStyle,
+    };
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
     let metadata = |name: &str| {
         Reply::json(
@@ -6516,6 +7078,7 @@ async fn resource_copy_encodes_native_destination_uri_inside_query_and_reads_bot
     let client = Client::connect(server.options()?).await?;
     let root = ResourcePath::root(ResourceVolumeId::parse("volume")?, PathStyle::Unix);
     let result = client
+        .files()
         .copy_resource(
             &root.clone().child("from %.bin")?,
             &root.child("to 二 %.bin")?,
@@ -6555,7 +7118,9 @@ async fn resource_copy_encodes_native_destination_uri_inside_query_and_reads_bot
 
 #[tokio::test]
 async fn resource_keep_both_ambiguous_parent_changes_are_unknown_without_retries() -> TestResult {
-    use verysync_sidecar::{PathStyle, ResourceConflictPolicy, ResourcePath, ResourceVolumeId};
+    use verysync_sidecar::{
+        files::ResourceConflictPolicy, files::ResourcePath, files::ResourceVolumeId, PathStyle,
+    };
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
     let file = |name: &str| serde_json::json!({"path":"/private/metadata","name":name,"size":5,"mode":420,"modified":"native-value","isDir":false});
     let parent = |new: bool| {
@@ -6591,7 +7156,7 @@ async fn resource_keep_both_ambiguous_parent_changes_are_unknown_without_retries
     let client = Client::connect(server.options()?).await?;
     let root = ResourcePath::root(ResourceVolumeId::parse("volume")?, PathStyle::Unix);
     assert!(
-        matches!(client.copy_resource(&root.clone().child("source.bin")?,&root.child("target.bin")?,ResourceConflictPolicy::KeepBoth).await,Err(Error::MutationOutcomeUnknown{source,..})if matches!(source.as_ref(),Error::ResourceMutationRejected{..}))
+        matches!(client.files().copy_resource(&root.clone().child("source.bin")?,&root.child("target.bin")?,ResourceConflictPolicy::KeepBoth).await,Err(Error::MutationOutcomeUnknown{source,..})if matches!(source.as_ref(),Error::ResourceMutationRejected{..}))
     );
     assert_eq!(
         server
@@ -6608,8 +7173,8 @@ async fn resource_keep_both_ambiguous_parent_changes_are_unknown_without_retries
 #[tokio::test]
 async fn verified_file_relocation_reads_both_paths_after_one_lost_response() -> TestResult {
     use verysync_sidecar::{
-        OperationOptions, PathStyle, ResourceConflictPolicy, ResourceFileState, ResourcePath,
-        ResourceRelocationOutcome, ResourceVolumeId,
+        files::ResourceConflictPolicy, files::ResourceFileState, files::ResourcePath,
+        files::ResourceRelocationOutcome, files::ResourceVolumeId, OperationOptions, PathStyle,
     };
     let version =
         || Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}));
@@ -6715,10 +7280,12 @@ async fn verified_file_relocation_reads_both_paths_after_one_lost_response() -> 
         };
         let report = if moving {
             client
+                .files()
                 .move_file_and_verify(&from, &to, conflict, options)
                 .await?
         } else {
             client
+                .files()
                 .copy_file_and_verify(&from, &to, conflict, options)
                 .await?
         };
@@ -6752,8 +7319,9 @@ async fn verified_file_relocation_reads_both_paths_after_one_lost_response() -> 
 #[tokio::test]
 async fn verified_resource_removal_distinguishes_absence_partial_change_and_denial() -> TestResult {
     use verysync_sidecar::{
-        OperationCompletion, OperationNextStep, OperationObservation, OperationOptions, PathStyle,
-        ResourceDeleteScope, ResourcePath, ResourceRemovalOutcome, ResourceVolumeId,
+        files::ResourceDeleteScope, files::ResourcePath, files::ResourceRemovalOutcome,
+        files::ResourceVolumeId, operation::OperationNextStep, operation::OperationObservation,
+        OperationCompletion, OperationOptions, PathStyle,
     };
     let version =
         || Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}));
@@ -6824,6 +7392,7 @@ async fn verified_resource_removal_distinguishes_absence_partial_change_and_deni
         let path = ResourcePath::root(ResourceVolumeId::parse("v")?, PathStyle::Unix)
             .child("directory")?;
         let report = client
+            .files()
             .delete_resource_and_verify(
                 &path,
                 if case == "same-name-file" {
@@ -6881,8 +7450,9 @@ async fn verified_resource_removal_distinguishes_absence_partial_change_and_deni
 async fn local_sync_target_syntax_subpaths_and_unbounded_pages_are_refused_before_requests(
 ) -> TestResult {
     use verysync_sidecar::{
-        CreateLocalSyncJob, LocalSyncJobId, LocalSyncJobPatch, LocalSyncMode, LocalSyncPreviewId,
-        PathStyle, StorageEndpoint, TargetPath,
+        sync::CreateLocalSyncJob, sync::LocalSyncJobId, sync::LocalSyncJobPatch,
+        sync::LocalSyncMode, sync::LocalSyncPreviewId, sync::StorageEndpoint, PathStyle,
+        TargetPath,
     };
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
@@ -6912,18 +7482,24 @@ async fn local_sync_target_syntax_subpaths_and_unbounded_pages_are_refused_befor
         LocalSyncMode::MirrorAToB,
     )?;
     assert!(matches!(
-        client.create_local_sync_job(&options).await,
+        client.local_sync().create_job(&options).await,
         Err(Error::InvalidConfiguration { .. })
     ));
     for path in ["../escape", "/absolute", "a//b", "a/./b", r"a\b"] {
         assert!(matches!(
-            client.browse_storage_endpoint(&unix, path).await,
+            client
+                .local_sync()
+                .browse_storage_endpoint(&unix, path)
+                .await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
     for name in ["", "..", "a/b"] {
         assert!(matches!(
-            client.create_storage_directory(&unix, "", name).await,
+            client
+                .local_sync()
+                .create_storage_directory(&unix, "", name)
+                .await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
@@ -6932,18 +7508,20 @@ async fn local_sync_target_syntax_subpaths_and_unbounded_pages_are_refused_befor
     for limit in [0, 1001] {
         assert!(matches!(
             client
-                .local_sync_preview_actions(&job, &preview, 0, limit)
+                .local_sync()
+                .preview_actions(&job, &preview, 0, limit)
                 .await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
     assert!(matches!(
-        client.local_sync_history(None, 0, 100).await,
+        client.local_sync().history(None, 0, 100).await,
         Err(Error::InvalidConfiguration { .. })
     ));
     assert!(matches!(
         client
-            .update_local_sync_job(&job, &LocalSyncJobPatch::default())
+            .local_sync()
+            .update_job(&job, &LocalSyncJobPatch::default())
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
@@ -6962,7 +7540,7 @@ async fn local_sync_target_syntax_subpaths_and_unbounded_pages_are_refused_befor
 #[tokio::test]
 async fn local_sync_scoped_put_preserves_credentials_unknown_fields_and_exact_item_encoding(
 ) -> TestResult {
-    use verysync_sidecar::{LocalSyncJobId, LocalSyncJobPatch};
+    use verysync_sidecar::{sync::LocalSyncJobId, sync::LocalSyncJobPatch};
     let id = LocalSyncJobId::parse("private /?% job")?;
     let original = serde_json::json!({"jobId":id.as_str(),"label":"old private label","group":"retained group",
         "sideA":{"fsType":"basic","uri":"/private/source","transfers":2,"unknownEndpoint":{"value":7}},
@@ -6985,7 +7563,8 @@ async fn local_sync_scoped_put_preserves_credentials_unknown_fields_and_exact_it
     .await?;
     let client = Client::connect(server.options()?).await?;
     let result = client
-        .update_local_sync_job(
+        .local_sync()
+        .update_job(
             &id,
             &LocalSyncJobPatch::default().label("new private label")?,
         )
@@ -7019,7 +7598,7 @@ async fn local_sync_scoped_put_preserves_credentials_unknown_fields_and_exact_it
 #[tokio::test]
 async fn local_sync_http_success_error_envelope_is_unknown_once_and_changed_identity_prevents_probe(
 ) -> TestResult {
-    use verysync_sidecar::{PathStyle, StorageEndpoint, TargetPath};
+    use verysync_sidecar::{sync::StorageEndpoint, PathStyle, TargetPath};
     let endpoint =
         StorageEndpoint::local(TargetPath::remote(PathStyle::Unix, "/synthetic/source")?)?;
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
@@ -7034,7 +7613,7 @@ async fn local_sync_http_success_error_envelope_is_unknown_once_and_changed_iden
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(
-        matches!(client.probe_storage_endpoint(&endpoint).await,Err(Error::MutationOutcomeUnknown{source,..})if matches!(source.as_ref(),Error::Api{response,..}if response.status()==200))
+        matches!(client.local_sync().probe_storage_endpoint(&endpoint).await,Err(Error::MutationOutcomeUnknown{source,..})if matches!(source.as_ref(),Error::Api{response,..}if response.status()==200))
     );
     let requests = server.finish().await?;
     let writes = requests
@@ -7061,7 +7640,7 @@ async fn local_sync_http_success_error_envelope_is_unknown_once_and_changed_iden
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
-        client.probe_storage_endpoint(&endpoint).await,
+        client.local_sync().probe_storage_endpoint(&endpoint).await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert_eq!(server.finish().await?.len(), 3);
@@ -7072,8 +7651,8 @@ async fn local_sync_http_success_error_envelope_is_unknown_once_and_changed_iden
 async fn local_sync_selection_and_resolution_keep_native_shapes_and_exact_preview_identities(
 ) -> TestResult {
     use verysync_sidecar::{
-        LocalSyncActionRange, LocalSyncConflictResolution, LocalSyncConflictSide, LocalSyncJobId,
-        LocalSyncPreviewId, LocalSyncSelection,
+        sync::LocalSyncActionRange, sync::LocalSyncConflictResolution, sync::LocalSyncConflictSide,
+        sync::LocalSyncJobId, sync::LocalSyncPreviewId, sync::LocalSyncSelection,
     };
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
     let id = LocalSyncJobId::parse("job /%")?;
@@ -7106,14 +7685,16 @@ async fn local_sync_selection_and_resolution_keep_native_shapes_and_exact_previe
     let selection = LocalSyncSelection::including(vec![LocalSyncActionRange::single(0)])?;
     assert_eq!(
         client
-            .local_sync_selection_summary(&id, &preview, &selection)
+            .local_sync()
+            .selection_summary(&id, &preview, &selection)
             .await?
             .copy_bytes,
         5
     );
     assert_eq!(
         client
-            .run_local_sync_preview(&id, &preview, &selection)
+            .local_sync()
+            .run_preview(&id, &preview, &selection)
             .await?
             .count,
         1
@@ -7122,7 +7703,8 @@ async fn local_sync_selection_and_resolution_keep_native_shapes_and_exact_previe
         LocalSyncConflictResolution::at_path("private/中文 %.txt", LocalSyncConflictSide::B)?;
     assert!(!format!("{resolution:?}").contains("private"));
     let replaced = client
-        .resolve_local_sync_conflict(&id, &preview, &resolution)
+        .local_sync()
+        .resolve_conflict(&id, &preview, &resolution)
         .await?;
     assert_eq!(replaced.id.as_str(), "replacement-preview");
     let requests = server.finish().await?;
@@ -7155,13 +7737,16 @@ async fn local_sync_selection_and_resolution_keep_native_shapes_and_exact_previe
 #[tokio::test]
 async fn local_sync_events_report_internal_sequence_holes_without_consuming_queue_tail(
 ) -> TestResult {
-    use verysync_sidecar::{EventGapReason, LocalSyncEventOptions, LocalSyncEventStreamItem};
+    use verysync_sidecar::{
+        sync::EventGapReason, sync::LocalSyncEventOptions, sync::LocalSyncEventStreamItem,
+    };
     let status = || Reply::json(serde_json::json!({"myID":ID,"startTime":"boot-a"}));
     let event = |sequence| serde_json::json!({"sequence":sequence,"jobId":"","type":"future_native_kind","time":"native-time","private":KEY});
     let server=ScriptedServer::start(vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),status(),status(),status(),Reply::json(serde_json::json!({"events":[event(1),event(3)],"cursor":3,"reset":false,"missed":false})),status()]).await?;
     let client = Client::connect(server.options()?).await?;
-    let mut stream =
-        client.subscribe_local_sync_events(LocalSyncEventOptions::default().wait_seconds(0)?)?;
+    let mut stream = client
+        .local_sync()
+        .subscribe_events(LocalSyncEventOptions::default().wait_seconds(0)?)?;
     assert!(
         matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Event{event,..}))if event.sequence==1&&event.kind=="future_native_kind")
     );
@@ -7189,7 +7774,7 @@ async fn local_sync_events_report_internal_sequence_holes_without_consuming_queu
 
 #[tokio::test]
 async fn local_sync_empty_poll_and_cancellation_keep_the_full_consumed_cursor() -> TestResult {
-    use verysync_sidecar::LocalSyncEventOptions;
+    use verysync_sidecar::sync::LocalSyncEventOptions;
     let status = || Reply::json(serde_json::json!({"myID":ID,"startTime":"boot-observed"}));
     let (new_poll, observed) = tokio::sync::oneshot::channel();
     let server = ScriptedServer::with_signal(
@@ -7206,8 +7791,9 @@ async fn local_sync_empty_poll_and_cancellation_keep_the_full_consumed_cursor() 
     )
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let mut stream =
-        client.subscribe_local_sync_events(LocalSyncEventOptions::default().wait_seconds(0)?)?;
+    let mut stream = client
+        .local_sync()
+        .subscribe_events(LocalSyncEventOptions::default().wait_seconds(0)?)?;
     let before = stream.cursor().clone();
     let cancellation = stream.cancellation_handle();
     let cancel = tokio::spawn(async move {
@@ -7229,7 +7815,9 @@ async fn local_sync_empty_poll_and_cancellation_keep_the_full_consumed_cursor() 
 #[tokio::test]
 async fn local_sync_new_start_time_warns_before_resuming_after_delivered_unknown_events(
 ) -> TestResult {
-    use verysync_sidecar::{EventGapReason, LocalSyncEventOptions, LocalSyncEventStreamItem};
+    use verysync_sidecar::{
+        sync::EventGapReason, sync::LocalSyncEventOptions, sync::LocalSyncEventStreamItem,
+    };
     let unknown = || Reply::json(serde_json::json!({"myID":ID}));
     let known = || Reply::json(serde_json::json!({"myID":ID,"startTime":"boot-known"}));
     let batch = |sequence, kind| {
@@ -7256,8 +7844,9 @@ async fn local_sync_new_start_time_warns_before_resuming_after_delivered_unknown
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let mut stream =
-        client.subscribe_local_sync_events(LocalSyncEventOptions::default().wait_seconds(0)?)?;
+    let mut stream = client
+        .local_sync()
+        .subscribe_events(LocalSyncEventOptions::default().wait_seconds(0)?)?;
     assert!(matches!(stream.next().await,
         Some(Ok(LocalSyncEventStreamItem::Event { event, .. })) if event.kind == "initial-event"
     ));
@@ -7287,7 +7876,9 @@ async fn local_sync_new_start_time_warns_before_resuming_after_delivered_unknown
 #[tokio::test]
 async fn local_sync_event_schema_failure_reports_gap_then_terminal_error_without_retry(
 ) -> TestResult {
-    use verysync_sidecar::{EventGapReason, LocalSyncEventOptions, LocalSyncEventStreamItem};
+    use verysync_sidecar::{
+        sync::EventGapReason, sync::LocalSyncEventOptions, sync::LocalSyncEventStreamItem,
+    };
     let status = || Reply::json(serde_json::json!({"myID":ID,"startTime":"boot-a"}));
     let server = ScriptedServer::start(vec![
         Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
@@ -7298,7 +7889,9 @@ async fn local_sync_event_schema_failure_reports_gap_then_terminal_error_without
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let mut stream = client.subscribe_local_sync_events(LocalSyncEventOptions::default())?;
+    let mut stream = client
+        .local_sync()
+        .subscribe_events(LocalSyncEventOptions::default())?;
     assert!(
         matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g)))if g.reason==EventGapReason::BatchUnavailable)
     );
@@ -7320,11 +7913,15 @@ async fn local_sync_event_schema_failure_reports_gap_then_terminal_error_without
 }
 #[tokio::test]
 async fn local_sync_event_observation_change_discards_cross_generation_batch() -> TestResult {
-    use verysync_sidecar::{EventGapReason, LocalSyncEventOptions, LocalSyncEventStreamItem};
+    use verysync_sidecar::{
+        sync::EventGapReason, sync::LocalSyncEventOptions, sync::LocalSyncEventStreamItem,
+    };
     let status = |boot: &str| Reply::json(serde_json::json!({"myID":ID,"startTime":boot}));
     let server=ScriptedServer::start(vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),status("boot-a"),status("boot-a"),status("boot-a"),Reply::json(serde_json::json!({"events":[{"sequence":1,"jobId":"","type":"run_finished","time":"native-time"}],"cursor":1,"reset":false,"missed":false})),status("boot-b")]).await?;
     let client = Client::connect(server.options()?).await?;
-    let mut stream = client.subscribe_local_sync_events(LocalSyncEventOptions::default())?;
+    let mut stream = client
+        .local_sync()
+        .subscribe_events(LocalSyncEventOptions::default())?;
     assert!(
         matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g)))if g.reason==EventGapReason::ObservationChanged&&g.resume_from.last_sequence==0&&g.resume_from.engine_started_at.as_deref()==Some("boot-b"))
     );
@@ -7336,7 +7933,9 @@ async fn local_sync_event_observation_change_discards_cross_generation_batch() -
 #[tokio::test]
 async fn local_sync_control_wrong_operation_never_posts_and_unknown_ack_never_retries() -> TestResult
 {
-    use verysync_sidecar::{LocalSyncJobId, LocalSyncOperationControl, LocalSyncOperationId};
+    use verysync_sidecar::{
+        sync::LocalSyncJobId, sync::LocalSyncOperationControl, sync::LocalSyncOperationId,
+    };
     for wrong in [true, false] {
         let identity = || Reply::json(serde_json::json!({"myID":ID}));
         let mut replies = vec![
@@ -7362,7 +7961,8 @@ async fn local_sync_control_wrong_operation_never_posts_and_unknown_ack_never_re
             "current-operation"
         })?;
         let result = client
-            .control_local_sync_operation(&id, &operation, LocalSyncOperationControl::Stop)
+            .local_sync()
+            .control_operation(&id, &operation, LocalSyncOperationControl::Stop)
             .await;
         if wrong {
             assert!(matches!(result, Err(Error::InvalidConfiguration { .. })));
@@ -7384,7 +7984,9 @@ async fn local_sync_control_wrong_operation_never_posts_and_unknown_ack_never_re
 #[tokio::test]
 async fn local_sync_events_excessive_or_nonmonotonic_batches_fail_without_truncation() -> TestResult
 {
-    use verysync_sidecar::{EventGapReason, LocalSyncEventOptions, LocalSyncEventStreamItem};
+    use verysync_sidecar::{
+        sync::EventGapReason, sync::LocalSyncEventOptions, sync::LocalSyncEventStreamItem,
+    };
     for sequences in [vec![1, 2], vec![2, 1], vec![0]] {
         let status = || Reply::json(serde_json::json!({"myID":ID,"startTime":"boot-a"}));
         let events=sequences.iter().map(|sequence|serde_json::json!({"sequence":sequence,"type":"native-kind","time":"native-time"})).collect::<Vec<_>>();
@@ -7400,8 +8002,9 @@ async fn local_sync_events_excessive_or_nonmonotonic_batches_fail_without_trunca
         ])
         .await?;
         let client = Client::connect(server.options()?).await?;
-        let mut stream =
-            client.subscribe_local_sync_events(LocalSyncEventOptions::default().max_events(1)?)?;
+        let mut stream = client
+            .local_sync()
+            .subscribe_events(LocalSyncEventOptions::default().max_events(1)?)?;
         assert!(
             matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g)))if g.reason==EventGapReason::BatchUnavailable)
         );
@@ -7419,7 +8022,8 @@ async fn local_sync_events_excessive_or_nonmonotonic_batches_fail_without_trunca
 #[tokio::test]
 async fn local_sync_native_reset_and_missed_flags_remain_explicit_when_resuming() -> TestResult {
     use verysync_sidecar::{
-        EventGapReason, LocalSyncEventCursor, LocalSyncEventOptions, LocalSyncEventStreamItem,
+        sync::EventGapReason, sync::LocalSyncEventCursor, sync::LocalSyncEventOptions,
+        sync::LocalSyncEventStreamItem,
     };
     for reset in [true, false] {
         let sequence = if reset { 5 } else { 8 };
@@ -7432,8 +8036,9 @@ async fn local_sync_native_reset_and_missed_flags_remain_explicit_when_resuming(
             engine_started_at: Some("boot-a".into()),
             last_sequence: last,
         };
-        let mut stream =
-            client.subscribe_local_sync_events(LocalSyncEventOptions::default().resume(cursor))?;
+        let mut stream = client
+            .local_sync()
+            .subscribe_events(LocalSyncEventOptions::default().resume(cursor))?;
         assert!(
             matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g)))if g.reason==EventGapReason::ResumedContinuityUnverified)
         );
@@ -7458,7 +8063,8 @@ async fn local_sync_native_reset_and_missed_flags_remain_explicit_when_resuming(
 async fn local_sync_automation_put_reports_normalization_and_preserves_unselected_private_options(
 ) -> TestResult {
     use verysync_sidecar::{
-        LocalSyncCalendarRule, LocalSyncJobId, LocalSyncJobPatch, LocalSyncSchedule,
+        sync::LocalSyncCalendarRule, sync::LocalSyncJobId, sync::LocalSyncJobPatch,
+        sync::LocalSyncSchedule,
     };
     let id = LocalSyncJobId::parse("synthetic-job")?;
     let original = serde_json::json!({"jobId":id.as_str(),"label":"unchanged","sideA":{"fsType":"basic","uri":"/source","transfers":2},"sideB":{"fsType":"sftp","uri":"sftp://private.invalid/root","transfers":4,"password":"retained secret"},"mode":"mirror_a_to_b","enabled":false,"syncOnStartup":false,"deleteExtraneous":false,"watchChanges":false,"watchCheckIntervalMin":10,"scheduleMode":"off","scheduleIntervalSec":0,"futureSetting":{"keep":7}});
@@ -7485,7 +8091,7 @@ async fn local_sync_automation_put_reports_normalization_and_preserves_unselecte
             )?],
             "UTC",
         )?);
-    let result = client.update_local_sync_job(&id, &patch).await?;
+    let result = client.local_sync().update_job(&id, &patch).await?;
     assert!(!result.requested_fields_match);
     assert_eq!(result.configuration.watch_changes, Some(false));
     assert_eq!(result.configuration.schedule_mode.as_deref(), Some("off"));
@@ -7520,7 +8126,7 @@ fn local_sync_repair_job_fixture() -> serde_json::Value {
 #[tokio::test]
 async fn local_sync_repair_refuses_stale_reviewed_settings_active_work_and_non_two_way_baselines(
 ) -> TestResult {
-    use verysync_sidecar::LocalSyncJob;
+    use verysync_sidecar::sync::LocalSyncJob;
     let original = local_sync_repair_job_fixture();
     let expected: LocalSyncJob = serde_json::from_value(original.clone())?;
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
@@ -7537,7 +8143,7 @@ async fn local_sync_repair_refuses_stale_reviewed_settings_active_work_and_non_t
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
-        client.rebuild_local_sync_markers(&expected).await,
+        client.local_sync().rebuild_markers(&expected).await,
         Err(Error::InvalidConfiguration { .. })
     ));
     let requests = server.finish().await?;
@@ -7562,7 +8168,7 @@ async fn local_sync_repair_refuses_stale_reviewed_settings_active_work_and_non_t
         .await?;
         let client = Client::connect(server.options()?).await?;
         assert!(matches!(
-            client.recover_local_sync_baseline(&expected).await,
+            client.local_sync().recover_baseline(&expected).await,
             Err(Error::InvalidConfiguration { .. })
         ));
         let requests = server.finish().await?;
@@ -7575,7 +8181,7 @@ async fn local_sync_repair_refuses_stale_reviewed_settings_active_work_and_non_t
     let server = ScriptedServer::start(vec![version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
-        client.recover_local_sync_baseline(&mirror).await,
+        client.local_sync().recover_baseline(&mirror).await,
         Err(Error::InvalidConfiguration { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
@@ -7584,14 +8190,14 @@ async fn local_sync_repair_refuses_stale_reviewed_settings_active_work_and_non_t
 #[tokio::test]
 async fn local_sync_marker_unknown_ack_is_one_confirmed_snapshot_post_without_retry() -> TestResult
 {
-    use verysync_sidecar::LocalSyncJob;
+    use verysync_sidecar::sync::LocalSyncJob;
     let original = local_sync_repair_job_fixture();
     let expected: LocalSyncJob = serde_json::from_value(original.clone())?;
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
     let server=ScriptedServer::start(vec![Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),identity(),identity(),Reply::json(original.clone()),identity(),Reply::json(serde_json::json!({"jobId":"synthetic-job","state":"error","lastError":"endpoint a: synchronization folder marker missing"})),identity(),Reply::json(serde_json::json!({"unknownAck":true}))]).await?;
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
-        client.rebuild_local_sync_markers(&expected).await,
+        client.local_sync().rebuild_markers(&expected).await,
         Err(Error::MutationOutcomeUnknown { .. })
     ));
     let requests = server.finish().await?;
@@ -7609,7 +8215,7 @@ async fn local_sync_marker_unknown_ack_is_one_confirmed_snapshot_post_without_re
 #[tokio::test]
 async fn local_sync_baseline_wrong_ack_job_or_changed_preview_is_unknown_without_run() -> TestResult
 {
-    use verysync_sidecar::LocalSyncJob;
+    use verysync_sidecar::sync::LocalSyncJob;
     for wrong_job in [true, false] {
         let original = local_sync_repair_job_fixture();
         let expected: LocalSyncJob = serde_json::from_value(original.clone())?;
@@ -7632,7 +8238,7 @@ async fn local_sync_baseline_wrong_ack_job_or_changed_preview_is_unknown_without
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         assert!(matches!(
-            client.recover_local_sync_baseline(&expected).await,
+            client.local_sync().recover_baseline(&expected).await,
             Err(Error::MutationOutcomeUnknown { .. })
         ));
         let requests = server.finish().await?;
@@ -7650,8 +8256,8 @@ async fn local_sync_baseline_wrong_ack_job_or_changed_preview_is_unknown_without
 async fn local_sync_complete_patch_refuses_incompatible_fresh_settings_and_target_syntax(
 ) -> TestResult {
     use verysync_sidecar::{
-        LocalSyncConflictPolicy, LocalSyncJobId, LocalSyncJobPatch, LocalSyncMode, PathStyle,
-        StorageEndpoint, TargetPath,
+        sync::LocalSyncConflictPolicy, sync::LocalSyncJobId, sync::LocalSyncJobPatch,
+        sync::LocalSyncMode, sync::StorageEndpoint, PathStyle, TargetPath,
     };
     let identity = || Reply::json(serde_json::json!({"myID":ID}));
     let version =
@@ -7684,7 +8290,7 @@ async fn local_sync_complete_patch_refuses_incompatible_fresh_settings_and_targe
         .await?;
         let client = Client::connect(server.options()?).await?;
         assert!(matches!(
-            client.update_local_sync_job(&id, &patch).await,
+            client.local_sync().update_job(&id, &patch).await,
             Err(Error::InvalidConfiguration { .. })
         ));
         let requests = server.finish().await?;
@@ -7697,7 +8303,8 @@ async fn local_sync_complete_patch_refuses_incompatible_fresh_settings_and_targe
         StorageEndpoint::local(TargetPath::remote(PathStyle::Windows, r"C:\synthetic\new")?)?;
     assert!(matches!(
         client
-            .update_local_sync_job(&id, &LocalSyncJobPatch::default().side_a(windows))
+            .local_sync()
+            .update_job(&id, &LocalSyncJobPatch::default().side_a(windows))
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
@@ -7708,7 +8315,7 @@ async fn local_sync_complete_patch_refuses_incompatible_fresh_settings_and_targe
 async fn local_sync_endpoint_replacement_keeps_other_secrets_and_known_cleared_ignore_null(
 ) -> TestResult {
     use verysync_sidecar::{
-        LocalSyncJobId, LocalSyncJobPatch, PathStyle, StorageEndpoint, TargetPath,
+        sync::LocalSyncJobId, sync::LocalSyncJobPatch, sync::StorageEndpoint, PathStyle, TargetPath,
     };
     let original = local_sync_repair_job_fixture();
     let mut updated = original.clone();
@@ -7731,7 +8338,8 @@ async fn local_sync_endpoint_replacement_keeps_other_secrets_and_known_cleared_i
     let endpoint = StorageEndpoint::local(TargetPath::remote(PathStyle::Unix, "/new/synthetic")?)?
         .parallel_transfers(3)?;
     let result = client
-        .update_local_sync_job(
+        .local_sync()
+        .update_job(
             &LocalSyncJobId::parse("synthetic-job")?,
             &LocalSyncJobPatch::default()
                 .side_a(endpoint)
@@ -7759,7 +8367,7 @@ async fn local_sync_endpoint_replacement_keeps_other_secrets_and_known_cleared_i
 
 #[tokio::test]
 async fn local_sync_complete_failed_run_is_data_while_error_envelopes_still_fail() -> TestResult {
-    use verysync_sidecar::LocalSyncJobId;
+    use verysync_sidecar::sync::LocalSyncJobId;
     for shape in ["complete", "error-only", "malformed", "wrong-job"] {
         let mut body = serde_json::json!({"id":"native-run","jobId":"job","started":"native-start","finished":"native-finish","count":4,"summary":{"completed":2,"failed":2,"skipped":0},"cancelled":true,"error":format!("synthetic write failed {KEY}")});
         match shape {
@@ -7778,7 +8386,10 @@ async fn local_sync_complete_failed_run_is_data_while_error_envelopes_still_fail
         ])
         .await?;
         let client = Client::connect(server.options()?).await?;
-        let result = client.local_sync_run(&LocalSyncJobId::parse("job")?).await;
+        let result = client
+            .local_sync()
+            .run(&LocalSyncJobId::parse("job")?)
+            .await;
         match shape {
             "complete" => {
                 let run = result?;
@@ -7823,7 +8434,7 @@ async fn native_error_envelopes_require_objects_not_struct_shaped_arrays() -> Te
         ])
         .await?;
         let client = Client::connect(server.options()?).await?;
-        let text = client.core_log_text(None).await?;
+        let text = client.admin().core_log_text(None).await?;
         assert_eq!(text.text, expected);
         assert!(!format!("{text:?}").contains(KEY));
         assert_eq!(server.finish().await?.len(), 4);
@@ -7835,8 +8446,9 @@ async fn native_error_envelopes_require_objects_not_struct_shaped_arrays() -> Te
 async fn delivery_workflow_keeps_one_scan_when_the_receiver_denies_post_write_readback(
 ) -> TestResult {
     use verysync_sidecar::{
-        DeliveryBatch, DeliveryEvidenceSource, DeliveryFile, DeliveryFileOutcome,
-        DeliveryVerification, DeviceId, FolderId, OperationCompletion, OperationOptions,
+        folders::DeliveryBatch, folders::DeliveryEvidenceSource, folders::DeliveryFile,
+        folders::DeliveryFileOutcome, folders::DeliveryVerification, DeviceId, FolderId,
+        OperationCompletion, OperationOptions,
     };
     let receiver_id = ID.replacen('A', "B", 1);
     let version =
@@ -7937,6 +8549,7 @@ async fn delivery_workflow_keeps_one_scan_when_the_receiver_denies_post_write_re
         [(target_id.clone(), FolderId::parse("recipient")?)],
     )?;
     let report = source
+        .sync()
         .scan_delivery_batch_and_verify(
             &batch,
             &[&target],
@@ -7995,7 +8608,8 @@ async fn delivery_workflow_keeps_one_scan_when_the_receiver_denies_post_write_re
 #[tokio::test]
 async fn file_priority_workflow_observes_delayed_queue_change_after_one_post() -> TestResult {
     use verysync_sidecar::{
-        FilePriorityState, FolderId, ListPage, OperationCompletion, OperationOptions, TargetPath,
+        folders::FilePriorityState, sync::ListPage, FolderId, OperationCompletion,
+        OperationOptions, TargetPath,
     };
     let version =
         || Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}));
@@ -8084,6 +8698,7 @@ async fn file_priority_workflow_observes_delayed_queue_change_after_one_post() -
         let receiver = ScriptedServer::start(replies).await?;
         let client = Client::connect(receiver.options()?).await?;
         let report = client
+            .folders()
             .prioritize_file_and_verify(
                 &FolderId::parse("reviewed")?,
                 &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "selected.bin")?,
@@ -8145,7 +8760,8 @@ async fn file_priority_workflow_observes_delayed_queue_change_after_one_post() -
 #[tokio::test]
 async fn verified_download_rejects_native_nonregular_modes_before_creating_output() -> TestResult {
     use verysync_sidecar::{
-        OperationOptions, PathStyle, ResourcePath, ResourceVolumeId, VerifiedDownloadOptions,
+        files::ResourcePath, files::ResourceVolumeId, files::VerifiedDownloadOptions,
+        OperationOptions, PathStyle,
     };
     let private = tempfile::tempdir()?;
     for (name, mode, is_dir) in [
@@ -8168,6 +8784,7 @@ async fn verified_download_rejects_native_nonregular_modes_before_creating_outpu
         let path = ResourcePath::root(ResourceVolumeId::parse("synthetic")?, PathStyle::Unix)
             .child(name)?;
         let result = client
+            .files()
             .download_file_and_verify(
                 &path,
                 &destination,
@@ -8198,7 +8815,8 @@ async fn verified_download_rejects_native_nonregular_modes_before_creating_outpu
 #[ignore = "launched explicitly as a new process by the Local Sync receipt test"]
 async fn s301_private_receipt_observer_child() -> TestResult {
     use verysync_sidecar::{
-        LocalSyncRunOutcome, LocalSyncRunReceipt, LocalSyncWorkflowOptions, OperationOptions,
+        sync::LocalSyncRunOutcome, sync::LocalSyncRunReceipt, sync::LocalSyncWorkflowOptions,
+        OperationOptions,
     };
     let path = std::env::var_os("VERYSYNC_S301_CHILD_RECEIPT").ok_or("no explicit test receipt")?;
     let address = std::env::var("VERYSYNC_S301_CHILD_LOOPBACK")?;
@@ -8210,7 +8828,8 @@ async fn s301_private_receipt_observer_child() -> TestResult {
     assert_eq!(receipt.encode()?, encoded);
     let client = Client::connect(ConnectOptions::new(endpoint, ApiKey::new(KEY)?)).await?;
     let report = client
-        .observe_local_sync_execution(
+        .local_sync()
+        .observe_execution(
             &receipt,
             LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4))),
         )

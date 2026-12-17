@@ -1,6 +1,8 @@
 //! Explicit peer-removal checkpoints and the separate read-only observation.
 use super::*;
-use verysync_sidecar::{ControlOperationReceipt, ControlSubmission, DeviceId};
+use verysync_sidecar::{
+    operation::ControlOperationReceipt, operation::ControlSubmission, DeviceId,
+};
 
 fn version() -> Reply {
     Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}))
@@ -22,8 +24,8 @@ fn record(id: &DeviceId, paused: bool) -> Reply {
 #[tokio::test]
 async fn summary_keeps_acknowledged_delete_distinct_from_denied_readback() -> TestResult {
     use verysync_sidecar::{
-        OperationCompletion, OperationDispatch, OperationNextStep, OperationObservation,
-        OperationReply,
+        operation::OperationDispatch, operation::OperationNextStep,
+        operation::OperationObservation, operation::OperationReply, OperationCompletion,
     };
 
     let peer = peer()?;
@@ -45,7 +47,13 @@ async fn summary_keeps_acknowledged_delete_distinct_from_denied_readback() -> Te
     .await?;
     let client = Client::connect(server.options()?).await?;
     let report = client
-        .execute_device_removal(client.prepare_device_removal(&peer)?)
+        .devices()
+        .execute_removal(
+            client
+                .devices()
+                .prepare_removal(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct)?,
+            None,
+        )
         .await;
     let summary = report.operation_summary();
     assert_eq!(summary.dispatch, OperationDispatch::Dispatched);
@@ -79,7 +87,8 @@ async fn summary_keeps_acknowledged_delete_distinct_from_denied_readback() -> Te
 async fn sdk31_device_diagnostic_distinguishes_native_license_code_from_http_denial() -> TestResult
 {
     use verysync_sidecar::{
-        OperationCompletion, OperationDiagnosticCause, OperationNextStep, OperationReply,
+        operation::OperationDiagnosticCause, operation::OperationNextStep,
+        operation::OperationReply, OperationCompletion,
     };
     let peer = peer()?;
     for (status, body, cause) in [
@@ -110,7 +119,13 @@ async fn sdk31_device_diagnostic_distinguishes_native_license_code_from_http_den
         .await?;
         let client = Client::connect(server.options()?).await?;
         let report = client
-            .execute_device_removal(client.prepare_device_removal(&peer)?)
+            .devices()
+            .execute_removal(
+                client
+                    .devices()
+                    .prepare_removal(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct)?,
+                None,
+            )
             .await;
         let summary = report.operation_summary();
         assert_eq!(
@@ -163,13 +178,21 @@ async fn a_lost_delete_reply_survives_reopen_and_does_not_send_another_delete() 
             .request_timeout(Duration::from_millis(250))?,
     )
     .await?;
-    let prepared = client.prepare_device_removal(&peer)?;
+    let prepared = client
+        .devices()
+        .prepare_removal(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct)?;
     let mut written = Vec::new();
     let report = client
-        .execute_device_removal_persisted(prepared, |receipt| {
-            written.push(receipt);
-            std::future::ready(Ok(()))
-        })
+        .devices()
+        .execute_removal(
+            prepared,
+            Some(&mut |receipt| {
+                Box::pin({
+                    written.push(receipt);
+                    std::future::ready(Ok(()))
+                })
+            }),
+        )
         .await;
     assert_eq!(
         report.receipt.submission(),
@@ -239,8 +262,13 @@ async fn absence_of_disconnect_proof_keeps_acknowledged_pause_and_zero_deletes()
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let prepared = client.prepare_device_disconnect_and_remove(&peer, Duration::from_secs(2))?;
-    let report = client.execute_device_removal(prepared).await;
+    let prepared = client.devices().prepare_removal(
+        &peer,
+        verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
+            timeout: Duration::from_secs(2),
+        },
+    )?;
+    let report = client.devices().execute_removal(prepared, None).await;
     assert!(matches!(
         report.result,
         Err(Error::MutationOutcomeUnknown { .. })
@@ -293,13 +321,24 @@ async fn explicit_removal_checkpoints_pause_then_connection_then_delete() -> Tes
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let prepared = client.prepare_device_disconnect_and_remove(&peer, Duration::from_secs(2))?;
+    let prepared = client.devices().prepare_removal(
+        &peer,
+        verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
+            timeout: Duration::from_secs(2),
+        },
+    )?;
     let mut checkpoints = Vec::new();
     let finished = client
-        .execute_device_removal_persisted(prepared, |receipt| {
-            checkpoints.push(receipt);
-            std::future::ready(Ok(()))
-        })
+        .devices()
+        .execute_removal(
+            prepared,
+            Some(&mut |receipt| {
+                Box::pin({
+                    checkpoints.push(receipt);
+                    std::future::ready(Ok(()))
+                })
+            }),
+        )
         .await;
     assert_eq!(checkpoints.len(), 3);
     assert_eq!(checkpoints[0].submission(), ControlSubmission::Prepared);
@@ -360,8 +399,10 @@ async fn acknowledged_delete_and_failed_readback_are_reported_separately() -> Te
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let prepared = client.prepare_device_removal(&peer)?;
-    let report = client.execute_device_removal(prepared).await;
+    let prepared = client
+        .devices()
+        .prepare_removal(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct)?;
+    let report = client.devices().execute_removal(prepared, None).await;
     assert!(
         matches!(report.result, Err(Error::MutationOutcomeUnknown { source, .. })
         if matches!(*source, Error::Http { .. }))
@@ -398,19 +439,27 @@ async fn rejected_storage_checkpoint_and_target_change_prevent_delete() -> TestR
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
-        let prepared = client.prepare_device_removal(&peer)?;
+        let prepared = client
+            .devices()
+            .prepare_removal(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct)?;
         let report = client
-            .execute_device_removal_persisted(prepared, |receipt| {
-                std::future::ready(
-                    if !changed && receipt.submission() != ControlSubmission::Prepared {
-                        Err(std::io::Error::other(
-                            "private synthetic storage unavailable",
-                        ))
-                    } else {
-                        Ok(())
-                    },
-                )
-            })
+            .devices()
+            .execute_removal(
+                prepared,
+                Some(&mut |receipt| {
+                    Box::pin({
+                        std::future::ready(
+                            if !changed && receipt.submission() != ControlSubmission::Prepared {
+                                Err(std::io::Error::other(
+                                    "private synthetic storage unavailable",
+                                ))
+                            } else {
+                                Ok(())
+                            },
+                        )
+                    })
+                }),
+            )
             .await;
         assert_eq!(report.receipt.submission(), ControlSubmission::NotSubmitted);
         match report.result {
@@ -429,13 +478,9 @@ async fn completed_delete_rejection_keeps_the_legacy_error_and_actual_status() -
     for status in [401, 403] {
         for detailed in [false, true] {
             let mut replies = vec![version(), identity()];
-            if detailed {
-                replies.push(version());
-            }
+            replies.push(version());
             replies.extend([identity(), record(&peer, true)]);
-            if detailed {
-                replies.extend([version(), identity()]);
-            }
+            replies.extend([version(), identity()]);
             replies.push(Reply {
                 status,
                 ..Reply::json(serde_json::json!({}))
@@ -443,12 +488,22 @@ async fn completed_delete_rejection_keeps_the_legacy_error_and_actual_status() -
             let server = ScriptedServer::start(replies).await?;
             let client = Client::connect(server.options()?).await?;
             let error = if detailed {
-                let prepared = client.prepare_device_removal(&peer)?;
-                let outcome = client.execute_device_removal(prepared).await;
+                let prepared = client
+                    .devices()
+                    .prepare_removal(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct)?;
+                let outcome = client.devices().execute_removal(prepared, None).await;
                 assert_eq!(outcome.receipt.response_status(), Some(status));
                 outcome.result.unwrap_err()
             } else {
-                client.remove_device(&peer).await.unwrap_err()
+                client
+                    .devices()
+                    .remove(
+                        &peer,
+                        verysync_sidecar::devices::DeviceRemovalMode::Direct,
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await
+                    .unwrap_err()
             };
             assert!(matches!(
                 (status, error),
@@ -492,9 +547,13 @@ async fn total_deadline_preserves_received_headers_when_delete_body_is_incomplet
     .await?;
     let client =
         Client::connect(server.options()?.request_timeout(Duration::from_secs(5))?).await?;
-    let operation =
-        client.prepare_device_disconnect_and_remove(&peer, Duration::from_millis(600))?;
-    let task = client.execute_device_removal(operation);
+    let operation = client.devices().prepare_removal(
+        &peer,
+        verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
+            timeout: Duration::from_millis(600),
+        },
+    )?;
+    let task = client.devices().execute_removal(operation, None);
     tokio::pin!(task);
     tokio::select! {
         result = &mut task => panic!("deadline before fixture sent headers: {result:?}"),
@@ -542,8 +601,13 @@ async fn reconnected_peer_during_checkpoint_never_reaches_delete() -> TestResult
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let operation = client.prepare_device_disconnect_and_remove(&peer, Duration::from_secs(3))?;
-    let report = client.execute_device_removal(operation).await;
+    let operation = client.devices().prepare_removal(
+        &peer,
+        verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
+            timeout: Duration::from_secs(3),
+        },
+    )?;
+    let report = client.devices().execute_removal(operation, None).await;
     assert!(matches!(report.result, Err(Error::ConfigurationChanged)));
     assert_eq!(report.receipt.submission(), ControlSubmission::NotSubmitted);
     assert!(
@@ -563,7 +627,9 @@ async fn reconnected_peer_during_checkpoint_never_reaches_delete() -> TestResult
 
 #[tokio::test]
 async fn sdk311_device_removal_attributes_denials_to_the_actual_request() -> TestResult {
-    use verysync_sidecar::{OperationDispatch, OperationNextStep, OperationReply};
+    use verysync_sidecar::{
+        operation::OperationDispatch, operation::OperationNextStep, operation::OperationReply,
+    };
 
     let peer = peer()?;
     for (case, explicit, stage) in [
@@ -593,11 +659,18 @@ async fn sdk311_device_removal_attributes_denials_to_the_actual_request() -> Tes
         let server = ScriptedServer::watch_for_extra_requests(replies, wait_for_client).await?;
         let client = Client::connect(server.options()?).await?;
         let prepared = if explicit {
-            client.prepare_device_disconnect_and_remove(&peer, Duration::from_secs(5))?
+            client.devices().prepare_removal(
+                &peer,
+                verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
+                    timeout: Duration::from_secs(5),
+                },
+            )?
         } else {
-            client.prepare_device_removal(&peer)?
+            client
+                .devices()
+                .prepare_removal(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct)?
         };
-        let report = client.execute_device_removal(prepared).await;
+        let report = client.devices().execute_removal(prepared, None).await;
         let summary = report.operation_summary();
         let next = if matches!(case, "delete" | "pause-write") {
             OperationNextStep::CheckWriteAccess
@@ -700,8 +773,8 @@ async fn sdk311_download_distinguishes_origin_refusal_local_conflict_and_publish
 ) -> TestResult {
     use sha2::{Digest, Sha256};
     use verysync_sidecar::{
-        OperationNextStep, OperationOptions, PathStyle, ResourcePath, ResourceVolumeId,
-        VerifiedDownloadOptions,
+        files::ResourcePath, files::ResourceVolumeId, files::VerifiedDownloadOptions,
+        operation::OperationNextStep, OperationOptions, PathStyle,
     };
 
     let data = b"controlled verified download";
@@ -808,6 +881,7 @@ async fn sdk311_download_distinguishes_origin_refusal_local_conflict_and_publish
             VerifiedDownloadOptions::new(1024, OperationOptions::new(Duration::from_secs(5)))
                 .resume_once();
         let report = client
+            .files()
             .download_file_and_verify(&resource, &destination, opts)
             .await?;
         let summary = report.operation_summary();
@@ -919,7 +993,10 @@ fn download_stage_directory(parent: &std::path::Path) -> TestResult<std::path::P
 #[test]
 fn sdk311_navigation_declarations_compile_through_the_public_crate() {
     use std::{future::Future, path::PathBuf};
-    use verysync_sidecar::{EventOptions, EventSubscription, LocalApiClient, StateBackup};
+    use verysync_sidecar::{
+        local_api::LocalApiClient, managed::StateBackup, sync::EventOptions,
+        sync::EventSubscription,
+    };
 
     fn require_future<T>(_: impl Future<Output = verysync_sidecar::Result<T>>) {}
     fn verify_types(local: &LocalApiClient, folder: PathBuf, checksum: [u8; 32]) {

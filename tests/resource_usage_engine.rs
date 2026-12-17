@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use verysync_sidecar::{ManagedInstance, ResourceTransferOptions};
+use verysync_sidecar::{files::ResourceTransferOptions, ManagedInstance};
 
 async fn wait_for_sampler(path: &std::path::Path, nonce: &str) -> TestResult {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -60,7 +60,7 @@ async fn explicit_native_resource_workload() -> TestResult {
     let mut core = ManagedInstance::start(options(&state)?).await?;
     let identity = core.client().instance().device_id.clone();
     let config = std::fs::read(state.join("setting.dat"))?;
-    let volumes = core.client().resource_volumes().await?;
+    let volumes = core.client().files().resource_volumes().await?;
     let (profile, remote, _) = resource_fixture::owned_base(&core, &volumes)?;
     let mut expected = Vec::new();
     let mut pattern = Vec::new();
@@ -79,6 +79,7 @@ async fn explicit_native_resource_workload() -> TestResult {
     let warm_output = root.join("warm-output.bin");
     let receipt = core
         .client()
+        .files()
         .download_resource(
             &remote.clone().child("resource-warm.bin")?,
             &warm_output,
@@ -119,6 +120,7 @@ async fn explicit_native_resource_workload() -> TestResult {
                 for (index, (name, hash)) in expected.iter().enumerate() {
                     let receipt = core
                         .client()
+                        .files()
                         .download_resource(&remote.clone().child(name)?, &output, None, &limits)
                         .await?;
                     assert_eq!((receipt.bytes, receipt.sha256), (bytes, *hash));
@@ -157,7 +159,12 @@ async fn explicit_native_resource_workload() -> TestResult {
     }
     assert_eq!(core.client().system_status().await?.device_id, identity);
     assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     event(
         &mut journal,

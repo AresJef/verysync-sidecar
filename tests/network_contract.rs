@@ -1,9 +1,14 @@
 //! Forward-compatible network snapshots, separate from native effects.
-use verysync_sidecar::{ConnectionSnapshot, DiscoveryRecord, PeerConnectionType};
+use verysync_sidecar::{
+    network::ConnectionSnapshot, network::DiscoveryRecord, network::PeerConnectionType,
+};
 
 #[test]
 fn disabled_relay_and_unknown_probe_keep_missing_state_and_private_values() {
-    use verysync_sidecar::{RelayProbe, RelayProbeResult, RelayServerPatch, RelayServerStatus};
+    use verysync_sidecar::{
+        network::RelayProbe, network::RelayProbeResult, network::RelayServerPatch,
+        network::RelayServerStatus,
+    };
     let disabled: RelayServerStatus =
         serde_json::from_value(serde_json::json!({"enabled":false})).unwrap();
     assert!(

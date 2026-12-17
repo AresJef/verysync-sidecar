@@ -6,7 +6,9 @@ use std::{
     io::{self, Write},
     time::{Duration, Instant},
 };
-use verysync_sidecar::{ManagedInstance, RawMethod, RawRequest, RequestEffect, ResourceChecksum};
+use verysync_sidecar::{
+    files::ResourceChecksum, raw::RawMethod, raw::RawRequest, raw::RequestEffect, ManagedInstance,
+};
 
 #[tokio::test]
 async fn native_version_binding_for_single_file_resume() -> TestResult {
@@ -23,7 +25,7 @@ async fn native_version_binding_for_single_file_resume() -> TestResult {
         let resource = volume.clone().child(name)?;
         let first_sum = core
             .client()
-            .resource_checksum(&resource, ResourceChecksum::Sha256)
+            .files().resource_checksum(&resource, ResourceChecksum::Sha256)
             .await?;
         let mut route = vec!["rest", "f", "api", "raw", volume.volume().as_str()];
         for piece in relative.components() {
@@ -47,7 +49,7 @@ async fn native_version_binding_for_single_file_resume() -> TestResult {
         fs::rename(&same_path, &path)?;
         let second_sum = core
             .client()
-            .resource_checksum(&resource, ResourceChecksum::Sha256)
+            .files().resource_checksum(&resource, ResourceChecksum::Sha256)
             .await?;
         let changed = core.client().raw_request(&read).await?;
         let wrong_validator = read
@@ -77,7 +79,12 @@ async fn native_version_binding_for_single_file_resume() -> TestResult {
         }))
     }
     .await;
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     let probe = probe?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced);
     assert_eq!(probe["full_original_exact"], true);
@@ -92,7 +99,7 @@ async fn native_version_binding_for_single_file_resume() -> TestResult {
     Ok(())
 }
 
-fn header(response: &verysync_sidecar::RawResponse, wanted: &str) -> Option<String> {
+fn header(response: &verysync_sidecar::raw::RawResponse, wanted: &str) -> Option<String> {
     response.headers().find_map(|(name, bytes)| {
         name.eq_ignore_ascii_case(wanted)
             .then(|| String::from_utf8_lossy(bytes).into_owned())
@@ -126,13 +133,14 @@ async fn native_resume_qualification_large_source_exposes_stable_digest_with_bou
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let resource = base.child("synthetic-resume-large.bin")?;
-        let metadata = core.client().resource_info(&resource).await?;
+        let metadata = core.client().files().resource_info(&resource).await?;
         assert!(!metadata.is_dir && metadata.size == total);
         let mut checksum_us = Vec::new();
         for _ in 0..3 {
             let start = Instant::now();
             let reading = core
                 .client()
+                .files()
                 .resource_checksum(&resource, ResourceChecksum::Sha256)
                 .await?;
             checksum_us.push(start.elapsed().as_micros());
@@ -142,11 +150,12 @@ async fn native_resume_qualification_large_source_exposes_stable_digest_with_bou
         let start = Instant::now();
         let fetched = core
             .client()
+            .files()
             .download_resource(
                 &resource,
                 &destination,
                 None,
-                &verysync_sidecar::ResourceTransferOptions {
+                &verysync_sidecar::files::ResourceTransferOptions {
                     max_bytes: total,
                     deadline: Duration::from_secs(25),
                 },
@@ -169,7 +178,12 @@ async fn native_resume_qualification_large_source_exposes_stable_digest_with_bou
         }))
     }
     .await;
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced);
     println!("Native large source qualification: {}", result?);
     Ok(())

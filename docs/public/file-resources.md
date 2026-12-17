@@ -1,7 +1,7 @@
 # File-manager volumes and resource reads
 
 The file manager uses its own `ResourceVolumeId`, independent of synchronization
-folder IDs. `Client::resource_volumes` reads actual mounted volumes and preserves
+folder IDs. `client.files().resource_volumes` reads actual mounted volumes and preserves
 their backend kind, display name and locator. A locator may be a target native
 filesystem path or storage-backend address. It is never opened automatically
 on the controller. Errors and unknown schemas are not converted to empty lists.
@@ -17,12 +17,12 @@ URL components are encoded once, retaining literal percent signs and Unicode.
 
 ```rust,no_run
 # async fn inspect(client: &verysync_sidecar::Client,
-#     volume: verysync_sidecar::ResourceVolumeId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{PathStyle, ResourceChecksum, ResourcePath, TargetPath};
+#     volume: verysync_sidecar::files::ResourceVolumeId) -> verysync_sidecar::Result<()> {
+use verysync_sidecar::{PathStyle, files::ResourceChecksum, files::ResourcePath, TargetPath};
 let relative = TargetPath::remote(PathStyle::Unix, "reports/二 空格 %.txt")?;
 let path = ResourcePath::relative(volume, &relative)?;
-let metadata = client.resource_info(&path).await?;
-let sha = client.resource_checksum(&path, ResourceChecksum::Sha256).await?;
+let metadata = client.files().resource_info(&path).await?;
+let sha = client.files().resource_checksum(&path, ResourceChecksum::Sha256).await?;
 assert_eq!(sha.len(), 64);
 # let _ = metadata;
 # Ok(())
@@ -35,25 +35,25 @@ guards do not establish a filesystem jail: server mounts, permissions, symbolic
 links and external writers remain target-side concerns. Do not use returned
 names or locators as trusted local output paths.
 
-`resource_info` returns native size/mode snapshots, the original timestamp
+`files().resource_info` returns native size/mode snapshots, the original timestamp
 string, directory entries, optional inline text and retained unknown metadata.
 Missing/null `items` is distinct from an actual empty directory. File responses
 can include text, so the management response-byte limit also applies to content.
 An oversized or malformed response is an error. Reads never write controller
 files, follow a redirect or silently retry a state-changing action.
 
-`resource_checksum` requests MD5, SHA-1, SHA-256 or SHA-512 from the engine and
+`files().resource_checksum` requests MD5, SHA-1, SHA-256 or SHA-512 from the engine and
 requires the selected digest's actual hexadecimal length. MD5/SHA-1 remain
 compatibility checksums. Digest snapshots do not authenticate an external
 writer or establish that synchronization/transfer completed. Missing digests
 retain the bounded private response diagnostic and are not empty successes.
 Metadata/path Debug output omits names, content and private mount information.
 
-`resource_file_state` reads one regular file's reported length and full
+`files().resource_file_state` reads one regular file's reported length and full
 SHA-256. A native 404 records absence. Read permission errors and malformed
 digests remain errors.
 
-`resource_thumbnail` reads the native `inline=true` preview and returns its
+`files().resource_thumbnail` reads the native `inline=true` preview and returns its
 actual image Content-Type and complete bounded bytes in `ResourcePreview`.
 Empty responses and responses not advertised as image content are errors.
 The SDK does not decode or resize images itself. The engine may populate its
@@ -62,11 +62,11 @@ conditions; no fixed output dimensions are promised.
 
 ```rust,no_run
 # async fn preview(client: &verysync_sidecar::Client,
-#     volume: verysync_sidecar::ResourceVolumeId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{PathStyle, ResourcePath, TargetPath};
+#     volume: verysync_sidecar::files::ResourceVolumeId) -> verysync_sidecar::Result<()> {
+use verysync_sidecar::{PathStyle, files::ResourcePath, TargetPath};
 let input = TargetPath::remote(PathStyle::Unix, "images/sample.png")?;
 let path = ResourcePath::relative(volume, &input)?;
-let preview = client.resource_thumbnail(&path).await?;
+let preview = client.files().resource_thumbnail(&path).await?;
 assert!(preview.media_type().starts_with("image/"));
 let bytes = preview.body_bytes(); // Private image content; do not log blindly.
 # let _ = bytes;

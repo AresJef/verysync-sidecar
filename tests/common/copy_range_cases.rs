@@ -6,7 +6,11 @@ use std::{
     path::Path,
     time::Duration,
 };
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    devices::CreateDeviceOptions, devices::DevicePatch, folders::CopyRangeMethod,
+    folders::FolderAdvancedPatch, folders::FolderScanPatch, folders::FolderState,
+    folders::JoinFolderOptions, network::DeviceTransport, *,
+};
 
 const FILE_LEN: usize = 8 * 1024 * 1024;
 const CHANGED_LEN: usize = 128 * 1024;
@@ -25,7 +29,7 @@ fn sample(mut value: u64) -> Vec<u8> {
 }
 
 async fn peer_counter(client: &Client, peer: &DeviceId) -> TestResult<Option<(String, u64)>> {
-    let mut snapshot = client.connections().await?;
+    let mut snapshot = client.network().connections().await?;
     Ok(snapshot.connections.remove(peer).and_then(|live| {
         let start = live.started_at?;
         if !live.connected || start.is_empty() || start == "0001-01-01T00:00:00Z" {
@@ -45,7 +49,7 @@ async fn receive_exact(
         loop {
             if path.is_file()
                 && fs::read(path)? == expected
-                && client.folder_status(folder).await?.state == Some(FolderState::Idle)
+                && client.folders().status(folder).await?.state == Some(FolderState::Idle)
             {
                 return TestResult::Ok(());
             }
@@ -79,7 +83,8 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
             .addresses(vec![endpoint])
             .allowed_transports(vec![DeviceTransport::Tcp]);
         client
-            .create_device(&CreateDeviceOptions::new(peer.clone()).settings(settings))
+            .devices()
+            .create(&CreateDeviceOptions::new(peer.clone()).settings(settings))
             .await?;
     }
     let mut receipts = Vec::new();
@@ -97,31 +102,36 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         fs::create_dir(&to)?;
         let source = from.join(PAYLOAD);
         let destination = to.join(PAYLOAD);
-        let keys = sender.client().generate_share().await?;
+        let keys = sender.client().folders().generate_share().await?;
         let left = sender
             .client()
+            .folders()
             .validate_share_key(&keys.read_write_key)
             .await?;
         let right = receiver
             .client()
+            .folders()
             .validate_share_key(&keys.read_write_key)
             .await?;
         let source_folder = sender
             .client()
-            .join_folder(&JoinFolderOptions::new(left, TargetPath::local(&from)).paused(true))
+            .folders()
+            .join(&JoinFolderOptions::new(left, TargetPath::local(&from)).paused(true))
             .await?
             .configuration
             .id;
         let destination_folder = receiver
             .client()
-            .join_folder(&JoinFolderOptions::new(right, TargetPath::local(&to)).paused(true))
+            .folders()
+            .join(&JoinFolderOptions::new(right, TargetPath::local(&to)).paused(true))
             .await?
             .configuration
             .id;
         assert!(
             sender
                 .client()
-                .update_folder_scan_configuration(
+                .sync()
+                .update_scan_configuration(
                     &source_folder,
                     &FolderScanPatch::default()
                         .watcher(false)
@@ -132,7 +142,8 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         );
         let update = receiver
             .client()
-            .update_folder_advanced_configuration(
+            .folders()
+            .update_advanced_configuration(
                 &destination_folder,
                 &FolderAdvancedPatch::default()
                     .copy_range_method(method.clone())
@@ -143,14 +154,24 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         assert_eq!(update.configuration.copy_range_method, Some(method));
         sender
             .client()
-            .share_folder_with(&source_folder, &receiver_id)
+            .folders()
+            .share_with(&source_folder, &receiver_id)
             .await?;
         receiver
             .client()
-            .share_folder_with(&destination_folder, &sender_id)
+            .folders()
+            .share_with(&destination_folder, &sender_id)
             .await?;
-        sender.client().resume_folder(&source_folder).await?;
-        receiver.client().resume_folder(&destination_folder).await?;
+        sender
+            .client()
+            .folders()
+            .set_paused(&source_folder, false)
+            .await?;
+        receiver
+            .client()
+            .folders()
+            .set_paused(&destination_folder, false)
+            .await?;
 
         // Folder changes can reconnect the direct peer. Wait for the native generation
         // and counter before introducing any fixture bytes to this folder.
@@ -167,6 +188,7 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         fs::write(&source, &data)?;
         sender
             .client()
+            .sync()
             .request_scan_subpaths(&source_folder, &[TargetPath::local(PAYLOAD)])
             .await?;
         receive_exact(receiver.client(), &destination_folder, &destination, &data).await?;
@@ -185,6 +207,7 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         }
         sender
             .client()
+            .sync()
             .request_scan_subpaths(&source_folder, &[TargetPath::local(PAYLOAD)])
             .await?;
         receive_exact(receiver.client(), &destination_folder, &destination, &data).await?;
@@ -217,7 +240,12 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         receiver_id
     );
     for core in [&mut sender, &mut receiver] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     fs::remove_dir_all(&root)?;

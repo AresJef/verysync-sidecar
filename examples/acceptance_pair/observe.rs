@@ -5,9 +5,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, DeviceId, ManagementEndpoint, PathStyle, PeerConnection,
-    PeerConnectionType, ResourcePath, ResourceTransferOptions, ResourceVolumeId, TargetPath,
-    BASELINE_ENGINE_VERSION,
+    files::ResourcePath, files::ResourceTransferOptions, files::ResourceVolumeId,
+    network::PeerConnection, network::PeerConnectionType, ApiKey, Client, ConnectOptions, DeviceId,
+    ManagementEndpoint, PathStyle, TargetPath, BASELINE_ENGINE_VERSION,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -209,6 +209,7 @@ async fn fetch(
         deadline: Duration::from_secs(30),
     };
     let got = client
+        .files()
         .download_resource(resource, destination, None, &options)
         .await?;
     let saved = tokio::fs::read(destination).await?;
@@ -253,7 +254,7 @@ pub async fn run(path: &Path) -> Result<PairEvidence> {
                 .expected_device_id(receiver_id.clone())
         ),
     )?;
-    let (asnap, bsnap) = tokio::try_join!(a.connections(), b.connections())?;
+    let (asnap, bsnap) = tokio::try_join!(a.network().connections(), b.network().connections())?;
     let a_peer = peer(
         sender,
         asnap

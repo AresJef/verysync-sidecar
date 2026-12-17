@@ -2,9 +2,10 @@
 use super::{associate, connected, options, private_tcp, received, TestResult};
 use std::{fs, path::PathBuf, time::Duration};
 use verysync_sidecar::{
-    Client, DeviceAdvancedPatch, DeviceId, DevicePatch, DeviceTransport, FolderId,
-    FolderIntroductionChange, FolderIntroductionObservationError, FolderIntroductionReadStage,
-    JoinFolderOptions, ManagedInstance, OperationOptions, TargetPath,
+    devices::DeviceAdvancedPatch, devices::DevicePatch, folders::FolderIntroductionChange,
+    folders::FolderIntroductionObservationError, folders::FolderIntroductionReadStage,
+    folders::JoinFolderOptions, network::DeviceTransport, Client, DeviceId, FolderId,
+    ManagedInstance, OperationOptions, TargetPath,
 };
 
 async fn set_introducer(client: &Client, via: &DeviceId, trusted: bool, keep: bool) -> TestResult {
@@ -13,7 +14,7 @@ async fn set_introducer(client: &Client, via: &DeviceId, trusted: bool, keep: bo
             .introducer(trusted)
             .skip_introduction_removals(keep),
     )?;
-    let update = client.update_device(via, &patch).await?;
+    let update = client.devices().update(via, &patch).await?;
     assert!(update.requested_fields_match);
     let actual = update.configuration.advanced_configuration()?;
     assert_eq!(actual.introducer, Some(trusted));
@@ -27,6 +28,7 @@ async fn wait_for_disconnect(links: &[(&Client, &DeviceId)]) -> TestResult {
             let mut any_connected = false;
             for (client, peer) in links {
                 any_connected |= client
+                    .network()
                     .connections()
                     .await?
                     .connections
@@ -43,10 +45,24 @@ async fn wait_for_disconnect(links: &[(&Client, &DeviceId)]) -> TestResult {
 }
 
 async fn reconnect(client: &Client, via: &DeviceId, other: &Client, own: &DeviceId) -> TestResult {
-    assert!(client.pause_device(via).await?.configuration.paused);
+    assert!(
+        client
+            .devices()
+            .set_paused(via, true)
+            .await?
+            .configuration
+            .paused
+    );
     eprintln!("native introducer reconnect: waiting for both peers to observe the disconnect");
     wait_for_disconnect(&[(client, via), (other, own)]).await?;
-    assert!(!client.resume_device(via).await?.configuration.paused);
+    assert!(
+        !client
+            .devices()
+            .set_paused(via, false)
+            .await?
+            .configuration
+            .paused
+    );
     eprintln!("native introducer reconnect: waiting for both peers to observe a new connection");
     tokio::try_join!(connected(client, via), connected(other, own))?;
     println!("native introducer reconnect: both authenticated TCP peer observations agree");
@@ -58,7 +74,14 @@ async fn restart_receiver(
     original_id: &DeviceId,
     via: &DeviceId,
 ) -> TestResult {
-    receiver.restart(Duration::from_secs(20)).await?;
+    receiver
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(20)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
     assert_eq!(&receiver.client().instance().device_id, original_id);
     connected(receiver.client(), via).await?;
     Ok(())
@@ -71,7 +94,8 @@ async fn introduction(
     introduced: &DeviceId,
 ) -> Result<[bool; 3], FolderIntroductionObservationError> {
     let report = client
-        .observe_folder_introduction_detailed(
+        .folders()
+        .observe_introduction(
             folder,
             via,
             introduced,
@@ -193,7 +217,7 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
     let introducer_address = private_tcp(introducer.client()).await?;
     let third_address = private_tcp(third.client()).await?;
     let follow_withdrawal = !keep && !probe_direct_data;
-    let key = introducer.client().generate_share().await?;
+    let key = introducer.client().folders().generate_share().await?;
     let receiver_path = root.join("received");
     let source_path = root.join("source");
     let third_path = root.join("third");
@@ -206,11 +230,13 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         fs::create_dir(path)?;
         let code = node
             .client()
+            .folders()
             .validate_share_key(&key.read_write_key)
             .await?;
         let joined = node
             .client()
-            .join_folder(&JoinFolderOptions::new(code, TargetPath::local(path)).paused(true))
+            .folders()
+            .join(&JoinFolderOptions::new(code, TargetPath::local(path)).paused(true))
             .await?;
         folders.push(joined.configuration.id);
     }
@@ -257,7 +283,7 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         (&introducer, source_folder),
         (&third, third_folder),
     ] {
-        node.client().resume_folder(directory).await?;
+        node.client().folders().set_paused(directory, false).await?;
     }
     for (node, peer) in [
         (&receiver, &introducer_id),
@@ -268,7 +294,8 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         assert!(
             !node
                 .client()
-                .resume_device(peer)
+                .devices()
+                .set_paused(peer, false)
                 .await?
                 .configuration
                 .paused
@@ -349,6 +376,7 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         if third
             .client()
             .devices()
+            .list()
             .await?
             .iter()
             .any(|peer| peer.device_id == receiver_id)
@@ -356,14 +384,16 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
             assert!(
                 third
                     .client()
-                    .share_folder_with(third_folder, &receiver_id)
+                    .folders()
+                    .share_with(third_folder, &receiver_id)
                     .await?
                     .association_present
             );
             assert!(
                 !third
                     .client()
-                    .resume_device(&receiver_id)
+                    .devices()
+                    .set_paused(&receiver_id, false)
                     .await?
                     .configuration
                     .paused
@@ -373,7 +403,8 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         }
         let update = receiver
             .client()
-            .update_device(
+            .devices()
+            .update(
                 &third_id,
                 &DevicePatch::default()
                     .addresses(vec![third_address.clone()])
@@ -394,8 +425,19 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         );
         eprintln!("native introducer phase: observe receiver dialing the introduced peer");
         connected(receiver.client(), &third_id).await?;
-        introducer.client().pause_folder(source_folder).await?;
-        assert!(introducer.client().folder(source_folder).await?.paused);
+        introducer
+            .client()
+            .folders()
+            .set_paused(source_folder, true)
+            .await?;
+        assert!(
+            introducer
+                .client()
+                .folders()
+                .get(source_folder)
+                .await?
+                .paused
+        );
         let direct = (
             PathBuf::from("introduced-peer-direct.bin"),
             b"direct data from owned introduced peer".repeat(2048),
@@ -403,6 +445,7 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         fs::write(third_path.join(&direct.0), &direct.1)?;
         third
             .client()
+            .sync()
             .request_scan_subpaths(third_folder, &[TargetPath::local(&direct.0)])
             .await?;
         let mut expected = samples.clone();
@@ -422,7 +465,8 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
     } else if after == [true; 3] {
         let change = introducer
             .client()
-            .unshare_folder_from(source_folder, &third_id)
+            .folders()
+            .unshare_from(source_folder, &third_id)
             .await?;
         assert!(!change.association_present);
         if keep {
@@ -431,7 +475,8 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
             restart_receiver(&mut receiver, &receiver_id, &introducer_id).await?;
             let actual = receiver
                 .client()
-                .device(&introducer_id)
+                .devices()
+                .get(&introducer_id)
                 .await?
                 .advanced_configuration()?;
             assert_eq!(actual.introducer, Some(true));
@@ -443,6 +488,7 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
             fs::write(source_path.join(&fresh.0), &fresh.1)?;
             introducer
                 .client()
+                .sync()
                 .request_scan_subpaths(source_folder, &[TargetPath::local(&fresh.0)])
                 .await?;
             samples.push(fresh);
@@ -519,7 +565,14 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         // links before requiring a normal exit from each independently owned node.
         eprintln!("native introducer shutdown: pause the verified fixture links");
         for &(client, peer) in &peers {
-            assert!(client.pause_device(peer).await?.configuration.paused);
+            assert!(
+                client
+                    .devices()
+                    .set_paused(peer, true)
+                    .await?
+                    .configuration
+                    .paused
+            );
         }
         wait_for_disconnect(&peers).await?;
         eprintln!("native introducer shutdown: fixture links confirmed disconnected");
@@ -530,7 +583,12 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         ("third", &mut third),
     ] {
         eprintln!("native introducer shutdown: requesting normal exit for {role}");
-        let stop = node.shutdown(Duration::from_secs(10)).await?;
+        let stop = node
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(
             stop.code == Some(0) && stop.tree_stopped && stop.state_released && !stop.forced,
             "{role} did not complete normal shutdown: {stop:?}"

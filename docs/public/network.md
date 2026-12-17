@@ -6,36 +6,34 @@ listener to see where it is accepting connections, check discovery to see
 which peers it found, and verify the expected peer and files separately to
 confirm a transfer.
 
-`network_configuration` reads listener, discovery, reconnection and reported
+`network().network_configuration` reads listener, discovery, reconnection and reported
 connection-limit settings.
-`update_network_configuration` sends only the fields explicitly selected by a
+`admin().change_preferences` sends only the fields explicitly selected by a
 `NetworkPatch`, checks the instance identity before writing, and reads back the
 configuration. Client clones serialize mutations. Independent configuration
-writers must coordinate their updates. A failed readback after a write produces
-`MutationOutcomeUnknown`; the library does not retry the mutation.
+writers must coordinate their updates. After a failed readback, inspect `observation_error` alongside `original`.
+The SDK does not retry the mutation.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::NetworkPatch;
-let update = client.update_network_configuration(
-    &NetworkPatch::default()
+use verysync_sidecar::network::NetworkPatch;
+let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::Network(&NetworkPatch::default()
         .global_discovery(false)
         .local_discovery(false)
         .connection_limit_max(8)
         .connection_limit_enough(0)
-        .reconnection_interval_seconds(5)
-).await?;
-assert!(update.requested_fields_match);
-let listeners = client.listener_status().await?;
-let connections = client.connections().await?;
-let cache = client.discovery_cache().await?;
+        .reconnection_interval_seconds(5)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+assert!(update.completion().eq(&verysync_sidecar::OperationCompletion::Completed));
+let listeners = client.network().listener_status().await?;
+let connections = client.network().connections().await?;
+let cache = client.network().discovery_cache().await?;
 # let _ = (listeners, connections, cache);
 # Ok(()) }
 ```
 
 Matching configuration is a settings receipt. Listener addresses and errors,
 discovered candidate addresses, connected peer flags and file synchronization
-are separate observations. `connections` preserves an absent peer separately
+are separate observations. `network().connections` preserves an absent peer separately
 from a present disconnected record. Missing byte counters remain `None`.
 Unrecognized connection and transport labels are retained on reads; typed
 device writes reject unknown transport labels. `DevicePatch::allowed_transports`
@@ -79,9 +77,9 @@ connect within twenty seconds, including a single-connection-per-pair trial.
 Those failures remain recorded. Further hot-change and dialing-scheduler
 semantics are unverified; use actual connection snapshots for runtime state.
 
-`discovery_cache` reads records with candidate `addresses` and retained unknown
+`network().discovery_cache` reads records with candidate `addresses` and retained unknown
 metadata. It does not start a query, enable discovery or establish connectivity.
-Cache keys remain upstream strings. `listener_status` includes upstream external
+Cache keys remain upstream strings. `network().listener_status` includes upstream external
 address reports; these are not independent evidence of WAN reachability.
 Debug formatting omits address values and unmodeled metadata from record types.
 
@@ -108,7 +106,7 @@ specialist fixture; see [official tracker validation](https://github.com/AresJef
 They remain separate from private-peer networking and cross-WAN acceptance.
 
 
-Use `change_preferences_and_verify` with `PreferenceChange::Network`,
+Use `admin().change_preferences` with `PreferenceChange::Network`,
 `Transport`, or `Bandwidth` to see which requested fields the original
 instance currently reports. Its live readings describe the native listeners,
 connections, discovery cache, tracker, or NAT status for that scope. To confirm

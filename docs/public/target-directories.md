@@ -8,12 +8,12 @@ entry and what remains when you clean up.
 These helpers use the engine's native directory picker, independently of
 file-manager volumes and synchronization-folder registrations:
 
-- `target_directory_locations()` reads its starting locations and localized
+- `admin().target_directory_locations()` reads its starting locations and localized
   display titles. The native route is spelled `system/storeages`.
-- `target_directories(path)` lists child directories using the verified `d`
+- `admin().target_directories(path)` lists child directories using the verified `d`
   filter. Native error statuses, missing directories and file paths return an
   error, including when the HTTP status itself is 200.
-- `create_target_directory(path)` explicitly requests directory creation, then
+- `admin().create_target_directory(path)` explicitly requests directory creation, then
   reads the requested path as a directory. Existing directories are accepted;
   existing files are preserved and produce an error. It registers no sync folder
   and opens no desktop window. Native errors or failed readback after the POST
@@ -27,8 +27,8 @@ use verysync_sidecar::TargetPath;
 
 // For a local engine, construct paths with the host's native Path operations.
 let path = TargetPath::local(Path::new("synthetic-parent").join("selected-child"));
-let created = client.create_target_directory(&path).await?;
-let entries = client.target_directories(&path).await?;
+let created = client.admin().create_target_directory(&path).await?;
+let entries = client.admin().target_directories(&path).await?;
 # let _ = (created, entries);
 # Ok(()) }
 ```
@@ -47,13 +47,13 @@ Directory reads do not establish permission to write, synchronization progress,
 or the state of another backend. Native creation readback establishes a directory
 observation at that moment; external writers can still change it later.
 
-`native_system_paths()` reads the connected program's actual configuration,
+`admin().native_system_paths()` reads the connected program's actual configuration,
 data, profile, configuration-file and database locations as `TargetPath` values.
 Other native entries remain exact strings: `logFile` can be `-` for standard
 output, and audit/panic filenames can contain native timestamp templates.
 The SDK neither expands these values nor treats them as controller paths.
 
-`request_folder_temporary_cleanup(folder)` explicitly invokes the registered
+`admin().request_folder_temporary_cleanup(folder)` explicitly invokes the registered
 native folder runner's cleanup. In the fixed program it targets
 `.verysync/*.tmp` and `.verysync/*.sess`. Matching directories and their contents
 can be removed recursively. Nonmatching nested directories, ordinary `.tmp`
@@ -64,8 +64,8 @@ the request even while the folder remains configured.
 
 ```no_run
 # async fn cleanup_temporary_files(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-let locations = client.native_system_paths().await?;
-let receipt = client.request_folder_temporary_cleanup(folder).await?;
+let locations = client.admin().native_system_paths().await?;
+let receipt = client.admin().request_folder_temporary_cleanup(folder).await?;
 assert_eq!(&receipt.folder, folder);
 // Observe required target file effects independently before proceeding.
 # let _ = locations;
@@ -82,7 +82,7 @@ data and transfer policy, and verify the effects the application requires.
 
 ## Native path completions
 
-`browse_target_paths(options)` reads the distinct `/rest/system/browse` route.
+`admin().browse_target_paths(options)` reads the distinct `/rest/system/browse` route.
 `TargetPathBrowseOptions::default()` requests native roots with the native basic
 filesystem. `current(TargetPath)` sends an exact complete or partial target path;
 construct local values with Path/PathBuf operations, and select the actual target
@@ -107,9 +107,9 @@ object and explicit error semantics; neither route substitutes for the other.
 
 ```no_run
 # async fn path_completions(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{TargetPath, TargetPathBrowseOptions};
+use verysync_sidecar::{TargetPath, admin::TargetPathBrowseOptions};
 let prefix = std::path::Path::new("/explicit").join("directory-prefix");
-let snapshot = client.browse_target_paths(
+let snapshot = client.admin().browse_target_paths(
     &TargetPathBrowseOptions::default()
         .current(TargetPath::local(prefix))
         .filesystem("basic"),
@@ -125,7 +125,7 @@ pending. An unsupported-selector empty result is refusal/ambiguity evidence,
 not a successful backend capability test.
 
 
-Use `create_directory_and_verify` to select a file-manager volume, an absolute
+Use `files().create_directory_and_verify` to select a file-manager volume, an absolute
 native picker path, or a named directory in a Local Sync endpoint. The SDK
 checks the exact directory in the selected namespace. A directory that already
 exists needs no change. The native picker also requires read access to the

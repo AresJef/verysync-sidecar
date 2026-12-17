@@ -1,6 +1,9 @@
 //! Guarded native Local-API configuration proxy contracts, not licensed effects.
 use super::*;
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    admin::FolderDefaults, folders::CreateFolderOptions, folders::FolderConfig,
+    folders::FolderPatch, local_api::LocalApiClient, local_api::LocalApiConnectOptions, *,
+};
 fn version() -> Reply {
     Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}))
 }

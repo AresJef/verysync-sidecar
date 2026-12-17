@@ -1,6 +1,8 @@
 //! Device advanced selectors use the existing guarded mutation paths.
 use super::*;
-use verysync_sidecar::{DeviceAdvancedPatch, DeviceId, DevicePatch, IntroductionSource};
+use verysync_sidecar::{
+    devices::DeviceAdvancedPatch, devices::DevicePatch, devices::IntroductionSource, DeviceId,
+};
 fn version() -> Reply {
     Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}))
 }
@@ -13,7 +15,7 @@ fn defaults() -> serde_json::Value {
 
 #[tokio::test]
 async fn device_workflow_separates_configuration_from_live_connection() -> TestResult {
-    use verysync_sidecar::{DeviceWorkflowOutcome, OperationOptions};
+    use verysync_sidecar::{devices::DeviceWorkflowOutcome, OperationOptions};
     let remote = ID.replacen('A', "B", 1);
     let other = ID.replacen('A', "C", 1);
     let device = |target: &str, paused| {
@@ -78,7 +80,8 @@ async fn device_workflow_separates_configuration_from_live_connection() -> TestR
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let report = client
-            .set_device_pause_and_verify(
+            .devices()
+            .set_paused_and_verify(
                 &DeviceId::parse(&remote)?,
                 true,
                 Some(false),
@@ -113,19 +116,27 @@ async fn advanced_device_defaults_preserve_absence_and_submit_only_selected_fiel
     actual["introducer"] = true.into();
     actual["certName"] = KEY.into();
     actual["introducedBy"] = ID.into();
-    let server = ScriptedServer::start(vec![
-        version(),
-        identity(),
-        Reply::json(defaults()),
-        identity(),
-        Reply::json(serde_json::json!({})),
-        Reply::json(actual),
-    ])
+    let server = ScriptedServer::start({
+        let mut replies = vec![
+            version(),
+            identity(),
+            Reply::json(defaults()),
+            version(),
+            identity(),
+            generation_status(),
+            Reply::json(defaults()),
+            generation_status(),
+            Reply::json(serde_json::json!({})),
+        ];
+        replies.extend(preference_observation(Reply::json(actual), 0, true));
+        replies
+    })
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert_eq!(
         client
-            .device_defaults()
+            .devices()
+            .defaults()
             .await?
             .advanced_configuration()?
             .introducer,
@@ -137,9 +148,21 @@ async fn advanced_device_defaults_preserve_absence_and_submit_only_selected_fiel
             .certificate_name(KEY)
             .introduced_by(Some(DeviceId::parse(ID)?)),
     )?;
-    let receipt = client.update_device_defaults(&patch).await?;
-    assert!(receipt.requested_fields_match);
-    let observed = receipt.configuration.advanced_configuration()?;
+    let receipt = client
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::DeviceDefaults(&patch),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?;
+    assert!(receipt
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    let observed = (match &receipt.current {
+        Some(verysync_sidecar::admin::PreferenceReadback::DeviceDefaults(value)) => value,
+        _ => panic!("missing DeviceDefaults readback"),
+    })
+    .advanced_configuration()?;
     assert_eq!(observed.introducer, Some(true));
     assert!(
         matches!(observed.introduced_by,Some(IntroductionSource::Device(ref id)) if id.as_str()==ID)
@@ -181,7 +204,8 @@ async fn advanced_device_partial_mismatch_remains_false_and_unknown_source_stays
     .await?;
     let client = Client::connect(server.options()?).await?;
     let receipt = client
-        .update_device(
+        .devices()
+        .update(
             &DeviceId::parse(&remote)?,
             &DevicePatch::default().advanced_configuration(
                 DeviceAdvancedPatch::default()
@@ -222,7 +246,13 @@ async fn invalid_advanced_device_inputs_fail_before_requests() -> TestResult {
             .is_err());
     }
     assert!(matches!(
-        client.update_device_defaults(&DevicePatch::default()).await,
+        client
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::DeviceDefaults(&DevicePatch::default()),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await,
         Err(Error::InvalidConfiguration { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
@@ -232,13 +262,13 @@ async fn invalid_advanced_device_inputs_fail_before_requests() -> TestResult {
 #[tokio::test]
 async fn malformed_selected_device_readback_is_unknown_for_create_update_and_defaults() -> TestResult
 {
-    use verysync_sidecar::CreateDeviceOptions;
+    use verysync_sidecar::devices::CreateDeviceOptions;
     let peer = DeviceId::parse(&ID.replacen('A', "B", 1))?;
     let mut before = defaults();
     before["deviceID"] = peer.as_str().into();
     let mut invalid = before.clone();
     invalid["numConnections"] = "invalid native numeric type".into();
-    for operation in ["create", "update", "defaults"] {
+    for operation in ["create", "update", "defaults", "invalid defaults envelope"] {
         let mut replies = vec![version(), identity(), identity()];
         match operation {
             "create" => replies.extend([
@@ -249,35 +279,76 @@ async fn malformed_selected_device_readback_is_unknown_for_create_update_and_def
             _ => {}
         }
         replies.push(Reply::json(serde_json::json!({})));
-        replies.push(Reply::json(if operation == "defaults" {
+        replies.push(Reply::json(if operation == "invalid defaults envelope" {
+            serde_json::Value::Null
+        } else if operation == "defaults" {
             let mut d = defaults();
             d["numConnections"] = "invalid native numeric type".into();
             d
         } else {
             serde_json::json!({"devices":[invalid.clone()]})
         }));
+        if operation.contains("defaults") {
+            let observed = replies.pop().unwrap();
+            replies.insert(2, version());
+            replies.splice(
+                4..4,
+                [
+                    generation_status(),
+                    Reply::json(defaults()),
+                    generation_status(),
+                ],
+            );
+            replies.extend(preference_observation(observed, 0, operation == "defaults"));
+        }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let patch = DevicePatch::default()
             .advanced_configuration(DeviceAdvancedPatch::default().num_connections(2))?;
         let error = match operation {
             "create" => client
-                .create_device(&CreateDeviceOptions::new(peer.clone()).settings(patch))
+                .devices()
+                .create(&CreateDeviceOptions::new(peer.clone()).settings(patch))
                 .await
                 .map(|_| ())
-                .unwrap_err(),
+                .unwrap_err()
+                .into(),
             "update" => client
-                .update_device(&peer, &patch)
+                .devices()
+                .update(&peer, &patch)
                 .await
                 .map(|_| ())
-                .unwrap_err(),
-            _ => client
-                .update_device_defaults(&patch)
-                .await
-                .map(|_| ())
-                .unwrap_err(),
+                .unwrap_err()
+                .into(),
+            _ => {
+                let report = client
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::DeviceDefaults(&patch),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await?;
+                if operation == "defaults" {
+                    assert_eq!(report.matching_fields, Some(0));
+                    let Some(verysync_sidecar::admin::PreferenceReadback::DeviceDefaults(actual)) =
+                        report.current
+                    else {
+                        panic!("missing device defaults")
+                    };
+                    assert!(actual.advanced_configuration().is_err());
+                } else {
+                    assert_eq!(
+                        report.completion(),
+                        verysync_sidecar::OperationCompletion::Unconfirmed
+                    );
+                    assert!(report.original.is_ok() && report.observation_error.is_some());
+                }
+                None
+            }
         };
-        assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
+        if !operation.contains("defaults") {
+            assert!(matches!(error, Some(Error::MutationOutcomeUnknown { .. })));
+        }
         let requests = server.finish().await?;
         assert_eq!(
             requests

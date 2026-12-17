@@ -7,8 +7,8 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::time::Duration;
 use verysync_sidecar::{
-    LocalProgram, ManagedExitObservationOutcome, ManagedInstance, ManagedLifetime, ManagedOptions,
-    ManagementEndpoint,
+    managed::ManagedExitObservationOutcome, managed::ManagedLifetime, LocalProgram,
+    ManagedInstance, ManagedOptions, ManagementEndpoint,
 };
 
 #[tokio::main]
@@ -66,11 +66,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 ManagedLifetime::CallerOwned
             };
-            let mut instance = ManagedInstance::start(options.lifetime(lifetime)).await?;
+            let mut instance = ManagedInstance::start(options.lifetime(lifetime))
+                .await
+                .map_err(verysync_sidecar::Error::from)?;
             let status = instance.client().system_status().await?;
             let pid = instance.process_id();
             let exit = if mode == "owned" {
-                Some(instance.shutdown(Duration::from_secs(15)).await?)
+                Some(
+                    instance
+                        .shutdown(verysync_sidecar::OperationOptions::new(
+                            Duration::from_secs(15),
+                        ))
+                        .await?
+                        .original?,
+                )
             } else {
                 None
             };
@@ -97,7 +106,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // With an unresolved exit, keep the core under its explicit
             // persistent lifetime when this short-lived example returns.
             let mut instance =
-                ManagedInstance::start(options.lifetime(ManagedLifetime::Persistent)).await?;
+                ManagedInstance::start(options.lifetime(ManagedLifetime::Persistent))
+                    .await
+                    .map_err(verysync_sidecar::Error::from)?;
             let report = shutdown_once_observing_exit(
                 &mut instance,
                 Duration::from_secs(5),
@@ -133,7 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let client = options.connect_existing().await?;
             let identity = client.system_status().await?.device_id;
             if mode == "shutdown" {
-                client.request_shutdown().await?;
+                client.admin().request_shutdown().await?;
             }
             println!(
                 "{}",

@@ -8,8 +8,8 @@ and whether the target's reported identity and version still match.
 
 | Operation | Static evidence | Optional reads |
 | --- | --- | --- |
-| `Client::preflight_gui_listener` | Existing management connection, target and recorded listener-control scope | Version and identity checks around one read of the current listener settings |
-| `Client::preflight_upgrade` | The exact selected source path and reported target | Version and identity checks. The engine-provider path also makes one native release check, which can contact the configured release feed. |
+| `client.admin().preflight_gui_listener` | Existing management connection, target and recorded listener-control scope | Version and identity checks around one read of the current listener settings |
+| `client.upgrades().preflight_upgrade` | The exact selected source path and reported target | Version and identity checks. The engine-provider path also makes one native release check, which can contact the configured release feed. |
 | `LocalApiClient::preflight_folder_need` | Existing Local-API connection and reported target | Version and identity checks around one need request for the selected folder, using page 1 with an item limit of 1 |
 
 `PreflightReads::None` makes zero additional requests. The connection you

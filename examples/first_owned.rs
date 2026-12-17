@@ -30,13 +30,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let endpoint = ManagementEndpoint::http(url.to_str().ok_or("Use a UTF-8 loopback URL.")?)?;
     let options = ManagedOptions::new(LocalProgram::new(program)?, state, endpoint)?;
-    let mut instance = ManagedInstance::start_detailed(options).await?;
+    let mut instance = ManagedInstance::start(options)
+        .await
+        .map_err(verysync_sidecar::Error::from)?;
     println!(
         "The owned VerySync instance is ready. Process ID: {}.",
         instance.process_id()
     );
     let report = instance
-        .shutdown_and_verify(OperationOptions::new(Duration::from_secs(30)))
+        .shutdown(OperationOptions::new(Duration::from_secs(30)))
         .await?;
     println!("{report}");
     let Some(exit) = report.confirmed_exit() else {

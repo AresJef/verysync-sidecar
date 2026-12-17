@@ -4,17 +4,17 @@ mod managed_fixture;
 use managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{
-    CreateLocalSyncJob, LocalSyncJobPatch, LocalSyncMode, ManagedInstance, StorageEndpoint,
-    TargetPath,
+    sync::CreateLocalSyncJob, sync::LocalSyncJobPatch, sync::LocalSyncMode, sync::StorageEndpoint,
+    ManagedInstance, TargetPath,
 };
 
 #[tokio::test]
 async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_run() -> TestResult {
     use sha2::{Digest, Sha256};
     use verysync_sidecar::{
-        Client, ConnectOptions, LocalSyncActionRange, LocalSyncRegistrationOutcome,
-        LocalSyncRunOutcome, LocalSyncRunReceipt, LocalSyncSelection, LocalSyncWorkflowOptions,
-        OperationCompletion, OperationOptions,
+        sync::LocalSyncActionRange, sync::LocalSyncRegistrationOutcome, sync::LocalSyncRunOutcome,
+        sync::LocalSyncRunReceipt, sync::LocalSyncSelection, sync::LocalSyncWorkflowOptions,
+        Client, ConnectOptions, OperationCompletion, OperationOptions,
     };
     let root = tempfile::Builder::new().prefix("vls-flow-").tempdir()?;
     let source = root.path().join("source");
@@ -28,7 +28,7 @@ async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_ru
         std::fs::write(source.join("selected.txt"), one)?;
         std::fs::write(source.join("unselected.txt"), two)?;
         std::fs::write(target.join("outside.bin"), b"target sentinel")?;
-        let registration = core.client().create_local_sync_job_and_verify(
+        let registration = core.client().local_sync().create_job_and_verify(
             &CreateLocalSyncJob::new(
                 "one explicit synthetic preview",
                 StorageEndpoint::local(TargetPath::local(&source))?,
@@ -41,7 +41,7 @@ async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_ru
         assert!(registration.write.dispatched && registration.write.response_complete);
         let job = registration.observed.ok_or("the exact native job was not read back")?;
         let bounds = || LocalSyncWorkflowOptions::new(10, OperationOptions::new(Duration::from_secs(24))).page_size(1);
-        let plan = core.client().preview_local_sync_and_verify(&job.job_id, bounds()).await?;
+        let plan = core.client().local_sync().preview_and_verify(&job.job_id, bounds()).await?;
         assert_eq!(plan.completion(), OperationCompletion::Completed, "{plan:?}");
         assert_eq!(plan.actions.len(), 2);
         assert!(!target.join("selected.txt").exists());
@@ -49,7 +49,7 @@ async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_ru
         assert_eq!(plan.initial?.id, exact.operation_id);
         let selected = plan.actions.iter().find(|action| action.path == "selected.txt").ok_or("selected action missing")?.id;
         let report = core.client()
-            .execute_local_sync_preview(
+            .local_sync().execute_preview(
                 &job.job_id, &exact.id,
                 &LocalSyncSelection::including(vec![LocalSyncActionRange::single(selected)])?,
                 bounds(),
@@ -57,7 +57,7 @@ async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_ru
         if report.outcome != LocalSyncRunOutcome::Completed {
             use std::error::Error as _;
             let original = report.initial.as_ref().and_then(|result| result.as_ref().err());
-            let later = core.client().local_sync_run(&job.job_id).await?;
+            let later = core.client().local_sync().run(&job.job_id).await?;
             println!("{}", serde_json::json!({
                 "controlled_nanosecond_or_count_probe":true,
                 "sdk_initial":original.map(ToString::to_string),
@@ -87,10 +87,10 @@ async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_ru
         let private_bytes = receipt.encode()?;
         let reopened = LocalSyncRunReceipt::decode(&private_bytes)?;
         let borrowed = Client::connect(
-            ConnectOptions::new(core.client().endpoint().clone(), core.client().gui_authentication().await?.api_key()?)
+            ConnectOptions::new(core.client().endpoint().clone(), core.client().admin().gui_authentication().await?.api_key()?)
                 .expected_device_id(core.client().instance().device_id.clone()),
         ).await?;
-        let observed = borrowed.observe_local_sync_execution(&reopened, bounds()).await?;
+        let observed = borrowed.local_sync().observe_execution(&reopened, bounds()).await?;
         assert_eq!(observed.outcome, LocalSyncRunOutcome::Completed, "{observed:?}");
         assert!(!observed.write.dispatched && observed.initial.is_none());
         assert_eq!(observed.results.len(), 1);
@@ -110,13 +110,13 @@ async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_ru
             "target_sentinel_sha256": format!("{:x}", Sha256::digest(&sentinel)),
             "read_only_observation_dispatched_write": observed.write.dispatched,
         }));
-        let next = core.client().preview_local_sync_and_verify(&job.job_id, bounds()).await?;
+        let next = core.client().local_sync().preview_and_verify(&job.job_id, bounds()).await?;
         assert_eq!(next.completion(), OperationCompletion::Completed, "{next:?}");
         let newer_plan = next.preview.ok_or("new native preview missing")?;
         let new = core.client()
-            .execute_local_sync_preview(&job.job_id, &newer_plan.id, &LocalSyncSelection::all(), bounds()).await?;
+            .local_sync().execute_preview(&job.job_id, &newer_plan.id, &LocalSyncSelection::all(), bounds()).await?;
         assert_eq!(new.outcome, LocalSyncRunOutcome::Completed, "{new:?}");
-        let replaced = borrowed.observe_local_sync_execution(&reopened, bounds()).await?;
+        let replaced = borrowed.local_sync().observe_execution(&reopened, bounds()).await?;
         assert_eq!(replaced.outcome, LocalSyncRunOutcome::Unconfirmed, "{replaced:?}");
         assert!(replaced.results.is_empty() && !replaced.write.dispatched);
         assert_eq!(Sha256::digest(std::fs::read(target.join("unselected.txt"))?), Sha256::digest(two));
@@ -124,7 +124,12 @@ async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_ru
         println!("Checked Local Sync workflow: exact preview, two independent pages, one selected action, digest and sentinel preserved, reopened receipt zero writes, newer result never substituted for older run");
         Ok(())
     }.await;
-    let exit = core.shutdown(Duration::from_secs(15)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(15),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced);
     root.close()?;
     println!("Checked Local Sync workflow: owned tree exited and fixture removed");
@@ -135,7 +140,7 @@ async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_ru
 async fn public_local_sync_preview_execution_and_registration_changes_preserve_actual_data(
 ) -> TestResult {
     use verysync_sidecar::{
-        Error, LocalSyncRegistrationChange, OperationCompletion, OperationOptions,
+        sync::LocalSyncRegistrationChange, Error, OperationCompletion, OperationOptions,
     };
     let root = tempfile::Builder::new()
         .prefix("vls-public-")
@@ -152,21 +157,30 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     let b = StorageEndpoint::local(TargetPath::local(&target))?;
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     let identity = core.client().instance().device_id.clone();
-    assert!(core.client().local_sync_health().await?.available);
-    let config = core.client().local_sync_configuration().await?;
+    assert!(core.client().local_sync().health().await?.available);
+    let config = core.client().local_sync().configuration().await?;
     assert_eq!(config.version, 1);
     assert!(config.jobs.is_empty());
-    let probe = core.client().probe_storage_endpoint(&a).await?;
+    let probe = core
+        .client()
+        .local_sync()
+        .probe_storage_endpoint(&a)
+        .await?;
     assert!(probe.r#move && probe.atomic_replace && probe.preserves_mod_time);
-    let listing = core.client().browse_storage_endpoint(&a, "").await?;
+    let listing = core
+        .client()
+        .local_sync()
+        .browse_storage_endpoint(&a, "")
+        .await?;
     assert!(listing
         .entries
         .iter()
         .any(|e| e.path == "nested" && e.directory));
-    use verysync_sidecar::DirectoryTarget;
+    use verysync_sidecar::files::DirectoryTarget;
     for expect_write in [true, false] {
         let report = core
             .client()
+            .files()
             .create_directory_and_verify(
                 DirectoryTarget::LocalSync {
                     endpoint: &a,
@@ -193,23 +207,27 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
         LocalSyncMode::MirrorAToB,
     )?
     .ignore_permissions(true);
-    let job = core.client().create_local_sync_job(&options).await?;
+    let job = core.client().local_sync().create_job(&options).await?;
     assert!(job.group.is_none());
-    assert_eq!(core.client().local_sync_jobs().await?.len(), 1);
+    assert_eq!(core.client().local_sync().jobs().await?.len(), 1);
     assert!(!job.delete_extraneous && !job.sync_on_startup);
     assert_eq!(job.schedule_mode.as_deref(), Some("off"));
     assert_eq!(job.watch_changes, Some(false));
     assert!(!target.join("nested").exists());
-    let initial = core.client().local_sync_status(&job.job_id).await?;
+    let initial = core.client().local_sync().status(&job.job_id).await?;
     assert_eq!(initial.state, "idle");
     assert!(initial.operation_id.is_none());
-    let states = core.client().local_sync_statuses().await?;
+    let states = core.client().local_sync().statuses().await?;
     assert_eq!(states.len(), 1);
     assert_eq!(states[0].job_id, job.job_id);
-    let operation = core.client().start_local_sync_preview(&job.job_id).await?;
+    let operation = core
+        .client()
+        .local_sync()
+        .start_preview(&job.job_id)
+        .await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let state = core.client().local_sync_status(&job.job_id).await?;
+            let state = core.client().local_sync().status(&job.job_id).await?;
             assert_eq!(state.operation_id.as_ref(), Some(&operation.id));
             assert!(state.last_error.as_deref().unwrap_or_default().is_empty());
             if state.state == "idle" {
@@ -219,12 +237,13 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
         }
     })
     .await??;
-    let preview = core.client().local_sync_preview(&job.job_id).await?;
+    let preview = core.client().local_sync().preview(&job.job_id).await?;
     assert_eq!(preview.operation_id, operation.id);
     assert_eq!(preview.scan_issue_count, 0);
     let actions = core
         .client()
-        .local_sync_preview_actions(&job.job_id, &preview.id, 0, 100)
+        .local_sync()
+        .preview_actions(&job.job_id, &preview.id, 0, 100)
         .await?;
     assert_eq!(actions.len() as u64, preview.count);
     assert!(actions.iter().any(|action| action.id == 0));
@@ -232,21 +251,31 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
         .iter()
         .any(|action| action.kind == "copy" && action.path == "nested/file %.txt"));
     assert!(!target.join("nested").exists());
-    let stale = verysync_sidecar::LocalSyncPreviewId::parse("synthetic-stale-preview")?;
+    let stale = verysync_sidecar::sync::LocalSyncPreviewId::parse("synthetic-stale-preview")?;
     assert!(matches!(
         core.client()
-            .run_local_sync_preview_all(&job.job_id, &stale)
+            .local_sync()
+            .run_preview(
+                &job.job_id,
+                &stale,
+                &verysync_sidecar::sync::LocalSyncSelection::all()
+            )
             .await,
         Err(verysync_sidecar::Error::InvalidConfiguration { .. })
     ));
     assert!(!target.join("nested").exists());
     let run = core
         .client()
-        .run_local_sync_preview_all(&job.job_id, &preview.id)
+        .local_sync()
+        .run_preview(
+            &job.job_id,
+            &preview.id,
+            &verysync_sidecar::sync::LocalSyncSelection::all(),
+        )
         .await?;
     let completed = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let snapshot = core.client().local_sync_run(&job.job_id).await?;
+            let snapshot = core.client().local_sync().run(&job.job_id).await?;
             assert_eq!(snapshot.id, run.id);
             if !snapshot.finished.starts_with("0001-") {
                 break Ok::<_, Box<dyn std::error::Error + Send + Sync>>(snapshot);
@@ -272,7 +301,8 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     assert!(target.join("nested").join("created 中文 %").is_dir());
     let results = core
         .client()
-        .local_sync_run_results(&job.job_id, &run.id, 0, 100)
+        .local_sync()
+        .run_results(&job.job_id, &run.id, 0, 100)
         .await?;
     assert_eq!(results.len() as u64, preview.count);
     assert!(results
@@ -280,7 +310,8 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
         .any(|r| r.path == "nested/file %.txt" && r.bytes == Some(payload.len() as u64)));
     let history = core
         .client()
-        .local_sync_history(Some(&job.job_id), 1, 100)
+        .local_sync()
+        .history(Some(&job.job_id), 1, 100)
         .await?;
     assert_eq!(history.total, preview.count);
     assert!(history.records.iter().all(|r| r.job_id == job.job_id));
@@ -292,10 +323,8 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     };
     let updated = core
         .client()
-        .change_local_sync_registration_and_verify(
-            change,
-            OperationOptions::new(Duration::from_secs(15)),
-        )
+        .local_sync()
+        .change_registration_and_verify(change, OperationOptions::new(Duration::from_secs(15)))
         .await?;
     assert_eq!(
         updated.completion(),
@@ -311,7 +340,8 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     assert_eq!(serde_json::to_value(&updated)?, expected);
     let current = core
         .client()
-        .change_local_sync_registration_and_verify(
+        .local_sync()
+        .change_registration_and_verify(
             LocalSyncRegistrationChange::Update {
                 expected: &updated,
                 patch: &patch,
@@ -323,7 +353,8 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     assert_eq!(current.requested_fields_match, Some(true));
     let stale = core
         .client()
-        .change_local_sync_registration_and_verify(
+        .local_sync()
+        .change_registration_and_verify(
             LocalSyncRegistrationChange::Remove(&job),
             OperationOptions::new(Duration::from_secs(15)),
         )
@@ -331,12 +362,13 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     assert!(matches!(stale.original, Err(Error::ConfigurationChanged)));
     assert!(!stale.write.dispatched);
     assert_eq!(
-        serde_json::to_value(core.client().local_sync_job(&job.job_id).await?)?,
+        serde_json::to_value(core.client().local_sync().job(&job.job_id).await?)?,
         expected
     );
     let grouped = core
         .client()
-        .update_local_sync_job(
+        .local_sync()
+        .update_job(
             &job.job_id,
             &LocalSyncJobPatch::default().group("explicit group")?,
         )
@@ -346,7 +378,8 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     assert_eq!(serde_json::to_value(&grouped.configuration)?, expected);
     let ungrouped = core
         .client()
-        .update_local_sync_job(&job.job_id, &LocalSyncJobPatch::default().group("")?)
+        .local_sync()
+        .update_job(&job.job_id, &LocalSyncJobPatch::default().group("")?)
         .await?;
     assert!(ungrouped.requested_fields_match && ungrouped.configuration.group.is_none());
     expected
@@ -359,7 +392,8 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     for dispatch in [true, false] {
         let result = core
             .client()
-            .change_local_sync_registration_and_verify(
+            .local_sync()
+            .change_registration_and_verify(
                 LocalSyncRegistrationChange::Remove(&ungrouped.configuration),
                 OperationOptions::new(Duration::from_secs(15)),
             )
@@ -373,7 +407,7 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
         assert_eq!(result.registration_present, Some(false));
     }
     println!("verified_sync_registration original_update=true current_update=true repeated_update_zero=true stale_remove_zero=true removal_verified=true repeat_removal_zero=true");
-    assert!(core.client().local_sync_jobs().await?.is_empty());
+    assert!(core.client().local_sync().jobs().await?.is_empty());
     assert_eq!(
         std::fs::read(target.join("nested").join("file %.txt"))?,
         payload
@@ -383,7 +417,12 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
         b"target-only sentinel"
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(

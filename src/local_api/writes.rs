@@ -46,11 +46,11 @@ impl LocalApiClient {
     /// Independent writers must coordinate: native POST remains an upsert.
     ///
     /// ```no_run
-    /// # async fn example(client: &verysync_sidecar::LocalApiClient,
-    /// # template: &verysync_sidecar::FolderDefaults,
+    /// # async fn example(client: &verysync_sidecar::local_api::LocalApiClient,
+    /// # template: &verysync_sidecar::admin::FolderDefaults,
     /// # id: verysync_sidecar::FolderId, path: verysync_sidecar::TargetPath)
     /// # -> verysync_sidecar::Result<()> {
-    /// let options = verysync_sidecar::CreateFolderOptions::new(id, path);
+    /// let options = verysync_sidecar::folders::CreateFolderOptions::new(id, path);
     /// let actual = client.create_folder(template, &options).await?;
     /// // This is configuration readback; observe files and synchronization separately.
     /// # let _ = actual;

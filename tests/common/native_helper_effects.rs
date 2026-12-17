@@ -15,7 +15,7 @@ mod windows_cleanup_diagnostic;
 #[tokio::test]
 async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_owned_data(
 ) -> TestResult {
-    use verysync_sidecar::{TargetPath, TargetPathBrowseOptions};
+    use verysync_sidecar::{admin::TargetPathBrowseOptions, TargetPath};
     let root = tempfile::Builder::new()
         .prefix("vs-path-completion-")
         .tempdir()?
@@ -32,7 +32,7 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
     let config = std::fs::read(root.join("core").join("setting.dat"))?;
     let prefix = TargetPath::local(paths.join("al"));
     let options = TargetPathBrowseOptions::default().current(prefix);
-    let observed = owner.client().browse_target_paths(&options).await?;
+    let observed = owner.client().admin().browse_target_paths(&options).await?;
     assert_eq!(observed.paths.len(), 2);
     let actual: std::collections::BTreeSet<_> = observed
         .paths
@@ -50,6 +50,7 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
     assert!(!format!("{options:?} {observed:?}").contains("synthetic paths"));
     let explicit = owner
         .client()
+        .admin()
         .browse_target_paths(&options.clone().filesystem("basic"))
         .await?;
     assert_eq!(
@@ -68,6 +69,7 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
     trailing.push("");
     let children = owner
         .client()
+        .admin()
         .browse_target_paths(
             &TargetPathBrowseOptions::default().current(TargetPath::local(trailing)),
         )
@@ -80,6 +82,7 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
     for current in [paths.join("absent"), paths.join("alpha.txt")] {
         assert!(owner
             .client()
+            .admin()
             .browse_target_paths(
                 &TargetPathBrowseOptions::default().current(TargetPath::local(current))
             )
@@ -89,6 +92,7 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
     }
     assert!(owner
         .client()
+        .admin()
         .browse_target_paths(
             &options
                 .clone()
@@ -99,6 +103,7 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
         .is_empty());
     let roots = owner
         .client()
+        .admin()
         .browse_target_paths(&TargetPathBrowseOptions::default())
         .await?;
     assert!(!roots.paths.is_empty());
@@ -112,7 +117,12 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
         b"retained native completion bytes"
     );
     assert!(alpha.join("deep").is_dir());
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("native_target_path_browse_snapshots=7 actual_directory_prefix_and_children=true files_excluded=true explicit_basic_selector_matches=true unknown_selector_empty_not_support=true roots_observed=true target_paths_private_no_controller_lookup=true identity_configuration_and_synthetic_data_retained=true normal_owned_tree_exit=true");
@@ -123,7 +133,8 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
 async fn actual_native_index_file_metadata_preserves_native_records_and_missing_objects(
 ) -> TestResult {
     use verysync_sidecar::{
-        CreateFolderOptions, FolderId, FolderScanPatch, FolderState, SyncFileKind, TargetPath,
+        folders::CreateFolderOptions, folders::FolderScanPatch, folders::FolderState,
+        sync::SyncFileKind, FolderId, TargetPath,
     };
     let root = tempfile::Builder::new()
         .prefix("vs-index-file-")
@@ -140,13 +151,13 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let folder = FolderId::parse("typed-native-index-file")?;
     owner
         .client()
-        .create_folder(
-            &CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true),
-        )
+        .folders()
+        .create(&CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true))
         .await?;
     owner
         .client()
-        .update_folder_scan_configuration(
+        .sync()
+        .update_scan_configuration(
             &folder,
             &FolderScanPatch::default()
                 .watcher(false)
@@ -154,10 +165,10 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
                 .disable_initial_scan(false),
         )
         .await?;
-    owner.client().resume_folder(&folder).await?;
+    owner.client().folders().set_paused(&folder, false).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let status = owner.client().folder_status(&folder).await?;
+            let status = owner.client().folders().status(&folder).await?;
             if status.state == Some(FolderState::Idle) && status.local_files == Some(2) {
                 return Ok::<_, Error>(());
             }
@@ -168,6 +179,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let configuration = std::fs::read(root.join("core").join("setting.dat"))?;
     let file = owner
         .client()
+        .sync()
         .index_file_info(&folder, &TargetPath::local("root.txt"))
         .await?;
     assert_eq!(file.global.name, "root.txt");
@@ -178,6 +190,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     assert!(!file.global.version.is_empty());
     let detailed = owner
         .client()
+        .sync()
         .index_file_diagnostics(&folder, &TargetPath::local("root.txt"))
         .await?;
     assert_eq!(detailed.global.name, file.global.name);
@@ -187,6 +200,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     assert!(detailed.availability.is_none());
     let absent = owner
         .client()
+        .sync()
         .index_file_diagnostics(&folder, &TargetPath::local("absent.txt"))
         .await?;
     for record in [&absent.global, &absent.local] {
@@ -210,12 +224,14 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     assert!(file.global.previous_blocks_hash.is_none());
     let child = owner
         .client()
+        .sync()
         .index_file_info(&folder, &TargetPath::local(branch.join("child.txt")))
         .await?;
     assert!(child.global.name.ends_with("child.txt"));
     assert_eq!(child.global.size, b"distinct child bytes".len() as u64);
     let detailed_child = owner
         .client()
+        .sync()
         .index_file_diagnostics(&folder, &TargetPath::local(branch.join("child.txt")))
         .await?;
     assert_eq!(detailed_child.global.name, child.global.name);
@@ -223,6 +239,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
 
     let directory = owner
         .client()
+        .sync()
         .index_file_info(&folder, &TargetPath::local(branch))
         .await?;
     assert_eq!(directory.global.kind, SyncFileKind::Directory);
@@ -231,6 +248,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     assert!(directory.global.blocks_hash.is_none());
     let detailed_directory = owner
         .client()
+        .sync()
         .index_file_diagnostics(&folder, &TargetPath::local(branch))
         .await?;
     assert_eq!(detailed_directory.global.kind, SyncFileKind::Directory);
@@ -239,7 +257,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     assert!(matches!(
         owner
             .client()
-            .index_file_info(&folder, &TargetPath::local("absent.txt"))
+            .sync().index_file_info(&folder, &TargetPath::local("absent.txt"))
             .await,
         Err(Error::Http { response }) if response.status()==404
     ));
@@ -249,24 +267,25 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     )?;
     let unscanned = owner
         .client()
+        .sync()
         .index_file_diagnostics(&folder, &TargetPath::local("unscanned.txt"))
         .await?;
     assert!(unscanned.global.name.is_empty() && unscanned.local.name.is_empty());
     assert!(matches!(
         owner
             .client()
-            .index_file_info(&folder, &TargetPath::local("unscanned.txt"))
+            .sync().index_file_info(&folder, &TargetPath::local("unscanned.txt"))
             .await,
         Err(Error::Http { response }) if response.status()==404
     ));
     assert_eq!(
-        owner.client().folder_status(&folder).await?.local_files,
+        owner.client().folders().status(&folder).await?.local_files,
         Some(2)
     );
-    owner.client().request_scan(&folder).await?;
+    owner.client().folders().request_scan(&folder).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let status = owner.client().folder_status(&folder).await?;
+            let status = owner.client().folders().status(&folder).await?;
             if status.state == Some(FolderState::Idle) && status.local_files == Some(3) {
                 return Ok::<_, Error>(());
             }
@@ -276,6 +295,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     .await??;
     let scanned = owner
         .client()
+        .sync()
         .index_file_info(&folder, &TargetPath::local("unscanned.txt"))
         .await?;
     assert_eq!(
@@ -284,6 +304,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     );
     let scanned_diagnostics = owner
         .client()
+        .sync()
         .index_file_diagnostics(&folder, &TargetPath::local("unscanned.txt"))
         .await?;
     assert_eq!(scanned_diagnostics.global.name, "unscanned.txt");
@@ -303,7 +324,12 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
         std::fs::read(data.join("unscanned.txt"))?,
         b"caller explicitly scans this later"
     );
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("native_index_file_diagnostic_snapshots=6 native_zero_debug_records_contrast_real_db_404=true native_index_file_metadata_snapshots=4 native_missing_objects=2 nested_unicode_target_path=true directory_kind_and_null_hash=true null_availability_retained=true unscanned_file_not_fabricated=true explicit_scan_effect_separate=true identity_configuration_and_three_files_retained=true normal_owned_exit=true");
@@ -323,13 +349,14 @@ async fn actual_native_folder_download_progress_preserves_inflight_block_and_byt
 
 async fn incomplete_native_peer_observation(observe_download: bool) -> TestResult {
     use verysync_sidecar::{
-        BandwidthPatch, Client, CreateDeviceOptions, DeviceId, DevicePatch, DeviceTransport,
-        FolderId, JoinFolderOptions, RawMethod, RawRequest, RequestEffect, TargetPath,
+        devices::CreateDeviceOptions, devices::DevicePatch, folders::BandwidthPatch,
+        folders::JoinFolderOptions, network::DeviceTransport, raw::RawMethod, raw::RawRequest,
+        raw::RequestEffect, Client, DeviceId, FolderId, TargetPath,
     };
     async fn address(client: &Client) -> TestResult<String> {
         Ok(tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                for status in client.listener_status().await?.into_values() {
+                for status in client.network().listener_status().await?.into_values() {
                     for address in status.lan_addresses {
                         if address
                             .strip_prefix("tcp://")
@@ -355,7 +382,8 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
     ) -> TestResult {
         assert!(
             client
-                .create_device(
+                .devices()
+                .create(
                     &CreateDeviceOptions::new(peer.clone()).settings(
                         DevicePatch::default()
                             .addresses(vec![address.to_owned()])
@@ -366,7 +394,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
                 .await?
                 .requested_fields_match
         );
-        client.share_folder_with(folder, peer).await?;
+        client.folders().share_with(folder, peer).await?;
         Ok(())
     }
 
@@ -381,9 +409,17 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
     assert_ne!(aid, bid);
     let aa = address(a.client()).await?;
     let ba = address(b.client()).await?;
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let origin = root.join("source files");
     let received = root.join("receiver files");
     std::fs::create_dir_all(&origin)?;
@@ -403,22 +439,28 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
     std::fs::write(origin.join("sample.bin"), &sample)?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&origin)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&origin)).paused(true))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
         .await?;
-    assert!(
-        b.client()
-            .update_bandwidth_configuration(
+    assert!(b
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Bandwidth(
                 &BandwidthPatch::default()
                     .max_receive_kib_per_second(1)
                     .limit_in_lan(true)
-            )
-            .await?
-            .requested_fields_match
-    );
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     let setup = RawRequest::new(
         RawMethod::Patch,
         ["rest", "config", "folders", bf.configuration.id.as_str()],
@@ -428,14 +470,24 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
     assert_eq!(b.client().raw_request(&setup).await?.status(), 200);
     associate(a.client(), &af.configuration.id, &bid, &ba).await?;
     associate(b.client(), &bf.configuration.id, &aid, &aa).await?;
-    a.client().resume_folder(&af.configuration.id).await?;
-    b.client().resume_folder(&bf.configuration.id).await?;
-    a.client().request_scan(&af.configuration.id).await?;
+    a.client()
+        .folders()
+        .set_paused(&af.configuration.id, false)
+        .await?;
+    b.client()
+        .folders()
+        .set_paused(&bf.configuration.id, false)
+        .await?;
+    a.client()
+        .folders()
+        .request_scan(&af.configuration.id)
+        .await?;
     let file = TargetPath::local("sample.bin");
     let info = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match b
                 .client()
+                .sync()
                 .index_file_info(&bf.configuration.id, &file)
                 .await
             {
@@ -457,7 +509,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
     .await??;
     assert_eq!(info.global.name, "sample.bin");
     assert_eq!(info.global.size, sample.len() as u64);
-    assert_eq!(info.global.kind, verysync_sidecar::SyncFileKind::File);
+    assert_eq!(info.global.kind, verysync_sidecar::sync::SyncFileKind::File);
     assert!(info.local.name.is_empty());
     assert!(info.local.version.is_empty());
     assert_eq!(info.local.size, 0);
@@ -476,6 +528,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
     assert_eq!(info.global.signature.version, 3);
     let diagnostics = b
         .client()
+        .sync()
         .index_file_diagnostics(&bf.configuration.id, &file)
         .await?;
     assert_eq!(diagnostics.global.name, info.global.name);
@@ -518,6 +571,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
             loop {
                 match b
                     .client()
+                    .sync()
                     .folder_download_progress(&bf.configuration.id)
                     .await
                 {
@@ -545,14 +599,18 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
         assert!(!format!("{progress:?} {current:?}").contains("sample.bin"));
         // The caller explicitly releases the fixture throttle and independently
         // verifies the file. The progress getter neither starts nor waits for it.
-        assert!(
-            b.client()
-                .update_bandwidth_configuration(
+        assert!(b
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Bandwidth(
                     &BandwidthPatch::default().max_receive_kib_per_second(0)
-                )
-                .await?
-                .requested_fields_match
-        );
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 match std::fs::read(received.join("sample.bin")) {
@@ -569,13 +627,17 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
         .await??;
         assert!(b
             .client()
+            .sync()
             .folder_download_progress(&bf.configuration.id)
             .await?
             .files
             .is_empty());
-        b.client().pause_folder(&bf.configuration.id).await?;
+        b.client()
+            .folders()
+            .set_paused(&bf.configuration.id, true)
+            .await?;
         assert!(
-            matches!(b.client().folder_download_progress(&bf.configuration.id).await,Err(Error::Http{response}) if response.status()==500)
+            matches!(b.client().sync().folder_download_progress(&bf.configuration.id).await,Err(Error::Http{response}) if response.status()==500)
         );
         println!("native_folder_download_progress_actual_partial_record=true actual_total_blocks=32 actual_incomplete_receiver_before_explicit_throttle_release=true native_bytes_retained_without_file_length_assumption=true caller_separately_verified_completed_bytes=true completed_native_map_empty=true paused_native_http_500_preserved=true sdk_polling_or_transfer_side_effects_not_claimed=true");
     }
@@ -587,13 +649,21 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
     // effects. Each owner must still complete its original normal-stop check.
     let links = [(a.client(), &bid), (b.client(), &aid)];
     for (client, peer) in links {
-        assert!(client.pause_device(peer).await?.configuration.paused);
+        assert!(
+            client
+                .devices()
+                .set_paused(peer, true)
+                .await?
+                .configuration
+                .paused
+        );
     }
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let mut connected = false;
             for (client, peer) in links {
                 connected |= client
+                    .network()
                     .connections()
                     .await?
                     .connections
@@ -611,7 +681,12 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
 
     for (index, owner) in [&mut b, &mut a].into_iter().enumerate() {
         let started = std::time::Instant::now();
-        let initial = owner.shutdown(Duration::from_secs(10)).await;
+        let initial = owner
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await
+            .and_then(|report| report.original);
         println!(
             "native partial-peer shutdown observation: {}",
             serde_json::json!({
@@ -654,8 +729,8 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
 async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observations() -> TestResult
 {
     use verysync_sidecar::{
-        CreateFolderOptions, FolderId, FolderScanPatch, FolderState, IndexBrowseOptions,
-        IndexTreeEntry, SyncFileKind, TargetPath,
+        folders::CreateFolderOptions, folders::FolderScanPatch, folders::FolderState,
+        sync::IndexBrowseOptions, sync::IndexTreeEntry, sync::SyncFileKind, FolderId, TargetPath,
     };
     fn node<'a>(entries: &'a [IndexTreeEntry], name: &str) -> TestResult<&'a IndexTreeEntry> {
         entries
@@ -685,13 +760,13 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
     let folder = FolderId::parse("typed-native-index-browse")?;
     owner
         .client()
-        .create_folder(
-            &CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true),
-        )
+        .folders()
+        .create(&CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true))
         .await?;
     owner
         .client()
-        .update_folder_scan_configuration(
+        .sync()
+        .update_scan_configuration(
             &folder,
             &FolderScanPatch::default()
                 .watcher(false)
@@ -699,10 +774,10 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
                 .disable_initial_scan(false),
         )
         .await?;
-    owner.client().resume_folder(&folder).await?;
+    owner.client().folders().set_paused(&folder, false).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let status = owner.client().folder_status(&folder).await?;
+            let status = owner.client().folders().status(&folder).await?;
             if status.state == Some(FolderState::Idle) && status.local_files == Some(3) {
                 return Ok::<_, verysync_sidecar::Error>(());
             }
@@ -716,6 +791,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
     std::fs::write(data.join("not-indexed.txt"), b"unindexed retained bytes")?;
     let flat = owner
         .client()
+        .sync()
         .browse_index(&folder, &IndexBrowseOptions::default())
         .await?;
     assert_eq!(flat.entries.len(), 2);
@@ -729,6 +805,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
     assert!(!format!("{flat:?} {:?}", node(&flat.entries, branch_name)?).contains(branch_name));
     let one = owner
         .client()
+        .sync()
         .browse_index(&folder, &IndexBrowseOptions::default().levels(Some(1)))
         .await?;
     let first = node(&one.entries, branch_name)?
@@ -739,6 +816,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
     assert!(node(first, "deep")?.children.is_none());
     let complete = owner
         .client()
+        .sync()
         .browse_index(&folder, &IndexBrowseOptions::default().levels(None))
         .await?;
     let first = node(&complete.entries, branch_name)?
@@ -753,6 +831,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
     assert!(!node(second, "leaf.txt")?.modified.is_empty());
     let directories = owner
         .client()
+        .sync()
         .browse_index(
             &folder,
             &IndexBrowseOptions::default()
@@ -772,6 +851,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
     assert!(nested[0].children.is_none());
     let all_again = owner
         .client()
+        .sync()
         .browse_index(
             &folder,
             &IndexBrowseOptions::default()
@@ -786,6 +866,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
     );
     let scoped = owner
         .client()
+        .sync()
         .browse_index(
             &folder,
             &IndexBrowseOptions::default().prefix(TargetPath::local(branch)),
@@ -799,6 +880,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
     assert!(node(&scoped.entries, "deep")?.children.is_none());
     let nested = owner
         .client()
+        .sync()
         .browse_index(
             &folder,
             &IndexBrowseOptions::default().prefix(TargetPath::local(&deep)),
@@ -812,6 +894,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
     ] {
         assert!(owner
             .client()
+            .sync()
             .browse_index(
                 &folder,
                 &IndexBrowseOptions::default().prefix(TargetPath::local(prefix))
@@ -823,6 +906,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
     assert!(matches!(
         owner
             .client()
+            .sync()
             .browse_index(
                 &FolderId::parse("not-configured")?,
                 &IndexBrowseOptions::default()
@@ -831,7 +915,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
         Err(Error::FolderNotFound { .. })
     ));
     assert_eq!(
-        owner.client().folder_status(&folder).await?.local_files,
+        owner.client().folders().status(&folder).await?.local_files,
         Some(3)
     );
     assert_eq!(owner.client().system_status().await?.device_id, identity);
@@ -846,7 +930,12 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
         std::fs::read(data.join("not-indexed.txt"))?,
         b"unindexed retained bytes"
     );
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("native_index_browse_snapshots=9 flat_zero_and_native_unlimited_depth=true actual_directory_filter_and_false_omission=true native_relative_unicode_prefix=true empty_missing_or_file_prefix=true index_not_filesystem_observation=true unknown_folder_refused=true identity_configuration_and_four_files_retained=true normal_owned_tree_exit=true");
@@ -866,24 +955,27 @@ async fn actual_native_core_log_text_retains_messages_filters_and_owned_state() 
     let identity = owner.client().instance().device_id.clone();
     let configuration = std::fs::read(state.join("setting.dat"))?;
     let nonce = "synthetic-private-text-log-message 二 %";
-    owner.client().record_core_error(nonce).await?;
-    let all = owner.client().core_log_text(None).await?;
+    owner.client().admin().record_core_error(nonce).await?;
+    let all = owner.client().admin().core_log_text(None).await?;
     assert!(all.text.contains(nonce));
     assert!(!format!("{all:?}").contains(nonce));
     assert!(owner
         .client()
+        .admin()
         .core_log_text(Some("1970-01-01T00:00:00Z"))
         .await?
         .text
         .contains(nonce));
     assert!(owner
         .client()
+        .admin()
         .core_log_text(Some("2100-01-01T00:00:00Z"))
         .await?
         .text
         .is_empty());
     assert!(owner
         .client()
+        .admin()
         .core_log_text(None)
         .await?
         .text
@@ -894,7 +986,12 @@ async fn actual_native_core_log_text_retains_messages_filters_and_owned_state() 
         std::fs::read(&sentinel)?,
         b"text log reads retain synthetic bytes"
     );
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("native_core_log_text_snapshots=4 actual_explicit_synthetic_message=true native_past_filter=true empty_future_filter=true repeated_read_retains_message=true private_debug=true identity_configuration_sentinel_retained=true normal_owned_tree_exit=true no_controller_logger=true");
@@ -920,7 +1017,7 @@ async fn actual_native_random_strings_preserve_requested_lengths_and_owned_state
         (Some(16), 16),
         (Some(u16::MAX), 65535),
     ] {
-        let result = owner.client().native_random_string(length).await?;
+        let result = owner.client().admin().native_random_string(length).await?;
         assert_eq!(result.value.len(), expected);
         assert!(result.value.bytes().all(|b| b.is_ascii_alphanumeric()));
         if expected >= 16 {
@@ -928,13 +1025,18 @@ async fn actual_native_random_strings_preserve_requested_lengths_and_owned_state
         }
     }
     assert_eq!(owner.client().system_status().await?.device_id, identity);
-    assert!(owner.client().folders().await?.is_empty());
+    assert!(owner.client().folders().list().await?.is_empty());
     assert_eq!(std::fs::read(state.join("setting.dat"))?, configuration);
     assert_eq!(
         std::fs::read(&sentinel)?,
         b"native generation retains synthetic data"
     );
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("native_random_string_effects=5 default_and_zero_length_32=true exact_positive_lengths_1_16_65535=true ascii_alphanumeric=true identity_configuration_and_sentinel_retained=true private_debug=true normal_owned_tree_exit=true no_uniqueness_or_cryptographic_claim=true");
@@ -955,10 +1057,17 @@ async fn actual_native_helpers_normalize_ids_collect_reports_and_preserve_explic
         identity.as_str().to_lowercase(),
         identity.as_str().replace('-', ""),
     ] {
-        assert_eq!(owner.client().normalize_device_id(&value).await?, identity);
+        assert_eq!(
+            owner.client().devices().normalize_device_id(&value).await?,
+            identity
+        );
     }
     assert!(matches!(
-        owner.client().normalize_device_id("invalid").await,
+        owner
+            .client()
+            .devices()
+            .normalize_device_id("invalid")
+            .await,
         Err(Error::Api { .. })
     ));
     let mut checksum = identity.as_str().as_bytes().to_vec();
@@ -967,14 +1076,18 @@ async fn actual_native_helpers_normalize_ids_collect_reports_and_preserve_explic
     let checksum = String::from_utf8(checksum)?;
     assert!(verysync_sidecar::DeviceId::parse(&checksum).is_ok());
     assert!(matches!(
-        owner.client().normalize_device_id(&checksum).await,
+        owner
+            .client()
+            .devices()
+            .normalize_device_id(&checksum)
+            .await,
         Err(Error::Api { .. })
     ));
     for ip in [
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(Ipv6Addr::LOCALHOST),
     ] {
-        let lookup = owner.client().lookup_target_ip(ip).await?;
+        let lookup = owner.client().admin().lookup_target_ip(ip).await?;
         assert_eq!(lookup.ip, ip);
         assert!(
             lookup.province.is_empty() && lookup.city.is_empty() && lookup.description.is_empty()
@@ -985,14 +1098,14 @@ async fn actual_native_helpers_normalize_ids_collect_reports_and_preserve_explic
         IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
         IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114)),
     ] {
-        let lookup = owner.client().lookup_target_ip(ip).await?;
+        let lookup = owner.client().admin().lookup_target_ip(ip).await?;
         let native = owner
             .client()
             .raw_request(
-                &verysync_sidecar::RawRequest::new(
-                    verysync_sidecar::RawMethod::Get,
+                &verysync_sidecar::raw::RawRequest::new(
+                    verysync_sidecar::raw::RawMethod::Get,
                     ["rest", "svc", "ip", "lookup"],
-                    verysync_sidecar::RequestEffect::ReadOnly,
+                    verysync_sidecar::raw::RequestEffect::ReadOnly,
                 )?
                 .query("ip", ip.to_string()),
             )
@@ -1015,31 +1128,31 @@ async fn actual_native_helpers_normalize_ids_collect_reports_and_preserve_explic
         nonempty_public_ip_snapshots > 0,
         "no nonempty public-IP native snapshot observed"
     );
-    let before = owner.client().diagnostics_options().await?;
-    let health = owner.client().native_health().await?;
+    let before = owner.client().admin().diagnostics_options().await?;
+    let health = owner.client().admin().native_health().await?;
     assert!(matches!(
         health.status,
-        verysync_sidecar::NativeHealthStatus::Ok
+        verysync_sidecar::admin::NativeHealthStatus::Ok
     ));
     let native_health = owner
         .client()
-        .raw_request(&verysync_sidecar::RawRequest::new(
-            verysync_sidecar::RawMethod::Get,
+        .raw_request(&verysync_sidecar::raw::RawRequest::new(
+            verysync_sidecar::raw::RawMethod::Get,
             ["rest", "noauth", "health"],
-            verysync_sidecar::RequestEffect::ReadOnly,
+            verysync_sidecar::raw::RequestEffect::ReadOnly,
         )?)
         .await?;
     assert_eq!(native_health.status(), 200);
     let raw_health: serde_json::Value = serde_json::from_slice(native_health.body_bytes())?;
     assert_eq!(raw_health["status"], health.status.native_value());
-    let migration = owner.client().native_migration_progress().await?;
+    let migration = owner.client().admin().native_migration_progress().await?;
     assert!(migration.finished && migration.error_message.is_empty());
     let native_migration = owner
         .client()
-        .raw_request(&verysync_sidecar::RawRequest::new(
-            verysync_sidecar::RawMethod::Get,
+        .raw_request(&verysync_sidecar::raw::RawRequest::new(
+            verysync_sidecar::raw::RawMethod::Get,
             ["rest", "migrate", "progress"],
-            verysync_sidecar::RequestEffect::ReadOnly,
+            verysync_sidecar::raw::RequestEffect::ReadOnly,
         )?)
         .await?;
     assert_eq!(native_migration.status(), 200);
@@ -1074,13 +1187,13 @@ async fn actual_native_helpers_normalize_ids_collect_reports_and_preserve_explic
         assert_eq!(value["status"], "OK");
         println!("native_health_unauthenticated_control=true private_unix_socket_only=true");
     }
-    let report = owner.client().collect_native_usage_report().await?;
+    let report = owner.client().admin().collect_native_usage_report().await?;
     assert_eq!(report.version, verysync_sidecar::BASELINE_ENGINE_VERSION);
     let version = &owner.client().instance().version;
     assert_eq!(report.platform, format!("{}-{}", version.os, version.arch));
     assert_eq!(report.device_count, 1);
     assert!(!report.unique_id.as_deref().unwrap_or("").is_empty());
-    let after = owner.client().diagnostics_options().await?;
+    let after = owner.client().admin().diagnostics_options().await?;
     assert_eq!(before.usage_accepted_version, after.usage_accepted_version);
     assert_eq!(before.usage_seen_version, after.usage_seen_version);
     assert_eq!(before.usage_identifier(), after.usage_identifier());
@@ -1090,13 +1203,18 @@ async fn actual_native_helpers_normalize_ids_collect_reports_and_preserve_explic
         after.crash_reporting_enabled
     );
     for _ in 0..3 {
-        let _native_number = owner.client().native_random_number().await?;
+        let _native_number = owner.client().admin().native_random_number().await?;
     }
-    let pending = owner.client().pending_native_link().await?;
+    let pending = owner.client().admin().pending_native_link().await?;
     assert!(pending.link().is_none());
-    assert!(owner.client().folders().await?.is_empty());
+    assert!(owner.client().folders().list().await?.is_empty());
     assert_eq!(owner.client().system_status().await?.device_id, identity);
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("native_helper_observations native_health_ok=true health_matches_independent_native_response=true migration_completed_baseline_matches_independent_native_response=true migration_not_started=true migration_active_effect_not_observed=true native_id_normalization_and_checksum_rejection=true explicit_loopback_lookup=true report_collection_without_consent_change=true random_quality_not_asserted=true empty_link_only_native_effect=true");
@@ -1108,7 +1226,7 @@ async fn actual_native_support_bundle_contains_valid_private_archive_and_preserv
 ) -> TestResult {
     use sha2::{Digest, Sha256};
     use verysync_sidecar::{
-        ApiKey, Client, ConnectOptions, CreateFolderOptions, FolderId, TargetPath,
+        folders::CreateFolderOptions, ApiKey, Client, ConnectOptions, FolderId, TargetPath,
     };
     let root = tempfile::Builder::new().prefix("vns-").tempdir()?.keep();
     let state = root.join("core");
@@ -1116,7 +1234,7 @@ async fn actual_native_support_bundle_contains_valid_private_archive_and_preserv
     let endpoint = settings.management_endpoint().clone();
     let mut owner = ManagedInstance::start(settings).await?;
     let id = owner.client().instance().device_id.clone();
-    assert!(!owner.client().gui_preferences().await?.debugging);
+    assert!(!owner.client().admin().gui_preferences().await?.debugging);
     let data = root.join("synthetic bundle data");
     std::fs::create_dir(&data)?;
     let sample = b"retained private bundle sentinel";
@@ -1124,7 +1242,8 @@ async fn actual_native_support_bundle_contains_valid_private_archive_and_preserv
     let folder = FolderId::parse("typed-native-support-bundle")?;
     owner
         .client()
-        .create_folder(&CreateFolderOptions::new(folder, TargetPath::local(&data)).paused(true))
+        .folders()
+        .create(&CreateFolderOptions::new(folder, TargetPath::local(&data)).paused(true))
         .await?;
     let config = std::fs::read(state.join("setting.dat"))?;
     let before = Sha256::digest(std::fs::read(data.join("sentinel.txt"))?);
@@ -1132,7 +1251,7 @@ async fn actual_native_support_bundle_contains_valid_private_archive_and_preserv
         .into_iter()
         .map(|name| std::fs::read(state.join(name)).map(|v| Sha256::digest(v).to_vec()))
         .collect::<std::io::Result<Vec<_>>>()?;
-    let bundle = owner.client().collect_core_support_bundle().await?;
+    let bundle = owner.client().admin().collect_core_support_bundle().await?;
     assert!(bundle.body_bytes().len() > 4096);
     assert!(!format!("{bundle:?}").contains("synthetic bundle data"));
     let archive = root.join("private bundle.debug");
@@ -1214,10 +1333,10 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     )
     .await?;
     assert!(
-        matches!(small.collect_core_support_bundle().await,Err(Error::MutationOutcomeUnknown{source,..}) if matches!(source.as_ref(),Error::ResponseTooLarge{limit:4096}))
+        matches!(small.admin().collect_core_support_bundle().await,Err(Error::MutationOutcomeUnknown{source,..}) if matches!(source.as_ref(),Error::ResponseTooLarge{limit:4096}))
     );
     assert_eq!(owner.client().system_status().await?.device_id, id);
-    assert!(!owner.client().gui_preferences().await?.debugging);
+    assert!(!owner.client().admin().gui_preferences().await?.debugging);
     assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
     assert_eq!(
         Sha256::digest(std::fs::read(data.join("sentinel.txt"))?),
@@ -1232,7 +1351,12 @@ with zipfile.ZipFile(sys.argv[1]) as z:
             hash
         );
     }
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("native_support_bundle_typed=true collected_with_debugging_false=true explicit_caller_fixture_storage_only=true actual_compressed_response_limit=true response_limit_keeps_collection_uncertain=true identity_configuration_and_sample_sha_preserved=true normal_owned_tree_exit=true");
@@ -1269,6 +1393,7 @@ async fn actual_native_path_writeability_keeps_native_limit_and_owned_data() -> 
     ] {
         let result = owner
             .client()
+            .admin()
             .probe_target_path_writeability(&TargetPath::local(&path), ancestors)
             .await?;
         assert_eq!(std::path::Path::new(result.path.to_protocol()?), path);
@@ -1298,7 +1423,12 @@ async fn actual_native_path_writeability_keeps_native_limit_and_owned_data() -> 
             hash
         );
     }
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("native_path_writeability_snapshots=4 native_false_with_object_errors={native_false_errors} native_permission_positive_not_claimed=true missing_directory_not_created=true caller_write_oracle_succeeded=true sample_configuration_identity_preserved=true normal_owned_tree_exit=true");
@@ -1389,7 +1519,9 @@ async fn actual_native_folder_open_requests_capture_exact_owned_target_dispatch(
     if native_opener_trace::run_owned_capture_child().await? {
         return Ok(());
     }
-    use verysync_sidecar::{CreateFolderOptions, FolderId, NativeFolderOpenLocation, TargetPath};
+    use verysync_sidecar::{
+        admin::NativeFolderOpenLocation, folders::CreateFolderOptions, FolderId, TargetPath,
+    };
     let root = tempfile::Builder::new()
         .prefix("vs-open-")
         .tempdir()?
@@ -1406,9 +1538,8 @@ async fn actual_native_folder_open_requests_capture_exact_owned_target_dispatch(
     let folder = FolderId::parse("owned-open")?;
     owner
         .client()
-        .create_folder(
-            &CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true),
-        )
+        .folders()
+        .create(&CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true))
         .await?;
     let identity = owner.client().instance().device_id.clone();
     #[cfg(windows)]
@@ -1419,6 +1550,7 @@ async fn actual_native_folder_open_requests_capture_exact_owned_target_dispatch(
     ] {
         let receipt = owner
             .client()
+            .admin()
             .request_native_folder_open(&folder, location)
             .await?;
         assert_eq!(receipt.folder, folder);
@@ -1452,7 +1584,7 @@ async fn actual_native_folder_open_requests_capture_exact_owned_target_dispatch(
         if dispatched.as_ref().is_err() || dispatched.as_ref().is_ok_and(|result| result.is_err()) {
             let locality = match tokio::time::timeout(
                 Duration::from_secs(1),
-                owner.client().core_log_text(None),
+                owner.client().admin().core_log_text(None),
             )
             .await
             {
@@ -1479,7 +1611,12 @@ async fn actual_native_folder_open_requests_capture_exact_owned_target_dispatch(
     );
     assert_eq!(owner.client().system_status().await?.device_id, identity);
     assert!(archive.is_dir());
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("native_folder_open_normal_and_trash_arguments_captured=true caller_desktop_never_opened=true native_ack_not_window_success=true synthetic_bytes_identity_and_archive_preserved=true normal_owned_tree_exit=true");
@@ -1500,6 +1637,7 @@ async fn actual_native_helpers_consume_nonempty_link_inbox_without_following_or_
     let identity = owner.client().instance().device_id.clone();
     let config = owner
         .client()
+        .admin()
         .configuration()
         .await?
         .native_document()
@@ -1512,7 +1650,7 @@ async fn actual_native_helpers_consume_nonempty_link_inbox_without_following_or_
     ] {
         // This creates the fixed core's task-owned input, not a CLI-producer claim.
         std::fs::write(&inbox, value.as_bytes())?;
-        let pending = owner.client().pending_native_link().await?;
+        let pending = owner.client().admin().pending_native_link().await?;
         assert_eq!(pending.link(), Some(value.as_str()));
         assert!(!format!("{pending:?}").contains("synthetic-link-secret"));
         assert!(!format!("{pending:?}").contains(&value));
@@ -1523,25 +1661,47 @@ async fn actual_native_helpers_consume_nonempty_link_inbox_without_following_or_
             Ok::<_, std::io::Error>(())
         })
         .await??;
-        assert!(owner.client().pending_native_link().await?.link().is_none());
+        assert!(owner
+            .client()
+            .admin()
+            .pending_native_link()
+            .await?
+            .link()
+            .is_none());
     }
     // A native read error also becomes an empty string; it does not establish
     // that no inbox exists. Preserve the nonempty directory after failed remove.
     std::fs::create_dir(&inbox)?;
     std::fs::write(inbox.join("retained"), b"unreadable-as-file inbox")?;
-    assert!(owner.client().pending_native_link().await?.link().is_none());
+    assert!(owner
+        .client()
+        .admin()
+        .pending_native_link()
+        .await?
+        .link()
+        .is_none());
     assert_eq!(
         std::fs::read(inbox.join("retained"))?,
         b"unreadable-as-file inbox"
     );
     assert!(matches!(listener.accept(),Err(error) if error.kind()==std::io::ErrorKind::WouldBlock));
-    assert!(owner.client().folders().await?.is_empty());
+    assert!(owner.client().folders().list().await?.is_empty());
     assert_eq!(
-        owner.client().configuration().await?.native_document(),
+        owner
+            .client()
+            .admin()
+            .configuration()
+            .await?
+            .native_document(),
         &config
     );
     assert_eq!(owner.client().system_status().await?.device_id, identity);
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     assert_eq!(std::fs::read(&sentinel)?, b"native link caller bytes");
     assert_eq!(
@@ -1570,12 +1730,17 @@ async fn actual_native_helpers_preserve_uncertainty_after_consuming_link_respons
             .request_timeout(Duration::from_secs(3))
     };
     let client = Client::connect(options(proxy.endpoint())?).await?;
-    let before = client.configuration().await?.native_document().clone();
+    let before = client
+        .admin()
+        .configuration()
+        .await?
+        .native_document()
+        .clone();
     let inbox = instance.state_dir().join("add-url");
     let sentinel = instance.state_dir().join("caller-link-sentinel");
     std::fs::write(&sentinel, b"retained after native link response loss")?;
     std::fs::write(&inbox, b"verysync://synthetic-private-response-loss-secret")?;
-    let result = client.pending_native_link().await;
+    let result = client.admin().pending_native_link().await;
     let error = result.err().ok_or("lost native response became success")?;
     assert!(matches!(&error, Error::MutationOutcomeUnknown { .. }));
     let diagnostic = format!("{error:?} {error}");
@@ -1590,8 +1755,11 @@ async fn actual_native_helpers_preserve_uncertainty_after_consuming_link_respons
     .await??;
     assert_eq!(proxy.mutation_count(), 1);
     let direct = Client::connect(options(super::endpoint(&instance)?)?).await?;
-    assert!(direct.pending_native_link().await?.link().is_none());
-    assert_eq!(direct.configuration().await?.native_document(), &before);
+    assert!(direct.admin().pending_native_link().await?.link().is_none());
+    assert_eq!(
+        direct.admin().configuration().await?.native_document(),
+        &before
+    );
     assert_eq!(
         std::fs::read(&sentinel)?,
         b"retained after native link response loss"
@@ -1651,6 +1819,7 @@ async fn actual_native_helpers_consume_official_add_url_before_native_start_refu
     let id = owner.client().instance().device_id.clone();
     let document = owner
         .client()
+        .admin()
         .configuration()
         .await?
         .native_document()
@@ -1778,15 +1947,26 @@ async fn actual_native_helpers_consume_official_add_url_before_native_start_refu
             "the specific native refusal remains required"
         );
         eprintln!("native official producer stage: input={index} specific_refusal_captured");
-        let pending = owner.client().pending_native_link().await?;
+        let pending = owner.client().admin().pending_native_link().await?;
         assert_eq!(pending.link(), Some(link.as_str()));
         assert!(!format!("{pending:?}").contains("native-cli-private-query"));
         assert!(!owner.state_directory().join("add-url").try_exists()?);
-        assert!(owner.client().pending_native_link().await?.link().is_none());
+        assert!(owner
+            .client()
+            .admin()
+            .pending_native_link()
+            .await?
+            .link()
+            .is_none());
         eprintln!("native official producer stage: input={index} exact_link_consumed_once");
-        assert!(owner.client().folders().await?.is_empty());
+        assert!(owner.client().folders().list().await?.is_empty());
         assert_eq!(
-            owner.client().configuration().await?.native_document(),
+            owner
+                .client()
+                .admin()
+                .configuration()
+                .await?
+                .native_document(),
             &document
         );
         assert_eq!(owner.client().system_status().await?.device_id, id);
@@ -1803,7 +1983,12 @@ async fn actual_native_helpers_consume_official_add_url_before_native_start_refu
             assert_eq!(producer.job.active_processes()?, 0);
             assert_eq!(owner.client().system_status().await?.device_id, id);
             assert_eq!(
-                owner.client().configuration().await?.native_document(),
+                owner
+                    .client()
+                    .admin()
+                    .configuration()
+                    .await?
+                    .native_document(),
                 &document
             );
             eprintln!(
@@ -1816,7 +2001,12 @@ async fn actual_native_helpers_consume_official_add_url_before_native_start_refu
         }
     }
     eprintln!("native official producer stage: both_inputs_and_primary_preserved");
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     eprintln!("native official producer stage: normal_owned_tree_and_state_exit");
     assert_eq!(

@@ -2,7 +2,12 @@
 use super::managed_fixture::{options, TestResult};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    admin::GeneralOptionsPatch, devices::CreateDeviceOptions, devices::DeviceAdvancedPatch,
+    devices::DeviceCompression, devices::DevicePatch, folders::BandwidthPatch,
+    folders::FolderState, folders::JoinFolderOptions, network::DeviceTransport,
+    network::NetworkPatch, *,
+};
 
 struct SleepObservation {
     helpers: Vec<u32>,
@@ -331,8 +336,15 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
     let bid = b.client().instance().device_id.clone();
     for client in [a.client(), b.client()] {
         client
-            .update_network_configuration(&NetworkPatch::default().reconnection_interval_seconds(5))
-            .await?;
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
+                    &NetworkPatch::default().reconnection_interval_seconds(5),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?
+            .original?;
     }
     let address = super::configuration_policy_listener(&b).await?;
     for (client, id, addresses) in [
@@ -340,7 +352,8 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
         (b.client(), &aid, vec!["dynamic".into()]),
     ] {
         client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(id.clone()).settings(
                     DevicePatch::default()
                         .addresses(addresses)
@@ -354,33 +367,56 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
             .await?;
     }
     a.client()
-        .update_bandwidth_configuration(
-            &BandwidthPatch::default()
-                .max_send_kib_per_second(1024)
-                .limit_in_lan(true),
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                &BandwidthPatch::default()
+                    .max_send_kib_per_second(1024)
+                    .limit_in_lan(true),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
+        .await?
+        .original?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
         .await?;
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
         .await?;
     a.client()
-        .share_folder_with(&af.configuration.id, &bid)
+        .folders()
+        .share_with(&af.configuration.id, &bid)
         .await?;
     b.client()
-        .share_folder_with(&bf.configuration.id, &aid)
+        .folders()
+        .share_with(&bf.configuration.id, &aid)
         .await?;
-    a.client().resume_folder(&af.configuration.id).await?;
-    b.client().resume_folder(&bf.configuration.id).await?;
-    let before_a = a.client().configuration().await?;
-    let before_b = b.client().configuration().await?;
+    a.client()
+        .folders()
+        .set_paused(&af.configuration.id, false)
+        .await?;
+    b.client()
+        .folders()
+        .set_paused(&bf.configuration.id, false)
+        .await?;
+    let before_a = a.client().admin().configuration().await?;
+    let before_b = b.client().admin().configuration().await?;
     let credentials_a: Vec<_> = ["key.pem", "cert.pem"]
         .iter()
         .map(|name| std::fs::read(a.state_directory().join(name)))
@@ -392,29 +428,46 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
     let mut samples: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for (index, enabled) in [false, true, false].into_iter().enumerate() {
         for client in [a.client(), b.client()] {
-            assert!(
-                client
-                    .update_general_options(
+            assert!(client
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
                         &GeneralOptionsPatch::default().disable_system_sleep_on_sync(enabled)
-                    )
-                    .await?
-                    .requested_fields_match
-            );
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                )
+                .await?
+                .completion()
+                .eq(&verysync_sidecar::OperationCompletion::Completed));
         }
-        b.restart(Duration::from_secs(30)).await?;
+        b.restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
         let address = super::configuration_policy_listener(&b).await?;
         a.client()
-            .update_device(
+            .devices()
+            .update(
                 &bid,
                 &DevicePatch::default().addresses(vec![format!("tcp://{address}")]),
             )
             .await?;
-        a.restart(Duration::from_secs(30)).await?;
+        a.restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
         super::name_policy_connection_pair(&a, &b, true).await?;
         assert_eq!(a.client().instance().device_id, aid);
         assert_eq!(b.client().instance().device_id, bid);
         assert_eq!(
             b.client()
+                .admin()
                 .general_options()
                 .await?
                 .disable_system_sleep_on_sync,
@@ -450,7 +503,10 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
             .map(|i| ((i * 73 + i / 251 + index * 41) % 251) as u8)
             .collect();
         std::fs::write(source.join(&name), &bytes)?;
-        a.client().request_scan(&af.configuration.id).await?;
+        a.client()
+            .folders()
+            .request_scan(&af.configuration.id)
+            .await?;
         let mut observed_active = false;
         let mut observed_assertion = false;
         let mut known_helpers = Vec::new();
@@ -458,7 +514,12 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
         trace.phase("transfer-observation");
         let outcome = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let state = b.client().folder_status(&bf.configuration.id).await?.state;
+                let state = b
+                    .client()
+                    .folders()
+                    .status(&bf.configuration.id)
+                    .await?
+                    .state;
                 let observation = observe_sleep(&a, &b, known_helpers.clone()).await?;
                 #[cfg(windows)]
                 {
@@ -546,7 +607,7 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
             );
             let expected = u64::try_from(index + 1)?;
             for (core, folder) in [(&a, &af.configuration.id), (&b, &bf.configuration.id)] {
-                let status = core.client().folder_status(folder).await?;
+                let status = core.client().folders().status(folder).await?;
                 assert_eq!(status.state, Some(FolderState::Idle));
                 assert_eq!(status.local_files, Some(expected));
                 assert_eq!(status.global_files, Some(expected));
@@ -559,17 +620,26 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
             let images = sleep_role_images(&a, &b)?;
             trace.phase("retained-after-original-150s-idle-window");
             for core in [&a, &b] {
-                assert!(
-                    core.client()
-                        .update_general_options(
+                assert!(core
+                    .client()
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::General(
                             &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false)
-                        )
-                        .await?
-                        .requested_fields_match
-                );
+                        ),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                    )
+                    .await?
+                    .completion()
+                    .eq(&verysync_sidecar::OperationCompletion::Completed));
             }
             for core in [&mut a, &mut b] {
-                let exit = core.shutdown(Duration::from_secs(10)).await?;
+                let exit = core
+                    .shutdown(verysync_sidecar::OperationOptions::new(
+                        Duration::from_secs(10),
+                    ))
+                    .await?
+                    .original?;
                 assert!(
                     exit.tree_stopped
                         && exit.state_released
@@ -600,6 +670,7 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
                 assert!(
                     !core
                         .client()
+                        .admin()
                         .general_options()
                         .await?
                         .disable_system_sleep_on_sync
@@ -654,7 +725,7 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
     );
     for (core, before, identity) in [(&a, &before_a, &aid), (&b, &before_b, &bid)] {
         assert_eq!(&core.client().system_status().await?.device_id, identity);
-        let after = core.client().configuration().await?;
+        let after = core.client().admin().configuration().await?;
         for section in ["gui", "folders", "defaults", "ldap"] {
             assert!(before.native_document()[section] == after.native_document()[section]);
         }
@@ -668,7 +739,12 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
         }
     }
     for core in [&mut a, &mut b] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     Ok(())

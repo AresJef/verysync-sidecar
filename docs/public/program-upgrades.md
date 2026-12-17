@@ -21,7 +21,7 @@ Select a locally available official archive and its matching catalog entry.
 The archive must stay unchanged while the SDK reads it. Use a dedicated
 managed executable and keep a normal stopped-state backup before upgrading.
 
-For availability, use `query_kernel_upgrade` with a finite operation deadline.
+For availability, use `upgrades().query_provider` with a finite operation deadline.
 Enable `Client::with_transient_read_retries` to allow one extra read after an
 eligible timeout or connection failure. Inspect the first failure and final
 attempt in the report. HTTP 500 responses and modifying requests receive no
@@ -61,13 +61,12 @@ println!("{report}");
 Set one total timeout with `OperationOptions`. Add
 `ManagedOptions::with_transient_read_retries` to permit one extra read of the
 running version and device after a recognized transient failure. For the
-standalone `Client::query_kernel_upgrade`, set the same preference on the
+standalone `client.upgrades().query_provider`, set the same preference on the
 client handle. `OperationOptions::without_read_retry` disables it for one
 call. Clients in the same application process that authenticate the same
 device share at most four extra reads in one rolling second. The report
 records whether the first failure qualified and
-whether that allowance was available. Legacy upgrade methods retain their
-original behavior. To stop waiting,
+whether that allowance was available. To stop waiting,
 pass a cancellation channel with `cancel_wait_on` and send `true`. The
 returned report says how far the SDK got. The native operation may continue
 after an upload was dispatched, so inspect the report before trying again.
@@ -94,7 +93,7 @@ reply. It neither reclaims ownership nor establishes readiness.
 
 ## Stop, snapshot and select a program
 
-`restart_with_program` normally stops the owned tree, retains the explicit new
+`restart` normally stops the owned tree, retains the explicit new
 `LocalProgram`, then starts and authenticates the same state under one total
 deadline. It performs no download, executable overwrite or automatic rollback.
 The selected program remains selected after failed/cancelled new startup. The
@@ -108,12 +107,18 @@ retry reports the state busy.
 #     destination: std::path::PathBuf, next: verysync_sidecar::LocalProgram)
 #     -> verysync_sidecar::Result<()> {
 use std::time::Duration;
-use verysync_sidecar::StateBackupOptions;
-let stopped = core.shutdown(Duration::from_secs(10)).await?;
-assert!(stopped.tree_stopped && !stopped.forced && stopped.code == Some(0));
+use verysync_sidecar::managed::StateBackupOptions;
+let stopped = core.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?.original?;
+assert!(stopped.tree_stopped && stopped.state_released && !stopped.forced && stopped.code == Some(0));
 let saved = core.backup_state(StateBackupOptions::new(destination)?).await?;
 let pin = saved.info().manifest_sha256; // Retain separately in trusted storage.
-let transition = core.restart_with_program(next, Duration::from_secs(45)).await?;
+let report = core.restart(
+    Some(next), verysync_sidecar::OperationOptions::new(Duration::from_secs(45)),
+).await?;
+let Some(transition) = &report.transition else {
+    eprintln!("{report}");
+    return Ok(());
+};
 assert!(transition.previous_exit.tree_stopped);
 # let _ = pin;
 # Ok(())
@@ -205,7 +210,7 @@ checks while forcing periodic upgrade checks to zero before serving. Merely
 selecting it performs no check, download or upgrade. Disabling the check flag
 does not establish that separate upload/trigger handlers are unavailable.
 
-`Client::check_kernel_upgrade` returns required `running`, `latest`, `newer` and
+`client.upgrades().query_provider_once` returns required `running`, `latest`, `newer` and
 `major_newer` fields with retained unknown metadata. This is the kernel's current
 provider feed, independent of `OfficialProgram`'s fixed SDK catalog. A successful
 check cannot atomically pin a subsequent provider-selected upgrade.
@@ -226,14 +231,14 @@ If the feed changes, check it again before assuming this boundary still holds.
 This does not relax positive upgrade requirements for other platforms or for
 the explicit archive and URL paths on Windows ARM64.
 
-`request_server_selected_upgrade` explicitly asks that provider to choose and
+`upgrades().request_provider_upgrade` explicitly asks that provider to choose and
 install a release. It can overwrite the kernel executable and end the process.
 The provider's own asset transport and verification are upstream behavior; the
 observed feed uses HTTP asset URLs. This method does not provide the separate
 SDK downloader's HTTPS/full-archive-SHA guarantees. Coordinate provider policy
 and network access before calling it.
 
-`upload_kernel_upgrade(absolute_archive_path, &official_program)` verifies the
+`upgrades().upload_archive(absolute_archive_path, &official_program)` verifies the
 complete fixed catalog size and SHA-256 before making its modifying request,
 then streams from the same open regular file with bounded buffering. No implicit
 download/extraction occurs. Keep the input immutable until the operation ends:
@@ -249,7 +254,7 @@ transport failure can leave `MutationOutcomeUnknown`; explicitly reconcile the
 program bytes and process state. Use a dedicated writable executable copy for
 kernel-managed upgrades, never a shared program or immutable cache generation.
 After `wait_for_exit`, verify the new program independently and explicitly pass
-its new hash to `restart_with_program`; the old pinned hash remains stale.
+its new hash to `restart`; the old pinned hash remains stale.
 Manual archive upload does not depend on a successful provider availability
 check. The SDK performs no automatic fallback from a missing provider release.
 
@@ -305,18 +310,17 @@ probe cannot establish public asset delivery or replace the controlled gate.
 
 ## Keep a receipt for the attempt
 
-Use the `_with_receipt` forms of the management check, installation request, or
-archive upload when your application needs to explain where an attempt ended.
+Use `client.upgrades()` for the management check, installation request or
+archive upload. Each attempt returns its receipt alongside the original result.
 Pass a total time allowance. Each HTTP request also keeps the deadline
-configured on the connection. The original methods keep their existing
-signatures and behavior.
+configured on the connection.
 
 ```rust,no_run
 # async fn check(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
 use std::time::Duration;
 
 let attempt = client
-    .check_kernel_upgrade_with_receipt(Duration::from_secs(12))
+    .upgrades().query_provider_once(Duration::from_secs(12))
     .await?;
 eprintln!("Upgrade check: {:?}", attempt.receipt.outcome());
 let check = attempt.result?;
@@ -337,7 +341,7 @@ complete refusal can be distinguished from a connection lost after the headers.
 A `restarting` acknowledgement is a good point to check process exit and program
 files before continuing.
 
-For a normally stopped owner, `run_cli_upgrade_with_receipt` also records whether
+For a normally stopped owner, `run_cli_upgrade` also records whether
 a contained helper started and whether the worker saw it exit. Use the native
 exit code and private diagnostic to explain a failed check. The documented
 provider-installation exit code 4 is preserved as observed; independently
@@ -348,7 +352,7 @@ selected program before deciding whether to continue.
 ## Check a dedicated executable after an uncertain upgrade
 
 Use `ManagedInstance::upload_kernel_upgrade_with_target_receipt` for a running
-owned instance or `run_cli_upgrade_with_target_receipt` with a modifying
+owned instance or `run_cli_upgrade` with a modifying
 stopped-state command. These methods check the original executable and bind the
 trusted digest of the matching standard v2.33.2 executable before it can change.
 Keep the owning handle and the returned receipt together. Use your own

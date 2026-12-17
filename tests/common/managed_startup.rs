@@ -164,9 +164,9 @@ async fn cancelled_start_after_actual_core_creation_cleans_and_retries_same_iden
 
 #[tokio::test]
 async fn sdk31_managed_start_separates_created_from_ready_and_keeps_legacy_cause() -> TestResult {
-    use verysync_sidecar::{Error, OperationDispatch};
+    use verysync_sidecar::{operation::OperationDispatch, Error};
     let mut case = StartupCase::blocked()?;
-    let mut pending = Box::pin(ManagedInstance::start_detailed(
+    let mut pending = Box::pin(ManagedInstance::start(
         case.settings
             .clone()
             .startup_timeout(Duration::from_secs(18))?,
@@ -191,14 +191,18 @@ async fn sdk31_managed_start_separates_created_from_ready_and_keeps_legacy_cause
     wait_state_available(&case.state).await?;
     assert_eq!(private_identity(&case.state)?, identity);
     case.unblock();
-    let mut core = ManagedInstance::start_detailed(case.settings.clone()).await?;
+    let mut core = ManagedInstance::start(case.settings.clone()).await?;
     assert!(inventory(&case.binary).await?.contains(&core.process_id()));
     assert_eq!(
         core.client().instance().device_id.as_str().as_bytes(),
         identity.0
     );
     println!("sdk31 03 ready: The owned core authenticated on its selected endpoint.");
-    core.shutdown(Duration::from_secs(10)).await?;
+    core.shutdown(verysync_sidecar::OperationOptions::new(
+        Duration::from_secs(10),
+    ))
+    .await?
+    .original?;
     case.cleanup().await?;
     Ok(())
 }
@@ -215,7 +219,7 @@ async fn cancelled_start_case(persistent: bool) -> TestResult {
         case.settings = case
             .settings
             .clone()
-            .lifetime(verysync_sidecar::ManagedLifetime::Persistent);
+            .lifetime(verysync_sidecar::managed::ManagedLifetime::Persistent);
     }
     let canary_root = lifecycle_root()?;
     let mut canary = start_checked(options(source()?, &canary_root.path().join("state"))?).await?;
@@ -240,7 +244,7 @@ async fn cancelled_start_case(persistent: bool) -> TestResult {
     let mut retried = start_checked(
         case.settings
             .clone()
-            .lifetime(verysync_sidecar::ManagedLifetime::CallerOwned),
+            .lifetime(verysync_sidecar::managed::ManagedLifetime::CallerOwned),
     )
     .await?;
     assert!(inventory(&case.binary)
@@ -252,8 +256,18 @@ async fn cancelled_start_case(persistent: bool) -> TestResult {
     );
     assert_eq!(private_identity(&case.state)?, identity);
     assert_eq!(Sha256::digest(std::fs::read(&sample)?), sample_sha);
-    retried.shutdown(Duration::from_secs(10)).await?;
-    canary.shutdown(Duration::from_secs(10)).await?;
+    retried
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
+    canary
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     case.cleanup().await?;
     let label = if persistent {
         "cancelled persistent startup"
@@ -292,7 +306,12 @@ async fn cancelled_start_by_caller_deadline_releases_actual_created_processes() 
         retried.client().instance().device_id.as_str().as_bytes(),
         identity.0
     );
-    retried.shutdown(Duration::from_secs(10)).await?;
+    retried
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     case.cleanup().await?;
     println!("public caller startup deadline evidence: {{\"actual_core_observed\":true,\"owned_future_deadline_elapsed\":true,\"independent_process_exit_confirmed\":true,\"partial_state_retained\":true,\"explicit_retry_ready\":true}}");
     Ok(())
@@ -326,7 +345,7 @@ async fn cancelled_start_by_sdk_deadline_cleans_an_observed_process() -> TestRes
     assert!(paused.is_paused()?);
     paused.leave_paused();
     let identity = private_identity(&case.state)?;
-    let result = pending.await;
+    let result = pending.await.map_err(verysync_sidecar::Error::from);
     assert!(
         matches!(result, Err(verysync_sidecar::Error::Timeout { .. })),
         "{result:?}"
@@ -339,7 +358,12 @@ async fn cancelled_start_by_sdk_deadline_cleans_an_observed_process() -> TestRes
     assert!(inventory(&case.binary)
         .await?
         .contains(&retried.process_id()));
-    retried.shutdown(Duration::from_secs(10)).await?;
+    retried
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     case.cleanup().await?;
     println!("public SDK startup deadline evidence: {{\"actual_core_observed\":true,\"actual_retained_root_frozen\":true,\"typed_sdk_timeout\":true,\"independent_process_exit_confirmed\":true,\"lease_released_separately\":true,\"explicit_retry_same_identity\":true}}");
     Ok(())
@@ -370,7 +394,12 @@ async fn unwinding_a_ready_owner_cleans_the_exact_core_and_reuses_state() -> Tes
     let mut retried = start_checked(settings).await?;
     assert_eq!(retried.client().instance().device_id, identity);
     assert_eq!(private_identity(&state)?, files);
-    let exit = retried.shutdown(Duration::from_secs(10)).await?;
+    let exit = retried
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     wait_no_processes(&binary).await?;
     println!("public ready-owner panic evidence: actual_core_observed=true unwind_caught=true exact_image_exit=true lease_released=true identity_files_retained=true explicit_retry_same_identity=true normal_retry_exit=true");
@@ -411,8 +440,18 @@ async fn cancelled_start_by_runtime_shutdown_keeps_cleanup_independent() -> Test
     assert!(inventory(&case.binary)
         .await?
         .contains(&retried.process_id()));
-    retried.shutdown(Duration::from_secs(10)).await?;
-    canary.shutdown(Duration::from_secs(10)).await?;
+    retried
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
+    canary
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     case.cleanup().await?;
     println!("public runtime startup cancellation evidence: {{\"actual_core_observed\":true,\"pending_runtime_dropped\":true,\"native_cleanup_without_runtime\":true,\"other_instance_untouched\":true,\"identity_retained\":true,\"explicit_retry_ready\":true}}");
     Ok(())
@@ -429,13 +468,20 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
     let sample = case.state.join("partial-state-sample.bin");
     std::fs::write(&sample, b"synthetic partial state must remain")?;
     let sample_sha = Sha256::digest(std::fs::read(&sample)?);
-    first.shutdown(Duration::from_secs(10)).await?;
+    first
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     wait_no_processes(&case.binary).await?;
     let cert_path = case.state.join("cert.pem");
     let certificate = std::fs::read(&cert_path)?;
     let permissions = std::fs::metadata(&cert_path)?.permissions();
     std::fs::remove_file(&cert_path)?;
-    let incomplete = ManagedInstance::start(case.settings.clone()).await;
+    let incomplete = ManagedInstance::start(case.settings.clone())
+        .await
+        .map_err(verysync_sidecar::Error::from);
     assert!(
         matches!(
             incomplete,
@@ -464,7 +510,9 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
         std::fs::rename(&cert_path, &original)?;
         let original_sha = Sha256::digest(std::fs::read(&original)?);
         std::os::unix::fs::symlink(&original, &cert_path)?;
-        let aliased = ManagedInstance::start(case.settings.clone()).await;
+        let aliased = ManagedInstance::start(case.settings.clone())
+            .await
+            .map_err(verysync_sidecar::Error::from);
         assert!(
             matches!(aliased, Err(verysync_sidecar::Error::LocalIo { .. })),
             "{aliased:?}"
@@ -481,7 +529,9 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
     let original_config = std::fs::read(&config_path)?;
     let saved = case.root.join("explicit-configuration-backup");
     std::fs::rename(&config_path, &saved)?;
-    let missing_config = ManagedInstance::start(case.settings.clone()).await;
+    let missing_config = ManagedInstance::start(case.settings.clone())
+        .await
+        .map_err(verysync_sidecar::Error::from);
     assert!(
         matches!(
             missing_config,
@@ -507,7 +557,8 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
             Duration::from_secs(5),
             ManagedInstance::start(case.settings.clone()),
         )
-        .await?;
+        .await?
+        .map_err(verysync_sidecar::Error::from);
         assert!(
             matches!(special, Err(verysync_sidecar::Error::LocalIo { .. })),
             "{special:?}"
@@ -528,7 +579,9 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
     for name in names {
         std::fs::rename(case.state.join(name), backup.join(name))?;
     }
-    let orphaned = ManagedInstance::start(case.settings.clone()).await;
+    let orphaned = ManagedInstance::start(case.settings.clone())
+        .await
+        .map_err(verysync_sidecar::Error::from);
     assert!(
         matches!(
             orphaned,
@@ -544,7 +597,9 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
     }
     assert_eq!(private_identity(&case.state)?, identity);
     std::fs::write(&config_path, b"synthetic invalid MessagePack configuration")?;
-    let malformed = ManagedInstance::start(case.settings.clone()).await;
+    let malformed = ManagedInstance::start(case.settings.clone())
+        .await
+        .map_err(verysync_sidecar::Error::from);
     assert!(
         matches!(
             malformed,
@@ -565,7 +620,12 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
     assert!(inventory(&case.binary)
         .await?
         .contains(&restored.process_id()));
-    restored.shutdown(Duration::from_secs(10)).await?;
+    restored
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     case.cleanup().await?;
     #[cfg(unix)]
     println!("public private resource admission evidence: {{\"certificate_alias_rejected\":true,\"external_synthetic_target_unchanged\":true,\"link_preserved_for_explicit_repair\":true,\"fifo_configuration_rejected_without_blocking\":true}}");
@@ -597,7 +657,9 @@ async fn cancelled_start_dangling_control_links_are_not_fresh_state() -> TestRes
             case.settings.management_endpoint().clone(),
         )?;
         assert!(matches!(
-            ManagedInstance::start(seed).await,
+            ManagedInstance::start(seed)
+                .await
+                .map_err(verysync_sidecar::Error::from),
             Err(verysync_sidecar::Error::ProgramRejected { .. })
         ));
         wait_state_available(&case.state).await?;
@@ -606,7 +668,9 @@ async fn cancelled_start_dangling_control_links_are_not_fresh_state() -> TestRes
         let target = case.root.join("must-not-be-created");
         let alias = case.state.join(name);
         std::os::unix::fs::symlink(&target, &alias)?;
-        let result = ManagedInstance::start(case.settings.clone()).await;
+        let result = ManagedInstance::start(case.settings.clone())
+            .await
+            .map_err(verysync_sidecar::Error::from);
         let kind = match result {
             Err(verysync_sidecar::Error::LocalIo { .. }) => "local_io",
             Err(_) => "other_error",
@@ -635,7 +699,12 @@ async fn cancelled_start_dangling_control_links_are_not_fresh_state() -> TestRes
                 .await?
                 .contains(&repaired.process_id()));
             assert_eq!(std::fs::read(&sample)?, b"synthetic cold-state sample");
-            repaired.shutdown(Duration::from_secs(10)).await?;
+            repaired
+                .shutdown(verysync_sidecar::OperationOptions::new(
+                    Duration::from_secs(10),
+                ))
+                .await?
+                .original?;
         }
         case.cleanup().await?;
     }

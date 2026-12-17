@@ -8,9 +8,9 @@ before resuming or starting another run. Removing the job removes its
 registration. Check the documented file retention behavior for the operation
 you are using.
 
-Use `preview_local_sync_and_verify` to generate one bounded preview and read
+Use `local_sync().preview_and_verify` to generate one bounded preview and read
 its action pages. Review the actions, then pass that preview ID and your exact
-selection to `execute_local_sync_preview`. A completed report means that each
+selection to `local_sync().execute_preview`. A completed report means that each
 selected action had a matching successful result and the native summary agreed.
 Check the individual results if VerySync reports a different action, an
 unsuccessful action, or incomplete results. The report keeps the original reply,
@@ -18,7 +18,7 @@ the identified native run and the checked action results. It distinguishes
 cancellation and partial failure. Check actual destination data when you need
 proof that selected files arrived.
 
-You can read an acknowledged run later with `observe_local_sync_execution`.
+You can read an acknowledged run later with `local_sync().observe_execution`.
 Store the encoded receipt privately and reopen the trusted device connection.
 New version-2 receipts keep the selected ranges and the engine generation
 when the engine supplied it. The decoder also accepts version-1 receipts.
@@ -28,12 +28,12 @@ A newer run or restarted engine can make the older results unavailable.
 If the original response
 never identified a run, inspect the job before deciding whether to run it again.
 
-Use `create_local_sync_job_and_verify` when you need a report for job
+Use `local_sync().create_job_and_verify` when you need a report for job
 registration. After a lost response, it looks for one newly observed job that
 matches the requested endpoints and settings. Coordinate other job writers so
 they cannot create an indistinguishable job during that check.
 
-Use `control_local_sync_run_and_verify` with the job, operation and run IDs
+Use `local_sync().control_run` with the job, operation and run IDs
 to pause, resume or stop ongoing execution. A clone of the executing client
 can issue that command while the original call waits for results. Cancelling
 only the SDK wait leaves the native run alone. A paused status can arrive before
@@ -41,7 +41,7 @@ writes already in flight finish. A verified stop includes a terminal record
 for that run with cancellation set. Check destination files to see which
 actions had already affected them. Ending the SDK wait sends no stop command.
 
-`resolve_local_sync_conflict_and_verify` applies a selected side to one path
+`local_sync().resolve_conflict_and_verify` applies a selected side to one path
 or subtree of the reviewed preview. The report identifies the acknowledged
 replacement and the conflicts still present inside and outside your
 selection. Review the replacement before submitting it for execution.
@@ -83,11 +83,11 @@ for SFTP/WebDAV and should be limited to deliberately trusted test endpoints.
 `smb_domain()` and `smb_guest()` select the native SMB authentication settings;
 positive domain/guest effects retain separate acceptance requirements.
 
-`local_sync_health()` returns actual target-reported availability. That flag is
+`local_sync().health()` returns actual target-reported availability. That flag is
 separate from protocol, platform and entitlement acceptance.
-`local_sync_configuration()`, `local_sync_jobs()` and `local_sync_job()` retain
+`local_sync().configuration()`, `local_sync().jobs()` and `local_sync().job()` retain
 native fields and unknown settings. `CreateLocalSyncJob::new(label, side_a, side_b, mode)` requires an explicit nonempty
-name before a request can be sent. `create_local_sync_job()` selects both endpoints
+name before a request can be sent. `local_sync().create_job()` selects both endpoints
 and a direction, then reads back the actual registration. An ungrouped job
 retains `group: None`; native omission is preserved by scoped full-object
 updates. An explicitly empty patch group clears it. Defaults
@@ -96,18 +96,18 @@ destination-only data. `delete_extraneous(true)` is a separately explicit
 destructive mirror choice, with no SDK backup or rollback. Bidirectional mode
 refuses that mirror-only flag.
 
-`update_local_sync_job()` freshly reads a full native object, changes only the
+`local_sync().update_job()` freshly reads a full native object, changes only the
 selected label/group/enabled fields and preserves unselected credentials and
 unknown settings. Readback reports whether those fields match. Client clones
 serialize changes; other management writers must be coordinated separately.
-`delete_local_sync_job()` verifies the registration is absent after its known
+`local_sync().delete_job()` verifies the registration is absent after its known
 acknowledgement. It does not mean target data were removed, an active run rolled
 back or all native work stopped.
 
-`probe_storage_endpoint()` exposes the core's actual permission/time/move/replace
+`local_sync().probe_storage_endpoint()` exposes the core's actual permission/time/move/replace
 capability flags. A probe can create and remove a temporary target object, so it
 is treated as a mutation. Those flags alone do not verify every data operation.
-`browse_storage_endpoint()` and `create_storage_directory()` use logical,
+`local_sync().browse_storage_endpoint()` and `local_sync().create_storage_directory()` use logical,
 slash-separated relative components. Empty browse/parent paths select the
 endpoint root. Dot/parent, absolute, empty intermediate and backslash components
 are refused; directory names must be one nonempty component. Creating a directory
@@ -123,46 +123,46 @@ To try the complete workflow with two synthetic source files, see
 To keep the exact run across application exit, see
 [Reopen a receipt](reopen-receipts.md).
 
-Start analysis explicitly with `start_local_sync_preview()`. Its operation ID
+Start analysis explicitly with `local_sync().start_preview()`. Its operation ID
 acknowledges analysis; it is not a preview ID or a completed-data receipt.
-`local_sync_status()` exposes the actual state and optional operation identity.
+`local_sync().status()` exposes the actual state and optional operation identity.
 Compare the identity with that start receipt, inspect native errors and apply
 your own bounded observation deadline. Unknown states remain exact strings.
 An absent native operation identity is `None`, not successful completion.
 
-Read `local_sync_preview()` after the exact analysis finishes. It contains its
+Read `local_sync().preview()` after the exact analysis finishes. It contains its
 own preview ID, producing operation ID, action count, native expiry text and scan
-issue count. `local_sync_preview_actions()` pages the exact preview's actions;
+issue count. `local_sync().preview_actions()` pages the exact preview's actions;
 numeric action ID zero is valid. Reading or starting analysis does not execute
 those actions.
 
-`run_local_sync_preview_all()` explicitly requests every action in one exact
+`local_sync().run_preview()` explicitly requests every action in one exact
 preview. It refuses a changed preview ID or unresolved scan issues before POST.
 The target still decides expiry, active-operation and conflict conditions;
 preflights cannot lock external writers. Inspect the job's direction, deletion
 and permission settings and the preview's actual actions before requesting a
-run. `run_local_sync_preview()` accepts an explicit `LocalSyncSelection` of inclusive
+run. `local_sync().run_preview()` accepts an explicit `LocalSyncSelection` of inclusive
 native action-ID ranges. `including()` and `all_except()` accept at most 10000
 ascending, disjoint ranges; action zero is valid. Ranges are never silently
 sorted, merged, expanded or clipped. Fresh preview count/identity checks reject
 out-of-range or empty execution before native POST. Native dependency and expiry
-rules still apply. `local_sync_selection_summary()` reads exact predicted action
+rules still apply. `local_sync().selection_summary()` reads exact predicted action
 counts and copy bytes without execution; predicted bytes are separate from
 actual run results. An empty include selection can be summarized as zero.
 
 Two-way jobs accept `LocalSyncConflictPolicy::{Newer, Larger, Manual}`. A manual
-conflict can be resolved with `resolve_local_sync_conflict()` and an explicit
+conflict can be resolved with `local_sync().resolve_conflict()` and an explicit
 winning `LocalSyncConflictSide` at one path or subtree. The returned replacement
 preview is independently read back; resolving it does not execute its actions.
 Choosing a missing side can plan deletion. Review the replacement actions and
 explicitly execute that exact new preview. No old data backup or rollback is
 provided by the SDK.
 
-The initial `LocalSyncRun` is a receipt. Observe `local_sync_run()` and compare
+The initial `LocalSyncRun` is a receipt. Observe `local_sync().run()` and compare
 its exact run ID before interpreting finish time, counters and result pages.
 The native zero finish timestamp means unfinished. Even a finished run can have
-failed or skipped actions. `local_sync_run_results()` returns per-action details
-for the exact run. `local_sync_history()` returns native action history with
+failed or skipped actions. `local_sync().run_results()` returns per-action details
+for the exact run. `local_sync().history()` returns native action history with
 explicit page limits; it is separate from file-version archives. Verify actual
 target bytes and source retention when those effects matter.
 
@@ -191,7 +191,7 @@ throttle or a throughput measurement. Local macOS observations do not complete
 the final same-source platform gate or protocol-specific disconnect recovery.
 
 
-`control_local_sync_operation()` requires the reviewed job and operation IDs and
+`local_sync().control_operation()` requires the reviewed job and operation IDs and
 an explicit pause, resume or stop choice. Client clones serialize the identity
 preflight, known acknowledgement and fresh status readback. Another management
 writer can still race them. The receipt contains actual observed status; it does
@@ -265,7 +265,7 @@ preview without copying, separate execution and sixteen exact completed payloads
 An interrupted old run is never relabelled successful. Local effects and the
 complete final-source platform gate remain separate.
 
-`local_sync_events(after, wait_seconds)` returns the native Local Sync event log,
+`local_sync().events(after, wait_seconds)` returns the native Local Sync event log,
 which uses `sequence`, `cursor`, `reset` and `missed`. These positions are distinct
 from P2P event IDs. Events identify a job and sequence, not an exact run or
 operation; correlate a run-finished event with fresh status and the reviewed
@@ -274,7 +274,7 @@ as `None`; action zero is retained even when the native event uses it as a
 non-action placeholder. Unknown event categories and private payloads remain
 available without being printed by `Debug`.
 
-`subscribe_local_sync_events()` creates a bounded, pull-driven subscription.
+`local_sync().subscribe_events()` creates a bounded, pull-driven subscription.
 No network read starts until `next()` is polled, and no background task or global
 handler is installed. Without a resume cursor it requests the retained history
 from zero. The default batch bound is 1024 events, selectable up to 4096; native
@@ -371,9 +371,9 @@ fields retain missing values as unknown; unknown native modes are preserved.
 
 ## Explicit marker and baseline recovery
 
-`rebuild_local_sync_markers(&reviewed_job)` and
-`recover_local_sync_baseline(&reviewed_job)` take a complete job snapshot obtained
-from `local_sync_job`. Verify the endpoint paths, mounts and ownership before
+`local_sync().rebuild_markers(&reviewed_job)` and
+`local_sync().recover_baseline(&reviewed_job)` take a complete job snapshot obtained
+from `local_sync().job`. Verify the endpoint paths, mounts and ownership before
 choosing either operation. The client compares a fresh full configuration with
 the reviewed snapshot and refuses stale settings. Scanning, running, paused,
 canceling and unknown states are refused; known idle/error states are eligible.
@@ -437,7 +437,7 @@ only for an SFTP endpoint with an explicitly supplied nonempty private key;
 changed keys, nonempty passwords and explicit nulls remain mismatches.
 
 ```rust,no_run
-use verysync_sidecar::{StorageEndpoint, StorageProtocol};
+use verysync_sidecar::{sync::StorageEndpoint, sync::StorageProtocol};
 # fn example(pem: String) -> verysync_sidecar::Result<()> {
 let endpoint = StorageEndpoint::remote(StorageProtocol::Sftp, "sftp://127.0.0.1:12345/")?
     .credentials("explicit-user", "")?
@@ -662,7 +662,7 @@ these selected authentication effects retain their original producer and do not
 establish full final-source or minimum-system acceptance.
 
 
-Use `change_local_sync_registration_and_verify` when editing or removing a
+Use `local_sync().change_registration_and_verify` when editing or removing a
 reviewed job. Keep its last observed configuration as the expected starting
 state. If the registered job has changed, review its latest configuration before
 trying again. A matching edit or an already absent job requires no write.
@@ -671,7 +671,7 @@ registration. Check the run and files separately before assuming work stopped
 or data changed.
 
 
-Use `repair_local_sync_and_verify` for one explicit repair of a reviewed
+Use `local_sync().repair` for one explicit repair of a reviewed
 quiescent job. Marker repair returns the native acknowledgement and current
 job status. Check the actual marker directories before relying on them.
 Baseline recovery identifies a replacement preview when the original reply

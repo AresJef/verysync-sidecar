@@ -2,7 +2,8 @@
 use super::managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{
-    CreateFolderOptions, Error, FolderId, FolderState, ManagedInstance, TargetPath,
+    folders::CreateFolderOptions, folders::FolderState, Error, FolderId, ManagedInstance,
+    TargetPath,
 };
 
 #[cfg(unix)]
@@ -58,7 +59,7 @@ async fn actual_native_temporary_cleanup_and_paths_preserve_other_data_and_resta
         .keep();
     let mut owner = ManagedInstance::start(options(&root.join("core"))?).await?;
     let identity = owner.client().instance().device_id.clone();
-    let paths = owner.client().native_system_paths().await?;
+    let paths = owner.client().admin().native_system_paths().await?;
     assert_eq!(
         std::fs::canonicalize(paths.configuration_directory.to_protocol()?)?,
         std::fs::canonicalize(root.join("core"))?
@@ -90,7 +91,8 @@ async fn actual_native_temporary_cleanup_and_paths_preserve_other_data_and_resta
     let id = FolderId::parse("auxiliary-temp-cleanup")?;
     owner
         .client()
-        .create_folder(&CreateFolderOptions::new(
+        .folders()
+        .create(&CreateFolderOptions::new(
             id.clone(),
             TargetPath::local(&data),
         ))
@@ -99,7 +101,7 @@ async fn actual_native_temporary_cleanup_and_paths_preserve_other_data_and_resta
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if marker.is_dir()
-                && owner.client().folder_status(&id).await?.state == Some(FolderState::Idle)
+                && owner.client().folders().status(&id).await?.state == Some(FolderState::Idle)
             {
                 break;
             }
@@ -135,7 +137,11 @@ async fn actual_native_temporary_cleanup_and_paths_preserve_other_data_and_resta
     }
     assert!(preserved.iter().all(|file| file.is_file()));
     assert!(temporary.iter().all(|file| file.is_file()));
-    let receipt = owner.client().request_folder_temporary_cleanup(&id).await?;
+    let receipt = owner
+        .client()
+        .admin()
+        .request_folder_temporary_cleanup(&id)
+        .await?;
     assert_eq!(receipt.folder, id);
     assert!(temporary.iter().all(|file| !file.exists()));
     assert!(!blocked.exists());
@@ -155,24 +161,41 @@ async fn actual_native_temporary_cleanup_and_paths_preserve_other_data_and_resta
     assert!(matches!(
         owner
             .client()
+            .admin()
             .request_folder_temporary_cleanup(&missing)
             .await,
         Err(Error::FolderNotFound { .. })
     ));
-    owner.client().pause_folder(&id).await?;
-    owner.restart(Duration::from_secs(30)).await?;
-    let after = owner.client().native_system_paths().await?;
+    owner.client().folders().set_paused(&id, true).await?;
+    owner
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
+    let after = owner.client().admin().native_system_paths().await?;
     assert_eq!(after.configuration_directory, paths.configuration_directory);
     assert_eq!(after.database_directory, paths.database_directory);
     assert!(matches!(
-        owner.client().request_folder_temporary_cleanup(&id).await,
+        owner
+            .client()
+            .admin()
+            .request_folder_temporary_cleanup(&id)
+            .await,
         Err(Error::MutationOutcomeUnknown { .. })
     ));
     assert_eq!(owner.client().system_status().await?.device_id, identity);
     for file in &preserved {
         assert_eq!(std::fs::read(file)?, b"retained synthetic bytes");
     }
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("native_auxiliary_maintenance_effects=12 exact_temp_and_session_removal=true matching_directories_removed=true nonmatching_and_nested_bytes_preserved=true partial_io_failure_still_acknowledged=true native_paths_and_restart_preserved=true");

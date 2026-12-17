@@ -4,8 +4,9 @@ use super::{options, ManagedInstance, TestResult};
 mod private_fixture_directory;
 use std::{fs, time::Duration};
 use verysync_sidecar::{
-    apply_state_copy_cleanup, inspect_state_copies, preview_state_copy_cleanup, StateBackup,
-    StateBackupOptions, StateCopyKind, StateCopyPolicy,
+    managed::apply_state_copy_cleanup, managed::inspect_state_copies,
+    managed::preview_state_copy_cleanup, managed::StateBackup, managed::StateBackupOptions,
+    managed::StateCopyKind, managed::StateCopyPolicy,
 };
 
 #[tokio::test]
@@ -19,7 +20,10 @@ async fn actual_state_copy_inventory_cleanup_preserves_independent_recovery() ->
     let timeout = Duration::from_secs(30);
     let mut instance = ManagedInstance::start(options(&temporary.path().join("c"))?).await?;
     let source_id = instance.client().instance().device_id.clone();
-    let exit = instance.shutdown(timeout).await?;
+    let exit = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(timeout))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
 
     let mut snapshots = Vec::new();

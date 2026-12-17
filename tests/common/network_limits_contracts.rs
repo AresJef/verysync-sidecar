@@ -1,6 +1,6 @@
 //! Partial connection limits, uncertainty and portable integer bounds.
 use super::*;
-use verysync_sidecar::{NetworkConfig, NetworkPatch};
+use verysync_sidecar::{network::NetworkConfig, network::NetworkPatch};
 
 fn configuration(maximum: Option<serde_json::Value>) -> serde_json::Value {
     let mut value = serde_json::json!({"options":{
@@ -50,34 +50,52 @@ async fn network_limits_require_every_selected_readback_and_preserve_unknown_out
                     _ => (-1).into(),
                 };
             }
-            let server = ScriptedServer::start(vec![
-                version(),
-                identity(),
-                identity(),
-                Reply::json(serde_json::json!({})),
-                Reply::json(config),
-            ])
+            let server = ScriptedServer::start({let mut replies=vec![version(),
+identity(),
+version(),
+identity(),
+generation_status(),
+Reply::json(serde_json::json!({"listenAddresses":[],"globalAnnounceServers":[],"globalAnnounceEnabled":false,"localAnnounceEnabled":false,"localAnnouncePort":21027,"localAnnounceMCAddr":"[ff12::8384]:21027","reconnectionIntervalS":5})),
+generation_status(),
+Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply::json(config["options"].clone()),2,!matches!(shape,"private-type"|"negative")));replies})
             .await?;
             let client = Client::connect(server.options()?).await?;
             let result = client
-                .update_network_configuration(
-                    &NetworkPatch::default()
-                        .connection_limit_max(3)
-                        .connection_limit_enough(2),
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Network(
+                        &NetworkPatch::default()
+                            .connection_limit_max(3)
+                            .connection_limit_enough(2),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
                 )
                 .await;
             if matches!(shape, "private-type" | "negative") {
-                let error = result.unwrap_err();
-                assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
+                let report = result?;
+                assert_eq!(
+                    report.completion(),
+                    verysync_sidecar::OperationCompletion::Unconfirmed
+                );
+                let error = report.observation_error.expect("invalid readback");
                 assert!(!format!("{error:?}").contains(KEY));
             } else {
                 let update = result?;
                 assert_eq!(
-                    update.requested_fields_match,
+                    update
+                        .completion()
+                        .eq(&verysync_sidecar::OperationCompletion::Completed),
                     shape == "match",
                     "field={field} shape={shape}"
                 );
-                assert_eq!(update.configuration.extra["futureSecret"], KEY);
+                assert_eq!(
+                    (match &update.current {
+                        Some(verysync_sidecar::admin::PreferenceReadback::Network(value)) => value,
+                        _ => panic!("missing Network readback"),
+                    })
+                    .extra["futureSecret"],
+                    KEY
+                );
                 assert!(!format!("{update:?}").contains(KEY));
             }
             let requests = server.finish().await?;
@@ -102,13 +120,14 @@ async fn network_limit_zero_is_selected_and_nonportable_values_send_no_request()
     for maximum in [true, false] {
         let mut config = configuration(Some(0.into()));
         config["options"]["connectionLimitEnough"] = 0.into();
-        let server = ScriptedServer::start(vec![
-            version(),
-            identity(),
-            identity(),
-            Reply::json(serde_json::json!({})),
-            Reply::json(config),
-        ])
+        let server = ScriptedServer::start({let mut replies=vec![version(),
+identity(),
+version(),
+identity(),
+generation_status(),
+Reply::json(serde_json::json!({"listenAddresses":[],"globalAnnounceServers":[],"globalAnnounceEnabled":false,"localAnnounceEnabled":false,"localAnnouncePort":21027,"localAnnounceMCAddr":"[ff12::8384]:21027","reconnectionIntervalS":5})),
+generation_status(),
+Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply::json(config["options"].clone()),2,true));replies})
         .await?;
         let client = Client::connect(server.options()?).await?;
         let patch = |value| {
@@ -120,18 +139,37 @@ async fn network_limit_zero_is_selected_and_nonportable_values_send_no_request()
         };
         for value in [i32::MAX as u32 + 1, u32::MAX] {
             assert!(matches!(
-                client.update_network_configuration(&patch(value)).await,
+                client
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::Network(&patch(value)),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                    )
+                    .await,
                 Err(Error::InvalidConfiguration { .. })
             ));
         }
-        let update = client.update_network_configuration(&patch(0)).await?;
-        assert!(update.requested_fields_match);
-        assert_eq!(update.configuration.connection_limit_max, Some(0));
-        assert_eq!(update.configuration.connection_limit_enough, Some(0));
+        let update = client
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(&patch(0)),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?;
+        let Some(verysync_sidecar::admin::PreferenceReadback::Network(update_settings)) =
+            &update.current
+        else {
+            panic!("missing Network readback");
+        };
+        assert!(update
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        assert_eq!(update_settings.connection_limit_max, Some(0));
+        assert_eq!(update_settings.connection_limit_enough, Some(0));
         let requests = server.finish().await?;
-        assert_eq!(requests.len(), 5);
+        assert_eq!(requests.len(), 16);
         let body: serde_json::Value =
-            serde_json::from_str(requests[3].split_once("\r\n\r\n").ok_or("missing body")?.1)?;
+            serde_json::from_str(requests[7].split_once("\r\n\r\n").ok_or("missing body")?.1)?;
         assert_eq!(
             body,
             if maximum {

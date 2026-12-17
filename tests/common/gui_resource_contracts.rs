@@ -43,16 +43,17 @@ async fn gui_resources_use_prefix_headers_trailing_separator_and_exact_text_enco
     let client = Client::connect(server.options()?).await?;
     assert_eq!(
         client
+            .admin()
             .native_preferred_languages("en;q=0.2, fr-FR;q=0.9")
             .await?,
         vec!["fr-fr", "en"]
     );
-    let m = client.native_gui_metadata().await?;
+    let m = client.admin().native_gui_metadata().await?;
     assert_eq!(m.device_id.as_str(), ID);
     assert_eq!(m.extra["futurePrivate"], KEY);
     assert!(!format!("{m:?}").contains(KEY));
     let text = format!("QR & + % ? # 测试 {KEY}");
-    let qr = client.native_qr_code(&text).await?;
+    let qr = client.admin().native_qr_code(&text).await?;
     assert_eq!((qr.width, qr.height), (2, 3));
     assert_eq!(qr.png_bytes(), png());
     assert!(!format!("{qr:?}").contains(KEY));
@@ -105,7 +106,7 @@ async fn gui_metadata_refuses_script_execution_malformed_schema_and_mismatched_i
         ])
         .await?;
         let client = Client::connect(server.options()?).await?;
-        let e = client.native_gui_metadata().await.unwrap_err();
+        let e = client.admin().native_gui_metadata().await.unwrap_err();
         assert!(if mismatch {
             matches!(e, Error::IdentityMismatch { .. })
         } else {
@@ -132,7 +133,11 @@ async fn gui_resource_invalid_media_headers_or_images_and_inputs_do_not_become_s
             ScriptedServer::start(vec![version(), identity(), identity(), bytes(body, media)])
                 .await?;
         let client = Client::connect(server.options()?).await?;
-        let e = client.native_qr_code("synthetic").await.unwrap_err();
+        let e = client
+            .admin()
+            .native_qr_code("synthetic")
+            .await
+            .unwrap_err();
         assert!(matches!(e, Error::InvalidResponse { .. }));
         assert!(!format!("{e:?}").contains(KEY));
         assert_eq!(server.finish().await?.len(), 4);
@@ -140,14 +145,20 @@ async fn gui_resource_invalid_media_headers_or_images_and_inputs_do_not_become_s
     let server = ScriptedServer::start(vec![version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
     assert!(client
+        .admin()
         .native_preferred_languages("en\r\nx-injected: value")
         .await
         .is_err());
     assert!(client
+        .admin()
         .native_preferred_languages(&"a".repeat(8193))
         .await
         .is_err());
-    assert!(client.native_qr_code(&"a".repeat(4097)).await.is_err());
+    assert!(client
+        .admin()
+        .native_qr_code(&"a".repeat(4097))
+        .await
+        .is_err());
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())
 }

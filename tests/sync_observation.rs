@@ -13,8 +13,9 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::{collections::BTreeSet, path::Path, time::Duration};
 use verysync_sidecar::{
-    CreateDeviceOptions, CreateFolderOptions, DevicePatch, Error, FolderId, ListPage,
-    ManagedExitObservationOutcome, ManagedInstance, OperationOptions, SyncFileKind, TargetPath,
+    devices::CreateDeviceOptions, devices::DevicePatch, folders::CreateFolderOptions,
+    managed::ManagedExitObservationOutcome, sync::ListPage, sync::SyncFileKind, Error, FolderId,
+    ManagedInstance, OperationOptions, TargetPath,
 };
 
 async fn indexed_files(
@@ -24,9 +25,9 @@ async fn indexed_files(
 ) -> TestResult {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let status = client.folder_status(folder).await?;
+            let status = client.folders().status(folder).await?;
             if status.local_files == Some(count)
-                && status.state == Some(verysync_sidecar::FolderState::Idle)
+                && status.state == Some(verysync_sidecar::folders::FolderState::Idle)
             {
                 break Ok::<_, Error>(());
             }
@@ -66,7 +67,9 @@ async fn preparation_stage<T>(
 
 #[tokio::test]
 async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult {
-    use verysync_sidecar::{FolderScanPatch, ScanFolderObservation, ScanScope};
+    use verysync_sidecar::{
+        folders::FolderScanPatch, operation::ScanFolderObservation, operation::ScanScope,
+    };
     let root = tempfile::Builder::new()
         .prefix("vss-scan-")
         .tempdir()?
@@ -87,17 +90,17 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
         .disable_initial_scan(false);
     for (id, path) in [(&a, &a_path), (&b, &b_path)] {
         core.client()
-            .create_folder(
-                &CreateFolderOptions::new(id.clone(), TargetPath::local(path)).paused(true),
-            )
+            .folders()
+            .create(&CreateFolderOptions::new(id.clone(), TargetPath::local(path)).paused(true))
             .await?;
         let changed = core
             .client()
-            .update_folder_scan_configuration(id, &stopped)
+            .sync()
+            .update_scan_configuration(id, &stopped)
             .await?;
         assert!(changed.requested_fields_match);
         assert_eq!(changed.configuration.watcher_delay_seconds, 1.5);
-        core.client().resume_folder(id).await?;
+        core.client().folders().set_paused(id, false).await?;
         indexed_files(core.client(), id, 0).await?;
     }
     let first = Path::new("one").join("二 空格 %.bin");
@@ -109,6 +112,7 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
     let scan_options = || OperationOptions::new(Duration::from_secs(25));
     let scan = core
         .client()
+        .sync()
         .scan_and_observe(
             ScanScope::Subpaths {
                 folder: a.clone(),
@@ -130,9 +134,13 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
     );
     scan.original?;
     indexed_files(core.client(), &a, 2).await?;
-    assert_eq!(core.client().folder_status(&b).await?.local_files, Some(0));
+    assert_eq!(
+        core.client().folders().status(&b).await?.local_files,
+        Some(0)
+    );
     let whole = core
         .client()
+        .sync()
         .scan_and_observe(ScanScope::Folder(a.clone()), scan_options())
         .await?;
     assert!(
@@ -141,9 +149,13 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
     );
     whole.original?;
     indexed_files(core.client(), &a, 3).await?;
-    assert_eq!(core.client().folder_status(&b).await?.local_files, Some(0));
+    assert_eq!(
+        core.client().folders().status(&b).await?.local_files,
+        Some(0)
+    );
     let all = core
         .client()
+        .sync()
         .scan_and_observe(ScanScope::All, scan_options())
         .await?;
     assert_eq!(all.folders.len(), 2);
@@ -157,37 +169,40 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
     );
     all.original?;
     indexed_files(core.client(), &b, 1).await?;
-    core.client().pause_folder(&a).await?;
+    core.client().folders().set_paused(&a, true).await?;
     std::fs::write(a_path.join("paused.bin"), b"paused folder bytes")?;
     assert!(matches!(
         core.client()
+            .sync()
             .request_scan_subpaths(&a, &[TargetPath::local("paused.bin")])
             .await,
         Err(Error::ScanNotIdle)
     ));
     for invalid in [TargetPath::local("../escape"), TargetPath::local(&a_path)] {
         assert!(matches!(
-            core.client().request_scan_subpaths(&b, &[invalid]).await,
+            core.client()
+                .sync()
+                .request_scan_subpaths(&b, &[invalid])
+                .await,
             Err(Error::InvalidPath { .. })
         ));
     }
     assert!(matches!(
         core.client()
+            .sync()
             .request_scan_subpaths(&FolderId::parse("missing")?, &[TargetPath::local("file")])
             .await,
         Err(Error::FolderNotFound { .. })
     ));
-    core.client().request_all_scans().await?;
-    assert!(core.client().folder(&a).await?.paused);
-    core.client().resume_folder(&a).await?;
-    core.client().request_scan(&a).await?;
+    core.client().sync().request_all_scans().await?;
+    assert!(core.client().folders().get(&a).await?.paused);
+    core.client().folders().set_paused(&a, false).await?;
+    core.client().folders().request_scan(&a).await?;
     indexed_files(core.client(), &a, 4).await?;
     assert!(
         core.client()
-            .update_folder_scan_configuration(
-                &b,
-                &FolderScanPatch::default().rescan_interval_seconds(1)
-            )
+            .sync()
+            .update_scan_configuration(&b, &FolderScanPatch::default().rescan_interval_seconds(1))
             .await?
             .requested_fields_match
     );
@@ -195,7 +210,8 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
     indexed_files(core.client(), &b, 2).await?;
     assert!(
         core.client()
-            .update_folder_scan_configuration(
+            .sync()
+            .update_scan_configuration(
                 &b,
                 &FolderScanPatch::default()
                     .rescan_interval_seconds(0)
@@ -206,16 +222,22 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
             .await?
             .requested_fields_match
     );
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     indexed_files(core.client(), &b, 2).await?;
-    let settings = core.client().folder_scan_configuration(&b).await?;
+    let settings = core.client().sync().folder_scan_configuration(&b).await?;
     assert_eq!(settings.rescan_interval_seconds, 0);
     assert!(settings.watcher_enabled);
     assert_eq!(settings.watcher_delay_seconds, 1.5);
     assert!(settings.disable_initial_scan);
-    let mut settle = core.client().observe_next_scan(&b).await?;
+    let mut settle = core.client().sync().observe_next_scan(&b).await?;
     let (requested, completed) = tokio::join!(
-        core.client().request_scan(&b),
+        core.client().folders().request_scan(&b),
         settle.wait(Duration::from_secs(15)),
     );
     settle.close().await?;
@@ -242,7 +264,12 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
         std::fs::read(b_path.join("watched.bin"))?,
         b"filesystem notification bytes"
     );
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -263,7 +290,10 @@ struct BlockedFile {
 
 #[tokio::test]
 async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files() -> TestResult {
-    use verysync_sidecar::{IgnoreChange, IgnorePatterns, IgnoreReadback, OperationCompletion};
+    use verysync_sidecar::{
+        folders::IgnoreChange, folders::IgnorePatterns, folders::IgnoreReadback,
+        OperationCompletion,
+    };
     let root = tempfile::Builder::new()
         .prefix("vss-ignore-")
         .tempdir()?
@@ -292,17 +322,18 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
     std::fs::write(unrelated.join("untouched.bin"), b"unrelated bytes")?;
     for (folder, path) in [(&id, &data), (&other, &unrelated)] {
         core.client()
-            .create_folder(&CreateFolderOptions::new(
+            .folders()
+            .create(&CreateFolderOptions::new(
                 folder.clone(),
                 TargetPath::local(path),
             ))
             .await?;
-        core.client().request_scan(folder).await?;
+        core.client().folders().request_scan(folder).await?;
     }
     indexed_files(core.client(), &id, 3).await?;
     indexed_files(core.client(), &other, 1).await?;
-    let original = core.client().ignore_patterns(&id).await?;
-    let other_original = core.client().ignore_patterns(&other).await?;
+    let original = core.client().folders().ignore_patterns(&id).await?;
+    let other_original = core.client().folders().ignore_patterns(&other).await?;
     assert!(original.parse_error.is_none() && !original.expanded_patterns.is_empty());
     assert!(original
         .patterns
@@ -312,6 +343,7 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
         .any(|s| s.contains("*.tmp")));
     let empty = core
         .client()
+        .folders()
         .set_ignore_patterns(&id, &IgnorePatterns::new(Vec::new())?)
         .await?;
     assert!(
@@ -319,7 +351,7 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
             && empty.snapshot.patterns.is_none()
             && empty.snapshot.expanded_patterns.is_empty()
     );
-    core.client().request_scan(&id).await?;
+    core.client().folders().request_scan(&id).await?;
     indexed_files(core.client(), &id, 5).await?;
     let rules = IgnorePatterns::new(vec![
         "// synthetic private rule".into(),
@@ -334,6 +366,7 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
     };
     let changed = core
         .client()
+        .folders()
         .change_ignore_patterns_and_verify(change, operation())
         .await?;
     assert!(changed.write.dispatched && changed.write.response_complete);
@@ -349,14 +382,22 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
     assert!(!format!("{changed:?} {rules:?}").contains("synthetic private"));
     let already = core
         .client()
+        .folders()
         .change_ignore_patterns_and_verify(change, operation())
         .await?;
     assert!(!already.write.dispatched && matches!(already.original, Ok(None)));
-    core.client().request_scan(&id).await?;
+    core.client().folders().request_scan(&id).await?;
     indexed_files(core.client(), &id, 2).await?;
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(
         core.client()
+            .folders()
             .ignore_patterns(&id)
             .await?
             .patterns
@@ -367,6 +408,7 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
     let bad = IgnorePatterns::new(vec!["[synthetic-private-pattern".into()])?;
     let bad_change = core
         .client()
+        .folders()
         .change_ignore_patterns_and_verify(
             IgnoreChange::Folder {
                 folder: &id,
@@ -384,7 +426,7 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
     };
     assert_eq!(snapshot.patterns.as_deref(), Some(bad.patterns()));
     assert!(snapshot.parse_error.as_ref().is_some_and(|s| !s.is_empty()));
-    let persisted = core.client().ignore_patterns(&id).await?;
+    let persisted = core.client().folders().ignore_patterns(&id).await?;
     assert_eq!(persisted.patterns.as_deref(), Some(bad.patterns()));
     assert!(persisted
         .parse_error
@@ -392,6 +434,7 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
         .is_some_and(|s| !s.is_empty()));
     let restored = core
         .client()
+        .folders()
         .change_ignore_patterns_and_verify(IgnoreChange::RestoreFolderDefaults(&id), operation())
         .await?;
     assert_eq!(
@@ -404,9 +447,9 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
     };
     assert!(reset.parse_error.is_none());
     assert_eq!(reset.expanded_patterns, original.expanded_patterns);
-    core.client().request_scan(&id).await?;
+    core.client().folders().request_scan(&id).await?;
     indexed_files(core.client(), &id, 3).await?;
-    let other_after = core.client().ignore_patterns(&other).await?;
+    let other_after = core.client().folders().ignore_patterns(&other).await?;
     assert_eq!(other_after.patterns, other_original.patterns);
     assert_eq!(
         other_after.expanded_patterns,
@@ -415,6 +458,7 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
     indexed_files(core.client(), &other, 1).await?;
     assert!(matches!(
         core.client()
+            .folders()
             .set_ignore_patterns(&FolderId::parse("missing")?, &rules)
             .await,
         Err(Error::FolderNotFound { .. })
@@ -429,7 +473,12 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
         std::fs::read(unrelated.join("untouched.bin"))?,
         b"unrelated bytes"
     );
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -479,12 +528,14 @@ async fn actual_snapshots_pages_unknown_remote_and_file_errors_preserve_data() -
     let mut b = ManagedInstance::start(options(&root.join("b"))?).await?;
     assert!(
         !a.client()
+            .network()
             .transport_configuration()
             .await?
             .tcp_punch_enabled
     );
     assert!(
         !b.client()
+            .network()
             .transport_configuration()
             .await?
             .tcp_punch_enabled
@@ -502,15 +553,16 @@ async fn actual_snapshots_pages_unknown_remote_and_file_errors_preserve_data() -
     }
     let id = FolderId::parse("typed-sync-observation")?;
     a.client()
-        .create_folder(&CreateFolderOptions::new(
+        .folders()
+        .create(&CreateFolderOptions::new(
             id.clone(),
             TargetPath::local(data.clone()),
         ))
         .await?;
-    a.client().request_scan(&id).await?;
+    a.client().folders().request_scan(&id).await?;
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if a.client().folder_status(&id).await?.local_files == Some(3) {
+            if a.client().folders().status(&id).await?.local_files == Some(3) {
                 break Ok::<_, Error>(());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -518,30 +570,32 @@ async fn actual_snapshots_pages_unknown_remote_and_file_errors_preserve_data() -
     })
     .await??;
     a.client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(b_id.clone())
                 .settings(DevicePatch::default().addresses(Vec::new()).paused(true)),
         )
         .await?;
-    a.client().share_folder_with(&id, &b_id).await?;
-    let status = a.client().batch_folder_status().await?;
+    a.client().folders().share_with(&id, &b_id).await?;
+    let status = a.client().sync().batch_folder_status().await?;
     assert_eq!(status[&id].local_files, Some(3));
     assert_eq!(status[&id].local_bytes, Some(6));
-    let completion = a.client().folder_completion(&id, &b_id).await?;
+    let completion = a.client().sync().folder_completion(&id, &b_id).await?;
     assert_eq!(completion.need_bytes, Some(6));
     assert_eq!(completion.need_items, Some(3));
     assert_eq!(completion.remote_state.as_deref(), Some("unknown"));
-    let batch = a.client().folder_completions(&id).await?;
+    let batch = a.client().sync().folder_completions(&id).await?;
     assert_eq!(batch[&b_id].need_bytes, completion.need_bytes);
     assert_eq!(batch[&b_id].remote_state.as_deref(), Some("unknown"));
     let page = ListPage::new(1, 2)?;
-    let need = a.client().folder_need(&id, page).await?;
+    let need = a.client().sync().folder_need(&id, page).await?;
     assert!(need.progress.is_empty() && need.queued.is_empty() && need.rest.is_empty());
     assert_eq!(need.page, Some(1));
     assert_eq!(need.per_page, Some(2));
-    let first = a.client().remote_need(&id, &b_id, page).await?;
+    let first = a.client().sync().remote_need(&id, &b_id, page).await?;
     let second = a
         .client()
+        .sync()
         .remote_need(&id, &b_id, ListPage::new(2, 2)?)
         .await?;
     assert_eq!(first.files.len(), 2);
@@ -563,17 +617,29 @@ async fn actual_snapshots_pages_unknown_remote_and_file_errors_preserve_data() -
         assert_eq!(file.size, Some(bytes.len() as u64));
         assert!(!format!("{file:?}").contains(&file.name));
     }
-    assert!(a.client().local_changes(&id, page).await?.files.is_empty());
-    assert!(a.client().folder_errors(&id, page).await?.errors.is_none());
-    let devices = a.client().device_statistics().await?;
+    assert!(a
+        .client()
+        .sync()
+        .local_changes(&id, page)
+        .await?
+        .files
+        .is_empty());
+    assert!(a
+        .client()
+        .sync()
+        .folder_errors(&id, page)
+        .await?
+        .errors
+        .is_none());
+    let devices = a.client().sync().device_statistics().await?;
     assert!(devices[&b_id].created.is_some());
     assert!(devices[&b_id].last_seen.is_some());
-    let folders = a.client().folder_statistics().await?;
+    let folders = a.client().sync().folder_statistics().await?;
     assert!(folders[&id].last_scan.is_some());
     assert!(folders[&id].last_file.is_some());
     let missing = FolderId::parse("not-configured-sync-observation")?;
     assert!(matches!(
-        a.client().folder_need(&missing, page).await,
+        a.client().sync().folder_need(&missing, page).await,
         Err(Error::FolderNotFound { .. })
     ));
     for (name, bytes) in samples {
@@ -582,10 +648,10 @@ async fn actual_snapshots_pages_unknown_remote_and_file_errors_preserve_data() -
     let blocked = data.join("blocked.bin");
     std::fs::write(&blocked, b"synthetic blocked file")?;
     let guard = BlockedFile::new(&blocked)?;
-    a.client().request_scan(&id).await?;
+    a.client().folders().request_scan(&id).await?;
     let failures = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let errors = a.client().folder_errors(&id, page).await?;
+            let errors = a.client().sync().folder_errors(&id, page).await?;
             if errors.errors.as_ref().is_some_and(|v| {
                 v.iter()
                     .any(|e| e.path == "blocked.bin" && !e.error.is_empty())
@@ -599,10 +665,10 @@ async fn actual_snapshots_pages_unknown_remote_and_file_errors_preserve_data() -
     assert!(!format!("{failures:?}").contains("blocked.bin"));
     drop(guard);
     assert_eq!(std::fs::read(&blocked)?, b"synthetic blocked file");
-    a.client().request_scan(&id).await?;
+    a.client().folders().request_scan(&id).await?;
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if a.client().folder_status(&id).await?.local_files == Some(4) {
+            if a.client().folders().status(&id).await?.local_files == Some(4) {
                 break Ok::<_, Error>(());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -610,7 +676,12 @@ async fn actual_snapshots_pages_unknown_remote_and_file_errors_preserve_data() -
     })
     .await??;
     for instance in [&mut b, &mut a] {
-        let exit = instance.shutdown(Duration::from_secs(10)).await?;
+        let exit = instance
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -624,7 +695,7 @@ async fn actual_snapshots_pages_unknown_remote_and_file_errors_preserve_data() -
 async fn private_tcp(client: &verysync_sidecar::Client) -> TestResult<String> {
     Ok(tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            for status in client.listener_status().await?.into_values() {
+            for status in client.network().listener_status().await?.into_values() {
                 for address in status.lan_addresses {
                     if address
                         .strip_prefix("tcp://")
@@ -644,7 +715,7 @@ async fn fixture_options(
     client: &verysync_sidecar::Client,
     value: serde_json::Value,
 ) -> TestResult {
-    use verysync_sidecar::{RawMethod, RawRequest, RequestEffect};
+    use verysync_sidecar::{raw::RawMethod, raw::RawRequest, raw::RequestEffect};
     let response = client
         .raw_request(
             &RawRequest::new(
@@ -661,7 +732,8 @@ async fn fixture_options(
 #[tokio::test]
 async fn actual_active_need_and_receive_only_local_changes_then_restore() -> TestResult {
     use verysync_sidecar::{
-        DeviceTransport, JoinFolderOptions, RawMethod, RawRequest, RequestEffect,
+        folders::JoinFolderOptions, network::DeviceTransport, raw::RawMethod, raw::RawRequest,
+        raw::RequestEffect,
     };
     let root = tempfile::Builder::new().prefix("vssn-").tempdir()?.keep();
     let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
@@ -675,9 +747,17 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
     let b_id = b.client().instance().device_id.clone();
     let a_address = private_tcp(a.client()).await?;
     let b_address = private_tcp(b.client()).await?;
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let a_path = root.join("source");
     let b_path = root.join("receiver");
     std::fs::create_dir(&a_path)?;
@@ -694,11 +774,13 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
     std::fs::write(a_path.join("readiness-canary.bin"), readiness)?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(a_path.clone())).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(a_path.clone())).paused(true))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(b_path.clone())).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(b_path.clone())).paused(true))
         .await?;
     // A fixture window for observation, not typed mode/rate-limit acceptance.
     let configured = b
@@ -714,7 +796,7 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
         .await?;
     assert_eq!(configured.status(), 200);
     assert_eq!(
-        b.client().folder(&bf.configuration.id).await?.extra["type"],
+        b.client().folders().get(&bf.configuration.id).await?.extra["type"],
         "receiveonly"
     );
     fixture_options(
@@ -722,7 +804,7 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
         json!({"maxRecvKbps":0,"limitBandwidthInLan":false}),
     )
     .await?;
-    let limit = b.client().network_configuration().await?;
+    let limit = b.client().network().network_configuration().await?;
     assert_eq!(limit.extra["maxRecvKbps"], 0);
     assert_eq!(limit.extra["limitBandwidthInLan"], false);
     for (client, folder, peer, address) in [
@@ -730,7 +812,8 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
         (b.client(), &bf.configuration.id, &a_id, a_address),
     ] {
         client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
                         .addresses(vec![address])
@@ -739,11 +822,12 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
                 ),
             )
             .await?;
-        client.share_folder_with(folder, peer).await?;
+        client.folders().share_with(folder, peer).await?;
     }
     for client in [a.client(), b.client()] {
         assert_eq!(
             client
+                .network()
                 .network_configuration()
                 .await?
                 .reconnection_interval_seconds,
@@ -756,9 +840,18 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
     let mut stage = "active-need-readiness";
     let needed_observation: TestResult<_> = async {
         preparation_stage(stage, async {
-            a.client().resume_folder(&af.configuration.id).await?;
-            a.client().request_scan(&af.configuration.id).await?;
-            b.client().resume_folder(&bf.configuration.id).await?;
+            a.client()
+                .folders()
+                .set_paused(&af.configuration.id, false)
+                .await?;
+            a.client()
+                .folders()
+                .request_scan(&af.configuration.id)
+                .await?;
+            b.client()
+                .folders()
+                .set_paused(&bf.configuration.id, false)
+                .await?;
             while std::fs::read(b_path.join("readiness-canary.bin"))
                 .ok()
                 .as_deref()
@@ -777,7 +870,7 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
                 json!({"maxRecvKbps":1,"limitBandwidthInLan":true}),
             )
             .await?;
-            let limit = b.client().network_configuration().await?;
+            let limit = b.client().network().network_configuration().await?;
             assert_eq!(limit.extra["maxRecvKbps"], 1);
             assert_eq!(limit.extra["limitBandwidthInLan"], true);
             std::fs::write(a_path.join("payload.bin"), &sample)?;
@@ -787,9 +880,16 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
         payload_created = true;
         stage = "active-need-scan-and-observe";
         preparation_stage(stage, async {
-            a.client().request_scan(&af.configuration.id).await?;
+            a.client()
+                .folders()
+                .request_scan(&af.configuration.id)
+                .await?;
             loop {
-                let need = b.client().folder_need(&bf.configuration.id, page).await?;
+                let need = b
+                    .client()
+                    .sync()
+                    .folder_need(&bf.configuration.id, page)
+                    .await?;
                 if need
                     .progress
                     .iter()
@@ -815,8 +915,8 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
         )
         .await;
         let diagnostic: TestResult = async {
-        let status = b.client().folder_status(&bf.configuration.id).await?;
-        let config = b.client().folder(&bf.configuration.id).await?;
+        let status = b.client().folders().status(&bf.configuration.id).await?;
+        let config = b.client().folders().get(&bf.configuration.id).await?;
         eprintln!(
             "active need preparation diagnostic: {}",
             json!({
@@ -824,7 +924,7 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
                 "need_bytes":status.need_bytes,
                 "local_files":status.local_files,
                 "configured_paused":config.paused,
-                "fixture_rate":b.client().network_configuration().await?.extra.get("maxRecvKbps"),
+                "fixture_rate":b.client().network().network_configuration().await?.extra.get("maxRecvKbps"),
                 "receiver_payload_exists":b_path.join("payload.bin").exists(),
                 "normal_rate_readiness_received":normal_rate_readiness_received,
                 "source_payload_created":payload_created,
@@ -841,7 +941,8 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
     assert!(!needed.progress.is_empty() || !needed.queued.is_empty() || !needed.rest.is_empty());
     assert!(b
         .client()
-        .folder_status(&bf.configuration.id)
+        .folders()
+        .status(&bf.configuration.id)
         .await?
         .need_bytes
         .is_some_and(|n| n > 0));
@@ -851,14 +952,15 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
     )
     .await?;
     assert_eq!(
-        b.client().network_configuration().await?.extra["maxRecvKbps"],
+        b.client().network().network_configuration().await?.extra["maxRecvKbps"],
         0
     );
     tokio::time::timeout(Duration::from_secs(40), async {
         loop {
             if std::fs::read(b_path.join("payload.bin")).ok().as_deref() == Some(sample.as_slice())
                 && b.client()
-                    .folder_status(&bf.configuration.id)
+                    .folders()
+                    .status(&bf.configuration.id)
                     .await?
                     .need_bytes
                     == Some(0)
@@ -874,10 +976,17 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
     let modified = original.modified()?;
     let local = b"synthetic receive-only local edit";
     std::fs::write(&target, local)?;
-    b.client().request_scan(&bf.configuration.id).await?;
+    b.client()
+        .folders()
+        .request_scan(&bf.configuration.id)
+        .await?;
     let changed = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let changes = b.client().local_changes(&bf.configuration.id, page).await?;
+            let changes = b
+                .client()
+                .sync()
+                .local_changes(&bf.configuration.id, page)
+                .await?;
             if changes
                 .files
                 .iter()
@@ -896,10 +1005,14 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
         .write(true)
         .open(&target)?
         .set_times(std::fs::FileTimes::new().set_modified(modified))?;
-    b.client().request_scan(&bf.configuration.id).await?;
+    b.client()
+        .folders()
+        .request_scan(&bf.configuration.id)
+        .await?;
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if b.client()
+                .sync()
                 .local_changes(&bf.configuration.id, page)
                 .await?
                 .files
@@ -920,10 +1033,15 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
         std::fs::read(b_path.join("readiness-canary.bin"))?,
         readiness
     );
-    a.client().pause_device(&b_id).await?;
-    b.client().pause_device(&a_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
+    b.client().devices().set_paused(&a_id, true).await?;
     for instance in [&mut b, &mut a] {
-        let exit = instance.shutdown(Duration::from_secs(10)).await?;
+        let exit = instance
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -937,8 +1055,8 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
 #[tokio::test]
 async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> TestResult {
     use verysync_sidecar::{
-        BandwidthPatch, DeviceTransport, FolderPullOrder, JoinFolderOptions, RawMethod, RawRequest,
-        RequestEffect,
+        folders::BandwidthPatch, folders::FolderPullOrder, folders::JoinFolderOptions,
+        network::DeviceTransport, raw::RawMethod, raw::RawRequest, raw::RequestEffect,
     };
     fn write_sample(source: &std::path::Path, index: u64) -> std::io::Result<()> {
         let name = if index == 511 {
@@ -966,25 +1084,34 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
     let b_id = b.client().instance().device_id.clone();
     let a_address = private_tcp(a.client()).await?;
     let b_address = private_tcp(b.client()).await?;
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let source = root.join("source");
     std::fs::create_dir(&source)?;
     write_sample(&source, 0)?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
         .await?;
     let bf = b
         .client()
-        .join_folder(
-            &JoinFolderOptions::new(ro, TargetPath::local(root.join("receiver"))).paused(true),
-        )
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(root.join("receiver"))).paused(true))
         .await?;
     let folder = &bf.configuration.id;
     assert!(matches!(
         b.client()
+            .folders()
             .prioritize_file(
                 folder,
                 &TargetPath::local("zz priority %.bin"),
@@ -1010,7 +1137,7 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         )
         .await?;
     assert_eq!(configured.status(), 200);
-    let fixture = b.client().folder(folder).await?;
+    let fixture = b.client().folders().get(folder).await?;
     assert_eq!(fixture.extra["antsPullerEnabled"], false);
     assert_eq!(fixture.extra["pullerSessionEnabled"], false);
     for order in [
@@ -1022,26 +1149,31 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         FolderPullOrder::NewestFirst,
         FolderPullOrder::Alphabetic,
     ] {
-        let changed = b.client().set_folder_pull_order(folder, &order).await?;
+        let changed = b.client().folders().set_pull_order(folder, &order).await?;
         assert!(changed.requested_order_match && changed.configuration.pull_order == order);
         assert_eq!(changed.configuration.extra["antsPullerEnabled"], false);
     }
-    assert!(
-        b.client()
-            .update_bandwidth_configuration(
+    assert!(b
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Bandwidth(
                 &BandwidthPatch::default()
                     .max_receive_kib_per_second(0)
                     .limit_in_lan(false)
-            )
-            .await?
-            .requested_fields_match
-    );
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     for (client, folder, peer, address) in [
         (a.client(), &af.configuration.id, &b_id, b_address),
         (b.client(), &bf.configuration.id, &a_id, a_address),
     ] {
         client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
                         .addresses(vec![address])
@@ -1050,11 +1182,12 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
                 ),
             )
             .await?;
-        client.share_folder_with(folder, peer).await?;
+        client.folders().share_with(folder, peer).await?;
     }
     for client in [a.client(), b.client()] {
         assert_eq!(
             client
+                .network()
                 .network_configuration()
                 .await?
                 .reconnection_interval_seconds,
@@ -1068,9 +1201,15 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
     let mut stage = "priority-readiness";
     let need_result: TestResult<_> = async {
         preparation_stage(stage, async {
-            a.client().resume_folder(&af.configuration.id).await?;
-            a.client().request_scan(&af.configuration.id).await?;
-            b.client().resume_folder(folder).await?;
+            a.client()
+                .folders()
+                .set_paused(&af.configuration.id, false)
+                .await?;
+            a.client()
+                .folders()
+                .request_scan(&af.configuration.id)
+                .await?;
+            b.client().folders().set_paused(folder, false).await?;
             let readiness = std::fs::read(source.join("file-0000.bin"))?;
             while std::fs::read(root.join("receiver").join("file-0000.bin"))
                 .ok()
@@ -1085,17 +1224,21 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         normal_rate_readiness_received = true;
         stage = "priority-throttle-and-write";
         preparation_stage(stage, async {
-            assert!(
-                b.client()
-                    .update_bandwidth_configuration(
+            assert!(b
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
                         &BandwidthPatch::default()
                             .max_receive_kib_per_second(1)
                             .limit_in_lan(true)
-                    )
-                    .await?
-                    .requested_fields_match
-            );
-            let limit = b.client().network_configuration().await?;
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                )
+                .await?
+                .completion()
+                .eq(&verysync_sidecar::OperationCompletion::Completed));
+            let limit = b.client().network().network_configuration().await?;
             assert_eq!(limit.extra["maxRecvKbps"], 1);
             assert_eq!(limit.extra["limitBandwidthInLan"], true);
             for index in 1..512u64 {
@@ -1107,9 +1250,12 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         backlog_created_after_throttle = true;
         stage = "priority-scan-and-observe";
         preparation_stage(stage, async {
-            a.client().request_scan(&af.configuration.id).await?;
+            a.client()
+                .folders()
+                .request_scan(&af.configuration.id)
+                .await?;
             loop {
-                let n = b.client().folder_need(folder, page).await?;
+                let n = b.client().sync().folder_need(folder, page).await?;
                 // Leave headroom for concurrent pulls between this read and the priority reply.
                 if n.queued.len() > 16 && n.queued.iter().skip(1).any(|file| file.name == target) {
                     break Ok::<_, Box<dyn std::error::Error + Send + Sync>>(n);
@@ -1126,7 +1272,7 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
             &[(&a, &af.configuration.id, &b_id), (&b, folder, &a_id)],
         )
         .await;
-        if let Ok(observed) = b.client().folder_need(folder, page).await {
+        if let Ok(observed) = b.client().sync().folder_need(folder, page).await {
             eprintln!(
                 "private priority queue preparation diagnostic: {}",
                 json!({"queued":observed.queued.len(),"progress":observed.progress.len(),"rest":observed.rest.len(),"target_queued":observed.queued.iter().any(|f|f.name==target),"target_progress":observed.progress.iter().any(|f|f.name==target),"target_rest":observed.rest.iter().any(|f|f.name==target)})
@@ -1141,6 +1287,7 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         .is_some_and(|p| p > 0));
     let report = b
         .client()
+        .folders()
         .prioritize_file_and_verify(
             folder,
             &TargetPath::local(target),
@@ -1154,9 +1301,9 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
     );
     assert_eq!(
         report.before,
-        Some(verysync_sidecar::FilePriorityState::Waiting)
+        Some(verysync_sidecar::folders::FilePriorityState::Waiting)
     );
-    let selected_positions = |page: &verysync_sidecar::NeedPage| {
+    let selected_positions = |page: &verysync_sidecar::sync::NeedPage| {
         json!({
             "queued_count":page.queued.len(),
             "progress_count":page.progress.len(),
@@ -1175,7 +1322,7 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
             "readback_completed":report.completion()==verysync_sidecar::OperationCompletion::Completed
         })
     );
-    use verysync_sidecar::{FilePriorityState, OperationCompletion};
+    use verysync_sidecar::{folders::FilePriorityState, OperationCompletion};
     assert!(
         matches!(
             report.original_position,
@@ -1214,6 +1361,7 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
     let prioritized = report.current_need.expect("verified independent need page");
     let absent = b
         .client()
+        .folders()
         .prioritize_file_and_verify(
             folder,
             &TargetPath::local("unlisted-synthetic-name.bin"),
@@ -1224,7 +1372,7 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
     assert!(!absent.write.dispatched && absent.original?.is_none());
     assert_eq!(
         absent.current,
-        Some(verysync_sidecar::FilePriorityState::Unobserved)
+        Some(verysync_sidecar::folders::FilePriorityState::Unobserved)
     );
     assert!(prioritized
         .queued
@@ -1242,26 +1390,32 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
     assert_eq!(prioritized.per_page, Some(1000));
     assert!(b
         .client()
-        .set_folder_pull_order(folder, &FolderPullOrder::Unknown("unverified".into()))
+        .folders()
+        .set_pull_order(folder, &FolderPullOrder::Unknown("unverified".into()))
         .await
         .is_err());
     assert!(matches!(
         b.client()
+            .folders()
             .prioritize_file(folder, &TargetPath::local("../escape"), page)
             .await,
         Err(Error::InvalidPath { .. })
     ));
-    assert!(
-        b.client()
-            .update_bandwidth_configuration(
+    assert!(b
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Bandwidth(
                 &BandwidthPatch::default().max_receive_kib_per_second(0)
-            )
-            .await?
-            .requested_fields_match
-    );
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     tokio::time::timeout(Duration::from_secs(40), async {
         loop {
-            let status = b.client().folder_status(folder).await?;
+            let status = b.client().folders().status(folder).await?;
             if status.local_files == Some(512) && status.need_bytes == Some(0) {
                 break Ok::<_, Error>(());
             }
@@ -1280,13 +1434,13 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
             std::fs::read(root.join("receiver").join(name))?
         );
     }
-    a.client().pause_device(&b_id).await?;
-    b.client().pause_device(&a_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
+    b.client().devices().set_paused(&a_id, true).await?;
     for (role, instance) in [("receiver", &mut b), ("sender", &mut a)] {
         let owner = instance.control_generation();
         let pid = instance.process_id();
         let stop = instance
-            .shutdown_and_verify(OperationOptions::new(Duration::from_secs(24)))
+            .shutdown(OperationOptions::new(Duration::from_secs(24)))
             .await?;
         assert_eq!(stop.initial_limit, Duration::from_secs(10));
         assert_eq!(stop.generation, owner);
@@ -1325,7 +1479,7 @@ async fn incoming_observation(
     client: &verysync_sidecar::Client,
     peer: &verysync_sidecar::DeviceId,
 ) -> TestResult<(u64, Option<String>)> {
-    let snapshot = client.connections().await?;
+    let snapshot = client.network().connections().await?;
     let connection = snapshot
         .connections
         .get(peer)
@@ -1339,8 +1493,8 @@ async fn incoming_observation(
         || !matches!(
             connection.connection_type,
             Some(
-                verysync_sidecar::PeerConnectionType::TcpClient
-                    | verysync_sidecar::PeerConnectionType::TcpServer
+                verysync_sidecar::network::PeerConnectionType::TcpClient
+                    | verysync_sidecar::network::PeerConnectionType::TcpServer
             )
         )
     {
@@ -1352,25 +1506,29 @@ async fn incoming_observation(
     Ok((bytes, connection.started_at.clone()))
 }
 async fn clear_bandwidth(a: &ManagedInstance, b: &ManagedInstance) -> TestResult {
-    use verysync_sidecar::BandwidthPatch;
+    use verysync_sidecar::folders::BandwidthPatch;
     for (client, peer) in [
         (a.client(), &b.client().instance().device_id),
         (b.client(), &a.client().instance().device_id),
     ] {
-        assert!(
-            client
-                .update_bandwidth_configuration(
+        assert!(client
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Bandwidth(
                     &BandwidthPatch::default()
                         .max_send_kib_per_second(0)
                         .max_receive_kib_per_second(0)
                         .limit_in_lan(true)
-                )
-                .await?
-                .requested_fields_match
-        );
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
         assert!(
             client
-                .update_device(
+                .devices()
+                .update(
                     peer,
                     &DevicePatch::default()
                         .max_send_kib_per_second(0)
@@ -1386,7 +1544,10 @@ async fn clear_bandwidth(a: &ManagedInstance, b: &ManagedInstance) -> TestResult
 async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() -> TestResult {
     use sha2::{Digest, Sha256};
     use std::time::Instant;
-    use verysync_sidecar::{BandwidthPatch, DeviceCompression, DeviceTransport, JoinFolderOptions};
+    use verysync_sidecar::{
+        devices::DeviceCompression, folders::BandwidthPatch, folders::JoinFolderOptions,
+        network::DeviceTransport,
+    };
     let mut resolution = u128::MAX;
     let clock_started = Instant::now();
     for _ in 0..10000 {
@@ -1415,19 +1576,29 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
     let b_id = b.client().instance().device_id.clone();
     let _a_address = private_tcp(a.client()).await?;
     let b_address = private_tcp(b.client()).await?;
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let source = root.join("source");
     let receiver = root.join("receiver");
     std::fs::create_dir(&source)?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&receiver)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(&receiver)).paused(true))
         .await?;
     for (client, folder, peer, address) in [
         (a.client(), &af.configuration.id, &b_id, b_address),
@@ -1439,7 +1610,8 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
         ),
     ] {
         client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
                         .addresses(vec![address])
@@ -1448,12 +1620,13 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
                 ),
             )
             .await?;
-        client.share_folder_with(folder, peer).await?;
-        client.resume_folder(folder).await?;
+        client.folders().share_with(folder, peer).await?;
+        client.folders().set_paused(folder, false).await?;
     }
     let connected_observation = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if b.client()
+                .network()
                 .connections()
                 .await?
                 .connections
@@ -1483,31 +1656,41 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
     for case in 0..4u64 {
         clear_bandwidth(&a, &b).await?;
         match case {
-            0 => assert!(
-                a.client()
-                    .update_bandwidth_configuration(
+            0 => assert!(a
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
                         &BandwidthPatch::default().max_send_kib_per_second(64)
-                    )
-                    .await?
-                    .requested_fields_match
-            ),
-            1 => assert!(
-                b.client()
-                    .update_bandwidth_configuration(
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                )
+                .await?
+                .completion()
+                .eq(&verysync_sidecar::OperationCompletion::Completed)),
+            1 => assert!(b
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
                         &BandwidthPatch::default().max_receive_kib_per_second(64)
-                    )
-                    .await?
-                    .requested_fields_match
-            ),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                )
+                .await?
+                .completion()
+                .eq(&verysync_sidecar::OperationCompletion::Completed)),
             2 => assert!(
                 a.client()
-                    .update_device(&b_id, &DevicePatch::default().max_send_kib_per_second(64))
+                    .devices()
+                    .update(&b_id, &DevicePatch::default().max_send_kib_per_second(64))
                     .await?
                     .requested_fields_match
             ),
             _ => assert!(
                 b.client()
-                    .update_device(
+                    .devices()
+                    .update(
                         &a_id,
                         &DevicePatch::default().max_receive_kib_per_second(64)
                     )
@@ -1517,6 +1700,7 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
         }
         assert_eq!(
             a.client()
+                .network()
                 .network_configuration()
                 .await?
                 .reconnection_interval_seconds,
@@ -1524,6 +1708,7 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
         );
         assert_eq!(
             b.client()
+                .network()
                 .network_configuration()
                 .await?
                 .reconnection_interval_seconds,
@@ -1542,11 +1727,15 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
         let digest = format!("{:x}", Sha256::digest(&content));
         assert!(payload_hashes.insert(digest.clone()));
         std::fs::write(source.join(&name), &content)?;
-        a.client().request_scan(&af.configuration.id).await?;
+        a.client()
+            .folders()
+            .request_scan(&af.configuration.id)
+            .await?;
         let needed_observation = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let need = b
                     .client()
+                    .sync()
                     .folder_need(&bf.configuration.id, ListPage::new(1, 100)?)
                     .await?;
                 if need
@@ -1600,14 +1789,15 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
         );
         assert!(b
             .client()
-            .folder_status(&bf.configuration.id)
+            .folders()
+            .status(&bf.configuration.id)
             .await?
             .need_bytes
             .is_some_and(|n| n > 0));
         clear_bandwidth(&a, &b).await?;
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let status = b.client().folder_status(&bf.configuration.id).await?;
+                let status = b.client().folders().status(&bf.configuration.id).await?;
                 if status.local_files == Some(case + 1) && status.need_bytes == Some(0) {
                     break Ok::<_, Error>(());
                 }
@@ -1624,10 +1814,15 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
     for (name, content) in original {
         assert_eq!(std::fs::read(source.join(name))?, content);
     }
-    a.client().pause_device(&b_id).await?;
-    b.client().pause_device(&a_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
+    b.client().devices().set_paused(&a_id, true).await?;
     for core in [&mut b, &mut a] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -1646,8 +1841,8 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
 #[tokio::test]
 async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> TestResult {
     use verysync_sidecar::{
-        DeviceTransport, JoinFolderOptions, SelectiveAction, SelectiveBrowseOptions,
-        SelectiveScope, SelectiveSearchOptions,
+        folders::JoinFolderOptions, folders::SelectiveAction, folders::SelectiveBrowseOptions,
+        folders::SelectiveScope, folders::SelectiveSearchOptions, network::DeviceTransport,
     };
     let root = tempfile::Builder::new().prefix("vsssel-").tempdir()?.keep();
     let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
@@ -1660,9 +1855,17 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
     let b_id = b.client().instance().device_id.clone();
     let _a_address = private_tcp(a.client()).await?;
     let b_address = private_tcp(b.client()).await?;
-    let keys = a.client().generate_share().await?;
-    let ak = a.client().validate_share_key(&keys.read_write_key).await?;
-    let bk = b.client().validate_share_key(&keys.read_write_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let ak = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let bk = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
     let source = root.join("source");
     let receiver = root.join("receiver");
     std::fs::create_dir_all(source.join("nested"))?;
@@ -1678,15 +1881,18 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
     }
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(ak, TargetPath::local(&source)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ak, TargetPath::local(&source)).paused(true))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(bk, TargetPath::local(&receiver)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(bk, TargetPath::local(&receiver)).paused(true))
         .await?;
     let configured = b
         .client()
-        .set_folder_selective_enabled(&bf.configuration.id, true)
+        .folders()
+        .set_selective_enabled(&bf.configuration.id, true)
         .await?;
     assert!(configured.requested_mode_match && configured.configuration.enabled);
     for (client, folder, peer, address) in [
@@ -1699,7 +1905,8 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
         ),
     ] {
         client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
                         .addresses(vec![address])
@@ -1707,14 +1914,17 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
                 ),
             )
             .await?;
-        client.share_folder_with(folder, peer).await?;
-        client.resume_folder(folder).await?;
+        client.folders().share_with(folder, peer).await?;
+        client.folders().set_paused(folder, false).await?;
     }
-    a.client().request_scan(&af.configuration.id).await?;
+    a.client()
+        .folders()
+        .request_scan(&af.configuration.id)
+        .await?;
     let mut last_remote = None;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let status = b.client().folder_status(&bf.configuration.id).await?;
+            let status = b.client().folders().status(&bf.configuration.id).await?;
             last_remote = Some((status.global_files, status.local_files, status.need_bytes));
             if status.global_files == Some(3) {
                 break Ok::<_, Error>(());
@@ -1729,7 +1939,11 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
     })??;
     let folder = &bf.configuration.id;
     let root_options = SelectiveBrowseOptions::new(SelectiveScope::FolderRoot).levels(2);
-    let tree = b.client().browse_selective(folder, &root_options).await?;
+    let tree = b
+        .client()
+        .folders()
+        .browse_selective(folder, &root_options)
+        .await?;
     assert_eq!(tree.entries.len(), 3);
     assert_eq!(tree.entries["first.bin"].name, "first.bin");
     assert_eq!(tree.entries["first.bin"].size, Some(15));
@@ -1745,6 +1959,7 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
     assert!(!format!("{tree:?}").contains("first.bin"));
     let prefixed = b
         .client()
+        .folders()
         .browse_selective(
             folder,
             &SelectiveBrowseOptions::new(SelectiveScope::Path(TargetPath::local("nested"))),
@@ -1760,6 +1975,7 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
     );
     let dirs = b
         .client()
+        .folders()
         .browse_selective(
             folder,
             &SelectiveBrowseOptions::new(SelectiveScope::FolderRoot).directories_only(true),
@@ -1770,7 +1986,11 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
         vec!["nested"]
     );
     let search = SelectiveSearchOptions::new("child")?.limit(1);
-    let page = b.client().search_selective(folder, &search).await?;
+    let page = b
+        .client()
+        .folders()
+        .search_selective(folder, &search)
+        .await?;
     assert!(page.search && page.has_more);
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].entry.name, "child.bin");
@@ -1781,6 +2001,7 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
         .ok_or("expected explicit actual next cursor")?;
     let end = b
         .client()
+        .folders()
         .search_selective(folder, &search.after_cursor(cursor))
         .await?;
     assert!(end.items.is_empty() && !end.has_more);
@@ -1806,6 +2027,7 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
     ] {
         let error = b
             .client()
+            .folders()
             .request_selection(folder, &scope, action)
             .await
             .unwrap_err();
@@ -1815,20 +2037,29 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
         assert_eq!(code, 3000);
         assert_eq!(response.status(), 200);
     }
-    let unchanged = b.client().browse_selective(folder, &root_options).await?;
+    let unchanged = b
+        .client()
+        .folders()
+        .browse_selective(folder, &root_options)
+        .await?;
     assert!(unchanged
         .entries
         .values()
         .all(|n| !n.selected && !n.exists_locally));
-    assert_eq!(b.client().folder_status(folder).await?.local_files, Some(0));
+    assert_eq!(
+        b.client().folders().status(folder).await?.local_files,
+        Some(0)
+    );
     assert!(matches!(
         b.client()
+            .folders()
             .browse_selective(&FolderId::parse("missing")?, &root_options)
             .await,
         Err(Error::FolderNotFound { .. })
     ));
     assert!(matches!(
         b.client()
+            .folders()
             .request_selection(
                 folder,
                 &SelectiveScope::Path(TargetPath::local("../escape")),
@@ -1839,22 +2070,31 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
     ));
     assert!(b
         .client()
+        .folders()
         .search_selective(folder, &SelectiveSearchOptions::new("child")?.limit(0))
         .await
         .is_err());
     assert!(
         b.client()
-            .set_folder_selective_enabled(folder, false)
+            .folders()
+            .set_selective_enabled(folder, false)
             .await?
             .requested_mode_match
     );
-    b.restart(Duration::from_secs(30)).await?;
+    b.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     // Managed restart binds a fresh private listener. Discovery is disabled,
     // so the sole active dialer must explicitly receive that actual address.
     let restarted_address = private_tcp(b.client()).await?;
     assert!(
         a.client()
-            .update_device(
+            .devices()
+            .update(
                 &b_id,
                 &DevicePatch::default().addresses(vec![restarted_address])
             )
@@ -1863,14 +2103,15 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
     );
     assert!(
         !b.client()
-            .folder_selective_configuration(folder)
+            .folders()
+            .selective_configuration(folder)
             .await?
             .enabled
     );
     let mut last_received = None;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let status = b.client().folder_status(folder).await?;
+            let status = b.client().folders().status(folder).await?;
             last_received = Some((status.global_files, status.local_files, status.need_bytes));
             if status.local_files == Some(3) && status.need_bytes == Some(0) {
                 break Ok::<_, Error>(());
@@ -1894,8 +2135,8 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
         assert_eq!(std::fs::read(source.join(name))?, bytes);
         assert_eq!(std::fs::read(receiver.join(name))?, bytes);
     }
-    a.client().pause_device(&b_id).await?;
-    b.client().pause_device(&a_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
+    b.client().devices().set_paused(&a_id, true).await?;
     // A pause acknowledgement does not mean its asynchronous connection-close
     // callbacks have completed. Observe the requested disconnection before
     // ending this fixture. The fixed engine was observed waiting for a close
@@ -1903,8 +2144,8 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
     let drain_began = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let sender = a.client().connections().await?;
-            let receiver = b.client().connections().await?;
+            let sender = a.client().network().connections().await?;
+            let receiver = b.client().network().connections().await?;
             if !sender
                 .connections
                 .get(&b_id)
@@ -1935,7 +2176,13 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
             native_snapshot.observe()
         );
         let began = std::time::Instant::now();
-        let exit = match core.shutdown(Duration::from_secs(10)).await {
+        let exit = match core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await
+            .and_then(|report| report.original)
+        {
             Ok(exit) => exit,
             Err(error) => {
                 let observation_started = std::time::Instant::now();
@@ -1998,7 +2245,8 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
 #[tokio::test]
 async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> TestResult {
     use verysync_sidecar::{
-        DeviceTransport, JoinFolderOptions, RawMethod, RawRequest, RequestEffect,
+        folders::JoinFolderOptions, network::DeviceTransport, raw::RawMethod, raw::RawRequest,
+        raw::RequestEffect,
     };
     let root = tempfile::Builder::new().prefix("vssrec-").tempdir()?.keep();
     let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
@@ -2007,9 +2255,17 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
     let b_id = b.client().instance().device_id.clone();
     let a_address = private_tcp(a.client()).await?;
     let b_address = private_tcp(b.client()).await?;
-    let keys = a.client().generate_share().await?;
-    let ak = a.client().validate_share_key(&keys.read_write_key).await?;
-    let bk = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let ak = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let bk = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let source = root.join("source");
     let receiver = root.join("receiver");
     std::fs::create_dir(&source)?;
@@ -2021,11 +2277,13 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
     )?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(ak, TargetPath::local(&source)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ak, TargetPath::local(&source)).paused(true))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(bk, TargetPath::local(&receiver)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(bk, TargetPath::local(&receiver)).paused(true))
         .await?;
     let r = b
         .client()
@@ -2040,7 +2298,7 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
         .await?;
     assert_eq!(r.status(), 200);
     assert_eq!(
-        b.client().folder(&bf.configuration.id).await?.extra["type"],
+        b.client().folders().get(&bf.configuration.id).await?.extra["type"],
         "receiveonly"
     );
     for (client, folder, peer, address) in [
@@ -2048,7 +2306,8 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
         (b.client(), &bf.configuration.id, &a_id, a_address),
     ] {
         client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
                         .addresses(vec![address])
@@ -2056,10 +2315,13 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
                 ),
             )
             .await?;
-        client.share_folder_with(folder, peer).await?;
-        client.resume_folder(folder).await?;
+        client.folders().share_with(folder, peer).await?;
+        client.folders().set_paused(folder, false).await?;
     }
-    a.client().request_scan(&af.configuration.id).await?;
+    a.client()
+        .folders()
+        .request_scan(&af.configuration.id)
+        .await?;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if std::fs::read(receiver.join("revert.bin")).is_ok_and(|v| v == original) {
@@ -2071,6 +2333,7 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
     .await?;
     assert!(matches!(
         b.client()
+            .folders()
             .request_override_remote_changes(&bf.configuration.id)
             .await,
         Err(Error::InvalidConfiguration { .. })
@@ -2095,11 +2358,15 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
         receiver.join("revert.bin"),
         b"synthetic local edit to revert",
     )?;
-    b.client().request_scan(&bf.configuration.id).await?;
+    b.client()
+        .folders()
+        .request_scan(&bf.configuration.id)
+        .await?;
     let change_observation = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let observed = b
                 .client()
+                .sync()
                 .local_changes(&bf.configuration.id, ListPage::new(1, 10)?)
                 .await?;
             if observed.files.iter().any(|f| f.name == "revert.bin")
@@ -2116,6 +2383,7 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
     if change_observation.is_err() {
         let page = b
             .client()
+            .sync()
             .local_changes(&bf.configuration.id, ListPage::new(1, 10)?)
             .await?;
         eprintln!(
@@ -2142,7 +2410,7 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
         .iter()
         .any(|f| f.name == "deleted.bin"));
     use sha2::{Digest, Sha256};
-    use verysync_sidecar::{DeliveryFile, FolderRecovery, OperationCompletion};
+    use verysync_sidecar::{folders::DeliveryFile, folders::FolderRecovery, OperationCompletion};
     let files = [DeliveryFile::new(
         "revert.bin",
         original.len() as u64,
@@ -2152,7 +2420,8 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
     for expected_write in [true, false] {
         let checked = b
             .client()
-            .recover_folder_and_verify(
+            .folders()
+            .recover_and_verify(
                 &expected_target,
                 FolderRecovery::Revert {
                     folder: &bf.configuration.id,
@@ -2174,6 +2443,7 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
         loop {
             if std::fs::read(receiver.join("revert.bin")).is_ok_and(|v| v == original)
                 && b.client()
+                    .sync()
                     .local_changes(&bf.configuration.id, ListPage::new(1, 10)?)
                     .await?
                     .files
@@ -2200,38 +2470,45 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
     );
     assert!(!source.join("local-only.bin").exists());
     assert_eq!(
-        b.client().folder(&bf.configuration.id).await?.extra["type"],
+        b.client().folders().get(&bf.configuration.id).await?.extra["type"],
         "receiveonly"
     );
     assert_eq!(std::fs::read(source.join("revert.bin"))?, original);
-    a.client().pause_device(&b_id).await?;
-    b.client().pause_device(&a_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
+    b.client().devices().set_paused(&a_id, true).await?;
     let marker_data = root.join("marker-data");
     std::fs::create_dir(&marker_data)?;
     std::fs::write(marker_data.join("retained.bin"), b"retained marker bytes")?;
-    let marker_keys = a.client().generate_share().await?;
+    let marker_keys = a.client().folders().generate_share().await?;
     let marker_share = a
         .client()
+        .folders()
         .validate_share_key(&marker_keys.read_write_key)
         .await?;
     let mf = a
         .client()
-        .join_folder(
-            &JoinFolderOptions::new(marker_share, TargetPath::local(&marker_data)).paused(true),
-        )
+        .folders()
+        .join(&JoinFolderOptions::new(marker_share, TargetPath::local(&marker_data)).paused(true))
         .await?;
     a.client()
-        .update_folder_scan_configuration(
+        .sync()
+        .update_scan_configuration(
             &mf.configuration.id,
-            &verysync_sidecar::FolderScanPatch::default()
+            &verysync_sidecar::folders::FolderScanPatch::default()
                 .watcher(false)
                 .rescan_interval_seconds(0),
         )
         .await?;
-    a.client().resume_folder(&mf.configuration.id).await?;
-    a.client().request_scan(&mf.configuration.id).await?;
+    a.client()
+        .folders()
+        .set_paused(&mf.configuration.id, false)
+        .await?;
+    a.client()
+        .folders()
+        .request_scan(&mf.configuration.id)
+        .await?;
     indexed_files(a.client(), &mf.configuration.id, 1).await?;
-    let before = a.client().folder(&mf.configuration.id).await?;
+    let before = a.client().folders().get(&mf.configuration.id).await?;
     assert!(before
         .extra
         .get("secretKey")
@@ -2239,13 +2516,23 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
         .is_some_and(|s| !s.is_empty()));
     assert_eq!(before.extra["markerName"], ".verysync");
     assert_eq!(before.extra["autoRepairtMarker"], false);
-    a.client().pause_folder(&mf.configuration.id).await?;
+    a.client()
+        .folders()
+        .set_paused(&mf.configuration.id, true)
+        .await?;
     std::fs::rename(marker_data.join(".verysync"), root.join("marker-backup"))?;
-    a.client().resume_folder(&mf.configuration.id).await?;
+    a.client()
+        .folders()
+        .set_paused(&mf.configuration.id, false)
+        .await?;
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if a.client().folder_status(&mf.configuration.id).await?.state
-                == Some(verysync_sidecar::FolderState::Error)
+            if a.client()
+                .folders()
+                .status(&mf.configuration.id)
+                .await?
+                .state
+                == Some(verysync_sidecar::folders::FolderState::Error)
             {
                 break Ok::<_, Error>(());
             }
@@ -2255,7 +2542,8 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
     .await??;
     let wrong_path = a
         .client()
-        .repair_folder_marker_and_verify(
+        .folders()
+        .repair_marker_and_verify(
             &mf.configuration.id,
             &TargetPath::local(root.join("marker-backup")),
             verysync_sidecar::OperationOptions::new(Duration::from_secs(20)),
@@ -2269,7 +2557,8 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
     let marker_path = TargetPath::local(&marker_data);
     let repaired = a
         .client()
-        .repair_folder_marker_and_verify(
+        .folders()
+        .repair_marker_and_verify(
             &mf.configuration.id,
             &marker_path,
             verysync_sidecar::OperationOptions::new(Duration::from_secs(20)),
@@ -2289,7 +2578,8 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
     assert!(response.success && response.error.is_empty());
     let already = a
         .client()
-        .repair_folder_marker_and_verify(
+        .folders()
+        .repair_marker_and_verify(
             &mf.configuration.id,
             &marker_path,
             verysync_sidecar::OperationOptions::new(Duration::from_secs(20)),
@@ -2301,16 +2591,26 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
         .file_type()
         .is_symlink());
     assert!(marker_data.join(".verysync").is_dir() && root.join("marker-backup").is_dir());
-    a.restart(Duration::from_secs(30)).await?;
-    a.client().request_scan(&mf.configuration.id).await?;
+    a.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
+    a.client()
+        .folders()
+        .request_scan(&mf.configuration.id)
+        .await?;
     indexed_files(a.client(), &mf.configuration.id, 1).await?;
-    let after = a.client().folder(&mf.configuration.id).await?;
+    let after = a.client().folders().get(&mf.configuration.id).await?;
     assert!(before.id == after.id);
     for field in ["secretKey", "readOnlySecret", "readWriteSecret"] {
         assert!(before.extra.get(field) == after.extra.get(field));
     }
     assert!(matches!(
         a.client()
+            .folders()
             .request_marker_repair(&FolderId::parse("missing")?)
             .await,
         Err(Error::FolderNotFound { .. })
@@ -2320,7 +2620,12 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
         b"retained marker bytes"
     );
     for core in [&mut b, &mut a] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -2334,7 +2639,8 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
 #[tokio::test]
 async fn actual_sendonly_override_restores_remote_data_and_preserves_authority() -> TestResult {
     use verysync_sidecar::{
-        DeviceTransport, JoinFolderOptions, RawMethod, RawRequest, RequestEffect,
+        folders::JoinFolderOptions, network::DeviceTransport, raw::RawMethod, raw::RawRequest,
+        raw::RequestEffect,
     };
     let root = tempfile::Builder::new()
         .prefix("vssover-")
@@ -2346,9 +2652,17 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
     let b_id = b.client().instance().device_id.clone();
     let a_address = private_tcp(a.client()).await?;
     let b_address = private_tcp(b.client()).await?;
-    let keys = a.client().generate_share().await?;
-    let ak = a.client().validate_share_key(&keys.read_write_key).await?;
-    let bk = b.client().validate_share_key(&keys.read_write_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let ak = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let bk = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
     let source = root.join("authority");
     let other = root.join("other");
     std::fs::create_dir(&source)?;
@@ -2356,11 +2670,13 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
     std::fs::write(source.join("override.bin"), original)?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(ak, TargetPath::local(&source)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ak, TargetPath::local(&source)).paused(true))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(bk, TargetPath::local(&other)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(bk, TargetPath::local(&other)).paused(true))
         .await?;
     let r = a
         .client()
@@ -2375,7 +2691,7 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
         .await?;
     assert_eq!(r.status(), 200);
     assert_eq!(
-        a.client().folder(&af.configuration.id).await?.extra["type"],
+        a.client().folders().get(&af.configuration.id).await?.extra["type"],
         "sendonly"
     );
     for (client, folder, peer, address) in [
@@ -2383,7 +2699,8 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
         (b.client(), &bf.configuration.id, &a_id, a_address),
     ] {
         client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
                         .addresses(vec![address])
@@ -2391,10 +2708,13 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
                 ),
             )
             .await?;
-        client.share_folder_with(folder, peer).await?;
-        client.resume_folder(folder).await?;
+        client.folders().share_with(folder, peer).await?;
+        client.folders().set_paused(folder, false).await?;
     }
-    a.client().request_scan(&af.configuration.id).await?;
+    a.client()
+        .folders()
+        .request_scan(&af.configuration.id)
+        .await?;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if std::fs::read(other.join("override.bin")).is_ok_and(|v| v == original) {
@@ -2406,10 +2726,13 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
     .await?;
     let remote = b"synthetic remote edit requiring authority override";
     std::fs::write(other.join("override.bin"), remote)?;
-    b.client().request_scan(&bf.configuration.id).await?;
+    b.client()
+        .folders()
+        .request_scan(&bf.configuration.id)
+        .await?;
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let status = a.client().folder_status(&af.configuration.id).await?;
+            let status = a.client().folders().status(&af.configuration.id).await?;
             if status.need_bytes.is_some_and(|n| n > 0) {
                 break Ok::<_, Error>(());
             }
@@ -2420,7 +2743,8 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
     assert_eq!(std::fs::read(source.join("override.bin"))?, original);
     use sha2::{Digest, Sha256};
     use verysync_sidecar::{
-        DeliveryBatch, DeliveryFile, DeliveryVerification, FolderRecovery, OperationCompletion,
+        folders::DeliveryBatch, folders::DeliveryFile, folders::DeliveryVerification,
+        folders::FolderRecovery, OperationCompletion,
     };
     let batch = DeliveryBatch::new(
         a_id.clone(),
@@ -2435,7 +2759,8 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
     let expected = TargetPath::local(&source);
     let no_receiver = a
         .client()
-        .recover_folder_and_verify(
+        .folders()
+        .recover_and_verify(
             &expected,
             FolderRecovery::Override {
                 batch: &batch,
@@ -2449,7 +2774,8 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
     assert_eq!(std::fs::read(other.join("override.bin"))?, remote);
     let checked = a
         .client()
-        .recover_folder_and_verify(
+        .folders()
+        .recover_and_verify(
             &expected,
             FolderRecovery::Override {
                 batch: &batch,
@@ -2482,15 +2808,21 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
     assert_eq!(std::fs::read(other.join("override.bin"))?, original);
     assert!(matches!(
         a.client()
+            .folders()
             .request_revert_local_changes(&af.configuration.id)
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
     assert_eq!(std::fs::read(source.join("override.bin"))?, original);
-    a.client().pause_device(&b_id).await?;
-    b.client().pause_device(&a_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
+    b.client().devices().set_paused(&a_id, true).await?;
     for core in [&mut b, &mut a] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;

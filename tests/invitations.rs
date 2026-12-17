@@ -11,9 +11,10 @@ use managed_fixture::{options, TestResult};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, time::Duration};
 use verysync_sidecar::{
-    Client, CreateDeviceOptions, DeviceCompression, DeviceId, DevicePatch, Error, FolderId,
-    JoinFolderOptions, ManagedInstance, PendingFolderOffers, RawMethod, RawRequest, RequestEffect,
-    SharePermission, TargetPath,
+    devices::CreateDeviceOptions, devices::DeviceCompression, devices::DevicePatch,
+    folders::JoinFolderOptions, folders::PendingFolderOffers, folders::SharePermission,
+    raw::RawMethod, raw::RawRequest, raw::RequestEffect, Client, DeviceId, Error, FolderId,
+    ManagedInstance, TargetPath,
 };
 
 #[tokio::test]
@@ -28,7 +29,8 @@ async fn unapproved_inbound_stop_retains_truthful_deadline_and_explicit_owned_cl
     std::fs::write(root.join("sample.bin"), sample)?;
     let created = a
         .client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(b_id.clone()).settings(
                 DevicePatch::default()
                     .name("Unapproved inbound sender")
@@ -42,25 +44,42 @@ async fn unapproved_inbound_stop_retains_truthful_deadline_and_explicit_owned_cl
     for compression in [DeviceCompression::Always, DeviceCompression::Metadata] {
         assert!(
             a.client()
-                .update_device(&b_id, &DevicePatch::default().compression(compression))
+                .devices()
+                .update(&b_id, &DevicePatch::default().compression(compression))
                 .await?
                 .requested_fields_match
         );
     }
-    a.client().resume_device(&b_id).await?;
+    a.client().devices().set_paused(&b_id, false).await?;
     connection(a.client(), &b_id, true).await?;
-    assert_eq!(b.client().devices().await?.len(), 1);
+    assert_eq!(b.client().devices().list().await?.len(), 1);
     assert!(matches!(
-        b.client().device(&a_id).await,
+        b.client().devices().get(&a_id).await,
         Err(Error::DeviceNotFound { .. })
     ));
-    a.client().pause_device(&b_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
     connection(a.client(), &b_id, false).await?;
-    assert!(a.client().remove_device(&b_id).await?.configuration_absent);
+    assert!(
+        a.client()
+            .devices()
+            .remove(
+                &b_id,
+                verysync_sidecar::devices::DeviceRemovalMode::Direct,
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .configuration_absent
+    );
     eprintln!(
         "private unapproved inbound stage: one normal stop with original ten-second deadline"
     );
-    let (mode, exit) = match b.shutdown(Duration::from_secs(10)).await {
+    let (mode, exit) = match b
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await
+        .and_then(|report| report.original)
+    {
         Ok(exit) => ("normal_before_deadline", exit),
         Err(Error::Timeout { .. }) => {
             eprintln!("private unapproved inbound stage: timeout is not an exit; reconcile without another write");
@@ -87,7 +106,12 @@ async fn unapproved_inbound_stop_retains_truthful_deadline_and_explicit_owned_cl
     }
     assert_eq!(a.client().system_status().await?.device_id, a_id);
     assert_eq!(std::fs::read(root.join("sample.bin"))?, sample);
-    let sender_exit = a.shutdown(Duration::from_secs(10)).await?;
+    let sender_exit = a
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(sender_exit.tree_stopped && !sender_exit.forced && sender_exit.code == Some(0));
     println!("private unapproved inbound actual exit mode: {mode}");
     println!(
@@ -135,7 +159,7 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
     ) -> TestResult {
         let before = proxy.attempts();
         let upstream = proxy.upstream_connections();
-        a.resume_device(b).await?;
+        a.devices().set_paused(b, false).await?;
         tokio::time::timeout(Duration::from_secs(15), async {
             while proxy.attempts().1 <= before.1 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -181,7 +205,8 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
     );
     let proxy = peer_proxy::PeerProxy::start(&listener(b.client()).await?).await?;
     a.client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(b_id.clone()).settings(
                 DevicePatch::default()
                     .addresses(vec![proxy.address()])
@@ -190,30 +215,31 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
         )
         .await?;
     connection(a.client(), &b_id, true).await?;
-    a.client().pause_device(&b_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
     connection(a.client(), &b_id, false).await?;
     drained(&proxy).await?;
     assert!(matches!(
-        a.client().ignore_device(&b_id).await,
+        a.client().devices().ignore(&b_id).await,
         Err(Error::ConfiguredDeviceCannotBeIgnored { .. })
     ));
     assert!(matches!(
-        b.client().ignore_device(&b_id).await,
+        b.client().devices().ignore(&b_id).await,
         Err(Error::LocalDeviceProtected)
     ));
     let before = unrelated(config(b.client()).await?);
-    assert!(b.client().ignored_devices().await?.is_empty());
-    assert!(b.client().ignore_device(&c_id).await?.is_ignored);
+    assert!(b.client().devices().ignored_devices().await?.is_empty());
+    assert!(b.client().devices().ignore(&c_id).await?.is_ignored);
     let other = b
         .client()
+        .devices()
         .ignored_devices()
         .await?
         .into_iter()
         .find(|v| v.device_id == c_id)
         .ok_or("unrelated ignore missing")?;
     let other = serde_json::to_value(other)?;
-    assert!(b.client().ignore_device(&a_id).await?.is_ignored);
-    let ignored = b.client().ignored_devices().await?;
+    assert!(b.client().devices().ignore(&a_id).await?.is_ignored);
+    let ignored = b.client().devices().ignored_devices().await?;
     assert_eq!(ignored.len(), 2);
     assert_eq!(
         serde_json::to_value(
@@ -225,21 +251,28 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
         other
     );
     assert_eq!(unrelated(config(b.client()).await?), before);
-    assert!(b.client().ignore_device(&a_id).await?.is_ignored);
+    assert!(b.client().devices().ignore(&a_id).await?.is_ignored);
     eprintln!("private device ignore stage: first actual rejected attempt");
     rejected_attempt(a.client(), &b_id, &proxy).await?;
-    a.client().pause_device(&b_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
     connection(a.client(), &b_id, false).await?;
     drained(&proxy).await?;
     proxy.close().await?;
     eprintln!("private device ignore stage: restart receiver with both ignored identities");
-    b.restart(Duration::from_secs(30)).await?;
+    b.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(b.client().instance().device_id, b_id);
-    assert_eq!(b.client().ignored_devices().await?.len(), 2);
+    assert_eq!(b.client().devices().ignored_devices().await?.len(), 2);
     let proxy = peer_proxy::PeerProxy::start(&listener(b.client()).await?).await?;
     assert!(
         a.client()
-            .update_device(
+            .devices()
+            .update(
                 &b_id,
                 &DevicePatch::default().addresses(vec![proxy.address()])
             )
@@ -248,30 +281,36 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
     );
     eprintln!("private device ignore stage: actual rejection after restart");
     rejected_attempt(a.client(), &b_id, &proxy).await?;
-    a.client().pause_device(&b_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
     connection(a.client(), &b_id, false).await?;
     drained(&proxy).await?;
-    assert!(!b.client().unignore_device(&a_id).await?.is_ignored);
-    let remaining = b.client().ignored_devices().await?;
+    assert!(!b.client().devices().unignore(&a_id).await?.is_ignored);
+    let remaining = b.client().devices().ignored_devices().await?;
     assert_eq!(remaining.len(), 1);
     assert_eq!(serde_json::to_value(&remaining[0])?, other);
     assert!(matches!(
-        b.client().unignore_device(&a_id).await,
+        b.client().devices().unignore(&a_id).await,
         Err(Error::DeviceNotIgnored)
     ));
     assert!(matches!(
-        b.client().device(&a_id).await,
+        b.client().devices().get(&a_id).await,
         Err(Error::DeviceNotFound { .. })
     ));
     eprintln!("private device ignore stage: actual reconnect after unignore");
-    a.client().resume_device(&b_id).await?;
+    a.client().devices().set_paused(&b_id, false).await?;
     connection(a.client(), &b_id, true).await?;
-    assert!(!b.client().unignore_device(&c_id).await?.is_ignored);
+    assert!(!b.client().devices().unignore(&c_id).await?.is_ignored);
     assert_eq!(unrelated(config(b.client()).await?), before);
-    a.client().pause_device(&b_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
     connection(a.client(), &b_id, false).await?;
     drained(&proxy).await?;
-    let (exit, mode) = match b.shutdown(Duration::from_secs(10)).await {
+    let (exit, mode) = match b
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await
+        .and_then(|report| report.original)
+    {
         Ok(exit) => (exit, "normal"),
         Err(Error::Timeout { .. }) => (
             b.force_stop(Duration::from_secs(10)).await?,
@@ -287,7 +326,12 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
     assert_eq!(c.client().system_status().await?.device_id, c_id);
     assert_eq!(std::fs::read(root.join("sample.bin"))?, sample);
     for instance in [&mut c, &mut a] {
-        let exit = instance.shutdown(Duration::from_secs(10)).await?;
+        let exit = instance
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     proxy.close().await?;
@@ -362,10 +406,20 @@ async fn connection(client: &Client, peer: &DeviceId, expected: bool) -> TestRes
     Ok(())
 }
 async fn reconnect(a: &Client, b: &Client, a_id: &DeviceId, b_id: &DeviceId) -> TestResult {
-    assert!(a.pause_device(b_id).await?.requested_fields_match);
+    assert!(
+        a.devices()
+            .set_paused(b_id, true)
+            .await?
+            .requested_fields_match
+    );
     connection(a, b_id, false).await?;
     connection(b, a_id, false).await?;
-    assert!(a.resume_device(b_id).await?.requested_fields_match);
+    assert!(
+        a.devices()
+            .set_paused(b_id, false)
+            .await?
+            .requested_fields_match
+    );
     connection(a, b_id, true).await?;
     connection(b, a_id, true).await?;
     Ok(())
@@ -378,7 +432,7 @@ async fn offer(
 ) -> TestResult<BTreeMap<FolderId, PendingFolderOffers>> {
     Ok(tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let records = client.pending_folders(Some(peer)).await?;
+            let records = client.folders().pending_folders(Some(peer)).await?;
             if records
                 .get(folder)
                 .is_some_and(|v| v.offered_by.contains_key(peer))
@@ -395,7 +449,7 @@ async fn offer(
 async fn named_offer(client: &Client, peer: &DeviceId, label: &str) -> TestResult<FolderId> {
     Ok(tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let records = client.pending_folders(Some(peer)).await?;
+            let records = client.folders().pending_folders(Some(peer)).await?;
             let matching: Vec<_> = records
                 .iter()
                 .filter(|(_, v)| v.offered_by.get(peer).is_some_and(|o| o.label == label))
@@ -422,10 +476,10 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     private_redial::configure(b.client()).await?;
     let a_id = a.client().instance().device_id.clone();
     let b_id = b.client().instance().device_id.clone();
-    assert!(b.client().pending_devices().await?.is_empty());
-    assert!(b.client().pending_folders(None).await?.is_empty());
+    assert!(b.client().devices().pending_devices().await?.is_empty());
+    assert!(b.client().folders().pending_folders(None).await?.is_empty());
     assert!(matches!(
-        b.client().dismiss_pending_device(&a_id).await,
+        b.client().devices().dismiss_pending(&a_id).await,
         Err(Error::PendingOfferNotFound)
     ));
     let a_addr = listener(a.client()).await?;
@@ -433,7 +487,8 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     for (client, peer, address) in [(a.client(), &b_id, b_addr), (b.client(), &a_id, a_addr)] {
         assert!(
             client
-                .create_device(
+                .devices()
+                .create(
                     &CreateDeviceOptions::new(peer.clone()).settings(
                         DevicePatch::default()
                             .addresses(vec![address])
@@ -451,17 +506,22 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     std::fs::create_dir(&path2)?;
     let sample: Vec<u8> = (0..32768).map(|i| (i % 251) as u8).collect();
     std::fs::write(path1.join("sample.bin"), &sample)?;
-    let first_keys = a.client().generate_share().await?;
-    let second_keys = a.client().generate_share().await?;
+    let first_keys = a.client().folders().generate_share().await?;
+    let second_keys = a.client().folders().generate_share().await?;
     let mut folders = Vec::new();
     for (keys, path, label) in [
         (&first_keys, &path1, "First synthetic offer"),
         (&second_keys, &path2, "Second synthetic offer"),
     ] {
-        let prepared = a.client().validate_share_key(&keys.read_write_key).await?;
+        let prepared = a
+            .client()
+            .folders()
+            .validate_share_key(&keys.read_write_key)
+            .await?;
         let folder = a
             .client()
-            .join_folder(
+            .folders()
+            .join(
                 &JoinFolderOptions::new(prepared, TargetPath::local(path.clone()))
                     .label(label)
                     .paused(true),
@@ -470,11 +530,12 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
             .configuration;
         assert!(
             a.client()
-                .share_folder_with(&folder.id, &b_id)
+                .folders()
+                .share_with(&folder.id, &b_id)
                 .await?
                 .association_present
         );
-        a.client().resume_folder(&folder.id).await?;
+        a.client().folders().set_paused(&folder.id, false).await?;
         folders.push(folder.id);
     }
     let first_local = folders[0].clone();
@@ -508,16 +569,17 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     eprintln!("private invitation stage: dismiss only first remote offer");
     assert!(
         b.client()
-            .dismiss_folder_offer(first, &a_id)
+            .folders()
+            .dismiss_offer(first, &a_id)
             .await?
             .record_absent
     );
     assert!(matches!(
-        b.client().dismiss_folder_offer(first, &a_id).await,
+        b.client().folders().dismiss_offer(first, &a_id).await,
         Err(Error::PendingOfferNotFound)
     ));
     offer(b.client(), second, &a_id, true).await?;
-    assert!(!received.exists() && b.client().folders().await?.is_empty());
+    assert!(!received.exists() && b.client().folders().list().await?.is_empty());
     reconnect(a.client(), b.client(), &a_id, &b_id).await?;
     eprintln!("private invitation stage: observe reannouncement and persist first ignore");
     let reannounced = offer(b.client(), first, &a_id, true).await;
@@ -529,11 +591,12 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
         .await;
     }
     reannounced?;
-    let ignored = b.client().ignore_folder_offer(first, &a_id).await?;
+    let ignored = b.client().folders().ignore_offer(first, &a_id).await?;
     assert!(ignored.is_ignored);
     offer(b.client(), first, &a_id, false).await?;
     let first_ignore = serde_json::to_value(
         b.client()
+            .folders()
             .ignored_folders(&a_id)
             .await?
             .into_iter()
@@ -543,15 +606,17 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     eprintln!("private invitation stage: preserve first ignore while adding second");
     assert!(
         b.client()
-            .ignore_folder_offer(second, &a_id)
+            .folders()
+            .ignore_offer(second, &a_id)
             .await?
             .is_ignored
     );
     offer(b.client(), second, &a_id, false).await?;
-    assert_eq!(b.client().ignored_folders(&a_id).await?.len(), 2);
+    assert_eq!(b.client().folders().ignored_folders(&a_id).await?.len(), 2);
     assert_eq!(
         serde_json::to_value(
             b.client()
+                .folders()
                 .ignored_folders(&a_id)
                 .await?
                 .into_iter()
@@ -561,22 +626,29 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
         first_ignore
     );
     eprintln!("private invitation stage: restart receiver with two persistent ignores");
-    b.restart(Duration::from_secs(30)).await?;
+    b.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(b.client().instance().device_id, b_id);
-    assert_eq!(b.client().ignored_folders(&a_id).await?.len(), 2);
+    assert_eq!(b.client().folders().ignored_folders(&a_id).await?.len(), 2);
     let updated = a
         .client()
-        .update_device(
+        .devices()
+        .update(
             &b_id,
             &DevicePatch::default().addresses(vec![listener(b.client()).await?]),
         )
         .await?;
     assert!(updated.requested_fields_match);
     eprintln!("private invitation stage: unignore only first remote folder");
-    let unignored = b.client().unignore_folder(first, &a_id).await?;
+    let unignored = b.client().folders().unignore(first, &a_id).await?;
     assert!(!unignored.is_ignored);
     assert!(matches!(
-        b.client().unignore_folder(first, &a_id).await,
+        b.client().folders().unignore(first, &a_id).await,
         Err(Error::FolderNotIgnored)
     ));
     reconnect(a.client(), b.client(), &a_id, &b_id).await?;
@@ -590,20 +662,20 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     }
     let announced = announced?;
     assert!(!announced.contains_key(second));
-    let remaining = b.client().ignored_folders(&a_id).await?;
+    let remaining = b.client().folders().ignored_folders(&a_id).await?;
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, *second);
     let prepared = b
         .client()
+        .folders()
         .validate_share_key(&first_keys.read_only_key)
         .await?;
     eprintln!("private invitation stage: explicitly join caller-chosen read-only key");
     assert_eq!(prepared.permission(), &SharePermission::ReadOnly);
     let joined = b
         .client()
-        .join_folder(
-            &JoinFolderOptions::new(prepared, TargetPath::local(received.clone())).paused(true),
-        )
+        .folders()
+        .join(&JoinFolderOptions::new(prepared, TargetPath::local(received.clone())).paused(true))
         .await?;
     assert!(
         joined.submitted_key_matches
@@ -611,11 +683,12 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
             && joined.read_write_key_matches
     );
     assert_eq!(joined.permission, SharePermission::ReadOnly);
-    use verysync_sidecar::{FolderPeerChange, OperationCompletion, OperationOptions};
+    use verysync_sidecar::{folders::FolderPeerChange, OperationCompletion, OperationOptions};
     let limit = || OperationOptions::new(Duration::from_secs(10));
     let shares = b
         .client()
-        .change_folder_peer_and_verify(
+        .folders()
+        .change_peer_and_verify(
             &joined.configuration.id,
             &a_id,
             FolderPeerChange::Share,
@@ -630,7 +703,8 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     assert_eq!(shares.association_present, Some(true));
     let same = b
         .client()
-        .change_folder_peer_and_verify(
+        .folders()
+        .change_peer_and_verify(
             &joined.configuration.id,
             &a_id,
             FolderPeerChange::Share,
@@ -638,8 +712,11 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
         )
         .await?;
     assert!(matches!(same.original, Ok(None)) && !same.write.dispatched);
-    b.client().resume_folder(&joined.configuration.id).await?;
-    a.client().request_scan(&first_local).await?;
+    b.client()
+        .folders()
+        .set_paused(&joined.configuration.id, false)
+        .await?;
+    a.client().folders().request_scan(&first_local).await?;
     eprintln!("private invitation stage: observe actual accepted file bytes");
     tokio::time::timeout(Duration::from_secs(40), async {
         while std::fs::read(received.join("sample.bin")).ok().as_deref() != Some(sample.as_slice())
@@ -648,14 +725,15 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
         }
     })
     .await?;
-    let pending = b.client().pending_folders(Some(&a_id)).await?;
+    let pending = b.client().folders().pending_folders(Some(&a_id)).await?;
     if pending
         .get(first)
         .is_some_and(|v| v.offered_by.contains_key(&a_id))
     {
         assert!(
             b.client()
-                .dismiss_folder_offer(first, &a_id)
+                .folders()
+                .dismiss_offer(first, &a_id)
                 .await?
                 .record_absent
         );
@@ -663,7 +741,8 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     offer(b.client(), first, &a_id, false).await?;
     let removed = b
         .client()
-        .change_folder_peer_and_verify(
+        .folders()
+        .change_peer_and_verify(
             &joined.configuration.id,
             &a_id,
             FolderPeerChange::Unshare,
@@ -677,22 +756,28 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
         "{removed:?}"
     );
     assert_eq!(removed.association_present, Some(false));
-    assert!(b.client().device(&a_id).await.is_ok());
+    assert!(b.client().devices().get(&a_id).await.is_ok());
     assert_eq!(
-        b.client().folder(&joined.configuration.id).await?.id,
+        b.client().folders().get(&joined.configuration.id).await?.id,
         joined.configuration.id
     );
     assert_eq!(std::fs::read(path1.join("sample.bin"))?, sample);
     assert_eq!(std::fs::read(received.join("sample.bin"))?, sample);
     assert!(matches!(
         b.client()
-            .unshare_folder_from(&joined.configuration.id, &b_id)
+            .folders()
+            .unshare_from(&joined.configuration.id, &b_id)
             .await,
         Err(Error::LocalDeviceProtected)
     ));
     eprintln!("private invitation stage: actual normal process-tree exits");
     for instance in [&mut b, &mut a] {
-        let exit = instance.shutdown(Duration::from_secs(10)).await?;
+        let exit = instance
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;

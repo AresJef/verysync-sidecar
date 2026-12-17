@@ -5,8 +5,8 @@ use verysync_sidecar::{Client, Error};
 #[tokio::test]
 async fn upload_guidance_tracks_refused_requests() -> TestResult {
     use verysync_sidecar::{
-        OperationNextStep, OperationOptions, PathStyle, ResourcePath, ResourceUploadConflict,
-        ResourceVolumeId,
+        files::ResourcePath, files::ResourceUploadConflict, files::ResourceVolumeId,
+        operation::OperationNextStep, OperationOptions, PathStyle,
     };
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("sample.bin");
@@ -51,6 +51,7 @@ async fn upload_guidance_tracks_refused_requests() -> TestResult {
         let path = ResourcePath::root(ResourceVolumeId::parse("test-volume")?, PathStyle::Unix)
             .child("sample.bin")?;
         let r = c
+            .files()
             .upload_file_and_verify(
                 &path,
                 &file,
@@ -120,8 +121,8 @@ async fn upload_guidance_tracks_refused_requests() -> TestResult {
 async fn upload_guidance_tracks_refused_requests_when_the_engine_requires_a_license() -> TestResult
 {
     use verysync_sidecar::{
-        OperationNextStep, OperationOptions, PathStyle, ResourcePath, ResourceUploadConflict,
-        ResourceVolumeId, VerifiedUploadOutcome,
+        files::ResourcePath, files::ResourceUploadConflict, files::ResourceVolumeId,
+        files::VerifiedUploadOutcome, operation::OperationNextStep, OperationOptions, PathStyle,
     };
     let root = tempfile::tempdir()?;
     let source = root.path().join("test-file.txt");
@@ -180,6 +181,7 @@ async fn upload_guidance_tracks_refused_requests_when_the_engine_requires_a_lice
         let remote = ResourcePath::root(ResourceVolumeId::parse("test-volume")?, PathStyle::Unix)
             .child("sample.txt")?;
         let report = client
+            .files()
             .upload_file_and_verify(
                 &remote,
                 &source,
@@ -231,8 +233,8 @@ async fn upload_guidance_tracks_refused_requests_when_the_engine_requires_a_lice
 #[tokio::test]
 async fn upload_preparation_and_device_changes_preserve_distinct_causes() -> TestResult {
     use verysync_sidecar::{
-        OperationNextStep, OperationOptions, PathStyle, ResourcePath, ResourceUploadConflict,
-        ResourceVolumeId,
+        files::ResourcePath, files::ResourceUploadConflict, files::ResourceVolumeId,
+        operation::OperationNextStep, OperationOptions, PathStyle,
     };
 
     let folder = tempfile::tempdir()?;
@@ -259,6 +261,7 @@ async fn upload_preparation_and_device_changes_preserve_distinct_causes() -> Tes
         let path = ResourcePath::root(ResourceVolumeId::parse("test-volume")?, PathStyle::Unix)
             .child("only-test-destination")?;
         let report = client
+            .files()
             .upload_file_and_verify(
                 &path,
                 selected,

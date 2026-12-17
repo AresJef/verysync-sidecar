@@ -1,7 +1,7 @@
 //! Observe native hardware data and native backend refusal independently.
 use super::managed_fixture::{options, TestResult};
 use std::time::Duration;
-use verysync_sidecar::{Error, ManagedInstance, ResponseDiagnostic, TargetPath};
+use verysync_sidecar::{operation::ResponseDiagnostic, Error, ManagedInstance, TargetPath};
 
 #[path = "linux32_memory_prerequisite.rs"]
 mod linux32_memory_prerequisite;
@@ -140,13 +140,13 @@ async fn actual_native_hardware_data_and_backend_refusals_preserve_owned_state()
     let id = owner.client().instance().device_id.clone();
     let sentinel = root.join("sentinel.bin");
     std::fs::write(&sentinel, b"hardware reads retain bytes")?;
-    let cpu = owner.client().native_cpu_hardware().await;
+    let cpu = owner.client().admin().native_cpu_hardware().await;
     trace_hardware("cpu", &cpu);
-    let blocks = owner.client().native_block_hardware().await;
+    let blocks = owner.client().admin().native_block_hardware().await;
     trace_hardware("block", &blocks);
-    let memory = owner.client().native_memory_hardware().await;
+    let memory = owner.client().admin().native_memory_hardware().await;
     trace_hardware("memory", &memory);
-    let network = owner.client().native_network_hardware().await;
+    let network = owner.client().admin().native_network_hardware().await;
     trace_hardware("network", &network);
     if let Ok(value) = &blocks {
         println!(
@@ -269,9 +269,14 @@ async fn actual_native_hardware_data_and_backend_refusals_preserve_owned_state()
         Err(error) => return Err(error.into()),
     };
     assert_eq!(owner.client().system_status().await?.device_id, id);
-    assert!(owner.client().folders().await?.is_empty());
+    assert!(owner.client().folders().list().await?.is_empty());
     assert_eq!(std::fs::read(sentinel)?, b"hardware reads retain bytes");
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("native_hardware_observations=4 cpu_positive={cpu_positive} cpu_native_empty={cpu_native_empty} block_positive={block_positive} block_native_empty={block_native_empty} block_native_refusal={block_native_refusal} memory_positive={memory_positive} memory_native_refusal={memory_native_refusal} network_positive={network_positive} native_refusals_are_not_support=true identity_and_folder_state_retained=true sentinel_retained=true normal_tree_exit=true no_sdk_hardware_fallback=true");

@@ -13,21 +13,21 @@ types. Neither a key prefix nor a caller-chosen common folder ID determines
 permission. Ordinary Debug omits keys and unknown credential-bearing fields;
 `expose_secret()` and unknown-field getters require explicit access.
 
-`generate_share` returns a fresh read/write and read-only pair without
-registering a directory. `validate_share_key` checks the key on the selected
+`folders().generate_share` returns a fresh read/write and read-only pair without
+registering a directory. `folders().validate_share_key` checks the key on the selected
 authenticated engine and returns its reported permission and proposed local
 registration ID. Validation can reject a key with HTTP 200; that becomes
 `Error::ShareKeyRejected`, retaining a bounded private diagnostic.
 
 ```rust
-use verysync_sidecar::{Client, JoinFolderOptions, Result, ShareKey, TargetPath};
+use verysync_sidecar::{Client, folders::JoinFolderOptions, Result, folders::ShareKey, TargetPath};
 
 async fn register_key(client: &Client, key: ShareKey, path: TargetPath) -> Result<()> {
-    let prepared = client.validate_share_key(&key).await?;
+    let prepared = client.folders().validate_share_key(&key).await?;
     let options = JoinFolderOptions::new(prepared, path).paused(true);
     // Retain this ID before submitting: reconcile it after an uncertain outcome.
     let _local_id = options.folder_id().clone();
-    let result = client.join_folder(&options).await?;
+    let result = client.folders().join(&options).await?;
     let material_matches = result.submitted_key_matches
         && result.read_only_key_matches && result.read_write_key_matches;
     // Configuration readback is separate from peer association and file effects.
@@ -45,7 +45,7 @@ submitted key, using the actual native join route. Read-only validation and
 readback do not expose a read/write key. Unknown reported permissions remain
 inspectable but registration refuses to guess their meaning.
 
-`join_folder` rejects a proposed `.` or `..` ID before sending a registration
+`folders().join` rejects a proposed `.` or `..` ID before sending a registration
 request, since the item update and unregister routes cannot address those IDs.
 It serializes this Client's modifications, checks fresh identity and
 current configuration, reads target defaults and changes only explicit fields.

@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, DeviceId, EndpointKind, Error, EventOptions, EventStreamItem,
-    FolderId, FolderObservationPosition, FolderObservationRefresh, ManagementEndpoint,
-    ManagementTransport,
+    operation::FolderObservationPosition, operation::FolderObservationRefresh, sync::EventOptions,
+    sync::EventStreamItem, ApiKey, Client, ConnectOptions, DeviceId, EndpointKind, Error, FolderId,
+    ManagementEndpoint, ManagementTransport,
 };
 
 const USAGE: &str = "Usage\n  observe_control start NEW_POSITION\n  observe_control resume SAVED_POSITION NEW_POSITION\n\
@@ -125,14 +125,20 @@ async fn observe(old: Option<PathBuf>, new: PathBuf) -> Result<(), Box<dyn std::
     let client = Client::connect(input.connect()?).await?;
     let options = EventOptions::default().queue_capacity(4)?;
     let mut observation = match saved {
-        Some(position) => client.resume_folder_observation(position, options).await?,
+        Some(position) => {
+            client
+                .folders()
+                .resume_observation(position, options)
+                .await?
+        }
         None => {
             let folder = input
                 .folder_id
                 .as_ref()
                 .ok_or("Supply folder_id when starting an observation.")?;
             client
-                .observe_folder(folder, input.peer_id.as_ref(), options)
+                .folders()
+                .observe(folder, input.peer_id.as_ref(), options)
                 .await?
         }
     };

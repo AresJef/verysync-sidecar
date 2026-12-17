@@ -3,7 +3,7 @@
 mod managed_fixture;
 use managed_fixture::{options, TestResult};
 use std::{collections::BTreeMap, time::Duration};
-use verysync_sidecar::{CoreLogLevel, ManagedInstance};
+use verysync_sidecar::{admin::CoreLogLevel, ManagedInstance};
 
 fn native_cli_output_shape(bytes: &[u8]) -> serde_json::Value {
     let text = String::from_utf8_lossy(bytes);
@@ -78,7 +78,8 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
 {
     use sha2::{Digest, Sha256};
     use verysync_sidecar::{
-        DatabaseCommand, DatabaseCommandOutcome, FolderId, JoinFolderOptions, TargetPath,
+        folders::JoinFolderOptions, managed::DatabaseCommand, managed::DatabaseCommandOutcome,
+        FolderId, TargetPath,
     };
     let root = tempfile::Builder::new().prefix("vdb-").tempdir()?.keep();
     let path = root.join("data");
@@ -89,21 +90,23 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
     std::fs::write(path.join("--home"), flag_bytes)?;
     let mut core = ManagedInstance::start(options(&root.join("c"))?).await?;
     let id = core.client().instance().device_id.clone();
-    let share = core.client().generate_share().await?;
+    let share = core.client().folders().generate_share().await?;
     let key = core
         .client()
+        .folders()
         .validate_share_key(&share.read_write_key)
         .await?;
     let folder = core
         .client()
-        .join_folder(&JoinFolderOptions::new(key, TargetPath::local(&path)))
+        .folders()
+        .join(&JoinFolderOptions::new(key, TargetPath::local(&path)))
         .await?
         .configuration;
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let status = core.client().folder_status(&folder.id).await?;
+            let status = core.client().folders().status(&folder.id).await?;
             if status.local_files == Some(2)
-                && status.state == Some(verysync_sidecar::FolderState::Idle)
+                && status.state == Some(verysync_sidecar::folders::FolderState::Idle)
             {
                 break;
             }
@@ -118,8 +121,13 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
         Err(verysync_sidecar::Error::ManagedFailure { .. })
     ));
     assert_eq!(core.client().system_status().await?.device_id, id);
-    core.client().pause_folder(&folder.id).await?;
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    core.client().folders().set_paused(&folder.id, true).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert!(matches!(
         core.run_database_command(DatabaseCommand::ResetAll, Duration::ZERO)
@@ -220,10 +228,21 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
         Sha256::digest(std::fs::read(path.join("sample.txt"))?),
         Sha256::digest(bytes)
     );
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(core.client().instance().device_id, id);
-    assert!(core.client().folder(&folder.id).await?.paused);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    assert!(core.client().folders().get(&folder.id).await?.paused);
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     eprintln!(
         "public stopped database command evidence: {}",
@@ -375,7 +394,8 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
 {
     use sha2::{Digest, Sha256};
     use verysync_sidecar::{
-        IndexResetScope, JoinFolderOptions, RawMethod, RawRequest, RequestEffect, TargetPath,
+        admin::IndexResetScope, folders::JoinFolderOptions, raw::RawMethod, raw::RawRequest,
+        raw::RequestEffect, TargetPath,
     };
     let root = tempfile::Builder::new().prefix("vir-").tempdir()?.keep();
     let mut core = ManagedInstance::start(options(&root.join("c"))?).await?;
@@ -390,21 +410,23 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
         let bytes = format!("independent synthetic index sample {name}").into_bytes();
         std::fs::write(path.join("sample.txt"), &bytes)?;
         samples.push(bytes);
-        let share = core.client().generate_share().await?;
+        let share = core.client().folders().generate_share().await?;
         let key = core
             .client()
+            .folders()
             .validate_share_key(&share.read_write_key)
             .await?;
         let folder = core
             .client()
-            .join_folder(&JoinFolderOptions::new(key, TargetPath::local(&path)))
+            .folders()
+            .join(&JoinFolderOptions::new(key, TargetPath::local(&path)))
             .await?
             .configuration;
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                let status = core.client().folder_status(&folder.id).await?;
+                let status = core.client().folders().status(&folder.id).await?;
                 if status.local_files == Some(1)
-                    && status.state == Some(verysync_sidecar::FolderState::Idle)
+                    && status.state == Some(verysync_sidecar::folders::FolderState::Idle)
                 {
                     break;
                 }
@@ -416,7 +438,7 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
         folders.push(folder);
     }
     for folder in &folders {
-        core.client().pause_folder(&folder.id).await?;
+        core.client().folders().set_paused(&folder.id, true).await?;
     }
     let config_request =
         RawRequest::new(RawMethod::Get, ["rest", "config"], RequestEffect::ReadOnly)?;
@@ -426,15 +448,26 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
             .await?
             .body_bytes(),
     )?;
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let original_a = counts_oracle(&core, &folders[0].id).await?;
     let original_b = counts_oracle(&core, &folders[1].id).await?;
     assert_indexed(&original_a, samples[0].len())?;
     assert_indexed(&original_b, samples[1].len())?;
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     let scope = IndexResetScope::Folder(folders[0].id.clone());
-    let ack = core.client().request_index_reset(&scope).await?;
+    let ack = core.client().admin().request_index_reset(&scope).await?;
     assert_eq!(ack.scope, scope);
     assert!(ack.restart_expected);
     assert_eq!(
@@ -448,7 +481,13 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
     let retained = counts_oracle(&core, &folders[1].id).await?;
     assert_indexed(&retained, samples[1].len())?;
     assert_eq!(oracle_table(&retained)?, oracle_table(&original_b)?);
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     let after: serde_json::Value = serde_json::from_slice(
         core.client()
             .raw_request(&config_request)
@@ -461,6 +500,7 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
     );
     let ack = core
         .client()
+        .admin()
         .request_index_reset(&IndexResetScope::AllFolders)
         .await?;
     assert!(ack.restart_expected && ack.scope == IndexResetScope::AllFolders);
@@ -470,7 +510,13 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
     for folder in &folders {
         assert_index_absent(&counts_oracle(&core, &folder.id).await?)?;
     }
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     let after: serde_json::Value = serde_json::from_slice(
         core.client()
             .raw_request(&config_request)
@@ -495,7 +541,12 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
         assert_eq!(&actual, bytes);
         assert_eq!(Sha256::digest(actual), Sha256::digest(bytes));
     }
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     eprintln!(
         "public index reset evidence: {}",
@@ -505,7 +556,7 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
     Ok(())
 }
 
-fn decode_profile(profile: &verysync_sidecar::CoreProfile) -> TestResult<Vec<u8>> {
+fn decode_profile(profile: &verysync_sidecar::admin::CoreProfile) -> TestResult<Vec<u8>> {
     use std::io::Read;
     let mut decoded = Vec::new();
     flate2::read::GzDecoder::new(profile.body_bytes())
@@ -570,13 +621,15 @@ fn profile_interval_ns(mut bytes: &[u8]) -> TestResult<(u64, u64)> {
 
 #[tokio::test]
 async fn public_profiles_metrics_and_clone_serialization_preserve_the_owned_core() -> TestResult {
-    use verysync_sidecar::{CoreProfileRequest, RawMethod, RawRequest, RequestEffect};
+    use verysync_sidecar::{
+        admin::CoreProfileRequest, raw::RawMethod, raw::RawRequest, raw::RequestEffect,
+    };
     let root = tempfile::Builder::new().prefix("vpr-").tempdir()?.keep();
     let options = options(&root.join("c"))?;
     let endpoint = options.management_endpoint().clone();
     let mut core = ManagedInstance::start(options).await?;
     let identity = core.client().instance().device_id.clone();
-    let before = core.client().core_metrics().await?;
+    let before = core.client().admin().core_metrics().await?;
     assert!(before.native_text().contains("# TYPE go_goroutines gauge"));
     let gc_count = |text: &str| -> TestResult<f64> {
         Ok(text
@@ -588,11 +641,12 @@ async fn public_profiles_metrics_and_clone_serialization_preserve_the_owned_core
     let gc_before = gc_count(before.native_text())?;
     let heap = core
         .client()
+        .admin()
         .collect_core_profile(CoreProfileRequest::Heap)
         .await?;
     assert_eq!(heap.request, CoreProfileRequest::Heap);
     let heap_decoded = decode_profile(&heap)?;
-    let after = core.client().core_metrics().await?;
+    let after = core.client().admin().core_metrics().await?;
     assert!(gc_count(after.native_text())? > gc_before);
     let start = std::time::Instant::now();
     let a = core.client().clone();
@@ -600,7 +654,10 @@ async fn public_profiles_metrics_and_clone_serialization_preserve_the_owned_core
     let cpu = CoreProfileRequest::Cpu {
         duration_seconds: 1,
     };
-    let (one, two) = tokio::join!(a.collect_core_profile(cpu), b.collect_core_profile(cpu));
+    let (one, two) = tokio::join!(
+        a.admin().collect_core_profile(cpu),
+        b.admin().collect_core_profile(cpu)
+    );
     let one = one?;
     let two = two?;
     assert_eq!(one.request, cpu);
@@ -652,7 +709,12 @@ async fn public_profiles_metrics_and_clone_serialization_preserve_the_owned_core
     let unauthenticated = builder.build()?.get(url).send().await?;
     assert!(matches!(unauthenticated.status().as_u16(), 401 | 403));
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     eprintln!(
         "public core profile and metrics evidence: {}",
@@ -675,8 +737,8 @@ async fn public_core_errors_logs_levels_and_owned_diagnostics() -> TestResult {
     let root = tempfile::Builder::new().prefix("vmt-").tempdir()?.keep();
     let state = root.join("c");
     let mut core = ManagedInstance::start(options(&state)?).await?;
-    assert!(core.client().core_errors().await?.is_empty());
-    let before = core.client().core_log(None).await?;
+    assert!(core.client().admin().core_errors().await?.is_empty());
+    let before = core.client().admin().core_log(None).await?;
     let old_entries = before.messages.as_ref().ok_or("startup log absent")?;
     assert!(!old_entries.is_empty());
     let stamp = old_entries
@@ -686,28 +748,28 @@ async fn public_core_errors_logs_levels_and_owned_diagnostics() -> TestResult {
         .clone();
     let message = "verysync-sidecar synthetic error: 二 %";
     let native_message = format!("External error report (error=\"{message}\" log.pkg=api)");
-    let recorded = core.client().record_core_error(message).await?;
+    let recorded = core.client().admin().record_core_error(message).await?;
     let errors = recorded.errors.as_ref().ok_or("registered error absent")?;
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].message, native_message);
     assert_eq!(errors[0].level, "ERR");
     assert!(!errors[0].when.is_empty());
     assert!(!format!("{recorded:?} {:?}", errors[0]).contains(message));
-    let log = core.client().core_log(Some(&stamp)).await?;
+    let log = core.client().admin().core_log(Some(&stamp)).await?;
     let messages = log.messages.as_ref().ok_or("log snapshot absent")?;
     assert!(messages.iter().any(|entry| entry.message.contains(message)));
     assert!(messages.iter().all(|entry| entry.when >= stamp));
     assert!(old_entries.iter().any(|entry| entry.when < stamp));
     assert!(!format!("{log:?}").contains(message));
     let second = "second synthetic registered error";
-    let recorded = core.client().record_core_error(second).await?;
+    let recorded = core.client().admin().record_core_error(second).await?;
     assert_eq!(recorded.errors.as_ref().map(Vec::len), Some(2));
     assert!(recorded.errors.as_ref().is_some_and(|entries| entries
         .iter()
         .any(|e| e.message == native_message)
         && entries.iter().any(|e| e.message.contains(second))));
     use verysync_sidecar::{
-        CoreLogChange, CoreLogObservation, OperationCompletion, OperationOptions,
+        admin::CoreLogChange, admin::CoreLogObservation, OperationCompletion, OperationOptions,
     };
     let bounded = || OperationOptions::new(Duration::from_secs(12));
     let record = || CoreLogChange::Record {
@@ -716,6 +778,7 @@ async fn public_core_errors_logs_levels_and_owned_diagnostics() -> TestResult {
     };
     let observed = core
         .client()
+        .admin()
         .change_core_logging_and_verify(record(), bounded())
         .await?;
     assert!(observed.write.dispatched && observed.write.response_complete);
@@ -730,11 +793,13 @@ async fn public_core_errors_logs_levels_and_owned_diagnostics() -> TestResult {
     ));
     let repeat = core
         .client()
+        .admin()
         .change_core_logging_and_verify(record(), bounded())
         .await?;
     assert!(!repeat.write.dispatched && repeat.original.is_err());
     let clear = core
         .client()
+        .admin()
         .change_core_logging_and_verify(CoreLogChange::ClearErrors, bounded())
         .await?;
     assert!(clear.write.dispatched && clear.write.response_complete);
@@ -749,11 +814,13 @@ async fn public_core_errors_logs_levels_and_owned_diagnostics() -> TestResult {
     ));
     let empty = core
         .client()
+        .admin()
         .change_core_logging_and_verify(CoreLogChange::ClearErrors, bounded())
         .await?;
     assert!(!empty.write.dispatched && empty.original?.is_none());
     assert_eq!(
         core.client()
+            .admin()
             .core_errors()
             .await?
             .errors
@@ -764,7 +831,7 @@ async fn public_core_errors_logs_levels_and_owned_diagnostics() -> TestResult {
     );
     println!("verified_core_error_log exact_label=true duplicate_zero_write=true cleared_three=true repeated_empty_zero_write=true");
 
-    let initial = core.client().core_log_levels().await?;
+    let initial = core.client().admin().core_log_levels().await?;
     assert_eq!(initial.levels.get("main"), Some(&CoreLogLevel::Info));
     assert!(initial.packages.contains_key("main"));
     for level in [
@@ -776,6 +843,7 @@ async fn public_core_errors_logs_levels_and_owned_diagnostics() -> TestResult {
         let requested = BTreeMap::from([("main".to_owned(), level.clone())]);
         let changed = core
             .client()
+            .admin()
             .change_core_logging_and_verify(CoreLogChange::Levels(&requested), bounded())
             .await?;
         assert_eq!(
@@ -801,9 +869,9 @@ async fn public_core_errors_logs_levels_and_owned_diagnostics() -> TestResult {
             .filter(|(k, _)| k.as_str() != "main")
             .all(|(name, old)| current.levels.get(name) == Some(old)));
     }
-    let restored = core.client().core_log_levels().await?;
+    let restored = core.client().admin().core_log_levels().await?;
     assert_eq!(restored.levels, initial.levels);
-    let diagnostics = core.client().core_diagnostics().await?;
+    let diagnostics = core.client().admin().core_diagnostics().await?;
     let actual_state = std::fs::canonicalize(&state)?;
     for name in ["confdir", "datadir"] {
         let path = diagnostics
@@ -819,7 +887,12 @@ async fn public_core_errors_logs_levels_and_owned_diagnostics() -> TestResult {
     }
     assert!(diagnostics.database_size > 0);
     assert!(!format!("{diagnostics:?}").contains(root.to_str().ok_or("UTF-8 test root")?));
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     eprintln!(
         "public core maintenance evidence: {}",
@@ -840,7 +913,7 @@ async fn public_core_errors_logs_levels_and_owned_diagnostics() -> TestResult {
 
 #[tokio::test]
 async fn actual_stopped_native_storage_paths_preserve_owned_state_and_identity() -> TestResult {
-    use verysync_sidecar::{Error, NativeStoragePathsOutcome};
+    use verysync_sidecar::{managed::NativeStoragePathsOutcome, Error};
     let root = tempfile::Builder::new().prefix("vpaths-").tempdir()?.keep();
     let sentinel = root.join("synthetic sample \u{4e8c}.txt");
     let sample = b"native paths must never modify synchronization data";
@@ -850,6 +923,7 @@ async fn actual_stopped_native_storage_paths_preserve_owned_state_and_identity()
     let id = core.client().instance().device_id.clone();
     let native_home = core
         .client()
+        .admin()
         .native_system_paths()
         .await?
         .user_home_directory;
@@ -860,7 +934,12 @@ async fn actual_stopped_native_storage_paths_preserve_owned_state_and_identity()
         Err(Error::ManagedFailure { .. })
     ));
     assert_eq!(core.client().system_status().await?.device_id, id);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let state = core.state_directory().to_owned();
     let protected = [
@@ -923,9 +1002,20 @@ async fn actual_stopped_native_storage_paths_preserve_owned_state_and_identity()
         assert_eq!(&std::fs::read(state.join(name))?, bytes);
     }
     assert_eq!(std::fs::read(&sentinel)?, sample);
-    core.restart(Duration::from_secs(10)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(10)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(core.client().instance().device_id, id);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert_eq!(std::fs::read(&sentinel)?, sample);
     std::fs::remove_dir_all(&root)?;
@@ -937,7 +1027,8 @@ async fn actual_stopped_native_storage_paths_preserve_owned_state_and_identity()
 async fn actual_native_completion_instructions_keep_private_text_and_owned_profile() -> TestResult {
     use sha2::{Digest, Sha256};
     use verysync_sidecar::{
-        LocalProgram, ManagedOptions, NativeCompletionAction, NativeCompletionOutcome,
+        managed::NativeCompletionAction, managed::NativeCompletionOutcome, LocalProgram,
+        ManagedOptions,
     };
     let root = tempfile::Builder::new()
         .prefix("vcomplete-")
@@ -976,7 +1067,12 @@ async fn actual_native_completion_instructions_keep_private_text_and_owned_profi
         .await,
         Err(verysync_sidecar::Error::ManagedFailure { .. })
     ));
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let protected = [
         "setting.dat",
@@ -1061,9 +1157,20 @@ async fn actual_native_completion_instructions_keep_private_text_and_owned_profi
             assert_eq!(&std::fs::read(core.state_directory().join(n))?, expected);
         }
     }
-    core.restart(Duration::from_secs(10)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(10)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(core.client().instance().device_id, id);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert_eq!(std::fs::read(&sentinel)?, bytes);
     std::fs::remove_dir_all(&root)?;

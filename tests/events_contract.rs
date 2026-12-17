@@ -12,8 +12,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, DeviceId, Error, EventCursor, EventFilter, EventGapReason,
-    EventKind, EventOptions, EventSource, EventStreamItem, EventSubscription, ManagementEndpoint,
+    sync::EventCursor, sync::EventFilter, sync::EventGapReason, sync::EventKind,
+    sync::EventOptions, sync::EventSource, sync::EventStreamItem, sync::EventSubscription, ApiKey,
+    Client, ConnectOptions, DeviceId, Error, ManagementEndpoint,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -610,8 +611,8 @@ fn scan_event(id: u64, from: &str, to: &str) -> Value {
 #[tokio::test]
 async fn scan_workflow_keeps_scope_original_reply_and_event_gap_separate() -> TestResult {
     use verysync_sidecar::{
-        FolderId, OperationObservation, OperationOptions, OperationReply, ScanFolderObservation,
-        ScanScope,
+        operation::OperationObservation, operation::OperationReply,
+        operation::ScanFolderObservation, operation::ScanScope, FolderId, OperationOptions,
     };
     for mode in [1, 2, 3, 4] {
         let server = Server::start().await?;
@@ -624,6 +625,7 @@ async fn scan_workflow_keeps_scope_original_reply_and_event_gap_separate() -> Te
             ScanScope::Folder(folder.clone())
         };
         let report = client
+            .sync()
             .scan_and_observe(scope, OperationOptions::new(Duration::from_secs(6)))
             .await?;
         assert!(report.write.dispatched);
@@ -676,6 +678,7 @@ async fn scan_workflow_keeps_scope_original_reply_and_event_gap_separate() -> Te
     server.state.folder_paused.store(true, Ordering::SeqCst);
     let id = FolderId::parse("scan-contract")?;
     let report = client
+        .sync()
         .scan_and_observe(
             ScanScope::Folder(id),
             OperationOptions::new(Duration::from_secs(6)),
@@ -690,10 +693,11 @@ async fn scan_workflow_keeps_scope_original_reply_and_event_gap_separate() -> Te
 #[tokio::test]
 async fn scan_observation_uses_real_transitions_and_preserves_unknown_progress_values() -> TestResult
 {
-    use verysync_sidecar::{FolderId, FolderState, ScanPhase};
+    use verysync_sidecar::{folders::FolderState, operation::ScanPhase, FolderId};
     let server = Server::start().await?;
     let client = server.client().await?;
     let mut scan = client
+        .sync()
         .observe_next_scan(&FolderId::parse("scan-contract")?)
         .await?;
     let mut progress = event(3, "FolderScanProgress");
@@ -727,11 +731,12 @@ async fn scan_observation_uses_real_transitions_and_preserves_unknown_progress_v
 
 #[tokio::test]
 async fn missing_scan_entry_and_event_gaps_never_become_completion() -> TestResult {
-    use verysync_sidecar::{FolderId, ScanPhase};
+    use verysync_sidecar::{operation::ScanPhase, FolderId};
     for gap in [false, true] {
         let server = Server::start().await?;
         let client = server.client().await?;
         let mut scan = client
+            .sync()
             .observe_next_scan(&FolderId::parse("scan-contract")?)
             .await?;
         server.replace(vec![
@@ -759,10 +764,11 @@ async fn missing_scan_entry_and_event_gaps_never_become_completion() -> TestResu
 
 #[tokio::test]
 async fn scan_wait_timeout_and_close_never_send_a_mutation() -> TestResult {
-    use verysync_sidecar::{FolderId, ScanPhase};
+    use verysync_sidecar::{operation::ScanPhase, FolderId};
     let server = Server::start().await?;
     let client = server.client().await?;
     let mut scan = client
+        .sync()
         .observe_next_scan(&FolderId::parse("scan-contract")?)
         .await?;
     assert!(scan.wait(Duration::ZERO).await.is_err());
@@ -784,6 +790,7 @@ async fn cancelling_terminal_snapshot_wait_does_not_lose_scan_completion() -> Te
     let server = Server::start().await?;
     let client = server.client().await?;
     let mut scan = client
+        .sync()
         .observe_next_scan(&FolderId::parse("scan-contract")?)
         .await?;
     server.state.hold_snapshot.store(true, Ordering::SeqCst);
@@ -818,31 +825,31 @@ async fn scan_requests_are_explicit_and_paused_targets_reject_before_post() -> T
     let server = Server::start().await?;
     let client = server.client().await?;
     let id = FolderId::parse("scan-contract")?;
-    client.request_scan(&id).await?;
+    client.folders().request_scan(&id).await?;
     assert_eq!(server.state.scan_requests.load(Ordering::SeqCst), 1);
     server.state.folder_paused.store(true, Ordering::SeqCst);
     *server.state.folder_state.lock().unwrap() = "paused".to_owned();
     assert!(matches!(
-        client.request_scan(&id).await,
+        client.folders().request_scan(&id).await,
         Err(Error::ScanNotIdle)
     ));
     assert!(matches!(
-        client.observe_next_scan(&id).await,
+        client.sync().observe_next_scan(&id).await,
         Err(Error::ScanNotIdle)
     ));
     // The fixture advertises Linux, even when the test is running on Windows.
     let subpath = TargetPath::remote(PathStyle::Unix, "sample.bin")?;
     assert!(matches!(
-        client.request_scan_subpaths(&id, &[subpath]).await,
+        client.sync().request_scan_subpaths(&id, &[subpath]).await,
         Err(Error::ScanNotIdle)
     ));
     server.state.folder_paused.store(false, Ordering::SeqCst);
     *server.state.folder_state.lock().unwrap() = "scanning".to_owned();
     assert_eq!(
-        client.folder_status(&id).await?.state,
-        Some(verysync_sidecar::FolderState::Scanning)
+        client.folders().status(&id).await?.state,
+        Some(verysync_sidecar::folders::FolderState::Scanning)
     );
-    let error = client.observe_next_scan(&id).await.unwrap_err();
+    let error = client.sync().observe_next_scan(&id).await.unwrap_err();
     assert!(matches!(error, Error::ScanNotIdle));
     assert_eq!(server.state.scan_requests.load(Ordering::SeqCst), 1);
     server.finish().await?;
@@ -864,11 +871,12 @@ async fn scan_requests_are_explicit_and_paused_targets_reject_before_post() -> T
 
 #[tokio::test]
 async fn scan_phase_exit_does_not_claim_peer_sync_or_mask_error_states() -> TestResult {
-    use verysync_sidecar::{FolderId, FolderState};
+    use verysync_sidecar::{folders::FolderState, FolderId};
     for next in ["syncing", "paused", "error"] {
         let server = Server::start().await?;
         let client = server.client().await?;
         let mut scan = client
+            .sync()
             .observe_next_scan(&FolderId::parse("scan-contract")?)
             .await?;
         *server.state.folder_state.lock().unwrap() = next.to_owned();
@@ -891,7 +899,9 @@ async fn scan_phase_exit_does_not_claim_peer_sync_or_mask_error_states() -> Test
 async fn disk_event_sources_are_distinct_and_resume_mismatch_is_rejected_before_io() -> TestResult {
     let server = Server::start().await?;
     let client = server.client().await?;
-    let mut disk = client.subscribe_disk_events(fast()?).await?;
+    let mut disk = client
+        .subscribe_events(fast()?.source(verysync_sidecar::sync::EventSource::Disk)?)
+        .await?;
     assert_eq!(disk.cursor().source, EventSource::Disk);
     assert_eq!(disk.cursor().last_id, 0);
     assert!(tokio::time::timeout(Duration::from_millis(25), disk.next())
@@ -907,7 +917,11 @@ async fn disk_event_sources_are_distinct_and_resume_mismatch_is_rejected_before_
     let reads = server.state.event_reads.load(Ordering::SeqCst);
     assert!(matches!(
         client
-            .subscribe_disk_events(fast()?.resume_from(wrong_for_disk)?)
+            .subscribe_events(
+                fast()?
+                    .resume_from(wrong_for_disk)?
+                    .source(verysync_sidecar::sync::EventSource::Disk)?
+            )
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
@@ -919,7 +933,11 @@ async fn disk_event_sources_are_distinct_and_resume_mismatch_is_rejected_before_
     ));
     assert_eq!(server.state.event_reads.load(Ordering::SeqCst), reads);
     let mut disk = client
-        .subscribe_disk_events(fast()?.queue_capacity(2)?)
+        .subscribe_events(
+            fast()?
+                .queue_capacity(2)?
+                .source(verysync_sidecar::sync::EventSource::Disk)?,
+        )
         .await?;
     *server.state.disk_events.lock().unwrap() = vec![
         event(1, "LocalChangeDetected"),
@@ -955,7 +973,11 @@ async fn disk_event_sources_are_distinct_and_resume_mismatch_is_rejected_before_
     let cursor = disk.cursor().clone();
     disk.close().await?;
     let mut resumed = client
-        .subscribe_disk_events(fast()?.resume_from(cursor)?)
+        .subscribe_events(
+            fast()?
+                .resume_from(cursor)?
+                .source(verysync_sidecar::sync::EventSource::Disk)?,
+        )
         .await?;
     assert!(
         matches!(next(&mut resumed).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified && g.resume_from.source==EventSource::Disk)
@@ -971,7 +993,11 @@ async fn disk_event_tail_loss_and_malformed_batches_use_existing_strict_bounds()
     let client = server.client().await?;
     *server.state.disk_events.lock().unwrap() = vec![event(1, "LocalChangeDetected")];
     let mut disk = client
-        .subscribe_disk_events(fast()?.batch_limit(1)?)
+        .subscribe_events(
+            fast()?
+                .batch_limit(1)?
+                .source(verysync_sidecar::sync::EventSource::Disk)?,
+        )
         .await?;
     *server.state.disk_events.lock().unwrap() =
         (1..=4).map(|id| event(id, "LocalChangeDetected")).collect();
@@ -983,7 +1009,9 @@ async fn disk_event_tail_loss_and_malformed_batches_use_existing_strict_bounds()
     *server.state.disk_events.lock().unwrap() =
         vec![json!({"id":1,"type":"LocalChangeDetected","time":""})];
     assert!(matches!(
-        client.subscribe_disk_events(fast()?).await,
+        client
+            .subscribe_events(fast()?.source(verysync_sidecar::sync::EventSource::Disk)?)
+            .await,
         Err(Error::InvalidResponse { .. })
     ));
     server.finish().await
@@ -996,7 +1024,11 @@ async fn disk_event_initial_transport_failure_returns_without_retry_or_task() ->
     server.state.failures_left.store(1, Ordering::SeqCst);
     assert!(matches!(
         client
-            .subscribe_disk_events(fast()?.reconnect_attempts(64)?)
+            .subscribe_events(
+                fast()?
+                    .reconnect_attempts(64)?
+                    .source(verysync_sidecar::sync::EventSource::Disk)?
+            )
             .await,
         Err(Error::Transport { .. })
     ));
@@ -1058,7 +1090,11 @@ async fn filtered_event_sources_keep_independent_ids_and_canonical_query_masks()
         vec![event(1, "ConfigSaved")],
     );
     let mut stream = client
-        .subscribe_filtered_events(filter.clone(), fast()?)
+        .subscribe_events(
+            fast()?.source(verysync_sidecar::sync::EventSource::Filtered(
+                filter.clone(),
+            ))?,
+        )
         .await?;
     assert_eq!(
         stream.cursor().source,
@@ -1084,7 +1120,11 @@ async fn filtered_event_sources_keep_independent_ids_and_canonical_query_masks()
     let before = server.state.event_reads.load(Ordering::SeqCst);
     assert!(matches!(
         client
-            .subscribe_filtered_events(different, fast()?.resume_from(cursor.clone())?)
+            .subscribe_events(
+                fast()?
+                    .resume_from(cursor.clone())?
+                    .source(verysync_sidecar::sync::EventSource::Filtered(different))?
+            )
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
@@ -1096,14 +1136,22 @@ async fn filtered_event_sources_keep_independent_ids_and_canonical_query_masks()
     ));
     assert!(matches!(
         client
-            .subscribe_disk_events(fast()?.resume_from(cursor.clone())?)
+            .subscribe_events(
+                fast()?
+                    .resume_from(cursor.clone())?
+                    .source(verysync_sidecar::sync::EventSource::Disk)?
+            )
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
     assert_eq!(server.state.event_reads.load(Ordering::SeqCst), before);
     let equivalent = EventFilter::new([EventKind::ConfigurationSaved, EventKind::StateChanged])?;
     let mut resumed = client
-        .subscribe_filtered_events(equivalent, fast()?.resume_from(cursor)?)
+        .subscribe_events(
+            fast()?
+                .resume_from(cursor)?
+                .source(verysync_sidecar::sync::EventSource::Filtered(equivalent))?,
+        )
         .await?;
     assert!(
         matches!(next(&mut resumed).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified&&g.resume_from.source==EventSource::Filtered(filter.clone()))

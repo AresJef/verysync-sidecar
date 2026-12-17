@@ -11,12 +11,17 @@ use std::{
     path::Path,
     time::{Duration, SystemTime},
 };
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    sync::CreateLocalSyncJob, sync::LocalSyncActionRange, sync::LocalSyncConflictPolicy,
+    sync::LocalSyncConflictResolution, sync::LocalSyncConflictSide, sync::LocalSyncJobId,
+    sync::LocalSyncMode, sync::LocalSyncPreview, sync::LocalSyncPreviewId,
+    sync::LocalSyncSelection, sync::StorageEndpoint, sync::StorageProtocol, *,
+};
 async fn analyze(core: &ManagedInstance, id: &LocalSyncJobId) -> TestResult<LocalSyncPreview> {
-    let op = core.client().start_local_sync_preview(id).await?;
+    let op = core.client().local_sync().start_preview(id).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let s = core.client().local_sync_status(id).await?;
+            let s = core.client().local_sync().status(id).await?;
             assert_eq!(s.operation_id.as_ref(), Some(&op.id));
             assert!(
                 s.last_error.as_deref().unwrap_or_default().is_empty(),
@@ -31,7 +36,7 @@ async fn analyze(core: &ManagedInstance, id: &LocalSyncJobId) -> TestResult<Loca
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     })
     .await??;
-    let p = core.client().local_sync_preview(id).await?;
+    let p = core.client().local_sync().preview(id).await?;
     assert_eq!(p.operation_id, op.id);
     assert_eq!(p.scan_issue_count, 0);
     Ok(p)
@@ -45,7 +50,12 @@ async fn run(
     root: &Path,
     phase: &str,
 ) -> TestResult {
-    let r = match core.client().run_local_sync_preview(id, p, selection).await {
+    let r = match core
+        .client()
+        .local_sync()
+        .run_preview(id, p, selection)
+        .await
+    {
         Ok(run) => run,
         Err(error) => {
             eprintln!("synthetic protocol start failure phase: {phase}");
@@ -55,7 +65,7 @@ async fn run(
     };
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let observed = match core.client().local_sync_run(id).await {
+            let observed = match core.client().local_sync().run(id).await {
                 Ok(value) => value,
                 Err(error) => {
                     storage_diagnostic::native_rejection(&error, &peer.endpoint, root);
@@ -128,7 +138,8 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
     std::fs::write(b.join("remote 中文 %.txt"), b"reverse remote payload")?;
     let job = core
         .client()
-        .create_local_sync_job(
+        .local_sync()
+        .create_job(
             &CreateLocalSyncJob::new(
                 "reverse protocol",
                 StorageEndpoint::local(TargetPath::local(&a))?,
@@ -158,7 +169,7 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
         b"reverse remote payload"
     );
     assert_eq!(std::fs::read(a.join("keep.txt"))?, b"reverse local only");
-    core.client().delete_local_sync_job(&job.job_id).await?;
+    core.client().local_sync().delete_job(&job.job_id).await?;
     for (name, policy) in [
         ("newer", LocalSyncConflictPolicy::Newer),
         ("larger", LocalSyncConflictPolicy::Larger),
@@ -173,7 +184,8 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
         std::fs::write(b.join("b-only.txt"), b"from B")?;
         let job = core
             .client()
-            .create_local_sync_job(
+            .local_sync()
+            .create_job(
                 &CreateLocalSyncJob::new(
                     name,
                     StorageEndpoint::local(TargetPath::local(&a))?,
@@ -213,7 +225,8 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
         if name == "manual" {
             let actions = core
                 .client()
-                .local_sync_preview_actions(&job.job_id, &p.id, 0, 100)
+                .local_sync()
+                .preview_actions(&job.job_id, &p.id, 0, 100)
                 .await?;
             assert!(actions
                 .iter()
@@ -221,7 +234,8 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
             let old = p.id.clone();
             p = core
                 .client()
-                .resolve_local_sync_conflict(
+                .local_sync()
+                .resolve_conflict(
                     &job.job_id,
                     &old,
                     &LocalSyncConflictResolution::at_path(
@@ -263,7 +277,8 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
             let p = analyze(&core, &job.job_id).await?;
             let actions = core
                 .client()
-                .local_sync_preview_actions(&job.job_id, &p.id, 0, 100)
+                .local_sync()
+                .preview_actions(&job.job_id, &p.id, 0, 100)
                 .await?;
             let chosen = actions
                 .iter()
@@ -274,7 +289,8 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
                 LocalSyncSelection::including(vec![LocalSyncActionRange::single(chosen)])?;
             let summary = core
                 .client()
-                .local_sync_selection_summary(&job.job_id, &p.id, &selection)
+                .local_sync()
+                .selection_summary(&job.job_id, &p.id, &selection)
                 .await?;
             assert_eq!(summary.copy_files, 1);
             assert_eq!(summary.copy_bytes, b"explicit selected".len() as u64);
@@ -295,13 +311,18 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
                 b"remain unselected"
             );
         }
-        core.client().delete_local_sync_job(&job.job_id).await?;
+        core.client().local_sync().delete_job(&job.job_id).await?;
         assert_eq!(std::fs::read(a.join("conflict.bin"))?, expected);
         assert_eq!(std::fs::read(b.join("conflict.bin"))?, expected);
     }
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let core_arch = core.client().instance().version.arch.clone();
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     peer.stop()?;
     println!(

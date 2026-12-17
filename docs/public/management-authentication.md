@@ -2,12 +2,12 @@
 
 ## Native GUI preferences
 
-`gui_preferences()` reads stored theme, metrics authorization, debugging, native
+`admin().gui_preferences()` reads stored theme, metrics authorization, debugging, native
 administrative/host-check policy, frame loading, Basic prompts and cookie
 duration/path. Known credentials are excluded from this DTO; Debug omits private
 text and remaining values. The HTTP cookie path is distinct from a filesystem path.
 
-`update_gui_preferences()` submits only selected fields, then reconciles a fresh
+`change_preferences()` submits only selected fields, then reconciles a fresh
 same-key, same-endpoint connection after native GUI reload. The caller-selected
 total deadline covers clone-lock acquisition, identity, the single PATCH and all
 read-only reconnects. The receipt separately reports acknowledgment and actual
@@ -17,15 +17,12 @@ returned connection for later lifecycle operations. Other GUI sessions can be
 affected by a native handler reload; inspect them separately.
 
 ```no_run
-use verysync_sidecar::{GuiPreferencesPatch, ManagedInstance};
+use verysync_sidecar::{admin::GuiPreferencesPatch, ManagedInstance};
 use std::time::Duration;
 
 async fn protect_metrics(core: &mut ManagedInstance) -> verysync_sidecar::Result<()> {
-    let update = core.update_gui_preferences(
-        &GuiPreferencesPatch::default().metrics_without_auth(false),
-        Duration::from_secs(10),
-    ).await?;
-    // Inspect requested_fields_match before interpreting the native policy.
+    let update = core.change_preferences(verysync_sidecar::admin::PreferenceChange::Gui(&GuiPreferencesPatch::default().metrics_without_auth(false)), verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?;
+    println!("Metrics preference readback: {:?}", update.completion());
     Ok(())
 }
 ```
@@ -39,7 +36,7 @@ retained credentials/identity/root process, unrelated configuration preservation
 and normal restart persistence. Full same-source platform acceptance and the
 remaining individual policy/session conditions stay separate.
 
-`gui_authentication()` reads the management GUI authentication mode, username and
+`admin().gui_authentication()` reads the management GUI authentication mode, username and
 password-presence flag. Its API key is available through an explicit `api_key()`
 call as a redacted `ApiKey`. Additional settings remain available for explicit
 inspection; Debug omits their values and the username, key and password.
@@ -65,7 +62,7 @@ async fn rotate_owned_key(core: &mut ManagedInstance) -> verysync_sidecar::Resul
 }
 ```
 
-`rotate_api_key()` performs one PATCH containing only the replacement `apiKey`.
+`admin().rotate_api_key()` performs one PATCH containing only the replacement `apiKey`.
 The replacement must differ from the connection's current key and contain at
 least 20 ASCII bytes, matching the library's owned-state restart admission.
 Existing GUI settings are retained. A total caller-selected deadline covers the
@@ -91,7 +88,7 @@ core as part of rotation.
 A timed-out operation before the write reports `Timeout`. After the write begins,
 a timeout or unreconcilable read reports `MutationOutcomeUnknown`. Cancellation
 can also leave the write applied. The write is never replayed or rolled back.
-Use the retained proposed key with `reconnect_with_api_key()` to perform fresh
+Use the retained proposed key with `admin().reconnect_with_api_key()` to perform fresh
 read-only authentication to the same endpoint and expected identity. A failed
 reconnection leaves the original client/owner intact. If neither key can connect,
 inspect the exact instance and its native configuration; no automatic process
@@ -108,7 +105,7 @@ for native platform acceptance or GUI/password/LDAP/account-session evidence.
 
 ## Native GUI password sessions
 
-`set_local_gui_credentials()` selects the native static GUI authentication mode
+`admin().set_local_gui_credentials()` selects the native static GUI authentication mode
 and PATCHes only the username and password. The API key is retained. Its receipt
 reports actual username readback and password presence; a separate GUI login
 verifies the supplied password. The owned-instance method adopts the API-key
@@ -121,16 +118,14 @@ before password submission. Forum-account login is not selected. Cookies remain
 in memory and the returned session does not retain the supplied password.
 
 ```no_run
-use verysync_sidecar::{GuiCredentials, GuiLoginOptions, GuiSession, ManagedInstance};
+use verysync_sidecar::{admin::GuiCredentials, admin::GuiLoginOptions, admin::GuiSession, ManagedInstance};
 use std::time::Duration;
 
 async fn use_gui_session(core: &mut ManagedInstance) -> verysync_sidecar::Result<()> {
     let credentials = GuiCredentials::new("explicit-gui-user", "caller-supplied-password")?;
     core.set_local_gui_credentials(&credentials, Duration::from_secs(10)).await?;
-    let session = GuiSession::login(
-        GuiLoginOptions::new(core.client().endpoint().clone(), credentials)
-            .expected_device_id(core.client().instance().device_id.clone()),
-    ).await?;
+    let session = GuiSession::login(GuiLoginOptions::new(core.client().endpoint().clone(), credentials)
+            .expected_device_id(core.client().instance().device_id.clone())).await.map_err(verysync_sidecar::Error::from)?;
     let status = session.system_status().await?;
     let logout = session.logout().await?;
     // Inspect logout.session_rejected: the same old cookie was probed afterward.
@@ -147,7 +142,7 @@ session cookie omitted HttpOnly, Secure and SameSite attributes. The SDK keeps
 that credential outside a browser cookie store and preserves explicit endpoint
 and TLS choices. It does not change the official server's cookie policy.
 
-The 0.1.1 repair candidate provides `GuiSession::login_with_outcome()` for
+Use `GuiSession::login()` for
 callers whose next action depends on how far sign-in got. A final 401 or 403
 from the sign-in request confirms a refusal even
 if the diagnostic reply cannot be read. Inspect `cause()` for the refusal and
@@ -159,19 +154,19 @@ trying again. A failed call returns no session handle and sends no automatic
 sign-in retry or sign-out.
 
 ```no_run
-use verysync_sidecar::{GuiLoginError, GuiLoginOptions, GuiSession};
+use verysync_sidecar::{admin::GuiLoginError, admin::GuiLoginOptions, admin::GuiSession};
 
 async fn login(options: GuiLoginOptions) -> Result<GuiSession, GuiLoginError> {
-    GuiSession::login_with_outcome(options).await.inspect_err(|error| {
+    GuiSession::login(options).await.inspect_err(|error| {
         eprintln!("{error}");
     })
 }
 ```
 
-`GuiSession::login()` keeps its existing return type and top-level error types.
-For example, if a refusal's diagnostic body exceeds the configured limit, the
-old method still returns `MutationOutcomeUnknown` with `ResponseTooLarge` as its
-cause. Use the detailed method when the confirmed refusal matters to recovery.
+The single `GuiSession::login` entry point returns `GuiLoginError`.
+Inspect its refusal and diagnostic evidence before converting it to `Error`
+with `?` or `Error::from`. Conversion retains the earlier error contract,
+including a possible `MutationOutcomeUnknown` for an oversized rejection body.
 Session lifetime depends on the selected program and its configuration.
 
 `system_status()`, `version()` and `gui_authentication()` perform typed session
@@ -193,11 +188,11 @@ have their own credentials and should be managed separately.
 
 ## LDAP configuration and GUI mode
 
-`ldap_configuration()` reads the actual native address, bind template, transport,
-verification flag and optional search fields. `update_ldap_configuration()` PATCHes
+`admin().ldap_configuration()` reads the actual native address, bind template, transport,
+verification flag and optional search fields. `admin().change_preferences()` PATCHes
 only explicit `LdapPatch` fields and returns actual readback while retaining other
 settings. This operation performs no directory bind and leaves GUI mode unchanged.
-`set_gui_auth_mode()` separately selects static or LDAP authentication, reconciling
+`admin().set_gui_auth_mode()` separately selects static or LDAP authentication, reconciling
 the API-key connection across native GUI reload. These writes are independent;
 callers coordinate other writers and inspect both readbacks before logging in.
 The fixed program captures directory settings when its GUI authentication handler
@@ -210,20 +205,18 @@ toggle authentication modes or restart the program implicitly. A same-mode PATCH
 is not evidence of a reload. Account for concurrent GUI users before changing mode.
 
 ```no_run
-use verysync_sidecar::{GuiAuthMode, LdapPatch, LdapTransport, ManagedInstance};
+use verysync_sidecar::{admin::GuiAuthMode, admin::LdapPatch, admin::LdapTransport, ManagedInstance};
 use std::time::Duration;
 
 async fn configure_private_ldap(core: &mut ManagedInstance) -> verysync_sidecar::Result<()> {
-    let update = core.client().update_ldap_configuration(
-        &LdapPatch::default()
+    let update = core.client().admin().change_preferences(verysync_sidecar::admin::PreferenceChange::Ldap(&LdapPatch::default()
             .address("127.0.0.1:389")
             .bind_dn("uid=%s,dc=example,dc=test")
             .transport(LdapTransport::Plain)
             .insecure_skip_verify(false)
             .search_base_dn("")
-            .search_filter(""),
-    ).await?;
-    if update.requested_fields_match {
+            .search_filter("")), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+    if update.completion().eq(&verysync_sidecar::OperationCompletion::Completed) {
         core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10)).await?;
     }
     Ok(())
@@ -328,7 +321,7 @@ The Unix-only socket-mode case is separate from Windows applicable coverage.
 Full final integration remains required; other native-suite failures are retained.
 
 
-`set_local_gui_credentials_and_verify` submits one explicit credential change
+`admin().change_gui_credentials` submits one explicit credential change
 and attempts a separate login after confirming the original device's stored
 username, static mode, and password presence. A verified session establishes
 that the supplied credentials worked. Use or explicitly close the returned

@@ -8,8 +8,8 @@ it requires a Tokio runtime with I/O and timers.
 ```rust,no_run
 # #[cfg(feature = "download")]
 # async fn prepare(destination: std::path::PathBuf) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{BuildVariant, DownloadOptions, OfficialProgram, PinnedVersion,
-    ProgramArchitecture, ProgramOs, ProgramTarget};
+use verysync_sidecar::{releases::BuildVariant, DownloadOptions, OfficialProgram, PinnedVersion,
+    releases::ProgramArchitecture, releases::ProgramOs, ProgramTarget};
 
 let asset = OfficialProgram::select(&PinnedVersion::new("v2.33.2")?,
     ProgramTarget::new(ProgramOs::Linux, ProgramArchitecture::Amd64,
@@ -34,8 +34,7 @@ nonzero caller deadline. Redirects are bounded and must retain the source scheme
 host and port. `source_url` explicitly selects a mirror without changing the fixed
 official archive length or SHA-256; it accepts HTTPS or literal loopback HTTP,
 without userinfo, query or fragment. Non-200 status, truncation, excess data or
-checksum mismatch never enables an executable. The library does not retry writes
-or downloads automatically.
+checksum mismatch never enables an executable. Fixed downloads allow bounded retries for transient GET failures. Permanent refusals and integrity failures stop the transfer. The SDK never automatically retries writes.
 
 After the entire archive matches the fixed catalog, only the exact archive-root
 executable is copied. Service/firewall helpers and all other paths are never

@@ -1,5 +1,5 @@
 //! Bounded diagnostics for owned synthetic protocol effects only.
-use verysync_sidecar::StorageEndpoint;
+use verysync_sidecar::sync::StorageEndpoint;
 pub fn native_rejection(
     error: &verysync_sidecar::Error,
     endpoint: &StorageEndpoint,

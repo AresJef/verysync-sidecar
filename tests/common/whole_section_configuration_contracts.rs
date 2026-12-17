@@ -1,7 +1,8 @@
 //! Complete section PUT is distinct from a partial PATCH or a full-root PUT.
 use super::*;
 use verysync_sidecar::{
-    GeneralOptionsPatch, GuiListenAddress, GuiListenerPatch, GuiPreferencesPatch,
+    admin::GeneralOptionsPatch, admin::GuiListenAddress, admin::GuiListenerPatch,
+    admin::GuiPreferencesPatch,
 };
 
 fn complete() -> serde_json::Value {
@@ -55,9 +56,9 @@ async fn options_put_preserves_complete_native_values_and_checks_only_its_stale_
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
-        let mut desired = client.configuration().await?;
+        let mut desired = client.admin().configuration().await?;
         desired.set_general_options(&GeneralOptionsPatch::default().keep_temporaries_hours(25))?;
-        let result = client.replace_options_configuration(&desired).await;
+        let result = client.admin().replace_options_configuration(&desired).await;
         match case {
             "matching" => {
                 let receipt = result?;
@@ -103,12 +104,12 @@ async fn complete_gui_put_can_migrate_listener_without_implicit_reconnect_or_roo
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
-        let mut desired = client.configuration().await?;
+        let mut desired = client.admin().configuration().await?;
         desired.set_gui_preferences(&GuiPreferencesPatch::default().theme("dark"))?;
         desired.set_gui_listener(
             &GuiListenerPatch::default().address(GuiListenAddress::tcp("127.0.0.1:9191")?),
         )?;
-        let result = client.replace_gui_configuration(&desired).await;
+        let result = client.admin().replace_gui_configuration(&desired).await;
         if stale {
             assert!(matches!(result, Err(Error::ConfigurationChanged)));
         } else {
@@ -139,19 +140,22 @@ async fn snapshot_target_path_style_is_checked_before_every_complete_save() -> T
     replies.extend([identity(), Reply::json(complete())]);
     let first = ScriptedServer::start(replies).await?;
     let client = Client::connect(first.options()?).await?;
-    let snapshot = client.configuration().await?;
+    let snapshot = client.admin().configuration().await?;
     let second = ScriptedServer::start(handshake("linux")).await?;
     let foreign = Client::connect(second.options()?).await?;
     assert!(matches!(
-        foreign.replace_configuration(&snapshot).await,
+        foreign.admin().replace_configuration(&snapshot).await,
         Err(Error::InvalidPath { .. })
     ));
     assert!(matches!(
-        foreign.replace_options_configuration(&snapshot).await,
+        foreign
+            .admin()
+            .replace_options_configuration(&snapshot)
+            .await,
         Err(Error::InvalidPath { .. })
     ));
     assert!(matches!(
-        foreign.replace_gui_configuration(&snapshot).await,
+        foreign.admin().replace_gui_configuration(&snapshot).await,
         Err(Error::InvalidPath { .. })
     ));
     assert_eq!(second.finish().await?.len(), 2);
@@ -181,9 +185,9 @@ async fn complete_gui_put_retains_denial_or_unknown_body_without_replaying_write
         ]);
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?.request_timeout(request_timeout)?).await?;
-        let mut desired = client.configuration().await?;
+        let mut desired = client.admin().configuration().await?;
         desired.set_gui_preferences(&GuiPreferencesPatch::default().theme("dark"))?;
-        let result = client.replace_gui_configuration(&desired).await;
+        let result = client.admin().replace_gui_configuration(&desired).await;
         if delayed {
             assert!(matches!(result, Err(Error::MutationOutcomeUnknown { .. })));
         } else {
@@ -199,12 +203,14 @@ async fn complete_gui_put_retains_denial_or_unknown_body_without_replaying_write
 #[tokio::test]
 async fn complete_snapshot_edits_reject_invalid_secrets_modes_and_paths_without_changing_data(
 ) -> TestResult {
-    use verysync_sidecar::{ApiKey, GuiAuthMode, GuiSocketPermissions, NetworkPatch};
+    use verysync_sidecar::{
+        admin::GuiAuthMode, admin::GuiSocketPermissions, network::NetworkPatch, ApiKey,
+    };
     let mut replies = handshake("windows");
     replies.extend([identity(), Reply::json(complete())]);
     let server = ScriptedServer::start(replies).await?;
     let client = Client::connect(server.options()?).await?;
-    let mut snapshot = client.configuration().await?;
+    let mut snapshot = client.admin().configuration().await?;
     let before = snapshot.native_document().clone();
     assert!(matches!(
         snapshot.set_gui_api_key(&ApiKey::new("short")?),
@@ -241,21 +247,21 @@ async fn every_complete_replacement_refuses_another_identity_before_requests() -
     replies.extend([identity(), Reply::json(complete())]);
     let first = ScriptedServer::start(replies).await?;
     let client = Client::connect(first.options()?).await?;
-    let snapshot = client.configuration().await?;
+    let snapshot = client.admin().configuration().await?;
     let mut second_replies = handshake("windows");
     second_replies[1] = Reply::json(serde_json::json!({"myID":ID.replacen('A',"B",1)}));
     let second = ScriptedServer::start(second_replies).await?;
     let other = Client::connect(second.options()?).await?;
     assert!(matches!(
-        other.replace_configuration(&snapshot).await,
+        other.admin().replace_configuration(&snapshot).await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert!(matches!(
-        other.replace_options_configuration(&snapshot).await,
+        other.admin().replace_options_configuration(&snapshot).await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert!(matches!(
-        other.replace_gui_configuration(&snapshot).await,
+        other.admin().replace_gui_configuration(&snapshot).await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert_eq!(second.finish().await?.len(), 2);

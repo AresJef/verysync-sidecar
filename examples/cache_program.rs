@@ -1,6 +1,8 @@
 //! Explicit fixed cache preparation; never starts a vendor program.
 use std::path::PathBuf;
-use verysync_sidecar::{official_programs, CachePolicy, CacheStatus, ProgramCache};
+use verysync_sidecar::{
+    managed::CachePolicy, managed::CacheStatus, releases::official_programs, ProgramCache,
+};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

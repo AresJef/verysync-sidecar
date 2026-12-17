@@ -7,8 +7,9 @@ mod managed_fixture;
 use managed_fixture::options;
 use std::time::Duration;
 use verysync_sidecar::{
-    Client, CreateFolderOptions, EventCursor, EventGapReason, EventKind, EventOptions, EventSource,
-    EventStreamItem, EventSubscription, FolderId, FolderPatch, ManagedInstance, TargetPath,
+    folders::CreateFolderOptions, folders::FolderPatch, sync::EventCursor, sync::EventGapReason,
+    sync::EventKind, sync::EventOptions, sync::EventSource, sync::EventStreamItem,
+    sync::EventSubscription, Client, FolderId, ManagedInstance, TargetPath,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -90,12 +91,11 @@ async fn actual_changes_unknown_events_and_backpressure_preserve_the_engine_and_
     let sample = Sha256::digest(std::fs::read(path.join("sample.bin"))?);
     let id = FolderId::parse("sidecar-event-sample")?;
     client
-        .create_folder(
-            &CreateFolderOptions::new(id.clone(), TargetPath::local(path.clone())).paused(true),
-        )
+        .folders()
+        .create(&CreateFolderOptions::new(id.clone(), TargetPath::local(path.clone())).paused(true))
         .await?;
-    client.resume_folder(&id).await?;
-    client.pause_folder(&id).await?;
+    client.folders().set_paused(&id, false).await?;
+    client.folders().set_paused(&id, true).await?;
     let mut names = [false; 4];
     let mut secret_payload = false;
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -131,8 +131,8 @@ async fn actual_changes_unknown_events_and_backpressure_preserve_the_engine_and_
     authenticated(&client, &identity).await?;
     let mut slow = client.subscribe_events(fast()?.queue_capacity(2)?).await?;
     let unconsumed = slow.cursor().clone();
-    client.resume_folder(&id).await?;
-    client.pause_folder(&id).await?;
+    client.folders().set_paused(&id, false).await?;
+    client.folders().set_paused(&id, true).await?;
     // Observe asynchronous delivery within a deadline, without assuming that
     // configuration readback also means events have already reached subscribers.
     tokio::time::timeout(Duration::from_secs(8), async {
@@ -161,7 +161,12 @@ async fn actual_changes_unknown_events_and_backpressure_preserve_the_engine_and_
         Sha256::digest(std::fs::read(path.join("sample.bin"))?),
         sample
     );
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(&root)?;
     println!(
@@ -185,7 +190,8 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
     let hashes = identity_hashes(&state)?;
     let id = FolderId::parse("sidecar-event-gap")?;
     client
-        .create_folder(
+        .folders()
+        .create(
             &CreateFolderOptions::new(id.clone(), TargetPath::local(state.join("gap sample")))
                 .paused(true),
         )
@@ -195,7 +201,8 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
     baseline.close().await?;
     for number in 0..4 {
         client
-            .update_folder(&id, &FolderPatch::default().label(format!("tail {number}")))
+            .folders()
+            .update(&id, &FolderPatch::default().label(format!("tail {number}")))
             .await?;
     }
     let mut tail = client
@@ -236,12 +243,24 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
         .reconnect_delay(Duration::from_millis(500))?;
     let mut stream = client.subscribe_events(policy).await?;
     let first_start = stream.cursor().engine_started_at.clone();
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped);
     assert!(
         matches!(next(&mut stream).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ConnectionInterrupted)
     );
-    owner.restart(Duration::from_secs(30)).await?;
+    owner
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
     let new_start = owner.client().system_status().await?.start_time;
     assert_ne!(new_start, first_start);
     let mut recovered = false;
@@ -262,7 +281,8 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
     assert!(
         owner
             .client()
-            .update_folder(&id, &FolderPatch::default().label("after restart"))
+            .folders()
+            .update(&id, &FolderPatch::default().label("after restart"))
             .await?
             .requested_fields_match
     );
@@ -271,7 +291,12 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
     stream.close().await?;
     authenticated(owner.client(), &identity).await?;
     assert_eq!(identity_hashes(&state)?, hashes);
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced);
     std::fs::remove_dir_all(&root)?;
     println!(
@@ -286,7 +311,7 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
 
 #[tokio::test]
 async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> TestResult {
-    use verysync_sidecar::{Error, FolderScanPatch, FolderState};
+    use verysync_sidecar::{folders::FolderScanPatch, folders::FolderState, Error};
     let root = tempfile::Builder::new().prefix("vsd-").tempdir()?.keep();
     let state = root.join("state");
     let mut owner = ManagedInstance::start(options(&state)?).await?;
@@ -294,7 +319,11 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
     let identity = client.instance().device_id.clone();
     let identity_before = identity_hashes(&state)?;
     let first_interrupted = match client
-        .subscribe_disk_events(fast()?.reconnect_attempts(0)?)
+        .subscribe_events(
+            fast()?
+                .reconnect_attempts(0)?
+                .source(verysync_sidecar::sync::EventSource::Disk)?,
+        )
         .await
     {
         Ok(empty) => {
@@ -311,20 +340,22 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
     std::fs::create_dir(&path)?;
     let id = FolderId::parse("typed-native-disk-changes")?;
     client
-        .create_folder(&CreateFolderOptions::new(id.clone(), TargetPath::local(&path)).paused(true))
+        .folders()
+        .create(&CreateFolderOptions::new(id.clone(), TargetPath::local(&path)).paused(true))
         .await?;
     client
-        .update_folder_scan_configuration(
+        .sync()
+        .update_scan_configuration(
             &id,
             &FolderScanPatch::default()
                 .watcher(false)
                 .rescan_interval_seconds(0),
         )
         .await?;
-    client.resume_folder(&id).await?;
+    client.folders().set_paused(&id, false).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if client.folder_status(&id).await?.state == Some(FolderState::Idle) {
+            if client.folders().status(&id).await?.state == Some(FolderState::Idle) {
                 break Ok::<_, Error>(());
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -334,10 +365,10 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
     let config = std::fs::read(state.join("setting.dat"))?;
     let relative = "synthetic disk event % +.txt";
     std::fs::write(path.join(relative), b"first actual disk event bytes")?;
-    client.request_scan(&id).await?;
+    client.folders().request_scan(&id).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let status = client.folder_status(&id).await?;
+            let status = client.folders().status(&id).await?;
             if status.state == Some(FolderState::Idle) && status.local_files == Some(1) {
                 break Ok::<_, Error>(());
             }
@@ -352,7 +383,11 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
         last_id: 0,
     };
     let mut stream = client
-        .subscribe_disk_events(fast()?.resume_from(cursor)?)
+        .subscribe_events(
+            fast()?
+                .resume_from(cursor)?
+                .source(verysync_sidecar::sync::EventSource::Disk)?,
+        )
         .await?;
     assert!(
         matches!(next(&mut stream).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified&&g.resume_from.source==EventSource::Disk)
@@ -376,7 +411,11 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
     assert!(!format!("{event:?} {stream:?}").contains(relative));
     stream.close().await?;
     let mut stream = client
-        .subscribe_disk_events(fast()?.queue_capacity(2)?)
+        .subscribe_events(
+            fast()?
+                .queue_capacity(2)?
+                .source(verysync_sidecar::sync::EventSource::Disk)?,
+        )
         .await?;
     let before = stream.cursor().clone();
     assert!(
@@ -388,7 +427,7 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
     for name in ["second.txt", "third.txt"] {
         std::fs::write(path.join(name), name.as_bytes())?;
     }
-    client.request_scan(&id).await?;
+    client.folders().request_scan(&id).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         while stream.buffered_items() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -429,7 +468,12 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
     for name in ["second.txt", "third.txt"] {
         assert_eq!(std::fs::read(path.join(name))?, name.as_bytes());
     }
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("actual_disk_events=3 initial_empty_native_response_interrupted={first_interrupted} distinct_disk_cursor=true actual_local_change_payload=true source_bound_resume=true initial_error_not_retried=true bounded_queue_observed=true unconsumed_cursor_not_advanced=true cancelled_next_preserves_stream=true close_leaves_core_authenticated=true identity_configuration_and_three_files_preserved=true normal_owned_exit=true");
@@ -438,9 +482,14 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
 
 #[tokio::test]
 async fn actual_event_name_filters_select_native_types_and_independent_buffers() -> TestResult {
-    use verysync_sidecar::{Error, EventFilter};
+    use verysync_sidecar::{sync::EventFilter, Error};
     async fn prime(client: &Client, filter: EventFilter) -> TestResult<bool> {
-        match client.subscribe_filtered_events(filter, fast()?).await {
+        match client
+            .subscribe_events(
+                fast()?.source(verysync_sidecar::sync::EventSource::Filtered(filter))?,
+            )
+            .await
+        {
             Ok(stream) => {
                 assert_eq!(stream.cursor().last_id, 0);
                 stream.close().await?;
@@ -458,7 +507,11 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
             last_id: 0,
         };
         Ok(client
-            .subscribe_filtered_events(filter, fast()?.resume_from(cursor)?)
+            .subscribe_events(
+                fast()?
+                    .resume_from(cursor)?
+                    .source(verysync_sidecar::sync::EventSource::Filtered(filter))?,
+            )
             .await?)
     }
     let root = tempfile::Builder::new().prefix("vsf-").tempdir()?.keep();
@@ -480,10 +533,11 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
     std::fs::write(path.join("sentinel.txt"), b"retained filtered event bytes")?;
     let id = FolderId::parse("typed-native-event-name-filter")?;
     client
-        .create_folder(&CreateFolderOptions::new(id.clone(), TargetPath::local(&path)).paused(true))
+        .folders()
+        .create(&CreateFolderOptions::new(id.clone(), TargetPath::local(&path)).paused(true))
         .await?;
-    client.resume_folder(&id).await?;
-    client.pause_folder(&id).await?;
+    client.folders().set_paused(&id, false).await?;
+    client.folders().set_paused(&id, true).await?;
     let mut saved_stream = from_start(&client, saved.clone()).await?;
     let mut paused_stream = from_start(&client, paused.clone()).await?;
     let mut union_stream = from_start(&client, union.clone()).await?;
@@ -551,7 +605,11 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
     ])?;
     assert_eq!(equivalent, union);
     let mut resumed = client
-        .subscribe_filtered_events(equivalent, fast()?.resume_from(union_cursor)?)
+        .subscribe_events(
+            fast()?
+                .resume_from(union_cursor)?
+                .source(verysync_sidecar::sync::EventSource::Filtered(equivalent))?,
+        )
         .await?;
     assert!(
         matches!(next(&mut resumed).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified)
@@ -559,22 +617,33 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
     resumed.close().await?;
     assert!(matches!(
         client
-            .subscribe_filtered_events(paused, fast()?.resume_from(saved_cursor)?)
+            .subscribe_events(
+                fast()?
+                    .resume_from(saved_cursor)?
+                    .source(verysync_sidecar::sync::EventSource::Filtered(paused))?
+            )
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
     authenticated(&client, &identity).await?;
-    assert!(client.folder(&id).await?.paused);
+    assert!(client.folders().get(&id).await?.paused);
     assert_eq!(
         std::fs::read(path.join("sentinel.txt"))?,
         b"retained filtered event bytes"
     );
     assert_eq!(identity_hashes(&state)?, hashes);
     let configuration = std::fs::read(state.join("setting.dat"))?;
-    let closed = client.subscribe_filtered_events(saved, fast()?).await?;
+    let closed = client
+        .subscribe_events(fast()?.source(verysync_sidecar::sync::EventSource::Filtered(saved))?)
+        .await?;
     closed.close().await?;
     assert_eq!(std::fs::read(state.join("setting.dat"))?, configuration);
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("actual_native_event_filters=3 actual_config_saved_only_events={selected} actual_folder_paused_only=true actual_union_saved_and_state=true independent_source_bound_cursors=true canonical_reordered_duplicate_resume=true cross_filter_resume_rejected=true initial_empty_response_interruptions={interrupted} explicit_initial_errors_no_retry=true secret_payload_debug_hidden=true identity_configuration_and_sentinel_preserved=true normal_owned_exit=true");

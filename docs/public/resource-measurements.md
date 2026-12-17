@@ -207,7 +207,7 @@ with `--check-source`.
 ```console
 python scripts/preflight-native-resources.py --check-source \
   --protocol tests/fixtures/resource-protocol.json \
-  --cargo /absolute/path/to/cargo --toolchain 1.85.0
+  --cargo /absolute/path/to/cargo --toolchain 1.89.0
 ```
 
 After explicit fixed-core preparation and release compilation, run the collector.
@@ -215,7 +215,7 @@ After explicit fixed-core preparation and release compilation, run the collector
 ```console
 python scripts/collect-native-resources.py --stage all \
   --protocol tests/fixtures/resource-protocol.json \
-  --cargo /absolute/path/to/cargo --toolchain 1.85.0 \
+  --cargo /absolute/path/to/cargo --toolchain 1.89.0 \
   --evidence-dir /absolute/fresh/evidence
 ```
 

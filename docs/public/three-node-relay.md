@@ -11,10 +11,10 @@ state directories and explicit loopback TCP addresses. Global/local discovery,
 tracker, UDP, NAT, TCP punching and relay clients remain disabled. Its steps are:
 
 1. Generate a real RW/RO key pair on A. Validate the RW key on A and the RO key
-   on B, then call `join_folder` using each target's proposed registration ID.
+   on B, then call `folders().join` using each target's proposed registration ID.
    No local ID is manually aligned and B receives no RW material.
-2. Create exact devices and folder-peer associations using `create_device` and
-   `share_folder_with`. Resume the selected folders and observe all four unique
+2. Create exact devices and folder-peer associations using `devices().create` and
+   `folders().share_with`. Resume the selected folders and observe all four unique
    synthetic files, totaling 2 MiB, on B with zero reported need.
 3. Normally stop A and verify its entire owned process tree exited. Only then
    create C with a fresh identity and a new empty destination. Validate the RO
@@ -27,7 +27,7 @@ tracker, UDP, NAT, TCP punching and relay clients remain disabled. Its steps are
    and SHA-256 on A's retained source directory, B and C. Check B/C still have
    no RW material, then normally stop their complete owned process trees.
 
-`connections` supplies actual per-peer protocol byte counters. The scenario
+`network().connections` supplies actual per-peer protocol byte counters. The scenario
 records A→B, B→A, B→C and C→B before/after values and checks monotonicity plus
 a B→C outgoing delta covering the unique payload. Metadata and protocol bytes
 are part of those counters; they are not a filesystem-byte accounting API.

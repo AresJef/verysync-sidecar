@@ -13,29 +13,29 @@ local filesystem fallback. Volume-root mutations and source/self/descendant
 targets are rejected. Distinct volume IDs are refused before copy/move because
 the fixed native route did not reliably honor a different destination volume.
 
-`create_resource_directory()` requests native parent/directory creation and reads
-back a directory. `copy_resource()` and `move_resource()` take an explicit
+`files().create_resource_directory()` requests native parent/directory creation and reads
+back a directory. `files().copy_resource()` and `files().move_resource()` take an explicit
 `ResourceConflictPolicy`: reject an existing destination, overwrite colliding
 files and merge directories while preserving destination-only children, or keep
 both and require one unambiguous newly generated name. Native merge is not
 whole-tree replacement. `ResourceMutation` returns observed destination metadata;
 it does not attest every recursive byte or make the operation atomic.
 
-Use `copy_file_and_verify` or `move_file_and_verify` to check one regular
+Use `files().copy_file_and_verify` or `files().move_file_and_verify` to check one regular
 file's full SHA-256 and length at the resulting path. A copy checks that the
 original bytes remain. A move checks that the old path is absent. The report
 keeps the first reply and later observations separately. With KeepBoth, two
 new names prevent identifying the destination. Check the destination listing
 before deciding whether to copy again.
 
-`write_resource_text()` explicitly replaces an existing file with bounded UTF-8
+`files().write_resource_text()` explicitly replaces an existing file with bounded UTF-8
 text, including an empty value, and verifies native size/SHA-256 readback. It
-rejects missing files and directories. `delete_resource()` requires an explicit
+rejects missing files and directories. `files().delete_resource()` requires an explicit
 file or recursive-directory scope and verifies absence after a known native
 acknowledgement. It removes filesystem data; it does not detach a synchronization
 registration, use a recycle bin or create a backup.
 
-`delete_resource_and_verify` keeps the original reply and checks the selected
+`files().delete_resource_and_verify` keeps the original reply and checks the selected
 path after a loss of contact. An observed 404 before the request requires no
 write. If the directory still exists, the report can show that some previously
 listed children are absent. An access denial leaves the path state unknown.

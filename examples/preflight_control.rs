@@ -4,10 +4,12 @@ use serde::Deserialize;
 use std::io::Read;
 use std::process::ExitCode;
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, DeviceId, FolderId, LocalApiClient, LocalApiConnectOptions,
-    ManagementEndpoint, OperationPreflightReport, PreflightLicense, PreflightReadAccess,
-    PreflightReads, TargetValidation, UpgradePreflightSource, UpgradeSourceEvidence,
-    VersionCompatibility, VersionPolicy,
+    capabilities::OperationPreflightReport, capabilities::PreflightLicense,
+    capabilities::PreflightReadAccess, capabilities::PreflightReads,
+    capabilities::TargetValidation, capabilities::UpgradePreflightSource,
+    capabilities::UpgradeSourceEvidence, local_api::LocalApiClient,
+    local_api::LocalApiConnectOptions, ApiKey, Client, ConnectOptions, DeviceId, FolderId,
+    ManagementEndpoint, VersionCompatibility, VersionPolicy,
 };
 
 const HELP: &str = "\
@@ -80,15 +82,17 @@ async fn report(
     Ok(match selected {
         "provider" => {
             client
+                .upgrades()
                 .preflight_upgrade(UpgradePreflightSource::ServerProvider, reads)
                 .await?
         }
         "url" => {
             client
+                .upgrades()
                 .preflight_upgrade(UpgradePreflightSource::ExplicitUrl, reads)
                 .await?
         }
-        _ => client.preflight_gui_listener(reads).await,
+        _ => client.admin().preflight_gui_listener(reads).await,
     })
 }
 

@@ -2,10 +2,11 @@
 
 use std::{ffi::OsStr, fs::File, io::Read, path::Path, process::ExitCode, time::Duration};
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, ControlOperationKind, ControlOperationReceipt, DeviceId,
-    LocalProgram, LocalSyncRunReceipt, LocalSyncWorkflowOptions, ManagedOptions,
-    ManagementEndpoint, OperationObservation, OperationOptions, UpgradeCheckpointStage,
-    UpgradeProgramMatch, UpgradeReceipt,
+    managed::UpgradeCheckpointStage, managed::UpgradeProgramMatch, managed::UpgradeReceipt,
+    operation::ControlOperationKind, operation::ControlOperationReceipt,
+    operation::OperationObservation, sync::LocalSyncRunReceipt, sync::LocalSyncWorkflowOptions,
+    ApiKey, Client, ConnectOptions, DeviceId, LocalProgram, ManagedOptions, ManagementEndpoint,
+    OperationOptions,
 };
 
 const USAGE: &str = "Usage: reopen_receipt <listener|device|local-sync> RECEIPT TRUSTED_URL EXPECTED_DEVICE_ID\n       reopen_receipt current-program <before-upload|request-finished> RECEIPT PROGRAM PRIVATE_STATE ORIGINAL_LOOPBACK_URL";
@@ -43,9 +44,12 @@ async fn run() -> ExampleResult<()> {
                 ManagementEndpoint::http(text(url)?)?,
             )?;
             let receipt = UpgradeReceipt::decode(&read_receipt(Path::new(receipt))?)?;
-            let current = settings
-                .observe_current_upgrade_program(&receipt, Duration::from_secs(10))
-                .await?;
+            let current = verysync_sidecar::managed::observe_current_upgrade_program(
+                &settings,
+                &receipt,
+                Duration::from_secs(10),
+            )
+            .await?;
             let request = receipt.request_evidence(stage);
             if let Some(outcome) = request.final_outcome {
                 println!(
@@ -86,7 +90,8 @@ async fn observe_management(
         let receipt = LocalSyncRunReceipt::decode(receipt)?;
         let client = Client::connect(options).await?;
         let report = client
-            .observe_local_sync_execution(
+            .local_sync()
+            .observe_execution(
                 &receipt,
                 LocalSyncWorkflowOptions::new(
                     50_000,

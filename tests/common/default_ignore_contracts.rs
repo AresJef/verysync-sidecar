@@ -1,6 +1,6 @@
 //! Default templates are independent from existing ignore files and parsing.
 use super::*;
-use verysync_sidecar::IgnorePatterns;
+use verysync_sidecar::folders::IgnorePatterns;
 
 fn identity() -> Reply {
     Reply::json(serde_json::json!({"myID":ID}))
@@ -54,7 +54,10 @@ async fn default_ignore_replacement_preserves_unknowns_and_reports_actual_comple
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
-        let result = client.set_default_ignore_patterns(&patterns).await;
+        let result = client
+            .folders()
+            .set_default_ignore_patterns(&patterns)
+            .await;
         match case {
             "malformed-before" => assert!(result.is_err()),
             "malformed-after" => {
@@ -104,6 +107,7 @@ async fn default_ignore_write_denial_and_uncertain_error_are_not_retried() -> Te
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
+            .folders()
             .set_default_ignore_patterns(&IgnorePatterns::new(vec!["*.tmp".into()])?)
             .await
             .unwrap_err();
@@ -135,7 +139,7 @@ async fn default_ignore_snapshot_edit_preserves_all_other_defaults_and_private_v
     replies.extend([identity(), Reply::json(original.clone())]);
     let server = ScriptedServer::start(replies).await?;
     let client = Client::connect(server.options()?).await?;
-    let mut snapshot = client.configuration().await?;
+    let mut snapshot = client.admin().configuration().await?;
     assert_eq!(snapshot.default_ignore_patterns()?.lines, vec!["old"]);
     snapshot.set_default_ignore_patterns(&IgnorePatterns::new(vec![])?)?;
     original["defaults"]["ignores"]["lines"] = serde_json::json!([]);

@@ -5,8 +5,18 @@ running instance with its management address and API key, read its status and
 confirm the device identity before making changes. Start an isolated instance
 with its own files only when your application should manage its lifetime.
 
-This branch prepares the breaking changes planned for 0.2.0. The latest stable
-release on crates.io is 0.1.1.
+See the [0.1 to 0.2 migration guide](docs/public/migration-0.1-to-0.2.md) for import paths and changes to operation results.
+
+## Production risks in VerySync v2.33.2
+
+* The official upgrade feed hardcodes plaintext HTTP and lacks a Windows ARM64 package. Supply independently verified pins.
+* Windows directory creation can return HTTP 500 and leave an empty directory (R26). Inspect the target before retrying.
+* Local Sync SFTP does not verify host keys (R17). Avoid it where peer authentication is required.
+* Strict LDAP StartTLS always fails (R18-U04). Keep certificate verification enabled.
+* Configuration writes can return HTTP 200 without taking effect (R12/R13). Verify stored fields and runtime behavior separately.
+* Background CDN and telemetry connections can leave the host. Enforce outbound policy with the host firewall.
+
+## Quick start
 
 Start with [three tasks you can run from an empty Rust project](docs/public/first-success.md) or find
 an entry in the [SDK operation guide](docs/public/sdk-operations.md). The
@@ -84,7 +94,7 @@ The [program cache](docs/public/program-cache.md) adds explicit
 offline resolution, cross-process preparation and immutable generations that
 preserve previously returned or running program paths.
 
-The stable installation examples use `verysync-sidecar` 0.1.1. The [changelog](CHANGELOG.md)
+The examples here use the 0.2.0 API. The [changelog](CHANGELOG.md)
 covers both the published release and the changes on `main`. The verified official program is VerySync v2.33.2.
 See the [release checks](docs/public/release-checklist.md) for tested native
 conditions, platform boundaries and deferred positive cases.
@@ -244,7 +254,7 @@ automatically.
 
 `client.instance()` is the immutable handshake snapshot. `client.version()` and
 `client.system_status()` issue new authenticated reads; system status must match
-the connected identity. `client.folder_status(&FolderId)` reads one configured
+the connected identity. `client.folders().status(&FolderId)` reads one configured
 folder, encoding its opaque ID as one query value. Reconnect after replacing or
 upgrading an engine to apply connection version/identity policy again.
 
@@ -257,15 +267,15 @@ completion of an arbitrary file batch, every peer, or a business transaction.
 A missing upstream folder is an error rather than a fabricated idle snapshot.
 
 ```rust
-use verysync_sidecar::{Client, FolderId, FolderStatus};
+use verysync_sidecar::{Client, FolderId, folders::FolderStatus};
 
 async fn read_folder(client: &Client, id: &str) -> verysync_sidecar::Result<FolderStatus> {
     let id = FolderId::parse(id)?;
-    client.folder_status(&id).await
+    client.folders().status(&id).await
 }
 ```
 
-`client.folders()` reads folder configuration snapshots; `client.folder(&id)`
+`client.folders().list()` reads folder configuration snapshots; `client.folders().get(&id)`
 returns an exact configured ID or `Error::FolderNotFound`. Target-reported paths
 retain the target OS syntax. Use `CreateFolderOptions` with a `FolderId` and
 `TargetPath` to register a new folder. The library reads this instance's defaults
@@ -289,9 +299,9 @@ folder paused. It does not start or stop an engine. Remote paths should use the
 target's explicit `PathStyle`, independently of the controller's host.
 
 Use `FolderPatch::default().label("New label")` with
-`client.update_folder(&id, &patch)` for a partial update. Only the requested
+`client.folders().update(&id, &patch)` for a partial update. Only the requested
 fields are sent; paths, device associations and other upstream settings are not
-rewritten. `client.pause_folder(&id)` and `client.resume_folder(&id)` change
+rewritten. `client.folders().set_paused(&id, true)` and `client.folders().set_paused(&id, false)` change
 only that folder's configured pause setting. Check the returned
 `FolderUpdate::requested_fields_match` and actual `configuration`: a false
 match can reflect pending application or another writer's change. A readback
@@ -307,7 +317,7 @@ Folder item URLs encode IDs as one path segment. Literal `.` and `..` IDs are
 rejected for updates before network I/O because URL normalization would change
 the target. Configuration reads continue to use exact ID lookup.
 
-`client.remove_folder_keep_files(&id)` unregisters one folder using only the
+`client.folders().remove_keep_files(&id)` unregisters one folder using only the
 configuration DELETE, without a file-deletion parameter or request body. It
 checks the fresh instance identity and exact configured ID first. The returned
 `FolderRemoval` includes the previous configuration and `configuration_absent`
@@ -340,7 +350,7 @@ protocol boundary, where unrepresentable paths return `Error::PathEncoding`.
 Remote paths require an explicit target style and are preserved without host
 normalization. These values do not access files or start a management request.
 
-Rust 1.85 or later is required. APIs use the caller's Tokio runtime. Adding this crate as a dependency and building it does not download or start VerySync, install a service, or configure global logging or signals.
+Rust 1.89 or later is required. APIs use the caller's Tokio runtime. Adding this crate as a dependency and building it does not download or start VerySync, install a service, or configure global logging or signals.
 
 Typed management failures retain their meaning. `Authentication` identifies HTTP 401;
 `AccessDenied` retains bounded HTTP 403 diagnostics without guessing whether
@@ -372,7 +382,7 @@ configured base path. Host, authentication and framing headers cannot be
 overridden. Bodies are explicitly buffered bytes or JSON, with no implicit file I/O.
 
 ```rust
-use verysync_sidecar::{Client, RawMethod, RawRequest, RawResponse, RequestEffect};
+use verysync_sidecar::{Client, raw::RawMethod, raw::RawRequest, raw::RawResponse, raw::RequestEffect};
 
 async fn read_raw_version(client: &Client) -> verysync_sidecar::Result<RawResponse> {
     let request = RawRequest::new(

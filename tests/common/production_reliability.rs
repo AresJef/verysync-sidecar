@@ -17,9 +17,10 @@ use std::{
 };
 use tokio::time::Instant;
 use verysync_sidecar::{
-    apply_state_copy_cleanup, preview_state_copy_cleanup, ApiKey, DeviceId, EventOptions,
-    ManagedInstance, OperationDiagnostics, OperationOptions, RawMethod, RawRequest, RequestEffect,
-    ResourcePath, StateBackup, StateBackupOptions, StateCopyPolicy, VerifiedDownloadOptions,
+    files::ResourcePath, files::VerifiedDownloadOptions, managed::apply_state_copy_cleanup,
+    managed::preview_state_copy_cleanup, managed::StateBackup, managed::StateBackupOptions,
+    managed::StateCopyPolicy, operation::OperationDiagnostics, raw::RawMethod, raw::RawRequest,
+    raw::RequestEffect, sync::EventOptions, ApiKey, DeviceId, ManagedInstance, OperationOptions,
 };
 
 type TestResult<T = ()> = super::TestResult<T>;
@@ -116,7 +117,12 @@ async fn production_reliability_continuous() -> TestResult {
     if let Err(error) = &result {
         journal.log(|| json!({"event":"first_failure", "description":error.to_string()}))?;
     }
-    let exit = core.shutdown(Duration::from_secs(20)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(20),
+        ))
+        .await?
+        .original?;
     assert_eq!(core.process_id(), pid);
     assert_eq!(core.client().instance().device_id, checkout);
     journal.log(|| {
@@ -137,7 +143,7 @@ async fn exercise(
     mode: RunMode,
     journal: &mut Journal,
 ) -> TestResult<bool> {
-    let volumes = core.client().resource_volumes().await?;
+    let volumes = core.client().files().resource_volumes().await?;
     let (profile, remote, _) = resource_fixture::owned_base(core, &volumes)?;
     let core_state = root.join("coredata").join("c");
     let history_wal = core_state.join("history").join("recent.db-wal");
@@ -358,7 +364,11 @@ async fn active_work(
         assert_eq!(&core.client().system_status().await?.device_id, identity);
     }
     for _ in 0..4 {
-        let borrowed = core.client().reconnect_with_api_key(secret.clone()).await?;
+        let borrowed = core
+            .client()
+            .admin()
+            .reconnect_with_api_key(secret.clone())
+            .await?;
         assert_eq!(&borrowed.instance().device_id, identity);
     }
     for _ in 0..2 {
@@ -388,7 +398,7 @@ async fn active_work(
             let clock = Instant::now();
             let diagnostics = OperationDiagnostics::new();
             let result = client
-                .download_file_and_verify(
+                .files().download_file_and_verify(
                     &remote,
                     &output,
                     VerifiedDownloadOptions::new(
@@ -478,7 +488,10 @@ async fn backup_round(
     *previous = Some(id.clone());
     let sentinel = state.join("isolated-backup-sentinel");
     fs::write(&sentinel, b"fixed production resource fixture")?;
-    let exit = second.shutdown(timeout).await?;
+    let exit = second
+        .shutdown(verysync_sidecar::OperationOptions::new(timeout))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     let backups = root.join("backups");
     let newest = backups.join(format!("round-{round:02}"));

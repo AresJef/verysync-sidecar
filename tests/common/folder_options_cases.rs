@@ -1,5 +1,8 @@
 //! Actual template inheritance and scoped advanced selections on owned data.
 use super::*;
+use verysync_sidecar::{
+    folders::FolderAdvancedPatch, folders::FolderPullOrder, folders::FolderScanPatch,
+};
 
 #[tokio::test]
 async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_independent(
@@ -23,17 +26,19 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
     }
     let existing = core
         .client()
-        .create_folder(
+        .folders()
+        .create(
             &CreateFolderOptions::new(old.clone(), TargetPath::local(old_path.clone()))
                 .paused(true),
         )
         .await?;
-    let before = core.client().configuration().await?;
+    let before = core.client().admin().configuration().await?;
     // Acknowledged legacy edits do not establish a programmable budget.
     for full_save in [false, true] {
         let body = if full_save {
             let mut document = core
                 .client()
+                .admin()
                 .configuration()
                 .await?
                 .native_document()
@@ -56,6 +61,7 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
         assert_eq!(core.client().raw_request(&request).await?.status(), 200);
         assert_eq!(
             core.client()
+                .admin()
                 .folder_defaults()
                 .await?
                 .advanced_configuration()?
@@ -106,9 +112,24 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
         .pull_order(FolderPullOrder::Alphabetic)?
         .selective_enabled(false);
     let requested = serde_json::to_value(&patch)?;
-    let updated = core.client().update_folder_defaults(&patch).await?;
-    if !updated.requested_fields_match {
-        let actual = serde_json::to_value(&updated.configuration)?;
+    let updated = core
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::FolderDefaults(&patch),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?;
+    let Some(verysync_sidecar::admin::PreferenceReadback::FolderDefaults(updated_settings)) =
+        &updated.current
+    else {
+        panic!("missing FolderDefaults readback");
+    };
+    if !updated
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed)
+    {
+        let actual = serde_json::to_value(updated_settings)?;
         for (key, value) in requested.as_object().ok_or("template patch absent")? {
             if key == "pullerMaxPendingKiB" {
                 println!(
@@ -123,24 +144,20 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
             );
         }
     }
-    assert!(updated.requested_fields_match);
+    assert!(updated
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     assert_eq!(
-        updated
-            .configuration
-            .scan_configuration()?
-            .watcher_delay_seconds,
+        updated_settings.scan_configuration()?.watcher_delay_seconds,
         0.5
     );
     assert_eq!(
-        updated.configuration.scheduling_configuration()?.pull_order,
+        updated_settings.scheduling_configuration()?.pull_order,
         FolderPullOrder::Alphabetic
     );
-    assert!(!updated.configuration.selective_configuration()?.enabled);
-    assert_eq!(
-        updated.configuration.advanced_configuration()?.hashers,
-        Some(2)
-    );
-    let full = core.client().configuration().await?;
+    assert!(!updated_settings.selective_configuration()?.enabled);
+    assert_eq!(updated_settings.advanced_configuration()?.hashers, Some(2));
+    let full = core.client().admin().configuration().await?;
     for section in ["gui", "devices", "ldap", "relayServer", "options"] {
         assert!(
             before.native_document()[section] == full.native_document()[section],
@@ -148,12 +165,13 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
         );
     }
     assert!(
-        existing.extra == core.client().folder(&old).await?.extra,
+        existing.extra == core.client().folders().get(&old).await?.extra,
         "existing advanced settings inherited template unexpectedly"
     );
     let inherited = core
         .client()
-        .create_folder(&CreateFolderOptions::new(
+        .folders()
+        .create(&CreateFolderOptions::new(
             new.clone(),
             TargetPath::local(new_path.clone()),
         ))
@@ -169,6 +187,7 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
     }
     assert_eq!(
         core.client()
+            .sync()
             .folder_scan_configuration(&new)
             .await?
             .watcher_timeout_seconds,
@@ -176,7 +195,8 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
     );
     let changed = core
         .client()
-        .update_folder_advanced_configuration(
+        .folders()
+        .update_advanced_configuration(
             &old,
             &FolderAdvancedPatch::default()
                 .hashers(4)
@@ -188,48 +208,64 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
     assert_eq!(changed.configuration.hashers, Some(4));
     assert_eq!(
         core.client()
-            .folder_advanced_configuration(&new)
+            .folders()
+            .advanced_configuration(&new)
             .await?
             .hashers,
         Some(2)
     );
     assert_eq!(
         core.client()
+            .admin()
             .folder_defaults()
             .await?
             .advanced_configuration()?
             .hashers,
         Some(2)
     );
-    let mut snapshot = core.client().configuration().await?;
+    let mut snapshot = core.client().admin().configuration().await?;
     snapshot.set_folder_defaults(
         &FolderDefaultsPatch::default()
             .advanced_configuration(FolderAdvancedPatch::default().hashers(6))?,
     )?;
     assert!(
         core.client()
+            .admin()
             .replace_configuration(&snapshot)
             .await?
             .requested_fields_match
     );
     assert_eq!(
         core.client()
-            .folder_advanced_configuration(&new)
+            .folders()
+            .advanced_configuration(&new)
             .await?
             .hashers,
         Some(2)
     );
-    let stopped = core.shutdown(Duration::from_secs(10)).await?;
+    let stopped = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(
         stopped.tree_stopped
             && stopped.state_released
             && !stopped.forced
             && stopped.code == Some(0)
     );
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(core.client().instance().device_id, identity);
     assert_eq!(
         core.client()
+            .admin()
             .folder_defaults()
             .await?
             .advanced_configuration()?
@@ -238,14 +274,16 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
     );
     assert_eq!(
         core.client()
-            .folder_advanced_configuration(&new)
+            .folders()
+            .advanced_configuration(&new)
             .await?
             .hashers,
         Some(2)
     );
     assert_eq!(
         core.client()
-            .folder_advanced_configuration(&old)
+            .folders()
+            .advanced_configuration(&old)
             .await?
             .hashers,
         Some(4)
@@ -253,7 +291,8 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
     for id in [&old, &new] {
         assert!(
             core.client()
-                .remove_folder_keep_files(id)
+                .folders()
+                .remove_keep_files(id)
                 .await?
                 .configuration_absent
         );
@@ -264,7 +303,12 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
             b"retained advanced synthetic data"
         );
     }
-    let stopped = core.shutdown(Duration::from_secs(10)).await?;
+    let stopped = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(
         stopped.tree_stopped
             && stopped.state_released

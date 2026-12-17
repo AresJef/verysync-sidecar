@@ -1,6 +1,6 @@
 //! Native full index metadata; absent local records are not fabricated files.
 use super::*;
-use verysync_sidecar::{FolderId, PathStyle, SyncFileKind, TargetPath};
+use verysync_sidecar::{sync::SyncFileKind, FolderId, PathStyle, TargetPath};
 fn version() -> Reply {
     Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}))
 }
@@ -43,7 +43,8 @@ async fn indexed_file_keeps_global_local_native_zero_records_and_private_availab
     let client = Client::connect(server.options()?).await?;
     let folder = FolderId::parse("indexed ?%")?;
     let path = TargetPath::remote(PathStyle::Unix, "branch/\u{4e8c} + %2F ?")?;
-    let first: verysync_sidecar::IndexFileInfo = client.index_file_info(&folder, &path).await?;
+    let first: verysync_sidecar::sync::IndexFileInfo =
+        client.sync().index_file_info(&folder, &path).await?;
     assert!(first.availability.is_none());
     assert_eq!(first.global.name, KEY);
     assert_eq!(first.global.kind, SyncFileKind::File);
@@ -63,7 +64,7 @@ async fn indexed_file_keeps_global_local_native_zero_records_and_private_availab
     assert_eq!(first.global.platform["future"], KEY);
     assert_eq!(first.global.extra["future"], KEY);
     assert_eq!(first.extra["future"], KEY);
-    let second = client.index_file_info(&folder, &path).await?;
+    let second = client.sync().index_file_info(&folder, &path).await?;
     assert!(second.local.name.is_empty());
     assert_eq!(second.local.size, 0);
     assert!(second.local.version.is_empty());
@@ -122,12 +123,13 @@ async fn indexed_file_refuses_wrong_target_paths_and_missing_folder_before_looku
         TargetPath::remote(PathStyle::Windows, "relative")?,
     ] {
         assert!(matches!(
-            client.index_file_info(&folder, &path).await,
+            client.sync().index_file_info(&folder, &path).await,
             Err(Error::InvalidPath { .. })
         ));
     }
     assert!(matches!(
         client
+            .sync()
             .index_file_info(&folder, &TargetPath::remote(PathStyle::Unix, "file.bin")?)
             .await,
         Err(Error::FolderNotFound { .. })
@@ -174,6 +176,7 @@ async fn indexed_file_rejects_incomplete_native_schema_and_keeps_not_found_witho
         let client = Client::connect(server.options()?).await?;
         let folder = FolderId::parse("indexed ?%")?;
         let error = client
+            .sync()
             .index_file_info(&folder, &TargetPath::remote(PathStyle::Unix, "file.bin")?)
             .await
             .expect_err("missing metadata is not a successful empty file");
@@ -215,8 +218,8 @@ async fn native_index_file_diagnostics_keeps_exact_metadata_and_two_native_zero_
     let client = Client::connect(server.options()?).await?;
     let folder = FolderId::parse("indexed ?%")?;
     let path = TargetPath::remote(PathStyle::Unix, "branch/\u{4e8c} + %2F ?")?;
-    let actual: verysync_sidecar::IndexFileInfo =
-        client.index_file_diagnostics(&folder, &path).await?;
+    let actual: verysync_sidecar::sync::IndexFileInfo =
+        client.sync().index_file_diagnostics(&folder, &path).await?;
     assert_eq!(actual.global.name, KEY);
     assert_eq!(actual.global.version, vec![KEY]);
     assert_eq!(
@@ -228,7 +231,7 @@ async fn native_index_file_diagnostics_keeps_exact_metadata_and_two_native_zero_
     assert_eq!(actual.extra["future"], KEY);
     assert!(actual.availability.is_none());
     assert!(!format!("{actual:?} {:?}", actual.global).contains(KEY));
-    let absent = client.index_file_diagnostics(&folder, &path).await?;
+    let absent = client.sync().index_file_diagnostics(&folder, &path).await?;
     for record in [&absent.global, &absent.local] {
         assert!(record.name.is_empty() && record.version.is_empty());
         assert_eq!(record.size, 0);
@@ -273,12 +276,13 @@ async fn native_index_file_diagnostics_refuses_bad_paths_and_preserves_schema_er
         TargetPath::remote(PathStyle::Windows, "relative")?,
     ] {
         assert!(matches!(
-            client.index_file_diagnostics(&folder, &path).await,
+            client.sync().index_file_diagnostics(&folder, &path).await,
             Err(Error::InvalidPath { .. })
         ));
     }
     assert!(matches!(
         client
+            .sync()
             .index_file_diagnostics(&folder, &TargetPath::remote(PathStyle::Unix, "missing")?)
             .await,
         Err(Error::FolderNotFound { .. })
@@ -301,6 +305,7 @@ async fn native_index_file_diagnostics_refuses_bad_paths_and_preserves_schema_er
                 .await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
+            .sync()
             .index_file_diagnostics(&folder, &TargetPath::remote(PathStyle::Unix, "file.bin")?)
             .await
             .expect_err("missing records are not native zero records");

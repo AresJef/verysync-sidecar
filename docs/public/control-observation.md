@@ -1,16 +1,16 @@
 # Watch a folder or wait for an owned exit
 
-Use `Client::observe_folder` to watch one folder on a management connection. Supply an optional peer when you also need the completion percentage that VerySync reports for that peer. This watch reads the engine's index and event stream. It does not open files, scan the folder, start a transfer, or change settings.
+Use `client.folders().observe` to watch one folder on a management connection. Supply an optional peer when you also need the completion percentage that VerySync reports for that peer. This watch reads the engine's index and event stream. It does not open files, scan the folder, start a transfer, or change settings.
 
 The first snapshot is available from `watch.snapshot()`. It records when the reads began and when the identity checks finished. Folder status and peer completion come from separate native reads. They can describe different moments. The event subscription starts before these reads, so updates that arrive while the snapshot is being read can still reach the caller. An event's position identifies where reading can continue. It does not identify the exact moment represented by the snapshot or a server task. VerySync does not supply a task ID for this watch.
 
 ```rust,no_run
 use std::time::Duration;
-use verysync_sidecar::{Client, Error, EventOptions, FolderId, Result};
+use verysync_sidecar::{Client, Error, sync::EventOptions, FolderId, Result};
 
 async fn watch_once(client: &Client, folder: &FolderId) -> Result<()> {
     let policy = EventOptions::default().queue_capacity(8)?;
-    let mut watch = client.observe_folder(folder, None, policy).await?;
+    let mut watch = client.folders().observe(folder, None, policy).await?;
     match watch.next_within(Duration::from_secs(2)).await {
         Ok(Some(update)) => {
             // Handle the update and check its refresh result before using the snapshot.
@@ -32,7 +32,7 @@ different start time while you handle an older event, the watch delivers that
 event with a failed refresh. The stream's later restart gap marks when it began
 reporting the new engine's state.
 
-Save `FolderObservationPosition` in a private location after you handle an update. It supports Serde and contains the selected folder, optional peer, and consumed event cursor. It carries no endpoint or credential. At restart, reconnect with the intended address, trust settings, and fresh credentials, then pass that position to `Client::resume_folder_observation` with a new event policy. Resume checks the stored source and device against the connection. The first notice explains why the history since the saved position remains uncertain.
+Save `FolderObservationPosition` in a private location after you handle an update. It supports Serde and contains the selected folder, optional peer, and consumed event cursor. It carries no endpoint or credential. At restart, reconnect with the intended address, trust settings, and fresh credentials, then pass that position to `client.folders().resume_observation` with a new event policy. Resume checks the stored source and device against the connection. The first notice explains why the history since the saved position remains uncertain.
 
 Use `next_within` to give one wait a deadline. If it times out while handling a pending update, the delivered position stays put. Call `next_within` again to continue that update, or `close` to end reads from this watch. Closing or dropping the watch leaves the program and any existing synchronization work running. If you close before handling a buffered update, save the last delivered position.
 

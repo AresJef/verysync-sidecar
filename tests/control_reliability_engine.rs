@@ -32,8 +32,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, CreateFolderOptions, DeviceId, FolderId,
-    ManagedGenerationStatus, ManagedInstance, ManagedOptions, ManagementEndpoint, TargetPath,
+    folders::CreateFolderOptions, managed::ManagedGenerationStatus, ApiKey, Client, ConnectOptions,
+    DeviceId, FolderId, ManagedInstance, ManagedOptions, ManagementEndpoint, TargetPath,
 };
 
 const SHORT_WAIT: Duration = Duration::from_secs(10);
@@ -299,7 +299,10 @@ async fn await_listener(
 }
 
 async fn confirmed_exit(core: &mut ManagedInstance) -> TestResult {
-    let exit = core.shutdown(SHORT_WAIT).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(SHORT_WAIT))
+        .await?
+        .original?;
     assert_eq!(exit.code, Some(0));
     assert!(exit.tree_stopped && exit.state_released && !exit.forced);
     Ok(())
@@ -320,8 +323,13 @@ async fn native_migration_keeps_one_submission_and_new_process_recovers_read_onl
     let expected = core.client().instance().device_id.clone();
     let initial_pid = core.process_id();
     let original_generation = core.control_generation();
-    let credential = core.client().gui_authentication().await?.api_key()?;
-    let original_configuration = core.client().configuration().await?;
+    let credential = core
+        .client()
+        .admin()
+        .gui_authentication()
+        .await?
+        .api_key()?;
+    let original_configuration = core.client().admin().configuration().await?;
 
     // The fixture owns this randomly generated management key. It passes it to
     // each process through stdin and never emits it to the evidence stream.
@@ -334,11 +342,10 @@ async fn native_migration_keeps_one_submission_and_new_process_recovers_read_onl
     std::fs::write(&sample, RETAINED_FILE)?;
     let folder = FolderId::parse("control-migration-fixture")?;
     core.client()
-        .create_folder(
-            &CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true),
-        )
+        .folders()
+        .create(&CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true))
         .await?;
-    assert!(core.client().folder(&folder).await?.paused);
+    assert!(core.client().folders().get(&folder).await?.paused);
 
     let journal = journal_path(root.path())?;
     let witness = Witness::new();
@@ -380,7 +387,7 @@ async fn native_migration_keeps_one_submission_and_new_process_recovers_read_onl
         // The first application process has already exited. The observer and
         // owner stay alive and the engine is reachable at its native B socket.
         let native_b = await_listener(after, credential.clone(), &expected).await?;
-        let actual = native_b.gui_listener().await?;
+        let actual = native_b.admin().gui_listener().await?;
         assert_eq!(
             actual.address.tcp_authority(),
             Some(after.to_string().as_str())
@@ -460,7 +467,7 @@ async fn native_migration_keeps_one_submission_and_new_process_recovers_read_onl
             1
         );
 
-        assert!(native_b.folder(&folder).await?.paused);
+        assert!(native_b.folders().get(&folder).await?.paused);
         assert_eq!(std::fs::read(&sample)?, RETAINED_FILE);
         core.reconnect_management(options(after, credential.clone(), expected.clone())?)
             .await?;
@@ -800,7 +807,12 @@ async fn package_consumer_rejects_input_without_sending_a_new_change() -> TestRe
     )?)
     .await?;
     assert_eq!(
-        unchanged.gui_listener().await?.address.tcp_authority(),
+        unchanged
+            .admin()
+            .gui_listener()
+            .await?
+            .address
+            .tcp_authority(),
         Some(CONTROLLED_BEFORE)
     );
     let requests = witness.rows()?;
@@ -959,9 +971,17 @@ async fn native_old_owner_generation_cannot_shutdown_restarted_same_device() -> 
     let mut core = owned_core(root.path(), address).await?;
     let original_pid = core.process_id();
     let device = core.client().instance().device_id.clone();
-    let key = core.client().gui_authentication().await?.api_key()?;
+    let key = core
+        .client()
+        .admin()
+        .gui_authentication()
+        .await?
+        .api_key()?;
     let old_generation = core.control_generation();
-    core.restart(PROGRAM_WAIT).await?;
+    core.restart(None, verysync_sidecar::OperationOptions::new(PROGRAM_WAIT))
+        .await?
+        .transition
+        .expect("authenticated restart");
     let restarted_pid = core.process_id();
     assert_ne!(original_pid, restarted_pid);
     assert_eq!(core.client().endpoint(), &endpoint(address)?);
@@ -1032,8 +1052,8 @@ async fn native_old_owner_generation_cannot_shutdown_restarted_same_device() -> 
 async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> TestResult {
     use control_native_request_log::LogWindow;
     use verysync_sidecar::{
-        CreateDeviceOptions, DevicePatch, OperationDiagnosticCause, RawMethod, RawRequest,
-        RequestEffect,
+        devices::CreateDeviceOptions, devices::DevicePatch, operation::OperationDiagnosticCause,
+        raw::RawMethod, raw::RawRequest, raw::RequestEffect,
     };
 
     let executable = app_executable()?;
@@ -1055,7 +1075,7 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
     let report: TestResult<Value> = async {
         let id = owner.client().instance().device_id.clone();
         let before_generation = owner.control_generation();
-        let configuration = owner.client().configuration().await?;
+        let configuration = owner.client().admin().configuration().await?;
         let key = configuration.native_document()["gui"]["apiKey"]
             .as_str()
             .ok_or("isolated native key absent")?;
@@ -1067,11 +1087,12 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
         let registration =
             CreateDeviceOptions::new(peer.clone()).settings(DevicePatch::default().paused(true));
         stage.set("register_fixture_peer");
-        owner.client().create_device(&registration).await?;
+        owner.client().devices().create(&registration).await?;
         stage.set("create_fixture_folder");
         let created = owner
             .client()
-            .create_folder(
+            .folders()
+            .create(
                 &CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true),
             )
             .await?;
@@ -1120,13 +1141,18 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
         assert!(!owner
             .client()
             .devices()
+            .list()
             .await?
             .iter()
             .any(|item| item.device_id == peer));
         assert_eq!(std::fs::read(&sample)?, RETAINED_FILE);
 
         stage.set("restart_original_owner");
-        owner.restart(PROGRAM_WAIT).await?;
+        owner
+            .restart(None, verysync_sidecar::OperationOptions::new(PROGRAM_WAIT))
+            .await?
+            .transition
+            .expect("authenticated restart");
         assert_eq!(owner.client().instance().device_id, id);
         assert_ne!(owner.control_generation(), before_generation);
         control_native_request_log::enable(owner.client()).await?;
@@ -1150,7 +1176,7 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
         // An independent owner action registers the same ID again outside both
         // observation windows. An old receipt must report the new live state.
         stage.set("reregister_fixture_peer");
-        owner.client().create_device(&registration).await?;
+        owner.client().devices().create(&registration).await?;
         let window = LogWindow::new(owner.state_directory(), owner_address, key)?;
         window.open().await?;
         stage.set("read_back_reregistered_peer");
@@ -1189,7 +1215,7 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
         assert!(changes[0]
             .backend_status
             .is_some_and(|status| (200..300).contains(&status)));
-        assert!(owner.client().folder(&folder).await?.paused);
+        assert!(owner.client().folders().get(&folder).await?.paused);
         assert_eq!(std::fs::read(&sample)?, RETAINED_FILE);
         Ok(json!({
             "scenario":"native_device_removal_reply_lost", "operation_id": removed.operation_id()?,
@@ -1221,7 +1247,7 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
 #[tokio::test]
 async fn native_shutdown_once_observes_late_exit_or_expiry_of_the_same_generation() -> TestResult {
     use std::sync::atomic::AtomicUsize;
-    use verysync_sidecar::{Error, ManagedExitObservationOutcome};
+    use verysync_sidecar::{managed::ManagedExitObservationOutcome, Error};
 
     for forward in [true, false] {
         let root = private_tree()?;
@@ -1232,7 +1258,12 @@ async fn native_shutdown_once_observes_late_exit_or_expiry_of_the_same_generatio
         let original_pid = owner.process_id();
         let generation = owner.control_generation();
         let device = owner.client().instance().device_id.clone();
-        let key = owner.client().gui_authentication().await?.api_key()?;
+        let key = owner
+            .client()
+            .admin()
+            .gui_authentication()
+            .await?
+            .api_key()?;
         let witness = Witness::new();
         let forwarded = Arc::new(AtomicUsize::new(0));
         let count = forwarded.clone();
@@ -1326,7 +1357,10 @@ async fn native_shutdown_once_observes_late_exit_or_expiry_of_the_same_generatio
             owner
                 .reconnect_management(options(address, key, device)?)
                 .await?;
-            let exit = owner.shutdown(SHORT_WAIT).await?;
+            let exit = owner
+                .shutdown(verysync_sidecar::OperationOptions::new(SHORT_WAIT))
+                .await?
+                .original?;
             assert!(
                 exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0)
             );

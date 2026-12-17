@@ -7,7 +7,7 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
 };
-use verysync_sidecar::{DeliveryBatch, DeliveryFile, DeviceId, Error, FolderId};
+use verysync_sidecar::{folders::DeliveryBatch, folders::DeliveryFile, DeviceId, Error, FolderId};
 
 thread_local! {
     static ALLOCATED: Cell<Option<usize>> = const { Cell::new(None) };

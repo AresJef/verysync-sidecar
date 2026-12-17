@@ -13,7 +13,7 @@ Local-API endpoint. It is separate from the GUI API-key `Client` and from
 activates a trial, acquires a license, downloads a program or discovers a port.
 
 ```rust,no_run
-use verysync_sidecar::{LocalApiClient, LocalApiConnectOptions, ManagementEndpoint};
+use verysync_sidecar::{local_api::LocalApiClient, local_api::LocalApiConnectOptions, ManagementEndpoint};
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 let endpoint = ManagementEndpoint::http("http://127.0.0.1:12345/")?;
 let local = LocalApiClient::connect(LocalApiConnectOptions::new(endpoint)?).await?;

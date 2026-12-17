@@ -6,10 +6,11 @@ mod resource_fixture;
 use managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{
-    Error, ManagedInstance, ResourceConflictPolicy as Conflict, ResourceDeleteScope, ResourcePath,
+    files::ResourceConflictPolicy as Conflict, files::ResourceDeleteScope, files::ResourcePath,
+    Error, ManagedInstance,
 };
 async fn mount(core: &ManagedInstance) -> TestResult<(std::path::PathBuf, ResourcePath)> {
-    let volumes = core.client().resource_volumes().await?;
+    let volumes = core.client().files().resource_volumes().await?;
     let (profile, base, _) = resource_fixture::owned_base(core, &volumes)?;
     Ok((profile, base))
 }
@@ -50,7 +51,7 @@ async fn diagnose_owned_paths(
     use sha2::{Digest, Sha256};
     use std::io::{Read, Seek, SeekFrom};
     for (role, (resource, native)) in paths.iter().enumerate() {
-        let result = core.client().resource_info(resource).await;
+        let result = core.client().files().resource_info(resource).await;
         let status = match &result {
             Err(Error::Http { response } | Error::AccessDenied { response }) => {
                 Some(response.status())
@@ -59,7 +60,7 @@ async fn diagnose_owned_paths(
         };
         let parent = resource.parent();
         let parent_info = if let Some(parent) = &parent {
-            core.client().resource_info(parent).await.ok()
+            core.client().files().resource_info(parent).await.ok()
         } else {
             None
         };
@@ -98,8 +99,8 @@ async fn diagnose_owned_paths(
 async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthetic_bytes(
 ) -> TestResult {
     use verysync_sidecar::{
-        DirectoryTarget, OperationCompletion, OperationOptions, ResourceFileState,
-        ResourceRelocationOutcome, ResourceRemovalOutcome,
+        files::DirectoryTarget, files::ResourceFileState, files::ResourceRelocationOutcome,
+        files::ResourceRemovalOutcome, OperationCompletion, OperationOptions,
     };
     let root = tempfile::Builder::new().prefix("vfm-").tempdir()?.keep();
     let mut core = ManagedInstance::start(options(&root.join("c"))?).await?;
@@ -112,6 +113,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     for expect_write in [true, false] {
         let result = core
             .client()
+            .files()
             .create_directory_and_verify(
                 DirectoryTarget::FileManager(&base),
                 OperationOptions::new(Duration::from_secs(10)),
@@ -132,6 +134,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     let nested = base.clone().child("parents")?.child("二 %.dir")?;
     assert!(
         core.client()
+            .files()
             .create_resource_directory(&nested)
             .await?
             .is_dir
@@ -141,12 +144,15 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     std::fs::write(native.join("existing.bin"), b"destination original bytes")?;
     std::fs::write(native.join("untouched.bin"), b"unrelated sibling bytes")?;
     assert!(matches!(
-        core.client().create_resource_directory(&base).await,
+        core.client().files().create_resource_directory(&base).await,
         Err(Error::ResourceAlreadyExists)
     ));
     let source = base.clone().child("source.bin")?;
     assert!(matches!(
-        core.client().create_resource_directory(&source).await,
+        core.client()
+            .files()
+            .create_resource_directory(&source)
+            .await,
         Err(Error::ResourceAlreadyExists)
     ));
     assert_eq!(
@@ -158,6 +164,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     let operation = || OperationOptions::new(Duration::from_secs(10));
     let copied = core
         .client()
+        .files()
         .copy_file_and_verify(
             &source,
             &verified_copy_path,
@@ -171,11 +178,12 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
         "{copied:?}"
     );
     assert!(copied.original.is_ok() && copied.write.response_complete);
-    let source_fact = core.client().resource_file_state(&source).await?;
+    let source_fact = core.client().files().resource_file_state(&source).await?;
     assert_eq!(copied.source_after.transpose()?, Some(source_fact));
     assert_eq!(copied.destination_after.transpose()?, Some(source_fact));
     let moved = core
         .client()
+        .files()
         .move_file_and_verify(
             &verified_copy_path,
             &verified_move_path,
@@ -200,9 +208,10 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     );
     let removed = core
         .client()
+        .files()
         .delete_resource_and_verify(
             &verified_move_path,
-            verysync_sidecar::ResourceDeleteScope::File,
+            verysync_sidecar::files::ResourceDeleteScope::File,
             operation(),
         )
         .await?;
@@ -215,9 +224,10 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     assert!(!native.join("verified-move.bin").exists());
     let absent = core
         .client()
+        .files()
         .delete_resource_and_verify(
             &verified_move_path,
-            verysync_sidecar::ResourceDeleteScope::File,
+            verysync_sidecar::files::ResourceDeleteScope::File,
             operation(),
         )
         .await?;
@@ -235,6 +245,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     let copied = base.clone().child("copied 二 %.bin")?;
     let result = core
         .client()
+        .files()
         .copy_resource(&source, &copied, Conflict::RejectExisting)
         .await
         .inspect_err(|e| report("copy-resource", e))?;
@@ -250,6 +261,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     let existing = base.clone().child("existing.bin")?;
     assert!(matches!(
         core.client()
+            .files()
             .copy_resource(&source, &existing, Conflict::RejectExisting)
             .await,
         Err(Error::ResourceAlreadyExists)
@@ -260,6 +272,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     );
     let kept = core
         .client()
+        .files()
         .copy_resource(&source, &existing, Conflict::KeepBoth)
         .await
         .inspect_err(|e| report("copy-resource", e))?;
@@ -275,6 +288,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     );
     let overwrite = core
         .client()
+        .files()
         .copy_resource(&source, &existing, Conflict::OverwriteAndMerge)
         .await
         .inspect_err(|e| report("copy-resource", e))?;
@@ -285,6 +299,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     );
     assert!(matches!(
         core.client()
+            .files()
             .move_resource(&copied, &existing, Conflict::RejectExisting)
             .await,
         Err(Error::ResourceAlreadyExists)
@@ -295,6 +310,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     );
     let moved_keep = core
         .client()
+        .files()
         .move_resource(&copied, &existing, Conflict::KeepBoth)
         .await?;
     assert!(moved_keep.generated_name);
@@ -307,6 +323,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     let moved = base.clone().child("renamed 二 %.bin")?;
     let result = core
         .client()
+        .files()
         .move_resource(&moved_keep.destination, &moved, Conflict::RejectExisting)
         .await
         .inspect_err(|e| report("move-resource", e))?;
@@ -316,45 +333,63 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
         std::fs::read(native.join("renamed 二 %.bin"))?,
         b"source original bytes"
     );
-    let empty = core.client().write_resource_text(&moved, "").await?;
+    let empty = core
+        .client()
+        .files()
+        .write_resource_text(&moved, "")
+        .await?;
     assert_eq!(empty.size, 0);
     assert!(std::fs::read(native.join("renamed 二 %.bin"))?.is_empty());
     let text = "new UTF-8 二 % text\nsecond line";
-    let edited = core.client().write_resource_text(&moved, text).await?;
+    let edited = core
+        .client()
+        .files()
+        .write_resource_text(&moved, text)
+        .await?;
     assert_eq!(edited.size, text.len() as u64);
     assert_eq!(
         std::fs::read(native.join("renamed 二 %.bin"))?,
         text.as_bytes()
     );
     assert!(matches!(
-        core.client().write_resource_text(&base, "refused").await,
+        core.client()
+            .files()
+            .write_resource_text(&base, "refused")
+            .await,
         Err(Error::ResourceMutationRejected { .. })
     ));
     let missing = base.clone().child("missing")?;
     assert!(matches!(
-        core.client().write_resource_text(&missing, "refused").await,
+        core.client()
+            .files()
+            .write_resource_text(&missing, "refused")
+            .await,
         Err(Error::ResourceNotFound)
     ));
     assert!(matches!(
         core.client()
+            .files()
             .delete_resource(&base, ResourceDeleteScope::File)
             .await,
         Err(Error::ResourceMutationRejected { .. })
     ));
     assert!(matches!(
         core.client()
+            .files()
             .delete_resource(&source, ResourceDeleteScope::RecursiveDirectory)
             .await,
         Err(Error::ResourceMutationRejected { .. })
     ));
     assert!(matches!(
         core.client()
+            .files()
             .copy_resource(&source, &source, Conflict::OverwriteAndMerge)
             .await,
         Err(Error::ResourceMutationRejected { .. })
     ));
     assert!(matches!(
         core.client()
+            .files()
             .move_resource(
                 &base,
                 &base.clone().child("inside")?,
@@ -366,14 +401,17 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     let protected_root = ResourcePath::root(volume.volume().clone(), volume.style());
     for result in [
         core.client()
+            .files()
             .create_resource_directory(&protected_root)
             .await
             .map(|_| ()),
         core.client()
+            .files()
             .delete_resource(&protected_root, ResourceDeleteScope::RecursiveDirectory)
             .await
             .map(|_| ()),
         core.client()
+            .files()
             .write_resource_text(&protected_root, "refused")
             .await
             .map(|_| ()),
@@ -382,6 +420,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     }
     let removed = core
         .client()
+        .files()
         .delete_resource(&moved, ResourceDeleteScope::File)
         .await
         .inspect_err(|e| report("copy-resource", e))?;
@@ -389,6 +428,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     assert!(!native.join("renamed 二 %.bin").exists());
     assert!(matches!(
         core.client()
+            .files()
             .delete_resource(&moved, ResourceDeleteScope::File)
             .await,
         Err(Error::ResourceNotFound)
@@ -403,6 +443,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     );
     let removal = core
         .client()
+        .files()
         .delete_resource(&base, ResourceDeleteScope::RecursiveDirectory)
         .await;
     if let Err(e) = &removal {
@@ -426,7 +467,12 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
         Err(error) => return Err(error.into()),
     };
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert_eq!(std::fs::read(caller_sample)?, caller_bytes);
     std::fs::remove_dir_all(root)?;
@@ -465,10 +511,14 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
     std::fs::write(&caller_sample, caller_bytes)?;
     let (profile, volume) = mount(&core).await?;
     let base = volume.clone().child("trees")?;
-    core.client().create_resource_directory(&base).await?;
+    core.client()
+        .files()
+        .create_resource_directory(&base)
+        .await?;
     let native = profile.join("trees");
     for name in ["source", "existing", "moving", "move-destination"] {
         core.client()
+            .files()
             .create_resource_directory(&base.clone().child(name)?)
             .await?;
     }
@@ -492,6 +542,7 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
     let source = base.clone().child("source")?;
     let existing = base.clone().child("existing")?;
     core.client()
+        .files()
         .copy_resource(
             &source,
             &base.clone().child("copy")?,
@@ -504,6 +555,7 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
         b"source nested bytes"
     );
     core.client()
+        .files()
         .copy_resource(&source, &existing, Conflict::OverwriteAndMerge)
         .await
         .inspect_err(|e| report("copy-resource", e))?;
@@ -521,6 +573,7 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
     );
     let kept = core
         .client()
+        .files()
         .copy_resource(&source, &existing, Conflict::KeepBoth)
         .await
         .inspect_err(|e| report("copy-resource", e))?;
@@ -547,6 +600,7 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
     let destination = base.clone().child("move-destination")?;
     let movement = core
         .client()
+        .files()
         .move_resource(&moving, &destination, Conflict::OverwriteAndMerge)
         .await;
     if let Err(e) = &movement {
@@ -586,12 +640,13 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
         b"cross logical volume bytes",
     )?;
     let other = ResourcePath::root(
-        verysync_sidecar::ResourceVolumeId::parse("unrelated-synthetic-volume")?,
+        verysync_sidecar::files::ResourceVolumeId::parse("unrelated-synthetic-volume")?,
         volume.style(),
     )
     .child("protected.bin")?;
     assert!(matches!(
         core.client()
+            .files()
             .copy_resource(
                 &base.clone().child("cross-source.bin")?,
                 &other,
@@ -602,6 +657,7 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
     ));
     assert!(matches!(
         core.client()
+            .files()
             .move_resource(
                 &base.clone().child("cross-source.bin")?,
                 &other,
@@ -620,7 +676,12 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
         b"source nested bytes"
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert_eq!(std::fs::read(caller_sample)?, caller_bytes);
     std::fs::remove_dir_all(root)?;
@@ -655,8 +716,14 @@ async fn public_cancelled_directory_copy_reconciles_partial_merge_without_rollin
     let (profile, volume) = mount(&core).await?;
     let source = volume.clone().child("cancel-source")?;
     let target = volume.clone().child("cancel-target")?;
-    core.client().create_resource_directory(&source).await?;
-    core.client().create_resource_directory(&target).await?;
+    core.client()
+        .files()
+        .create_resource_directory(&source)
+        .await?;
+    core.client()
+        .files()
+        .create_resource_directory(&target)
+        .await?;
     let from = profile.join("cancel-source");
     let to = profile.join("cancel-target");
     let block: Vec<_> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
@@ -670,6 +737,7 @@ async fn public_cancelled_directory_copy_reconciles_partial_merge_without_rollin
     let client = core.client().clone();
     let copy = tokio::spawn(async move {
         client
+            .files()
             .copy_resource(&source, &target, Conflict::OverwriteAndMerge)
             .await
     });
@@ -693,7 +761,12 @@ async fn public_cancelled_directory_copy_reconciles_partial_merge_without_rollin
     copy.abort();
     assert!(copy.await.unwrap_err().is_cancelled());
     core.client().system_status().await?;
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert_eq!(
         std::fs::read(to.join("destination-only.txt"))?,

@@ -1,12 +1,15 @@
 //! Separate LAN inclusion control; the existing S4 protocol is unchanged.
 use super::*;
 use std::time::Instant;
-use verysync_sidecar::{BandwidthPatch, DeviceCompression, DeviceTransport, JoinFolderOptions};
+use verysync_sidecar::{
+    devices::DeviceCompression, folders::BandwidthPatch, folders::JoinFolderOptions,
+    network::DeviceTransport,
+};
 
 async fn finished(client: &verysync_sidecar::Client, folder: &FolderId, count: u64) -> TestResult {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let status = client.folder_status(folder).await?;
+            let status = client.folders().status(folder).await?;
             if status.local_files == Some(count) && status.need_bytes == Some(0) {
                 return Ok::<_, Error>(());
             }
@@ -32,19 +35,29 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
     let b_id = b.client().instance().device_id.clone();
     let _a_address = private_tcp(a.client()).await?;
     let b_address = private_tcp(b.client()).await?;
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let source = root.join("source");
     let receiver = root.join("receiver");
     std::fs::create_dir(&source)?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&receiver)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(&receiver)).paused(true))
         .await?;
     for (client, folder, peer, address) in [
         (a.client(), &af.configuration.id, &b_id, b_address),
@@ -56,7 +69,8 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
         ),
     ] {
         client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
                         .addresses(vec![address])
@@ -65,12 +79,13 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
                 ),
             )
             .await?;
-        client.share_folder_with(folder, peer).await?;
-        client.resume_folder(folder).await?;
+        client.folders().share_with(folder, peer).await?;
+        client.folders().set_paused(folder, false).await?;
     }
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if b.client()
+                .network()
                 .connections()
                 .await?
                 .connections
@@ -92,26 +107,38 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
     clear_bandwidth(&a, &b).await?;
     let configured = b
         .client()
-        .update_bandwidth_configuration(
-            &BandwidthPatch::default()
-                .max_receive_kib_per_second(64)
-                .limit_in_lan(false),
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                &BandwidthPatch::default()
+                    .max_receive_kib_per_second(64)
+                    .limit_in_lan(false),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(configured.requested_fields_match);
+    assert!(configured
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     let folder = &bf.configuration.id;
     let mut payloads = Vec::new();
     let mut observations = Vec::new();
     for case in 0..2u64 {
         if case == 1 {
-            assert!(
-                b.client()
-                    .update_bandwidth_configuration(&BandwidthPatch::default().limit_in_lan(true))
-                    .await?
-                    .requested_fields_match
-            );
+            assert!(b
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                        &BandwidthPatch::default().limit_in_lan(true)
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                )
+                .await?
+                .completion()
+                .eq(&verysync_sidecar::OperationCompletion::Completed));
         }
-        let config = b.client().bandwidth_configuration().await?;
+        let config = b.client().network().bandwidth_configuration().await?;
         assert_eq!(config.max_receive_kib_per_second, 64);
         assert_eq!(config.limit_in_lan, case == 1);
         let mut state = 0x726174656c616eu64 ^ (case + 1);
@@ -127,7 +154,10 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
         let started = Instant::now();
         let (mut before, mut first_epoch) = incoming_observation(b.client(), &a_id).await?;
         std::fs::write(source.join(&name), &content)?;
-        a.client().request_scan(&af.configuration.id).await?;
+        a.client()
+            .folders()
+            .request_scan(&af.configuration.id)
+            .await?;
         let elapsed;
         if case == 0 {
             finished(b.client(), folder, 1).await?;
@@ -140,7 +170,8 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
                     if b.client()
-                        .folder_status(folder)
+                        .folders()
+                        .status(folder)
                         .await?
                         .need_bytes
                         .is_some_and(|n| n > 0)
@@ -168,20 +199,28 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
             assert!(delta > 0 && (delta as f64) <= upper);
             assert!(b
                 .client()
-                .folder_status(folder)
+                .folders()
+                .status(folder)
                 .await?
                 .need_bytes
                 .is_some_and(|n| n > 0));
             observations.push(json!({"lan_included":true,"before":before,"after":after,"delta":delta,"elapsed_ns":elapsed.as_nanos(),"upper_bytes":upper,"same_connection_epoch":true,"nonempty_need":true}));
             // Keep the numeric limit unchanged; only exempt this local connection.
-            assert!(
-                b.client()
-                    .update_bandwidth_configuration(&BandwidthPatch::default().limit_in_lan(false))
-                    .await?
-                    .requested_fields_match
-            );
+            assert!(b
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                        &BandwidthPatch::default().limit_in_lan(false)
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                )
+                .await?
+                .completion()
+                .eq(&verysync_sidecar::OperationCompletion::Completed));
             assert_eq!(
                 b.client()
+                    .network()
                     .bandwidth_configuration()
                     .await?
                     .max_receive_kib_per_second,
@@ -207,12 +246,13 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
         assert_eq!(std::fs::read(source.join(name))?, *content);
     }
     for (client, peer) in [(a.client(), &b_id), (b.client(), &a_id)] {
-        client.pause_device(peer).await?;
+        client.devices().set_paused(peer, true).await?;
     }
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if !a
                 .client()
+                .network()
                 .connections()
                 .await?
                 .connections
@@ -220,6 +260,7 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
                 .is_some_and(|p| p.connected)
                 && !b
                     .client()
+                    .network()
                     .connections()
                     .await?
                     .connections
@@ -233,7 +274,12 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
     })
     .await??;
     for core in [&mut b, &mut a] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;

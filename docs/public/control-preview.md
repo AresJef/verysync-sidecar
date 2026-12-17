@@ -5,7 +5,7 @@ someone to submit a change. The preview reads settings for the selected folder
 registrations or the management listener. It leaves both configuration and
 files unchanged.
 
-Call `Client::preview_settings_changes()` with the folder label, folder-level
+Call `Client::preview_settings()` with the folder label, folder-level
 pause setting or native listener fields you want to change. Include each folder
 once. Place a listener change last, since it can interrupt management access.
 The preview gives you the checked device, the current and proposed values, and
@@ -20,11 +20,11 @@ writer already changed a selected value, inspect the conflict and create a new
 preview before asking for approval again.
 
 ```no_run
-use verysync_sidecar::{Client, FolderId, FolderPatch, SettingsChange, SettingsFieldState};
+use verysync_sidecar::{Client, FolderId, folders::FolderPatch, operation::SettingsChange, operation::SettingsFieldState};
 
 # async fn apply_reviewed_preview(client: &Client, id: &FolderId, approved: bool) -> verysync_sidecar::Result<()> {
 let patch = FolderPatch::default().label("Shared reports").paused(true);
-let preview = client.preview_settings_changes(&[SettingsChange::Folder { id, patch: &patch }]).await?;
+let preview = client.preview_settings(&[SettingsChange::Folder { id, patch: &patch }]).await?;
 // Show preview.steps() in your application's trusted review interface here.
 if approved {
     let result = client.commit_settings_preview(preview).await;
@@ -53,7 +53,7 @@ and HTTPS trust selected by your application. The original acknowledgement
 stays in the result when readback later succeeds. Save the receipt privately
 if you need to check it again. When your application must keep a checkpoint
 from before a possible interruption, use the separate
-`execute_gui_listener_change_persisted()` flow in the
+`admin().execute_gui_listener_change()` flow in the
 [listener recovery guide](gui-listener.md).
 
 Clones of one client share the library's write lock. Another client or the
@@ -69,9 +69,9 @@ and depend on `verysync-sidecar`, `serde` with `derive`, `serde_json`, and `toki
 with `macros` and `rt-multi-thread`. Enable `verysync-sidecar`'s default TLS
 feature if you use HTTPS. Supply one JSON line using a private input stream. Its
 `connection` contains `endpoint`, `api_key`, and `expected_device_id`, and can
-include `ca_pem` for HTTPS. Include `folder` with `id` and at least one of
+include `ca_pem` for HTTPS. Include `folders().get` with `id` and at least one of
 `label` or `paused`. Use `folders` for an ordered array of additional folders.
-These are processed after `folder` and before a `listener` with the new native
+These are processed after `folders().get` and before a `listener` with the new native
 `bind` authority.
 For a listener change you can give a separately trusted `readback` connection.
 Inspect the redacted preview. Write `apply` on a second line to submit it, or

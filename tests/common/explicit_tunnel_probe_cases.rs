@@ -53,7 +53,13 @@ async fn select_auxiliary(core: &mut ManagedInstance, address: SocketAddr) -> Te
         .await?;
     assert!((200..300).contains(&response.status()));
     let identity = core.client().instance().device_id.clone();
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(core.client().instance().device_id, identity);
     let response = core
         .client()
@@ -72,7 +78,7 @@ async fn select_auxiliary(core: &mut ManagedInstance, address: SocketAddr) -> Te
 async fn peer_address(client: &Client) -> TestResult<String> {
     Ok(tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            for status in client.listener_status().await?.into_values() {
+            for status in client.network().listener_status().await?.into_values() {
                 for address in status.lan_addresses {
                     if address
                         .strip_prefix("tcp://")
@@ -145,14 +151,18 @@ async fn native_tunnel_probe_uses_explicit_nondefault_auxiliary_ports() -> TestR
             .remote_gui_port(gui_address.port())?;
         assert!(
             client
-                .create_device(&CreateDeviceOptions::new(peer.clone()).settings(patch))
+                .devices()
+                .create(&CreateDeviceOptions::new(peer.clone()).settings(patch))
                 .await?
                 .requested_fields_match
         );
     }
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let (left, right) = tokio::join!(a.client().connections(), b.client().connections());
+            let (left, right) = tokio::join!(
+                a.client().network().connections(),
+                b.client().network().connections()
+            );
             if left?.connections.get(&bid).is_some_and(|p| p.connected)
                 && right?.connections.get(&aid).is_some_and(|p| p.connected)
             {
@@ -162,18 +172,19 @@ async fn native_tunnel_probe_uses_explicit_nondefault_auxiliary_ports() -> TestR
         }
     })
     .await??;
-    let denied = a.client().probe_device_tunnel(&bid).await?;
+    let denied = a.client().network().probe_device_tunnel(&bid).await?;
     assert!(!denied.tunnel_available());
     assert_eq!(denied.native_error(), Some("no authorization"));
     for (client, peer) in [(a.client(), &bid), (b.client(), &aid)] {
         assert!(
             client
-                .update_device(peer, &DevicePatch::default().allow_tunnel(true))
+                .devices()
+                .update(peer, &DevicePatch::default().allow_tunnel(true))
                 .await?
                 .requested_fields_match
         );
     }
-    let actual = a.client().probe_device_tunnel(&bid).await?;
+    let actual = a.client().network().probe_device_tunnel(&bid).await?;
     assert_eq!(actual.device_id(), &bid);
     println!(
         "explicit_native_tunnel_probe={}",
@@ -186,13 +197,23 @@ async fn native_tunnel_probe_uses_explicit_nondefault_auxiliary_ports() -> TestR
             "licensed_gateway_session_attempted": false,
         })
     );
-    assert!(a.client().license_status().await?.licenses().is_none());
+    assert!(a
+        .client()
+        .admin()
+        .license_status()
+        .await?
+        .licenses()
+        .is_none());
     assert_eq!(std::fs::read(&sentinel)?, bytes);
     let (b_exit, a_exit) = tokio::try_join!(
-        b.shutdown(Duration::from_secs(30)),
-        a.shutdown(Duration::from_secs(30))
+        b.shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(30)
+        )),
+        a.shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(30)
+        ))
     )?;
-    for exit in [b_exit, a_exit] {
+    for exit in [b_exit.original?, a_exit.original?] {
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     // Keep a negative native observation as a failing positive requirement;

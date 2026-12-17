@@ -1,6 +1,9 @@
 //! Native Local-API shared handlers, with gated positive/negative contracts.
 use super::*;
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    folders::ShareKey, folders::SharePermission, local_api::LocalApiClient,
+    local_api::LocalApiConnectOptions, local_api::LocalApiHistoryFilter, sync::ListPage, *,
+};
 
 fn options(server: &ScriptedServer) -> verysync_sidecar::Result<LocalApiConnectOptions> {
     LocalApiConnectOptions::new(ManagementEndpoint::http(&server.base)?)

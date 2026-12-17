@@ -3,7 +3,7 @@
 mod managed_fixture;
 use managed_fixture::{options, TestResult};
 use std::{process::Command, time::Duration};
-use verysync_sidecar::{ManagedInstance, RawMethod, RawRequest, RequestEffect};
+use verysync_sidecar::{raw::RawMethod, raw::RawRequest, raw::RequestEffect, ManagedInstance};
 
 async fn listeners() -> TestResult<serde_json::Value> {
     let output = tokio::task::spawn_blocking(|| {
@@ -74,7 +74,14 @@ async fn fresh_core_uses_independent_tunnel_address_and_only_owned_loopback_list
         )
         .await?;
     assert!((200..300).contains(&response.status()));
-    instance.restart(Duration::from_secs(30)).await?;
+    instance
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
     assert_eq!(instance.client().instance().device_id, identity);
     let response = instance
         .client()
@@ -103,7 +110,12 @@ async fn fresh_core_uses_independent_tunnel_address_and_only_owned_loopback_list
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let exit = instance.shutdown(Duration::from_secs(10)).await?;
+    let exit = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     println!(
         "public independent listener evidence: {}",

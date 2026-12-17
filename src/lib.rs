@@ -6,8 +6,8 @@
 //! start and stop a dedicated copy of VerySync.
 //!
 //! Build and dependency resolution leave the official program, system services
-//! and application logging under the caller's control. The stable public Rust
-//! API starts at version 0.1.0.
+//! and application logging under the caller's control. Use [Client::connect] on
+//! your Tokio runtime and verify [Client::system_status] before writing.
 //!
 //! ```
 //! use verysync_sidecar::{EndpointKind, ManagementEndpoint, PathStyle, TargetPath};
@@ -18,49 +18,25 @@
 //! assert_eq!(path.to_protocol()?, r"C:\Synthetic Data");
 //! # Ok::<(), verysync_sidecar::Error>(())
 //! ```
-
-#![doc = include_str!("../docs/public/getting-started.md")]
-#![doc = include_str!("../docs/public/first-success.md")]
-#![doc = include_str!("../docs/public/operation-results.md")]
-#![doc = include_str!("../docs/public/reopen-receipts.md")]
-#![doc = include_str!("../docs/public/operation-diagnostics.md")]
-#![doc = include_str!("../docs/public/managed-instances.md")]
-#![doc = include_str!("../docs/public/events.md")]
-#![doc = include_str!("../docs/public/long-running-operations.md")]
-#![doc = include_str!("../docs/public/sharing.md")]
-#![doc = include_str!("../docs/public/devices.md")]
-#![doc = include_str!("../docs/public/invitations.md")]
-#![doc = include_str!("../docs/public/network.md")]
-#![doc = include_str!("../docs/public/transports.md")]
-#![doc = include_str!("../docs/public/relay.md")]
-#![doc = include_str!("../docs/public/sync-observation.md")]
-#![doc = include_str!("../docs/public/scan-control.md")]
-#![doc = include_str!("../docs/public/ignore-patterns.md")]
-#![doc = include_str!("../docs/public/scheduling.md")]
-#![doc = include_str!("../docs/public/selective-sync.md")]
-#![doc = include_str!("../docs/public/recovery.md")]
-#![doc = include_str!("../docs/public/three-node-relay.md")]
-#![doc = include_str!("../docs/public/program-sources.md")]
-#![doc = include_str!("../docs/public/program-preparation.md")]
-#![doc = include_str!("../docs/public/program-cache.md")]
-#![doc = include_str!("../docs/public/program-upgrades.md")]
-#![doc = include_str!("../docs/public/file-resources.md")]
-#![doc = include_str!("../docs/public/file-transfers.md")]
-#![doc = include_str!("../docs/public/file-history.md")]
-#![doc = include_str!("../docs/public/configuration.md")]
-#![doc = include_str!("../docs/public/management-authentication.md")]
-#![doc = include_str!("../docs/public/official-accounts.md")]
-#![doc = include_str!("../docs/public/licenses.md")]
-#![doc = include_str!("../docs/public/remote-management.md")]
-#![doc = include_str!("../docs/public/management-transport.md")]
-#![doc = include_str!("../docs/public/gui-listener.md")]
-#![doc = include_str!("../docs/public/control-observation.md")]
-#![doc = include_str!("../docs/public/control-preview.md")]
-#![doc = include_str!("../docs/public/control-preflight.md")]
-#![doc = include_str!("../docs/public/target-directories.md")]
-#![doc = include_str!("../docs/public/native-helpers.md")]
-#![doc = include_str!("../docs/public/native-hardware.md")]
-#![doc = include_str!("../docs/public/native-gui-resources.md")]
+//!
+//! ## Production risks in VerySync v2.33.2
+//!
+//! * The official upgrade feed hardcodes plaintext HTTP and lacks a Windows ARM64 package. Supply independently verified pins.
+//! * Windows directory creation can return HTTP 500 and leave an empty directory (R26). Inspect the target before retrying.
+//! * Local Sync SFTP does not verify host keys (R17). Avoid it where peer authentication is required.
+//! * Strict LDAP StartTLS always fails (R18-U04). Keep certificate verification enabled.
+//! * Configuration writes can return HTTP 200 without taking effect (R12/R13). Verify stored fields and runtime behavior separately.
+//! * Background CDN and telemetry connections can leave the host. Enforce outbound policy with the host firewall.
+//!
+//! ## Find an operation
+//!
+//! Use [folders], [devices] and [files] for registrations and data, [sync] for
+//! events and Local Sync, [network] and [admin] for settings, and [operation]
+//! for evidence. See [managed] and [releases] for owned processes and pins,
+//! [local_api] for the alternate protocol, [capabilities] for supported actions
+//! and [raw] for explicit low-level requests.
+//!
+//! Read the [0.1 to 0.2 migration guide](https://github.com/AresJef/verysync-sidecar/blob/main/docs/public/migration-0.1-to-0.2.md).
 
 // Linux MIPS uses the reverse of the generic Linux stream/datagram values.
 // An incorrect libc architecture selection otherwise becomes a runtime

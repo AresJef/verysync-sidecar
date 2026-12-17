@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use verysync_sidecar::{
-    LocalProgram, ManagedInstance, ManagedLifetime, ManagedOptions, ManagementEndpoint,
+    managed::ManagedLifetime, LocalProgram, ManagedInstance, ManagedOptions, ManagementEndpoint,
 };
 
 #[path = "common/managed_ui.rs"]
@@ -695,7 +695,12 @@ async fn exercise(mode: &'static str) -> TestResult {
             Some(restarted.client().instance().device_id.as_str()) == ready["identity"].as_str(),
             "explicit retry changed identity",
         )?;
-        let exit = restarted.shutdown(Duration::from_secs(10)).await?;
+        let exit = restarted
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         require(
             exit.code == Some(0) && exit.tree_stopped && !exit.forced,
             "retry did not normally finish",
@@ -737,7 +742,12 @@ async fn exercise(mode: &'static str) -> TestResult {
         }
         return result;
     }
-    canary.shutdown(Duration::from_secs(10)).await?;
+    canary
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     std::fs::remove_dir_all(&root)?;
     let mut evidence = json!({"case":mode,"actual_core_observed":true,
         "actual_host_exit_observed":true,"exact_core_exited_before_any_fallback":true,"identity_hashes_retained":true,
@@ -910,7 +920,7 @@ async fn persistent_exercise(mode: &'static str) -> TestResult {
             let mut retry=ManagedInstance::start(settings(&binary,&state)?).await?;
             require(Some(retry.client().instance().device_id.as_str())==ready["identity"].as_str(),"retry after persistent force changed identity")?;
             require(identity_files(&state)?==identity,"persistent force retry changed identity files")?;
-            let exit=retry.shutdown(Duration::from_secs(10)).await?;
+            let exit=retry.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?.original?;
             require(exit.tree_stopped&&!exit.forced,"retry after force did not normally exit")?;
             processes_gone(&binary).await?;
             println!("public persistent force evidence: {}",json!({"actual_ready_core_observed":true,"explicit_force_selected":true,
@@ -946,7 +956,7 @@ async fn persistent_exercise(mode: &'static str) -> TestResult {
         connected.system_status().await?;
         require(Sha256::digest(std::fs::read(state.join("setting.dat"))?)==config_sha,"read-only reconnect changed configuration")?;
         require(identity_files(&state)?==identity&&Sha256::digest(std::fs::read(state.join("retained.bin"))?)==sample,"persistent identity or sample changed")?;
-        let request=match connected.request_shutdown().await {
+        let request=match connected.admin().request_shutdown().await {
             Ok(())=>"acknowledged",
             Err(verysync_sidecar::Error::MutationOutcomeUnknown{..})=>"uncertain_response",
             Err(error)=>return Err(error.into()),
@@ -957,7 +967,7 @@ async fn persistent_exercise(mode: &'static str) -> TestResult {
         require(canary.client().system_status().await?.device_id==canary_id,"persistent lifecycle affected another instance")?;
         let mut retry=ManagedInstance::start(retained).await?;
         require(Some(retry.client().instance().device_id.as_str())==ready["identity"].as_str(),"explicit owned retry changed identity")?;
-        let exit=retry.shutdown(Duration::from_secs(10)).await?;
+        let exit=retry.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?.original?;
         require(exit.tree_stopped&&!exit.forced&&exit.code==Some(0),"explicit owned retry did not normally end")?;
         processes_gone(&binary).await?;
         println!("public persistent core evidence: {}",json!({"case":mode,"actual_core_observed":true,"actual_caller_exit_observed":true,
@@ -983,7 +993,12 @@ async fn persistent_exercise(mode: &'static str) -> TestResult {
         }
         return result;
     }
-    canary.shutdown(Duration::from_secs(10)).await?;
+    canary
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     std::fs::remove_dir_all(&root)?;
     Ok(())
 }

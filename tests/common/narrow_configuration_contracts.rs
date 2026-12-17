@@ -27,7 +27,7 @@ async fn narrow_queries_preserve_native_markers_unknowns_and_target_paths() -> T
     assert!(!unknown.is_pong());
     assert_eq!(unknown.reply, KEY);
     assert!(!format!("{unknown:?}").contains(KEY));
-    let folders = client.folder_configurations().await?;
+    let folders = client.folders().configurations().await?;
     assert_eq!(folders.len(), 1);
     assert_eq!(folders[0].id.as_str(), "opaque/β");
     assert_eq!(
@@ -38,7 +38,7 @@ async fn narrow_queries_preserve_native_markers_unknowns_and_target_paths() -> T
     assert_eq!(folders[0].path.to_protocol()?, r"C:\Synthetic β");
     assert_eq!(folders[0].extra["futureSecret"], KEY);
     assert!(!format!("{:?}", folders[0]).contains(KEY));
-    assert!(client.folder_configurations().await?.is_empty());
+    assert!(client.folders().configurations().await?.is_empty());
     let requests = server.finish().await?;
     assert_eq!(requests.len(), 6);
     assert!(requests[2..4]
@@ -69,7 +69,7 @@ async fn malformed_narrow_queries_fail_once_without_inventing_empty_success() ->
         let result = if ping {
             client.ping().await.map(|_| ())
         } else {
-            client.folder_configurations().await.map(|_| ())
+            client.folders().configurations().await.map(|_| ())
         };
         assert!(matches!(result, Err(Error::InvalidResponse { .. })));
         assert_eq!(server.finish().await?.len(), 3);

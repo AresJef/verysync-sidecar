@@ -8,7 +8,7 @@ for typed errors, exact result rows and private receipts.
 ## Read the request, effect and next step
 
 ```rust
-use verysync_sidecar::{OperationNextStep, OperationSummary};
+use verysync_sidecar::{operation::OperationNextStep, OperationSummary};
 
 fn show_result<Effect>(result: OperationSummary<'_, Effect>) {
     println!("Request: {:?}. Reply: {:?}.", result.dispatch, result.reply);
@@ -46,7 +46,7 @@ fn show_result<Effect>(result: OperationSummary<'_, Effect>) {
 | [File changes](file-transfers.md) | An upload can have verified bytes after a lost reply. A verified download reports the published local file and any earlier read interruption. If a remote read is refused, check your read access. A failure saving the verified file calls for checking the local destination. |
 | [Receiving-side evidence](control-observation.md) | A scan reply and receiving file bytes are separate. Keep any verified receiver when another is unavailable. |
 
-`ManagedInstance::start_detailed` returns an owned, authenticated instance on
+`ManagedInstance::start` returns an owned, authenticated instance on
 success. On failure, check `dispatch()` on the error for independent creation
 evidence and `cause()` for the ordinary SDK error. An owned core can start and
 still miss readiness before cleanup.

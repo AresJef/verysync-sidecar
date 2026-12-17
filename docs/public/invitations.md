@@ -5,17 +5,17 @@ joining. A folder offer identifies what was offered. A device offer identifies
 who requested contact. When a folder needs a sharing key, get it through an
 approved channel and verify the permission VerySync reports.
 
-`pending_folders()` reads the actual remote folder IDs and their offering device
+`folders().pending_folders()` reads the actual remote folder IDs and their offering device
 identities. An optional device filter restricts this read. A remote offer ID,
 an engine-proposed local registration ID, and a sharing key have distinct roles;
 the library does not equate them. Offer encryption flags describe the upstream
 announcement and do not grant read/write permission or supply a sharing key.
 
-`dismiss_folder_offer()` removes only one exact folder/device record. It does
+`folders().dismiss_offer()` removes only one exact folder/device record. It does
 not register a folder, access a local path, or prevent another announcement.
-`ignore_folder_offer()` instead adds that exact offer to the offering device's
+`folders().ignore_offer()` instead adds that exact offer to the offering device's
 persistent ignored-folder configuration. It retains observed label/time and
-preserves unrelated ignored entries and unknown fields. `unignore_folder()`
+preserves unrelated ignored entries and unknown fields. `folders().unignore()`
 removes only that exact ignore. A subsequent announcement is needed before the
 offer can reappear. These operations expose actual configuration and pending
 readback separately; asynchronous application and other writers can race them.
@@ -25,40 +25,40 @@ Obtain and verify the key through the caller's chosen channel, independently of
 the displayed offer. The library cannot infer the correct key from an offer ID.
 
 ```no_run
-use verysync_sidecar::{Client, DeviceId, JoinFolderOptions, ShareKey, TargetPath};
+use verysync_sidecar::{Client, DeviceId, folders::JoinFolderOptions, folders::ShareKey, TargetPath};
 
 # async fn join(client: &Client, peer: DeviceId, key: ShareKey, path: TargetPath)
 # -> verysync_sidecar::Result<()> {
-let offers = client.pending_folders(Some(&peer)).await?;
+let offers = client.folders().pending_folders(Some(&peer)).await?;
 // The caller checks that the independently supplied key corresponds to its
 // chosen offer. No returned label or remote ID is treated as authorization.
-let prepared = client.validate_share_key(&key).await?;
-let joined = client.join_folder(&JoinFolderOptions::new(prepared, path)).await?;
-let shared = client.share_folder_with(&joined.configuration.id, &peer).await?;
+let prepared = client.folders().validate_share_key(&key).await?;
+let joined = client.folders().join(&JoinFolderOptions::new(prepared, path)).await?;
+let shared = client.folders().share_with(&joined.configuration.id, &peer).await?;
 assert!(shared.association_present);
 # let _ = offers;
 # Ok(())
 # }
 ```
 
-`share_folder_with()` requires existing local folder and remote device
+`folders().share_with()` requires existing local folder and remote device
 registrations, and preserves existing per-peer fields. It does not change the
-folder's key-derived permission. `unshare_folder_from()` removes only that peer
+folder's key-derived permission. `folders().unshare_from()` removes only that peer
 association while retaining the device, folder registration, and local files.
 Neither method certifies that a connection or transfer has completed. The local
 identity is protected from these remote-peer mutations. Registering a key and
 associating a peer are separate operations, with separate outcomes; they do not
 form a transaction or silently roll back each other.
 
-`set_folder_peer_encryption_password()` sets the native folder encryption
+`folders().set_peer_encryption_password()` sets the native folder encryption
 password on one existing association. Pass `Some(password)` to set the exact
 string or `None` to send the native empty value. The client verifies the target
 identity, writes the peer list with only that password changed and reads the
-result back. `folder_peer_encryption_password_is_set()` observes the current
+result back. `folders().peer_encryption_password_is_set()` observes the current
 setting without returning the password. Both methods preserve an omitted
 native field as `None`. The update receipt also reports an exact match.
 
-`change_folder_peer_and_verify` runs a single chosen association change and
+`folders().change_peer_and_verify` runs a single chosen association change and
 checks the selected peer and remaining associations afterward. An already
 satisfied request leaves the configuration untouched. The report retains the
 original reply and the later state, including a concurrent change to another
@@ -70,7 +70,7 @@ set the password with the peer and folder paused before marking the encrypted
 peer untrusted. Use explicit, matching folder IDs for the tested v2.33.2
 configuration described in [Configuration](https://github.com/AresJef/verysync-sidecar/blob/v0.1.0/docs/public/configuration.md).
 
-`pending_devices()` and `dismiss_pending_device()` provide a typed surface for
+`devices().pending_devices()` and `devices().dismiss_pending()` provide a typed surface for
 the fixed engine's pending-device route. Native validation currently observes
 empty device maps and missing-record rejection. **Nonempty device records and
 their dismissal remain unverified on VerySync.** Their candidate record fields
@@ -97,7 +97,7 @@ argument, and the isolated state remained empty throughout. This bounds
 that specific command-line route on the tested images.
 [Native argument check](https://github.com/AresJef/verysync-sidecar/actions/runs/44473889991).
 
-`ignored_devices()`, `ignore_device()` and `unignore_device()` separately expose
+`devices().ignored_devices()`, `devices().ignore()` and `devices().unignore()` separately expose
 persistent ignored identities. Ignoring requires an unconfigured remote ID;
 the local ID is protected, and a configured peer must first be explicitly
 removed. No implicit unregistering or folder change occurs. Unignore removes
@@ -125,14 +125,14 @@ read-modify-write settings. Failed post-write verification remains
 `MutationOutcomeUnknown`; reconcile actual state before another explicit action.
 
 
-Use `observe_folder_introduction` with the selected folder, introducer, and
+Use `folders().observe_introduction` with the selected folder, introducer, and
 third device to check a current association. The report shows the trust and
 withdrawal options, the recorded introduction source and folder membership,
 and any current connections. Compare snapshots before and after the native
 peer exchange to verify what was added or removed. The read does not change
 any peer settings. A separate file check is needed to verify delivery.
 
-Use `observe_folder_introduction_detailed` when the caller needs to explain
+Use `folders().observe_introduction` when the caller needs to explain
 an interrupted check. It reports the read stage and which facts changed,
 such as the selected peer's registration, the folder path, or the engine
 generation. When a read fails, the original error is available as its cause.

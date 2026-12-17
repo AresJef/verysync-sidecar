@@ -6,8 +6,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use verysync_sidecar::{
-    CreateFolderOptions, Error, FolderId, FolderState, ManagedInstance, RawMethod, RawRequest,
-    RequestEffect, ScanPhase, TargetPath,
+    folders::CreateFolderOptions, folders::FolderState, operation::ScanPhase, raw::RawMethod,
+    raw::RawRequest, raw::RequestEffect, Error, FolderId, ManagedInstance, TargetPath,
 };
 
 async fn prepare(
@@ -19,9 +19,8 @@ async fn prepare(
     std::fs::create_dir(&path)?;
     std::fs::write(path.join("original.bin"), b"synthetic original scan sample")?;
     client
-        .create_folder(
-            &CreateFolderOptions::new(id.clone(), TargetPath::local(path.clone())).paused(true),
-        )
+        .folders()
+        .create(&CreateFolderOptions::new(id.clone(), TargetPath::local(path.clone())).paused(true))
         .await?;
     // Fixture-only watcher setup; typed advanced settings have a separate gate.
     let setup = RawRequest::new(
@@ -31,11 +30,14 @@ async fn prepare(
     )?
     .json_body(&json!({"fsWatcherEnabled":false}))?;
     assert_eq!(client.raw_request(&setup).await?.status(), 200);
-    assert_eq!(client.folder(id).await?.extra["fsWatcherEnabled"], false);
-    client.resume_folder(id).await?;
+    assert_eq!(
+        client.folders().get(id).await?.extra["fsWatcherEnabled"],
+        false
+    );
+    client.folders().set_paused(id, false).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let s = client.folder_status(id).await?;
+            let s = client.folders().status(id).await?;
             if s.state == Some(FolderState::Idle) && s.local_files == Some(1) {
                 return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
             }
@@ -56,7 +58,7 @@ async fn real_scan_observation_requires_actual_entry_exit_and_index_effect() -> 
     let id = FolderId::parse("sidecar-task-scan")?;
     let path = prepare(&client, &state, &id).await?;
     let sample = Sha256::digest(std::fs::read(path.join("original.bin"))?);
-    let mut observation = client.observe_next_scan(&id).await?;
+    let mut observation = client.sync().observe_next_scan(&id).await?;
     assert_eq!(observation.phase(), ScanPhase::AwaitingStart);
     for n in 0..1280 {
         std::fs::write(
@@ -65,7 +67,7 @@ async fn real_scan_observation_requires_actual_entry_exit_and_index_effect() -> 
         )?;
     }
     let (ack, completed) = tokio::join!(
-        client.request_scan(&id),
+        client.folders().request_scan(&id),
         observation.wait(Duration::from_secs(20))
     );
     ack?;
@@ -82,7 +84,12 @@ async fn real_scan_observation_requires_actual_entry_exit_and_index_effect() -> 
         sample
     );
     assert_eq!(client.system_status().await?.device_id, identity);
-    let exit = instance.shutdown(Duration::from_secs(10)).await?;
+    let exit = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced);
     std::fs::remove_dir_all(root)?;
     println!(
@@ -104,7 +111,7 @@ async fn cancelling_observation_never_stops_an_independently_submitted_scan() ->
     let identity = client.instance().device_id.clone();
     let id = FolderId::parse("sidecar-cancel-observation")?;
     let path = prepare(&client, &state, &id).await?;
-    let mut observation = client.observe_next_scan(&id).await?;
+    let mut observation = client.sync().observe_next_scan(&id).await?;
     for n in 0..1280 {
         std::fs::write(
             path.join(format!("queued-{n:04}.bin")),
@@ -114,7 +121,7 @@ async fn cancelling_observation_never_stops_an_independently_submitted_scan() ->
     let requester = client.clone();
     let target = id.clone();
     // The test caller owns this independent modifying request, not the observer.
-    let request = tokio::spawn(async move { requester.request_scan(&target).await });
+    let request = tokio::spawn(async move { requester.folders().request_scan(&target).await });
     assert!(matches!(
         observation.wait(Duration::from_millis(1)).await,
         Err(Error::Timeout { .. })
@@ -123,7 +130,7 @@ async fn cancelling_observation_never_stops_an_independently_submitted_scan() ->
     request.await??;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let s = client.folder_status(&id).await?;
+            let s = client.folders().status(&id).await?;
             if s.state == Some(FolderState::Idle) && s.local_files == Some(1281) {
                 return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
             }
@@ -132,16 +139,21 @@ async fn cancelling_observation_never_stops_an_independently_submitted_scan() ->
     })
     .await??;
     assert_eq!(client.system_status().await?.device_id, identity);
-    client.pause_folder(&id).await?;
+    client.folders().set_paused(&id, true).await?;
     assert!(matches!(
-        client.observe_next_scan(&id).await,
+        client.sync().observe_next_scan(&id).await,
         Err(Error::ScanNotIdle)
     ));
     assert!(matches!(
-        client.request_scan(&id).await,
+        client.folders().request_scan(&id).await,
         Err(Error::ScanNotIdle)
     ));
-    let exit = instance.shutdown(Duration::from_secs(10)).await?;
+    let exit = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced);
     std::fs::remove_dir_all(root)?;
     println!(

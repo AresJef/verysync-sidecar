@@ -19,20 +19,20 @@ current process identity, sync readiness, connected peers or transfer health.
 Missing and non-string markers produce a typed response error. Debug omits reply
 and extension values.
 
-`folder_configurations()` uses the dedicated `/rest/config/folders` collection
+`folders().configurations()` uses the dedicated `/rest/config/folders` collection
 route, avoiding transfer of the complete configuration and unrelated credentials.
-`folders()` remains the full-document convenience read. Both return target-side
+`folders().list()` remains the full-document convenience read. Both return target-side
 `FolderConfig` paths and retain unmodeled folder fields. Empty collections are
 valid; malformed collection/object schemas are errors, not invented empty lists.
 Neither method opens controller files or establishes sync completion. The
 legacy `/rest/system/config` GET alias can be requested explicitly with the raw
-API; the typed `configuration()` uses `/rest/config`. Native equality of those
+API; the typed `admin().configuration()` uses `/rest/config`. Native equality of those
 read aliases does not imply equal write semantics.
 
 ```no_run
 # async fn read(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
 let ping = client.ping().await?;
-let configured = client.folder_configurations().await?;
+let configured = client.folders().configurations().await?;
 if ping.is_pong() {
     // The native management handler replied; file progress needs its own evidence.
 }
@@ -40,32 +40,29 @@ if ping.is_pong() {
 # Ok(()) }
 ```
 
-`folder_defaults()` and `device_defaults()` read the engine's current creation
-templates. `update_folder_defaults()` and `update_device_defaults()` PATCH only
+`admin().folder_defaults()` and `devices().defaults()` read the engine's current creation
+templates. `admin().change_preferences()` and `admin().change_preferences()` PATCH only
 explicit fields. A change affects subsequent registrations through
-`create_folder()` or `create_device()`; existing objects keep their settings.
+`folders().create()` or `devices().create()`; existing objects keep their settings.
 Templates retain additional upstream fields, which can contain sharing secrets.
 Their Debug implementations omit those values. A template's empty identity/path
 is not a registered folder or device identity.
 
 ```no_run
-use verysync_sidecar::{Client, DeviceCompression, DevicePatch, FolderDefaultsPatch};
+use verysync_sidecar::{Client, devices::DeviceCompression, devices::DevicePatch, admin::FolderDefaultsPatch};
 
 async fn configure_future_registrations(client: &Client) -> verysync_sidecar::Result<()> {
-    let update = client.update_folder_defaults(
-        &FolderDefaultsPatch::default()
+    let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::FolderDefaults(&FolderDefaultsPatch::default()
             .paused(true)
             .rescan_interval_seconds(300)
-            .watcher_enabled(false),
-    ).await?;
-    if !update.requested_fields_match {
+            .watcher_enabled(false)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+    if !update.completion().eq(&verysync_sidecar::OperationCompletion::Completed) {
         // Readback differed: reconcile with the actual template before continuing.
         return Ok(());
     }
-    client.update_device_defaults(
-        &DevicePatch::default().compression(DeviceCompression::Never),
-    ).await?;
-    let application = client.configuration_sync_state().await?;
+    let devices = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::DeviceDefaults(&DevicePatch::default().compression(DeviceCompression::Never)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+    println!("Device defaults: {:?}", devices.completion());
+    let application = client.admin().configuration_sync_state().await?;
     // Inspect application.config_in_sync; choose an explicit restart if required.
     Ok(())
 }
@@ -74,7 +71,7 @@ async fn configure_future_registrations(client: &Client) -> verysync_sidecar::Re
 An empty patch is rejected before any request. Client clones serialize writes
 and recheck authenticated identity; independent writers must coordinate. A
 successful acknowledgment and matching readback establish configuration only.
-`configuration_sync_state()` reports the native `configInSync` flag, independently
+`admin().configuration_sync_state()` reports the native `configInSync` flag, independently
 of matching requested values. It does not flush to disk, certify durability,
 restart the engine, or prove scanning/transfer effects. The native integration
 test separately checks new-object inheritance, existing-object isolation and
@@ -88,7 +85,7 @@ session, or acquire a commercial entitlement.
 
 ## Complete options and GUI replacement
 
-Use `save_configuration_and_verify` with a reviewed snapshot and choose the
+Use `admin().save_configuration_and_verify` with a reviewed snapshot and choose the
 complete document, options, or GUI scope. The report keeps the original reply
 separate from the current document and the native application flag. It skips
 the write when the selected values already match.
@@ -98,7 +95,7 @@ reloads it. If the original reply arrived and readback failed, query the
 configuration from the trusted management connection when it is ready. Use
 the listener or key-change workflow when the address or credentials change.
 
-`replace_options_configuration(&snapshot)` sends one complete
+`admin().replace_options_configuration(&snapshot)` sends one complete
 `PUT /rest/config/options`. Edit a fresh identity-bound `ConfigurationSnapshot`
 with the typed general, network, transport, system-preference or crash-report
 setters. Every unedited native value remains in the document. The options section
@@ -107,7 +104,7 @@ are retained. The result contains actual options readback, and
 `requested_fields_match` compares the entire submitted section, including unknown
 values. Configuration application and stable-storage durability are separate.
 
-`replace_gui_configuration(&snapshot)` sends one complete `PUT /rest/config/gui`.
+`admin().replace_gui_configuration(&snapshot)` sends one complete `PUT /rest/config/gui`.
 Snapshot setters can select GUI preferences, the listener, local credentials,
 authentication mode and an explicit replacement API key. Because these changes
 can invalidate the current endpoint, key or trust selection, this operation
@@ -132,21 +129,21 @@ writers must coordinate. Unknown/private values remain explicit snapshot data
 and are omitted from ordinary Debug.
 
 ```no_run
-use verysync_sidecar::{Client, GeneralOptionsPatch, GuiPreferencesPatch};
+use verysync_sidecar::{Client, admin::GeneralOptionsPatch, admin::GuiPreferencesPatch};
 
 async fn save_sections(client: &Client) -> verysync_sidecar::Result<()> {
-    let mut options = client.configuration().await?;
+    let mut options = client.admin().configuration().await?;
     options.set_general_options(
         &GeneralOptionsPatch::default().keep_temporaries_hours(48),
     )?;
-    let observed = client.replace_options_configuration(&options).await?;
+    let observed = client.admin().replace_options_configuration(&options).await?;
     if !observed.requested_fields_match {
         return Ok(()); // Reconcile with the actual returned section.
     }
 
-    let mut gui = client.configuration().await?;
+    let mut gui = client.admin().configuration().await?;
     gui.set_gui_preferences(&GuiPreferencesPatch::default().theme("dark"))?;
-    let receipt = client.replace_gui_configuration(&gui).await?;
+    let receipt = client.admin().replace_gui_configuration(&gui).await?;
     // Retain this acknowledgement; explicitly read after the GUI reload.
     // If changing address/key/trust, connect using those intended selections.
     let _ = receipt.acknowledgement.status();
@@ -156,8 +153,8 @@ async fn save_sections(client: &Client) -> verysync_sidecar::Result<()> {
 
 ## Advanced folder selections and template inheritance
 
-`folder_advanced_configuration(&id)` and
-`update_folder_advanced_configuration(&id, &patch)` read and change explicit
+`folders().advanced_configuration(&id)` and
+`folders().update_advanced_configuration(&id, &patch)` read and change explicit
 native folder selections. `FolderAdvancedPatch` covers permission handling,
 normalization, minimum free space, copier/hasher counts,
 retry timing, conflict retention, sparse files, parent ownership, modification
@@ -177,8 +174,8 @@ the original `FolderConfig` or template, and ordinary Debug hides private values
 
 ```no_run
 use verysync_sidecar::{
-    Client, FolderAdvancedPatch, FolderDefaultsPatch, FolderId, FolderPullOrder,
-    FolderScanPatch,
+    Client, folders::FolderAdvancedPatch, admin::FolderDefaultsPatch, FolderId, folders::FolderPullOrder,
+    folders::FolderScanPatch,
 };
 
 async fn choose_future_and_existing_settings(
@@ -193,8 +190,8 @@ async fn choose_future_and_existing_settings(
         .advanced_configuration(FolderAdvancedPatch::default()
             .hashers(2)
             .max_conflicts(10))?;
-    let future = client.update_folder_defaults(&template).await?;
-    let current = client.update_folder_advanced_configuration(
+    let future = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::FolderDefaults(&template), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+    let current = client.folders().update_advanced_configuration(
         existing,
         &FolderAdvancedPatch::default().hashers(1),
     ).await?;
@@ -265,9 +262,9 @@ enabled in the native readback.
 
 ```no_run
 use verysync_sidecar::{
-    BlockPullOrder, Client, CopyRangeMethod, CreateFolderOptions,
-    ExtendedAttributeFilter, ExtendedAttributeRule, FolderAdvancedPatch,
-    FolderId, FolderType, TargetPath,
+    folders::BlockPullOrder, Client, folders::CopyRangeMethod, folders::CreateFolderOptions,
+    folders::ExtendedAttributeFilter, folders::ExtendedAttributeRule, folders::FolderAdvancedPatch,
+    FolderId, folders::FolderType, TargetPath,
 };
 
 async fn register_with_explicit_initial_policy(
@@ -286,7 +283,7 @@ async fn register_with_explicit_initial_policy(
         .block_pull_order(BlockPullOrder::InOrder)
         .copy_range_method(CopyRangeMethod::All)
         .extended_attribute_filter(attributes);
-    let actual = client.create_folder(
+    let actual = client.folders().create(
         &CreateFolderOptions::new(id, path)
             .paused(true)
             .advanced_configuration(initial)?,
@@ -303,7 +300,7 @@ outcome, without replay. Template policy edits still affect future objects only.
 
 New typed folder creation rejects IDs equal to `.` or `..` before sending a
 registration request. Existing IDs are preserved by `FolderId::parse` and
-remain visible through `folders()` and `folder(id)`. These IDs cannot be
+remain visible through `folders().list()` and `folders().get(id)`. These IDs cannot be
 addressed by the single-item update and unregister routes.
 
 The selected baseline supports initial receive-encrypted registration but
@@ -315,7 +312,7 @@ native type selections and idempotent receive-encrypted edits remain explicit.
 On the six standard macOS, Windows and Linux AMD64/ARM64 profiles, fixed
 v2.33.2 ran the same isolated three-instance case. The replica used
 `ReceiveEncrypted` and all three instances used matching explicit folder IDs.
-The trusted sender and restorer used `set_folder_peer_encryption_password()`
+The trusted sender and restorer used `folders().set_peer_encryption_password()`
 to configure the associated peer while paused, then marked that peer untrusted.
 The replica stored one opaque file. After
 the sender exited normally, the fresh restorer recovered the exact original
@@ -339,8 +336,8 @@ and other remaining defaults retain separate controls.
 
 ## Future-folder versioning and archive locations
 
-`folder_default_versioning()`, `set_folder_default_versioning()` and
-`set_folder_default_archive_location()` use the same native policies and
+`folders().default_versioning()`, `folders().set_default_versioning()` and
+`folders().set_default_archive_location()` use the same native policies and
 `VersionArchiveLocation` inputs as registered folders. They retain inactive and
 unknown parameters and return actual `FolderVersioningUpdate` readback. Scoped
 default writes affect future registrations; existing folders keep their policy
@@ -348,17 +345,17 @@ and archive selection. The SDK never migrates archived files, executes an
 external versioner command, cleans archives or restarts an instance implicitly.
 
 ```no_run
-use verysync_sidecar::{Client, FolderVersioningPolicy, VersionArchiveLocation};
+use verysync_sidecar::{Client, files::FolderVersioningPolicy, files::VersionArchiveLocation};
 
 async fn choose_future_retention(client: &Client) -> verysync_sidecar::Result<()> {
-    let actual = client.set_folder_default_versioning(
+    let actual = client.folders().set_default_versioning(
         FolderVersioningPolicy::Simple {
             keep: 2,
             cleanout_days: 0,
             cleanup_interval_seconds: 3600,
         },
     ).await?;
-    let location = client.set_folder_default_archive_location(
+    let location = client.folders().set_default_archive_location(
         &VersionArchiveLocation::FolderDefault,
     ).await?;
     // Inspect both actual configurations and requested_fields_match values.
@@ -375,7 +372,7 @@ unselected archives and normal restart. Seeded archives do not establish native
 production of remote-change history; those tests are separate.
 
 `ConfigurationSnapshot::set_folder_default_versioning()` and
-`set_folder_default_archive_location()` support explicit complete-document saves.
+`folders().set_default_archive_location()` support explicit complete-document saves.
 Complete native decoding can populate previously empty inactive versioning
 parameter maps on existing folders from current defaults. In that observed case,
 the complete-save receipt correctly reports `requested_fields_match == false`.
@@ -384,7 +381,7 @@ This differs from scoped default writes that preserve existing registrations.
 
 ## Complete configuration saves
 
-`configuration()` returns an identity-bound `ConfigurationSnapshot`, retaining
+`admin().configuration()` returns an identity-bound `ConfigurationSnapshot`, retaining
 every native section and unknown field. `native_document()` exposes those values
 only through explicit inspection; they include API keys and other private data.
 Typed folder reads use the target's path syntax, including Windows paths when
@@ -393,14 +390,14 @@ creation defaults without reconstructing or dropping unrelated configuration.
 Other typed controls continue to manage their own sections through scoped APIs.
 
 ```no_run
-use verysync_sidecar::{Client, Error, GeneralOptionsPatch};
+use verysync_sidecar::{Client, Error, admin::GeneralOptionsPatch};
 
 async fn save_reviewed_configuration(client: &Client) -> verysync_sidecar::Result<()> {
-    let mut snapshot = client.configuration().await?;
+    let mut snapshot = client.admin().configuration().await?;
     snapshot.set_general_options(
         &GeneralOptionsPatch::default().keep_temporaries_hours(48),
     )?;
-    match client.replace_configuration(&snapshot).await {
+    match client.admin().replace_configuration(&snapshot).await {
         Ok(receipt) => {
             // Inspect receipt.requested_fields_match and
             // receipt.application_state.config_in_sync independently.
@@ -429,7 +426,7 @@ separately. A malformed or failed readback after acknowledgment returns
 `MutationOutcomeUnknown`, without retry. Normal shutdown/restart persistence and
 retained file bytes are checked independently by native integration tests.
 
-`general_options()` and `update_general_options()` also provide scoped read/PATCH
+`admin().general_options()` and `admin().change_preferences()` also provide scoped read/PATCH
 operations for temporary-file retention, signed progress intervals, folder/dial/
 request concurrency, process-priority policy, sleep-prevention policy, minimum
 configuration-volume free space, temporary index blocks, remote-name adoption,
@@ -439,16 +436,14 @@ interpretation. Optional additional readback fields remain `None` when absent;
 missing values are not invented as zero or false.
 
 ```no_run
-use verysync_sidecar::{Client, DiskFreeRequirement, DiskSpaceUnit, GeneralOptionsPatch};
+use verysync_sidecar::{Client, admin::DiskFreeRequirement, admin::DiskSpaceUnit, admin::GeneralOptionsPatch};
 
 async fn select_general_preferences(client: &Client) -> verysync_sidecar::Result<()> {
     let threshold = DiskFreeRequirement::new(256.0, DiskSpaceUnit::Megabytes)?;
-    let update = client.update_general_options(
-        &GeneralOptionsPatch::default()
+    let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::General(&GeneralOptionsPatch::default()
             .min_home_disk_free(threshold)
-            .progress_update_interval_seconds(-1),
-    ).await?;
-    // Inspect requested_fields_match; application and persistence are separate.
+            .progress_update_interval_seconds(-1)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+    // Compare matching_fields with selected_fields. Check persistence separately.
     Ok(())
 }
 ```
@@ -683,7 +678,7 @@ automatic release deadline remains ten seconds.
 
 ## Diagnostic preferences
 
-`diagnostics_options()` reads actual crash settings and legacy usage information.
+`admin().diagnostics_options()` reads actual crash settings and legacy usage information.
 Destinations and the usage identifier require explicit accessors and are omitted
 from Debug, along with other private option values. A reported legacy accepted
 version is not an SDK consent record or evidence that a report was transmitted.
@@ -697,18 +692,16 @@ An eight-second private-receiver observation saw no POST; that finite observatio
 does not prove that reporting is globally absent. Platform conditions remain
 subject to the full final-source gate.
 
-`update_crash_reporting()` changes only explicit native crash settings. It checks
+`admin().change_preferences()` changes only explicit native crash settings. It checks
 fresh identity, sends one partial PATCH, and returns actual readback. The matching
 snapshot getter and `set_crash_reporting()` support reviewed complete saves too.
 
 ```no_run
-use verysync_sidecar::{Client, CrashReportingPatch};
+use verysync_sidecar::{Client, admin::CrashReportingPatch};
 
 async fn disable_native_crash_reports(client: &Client) -> verysync_sidecar::Result<()> {
-    let update = client.update_crash_reporting(
-        &CrashReportingPatch::default().enabled(false),
-    ).await?;
-    // Check update.requested_fields_match before interpreting the selection.
+    let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::CrashReporting(&CrashReportingPatch::default().enabled(false)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+    // Check update.completion().eq(&verysync_sidecar::OperationCompletion::Completed) before interpreting the selection.
     Ok(())
 }
 ```
@@ -724,8 +717,8 @@ upload and collector trust/authentication require separate evidence.
 
 ## Event audit, thumbnails and native proxy preferences
 
-`system_preferences()` reads native event-audit, thumbnail and proxy selections.
-`update_system_preferences()` sends only explicit fields, checks fresh identity
+`admin().system_preferences()` reads native event-audit, thumbnail and proxy selections.
+`admin().change_preferences()` sends only explicit fields, checks fresh identity
 and returns actual readback. Complete snapshots provide matching typed getters
 and edits. `NativePathSelection::Default` sends the native empty selector;
 `Path(TargetPath)` retains the target's syntax and rejects a different path style.
@@ -734,15 +727,13 @@ its management HTTP client's independent proxy policy. Debug omits paths, proxy
 credentials and other private values.
 
 ```no_run
-use verysync_sidecar::{Client, NativePathSelection, SystemPreferencesPatch, TargetPath};
+use verysync_sidecar::{Client, admin::NativePathSelection, admin::SystemPreferencesPatch, TargetPath};
 use std::path::PathBuf;
 
 async fn select_event_log(client: &Client, local_log: PathBuf) -> verysync_sidecar::Result<()> {
-    let update = client.update_system_preferences(
-        &SystemPreferencesPatch::default()
+    let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::System(&SystemPreferencesPatch::default()
             .event_audit_enabled(true)
-            .event_audit_file(NativePathSelection::Path(TargetPath::local(local_log))),
-    ).await?;
+            .event_audit_file(NativePathSelection::Path(TargetPath::local(local_log)))), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
     // Match readback and explicitly restart the owned core when required.
     Ok(())
 }
@@ -759,7 +750,7 @@ Thumbnail/cache configuration and actual preview/cache artifacts are separate.
 An isolated native case on each of the six standard macOS, Linux and Windows
 AMD64/ARM64 profiles selects a fresh cache directory, restarts normally and
 requests previews for two distinct synthetic PNG images through
-`resource_thumbnail()`. Both returned image bodies appear as complete raster
+`files().resource_thumbnail()`. Both returned image bodies appear as complete raster
 files in that initially empty directory. Their exact bytes survive another
 normal restart and a subsequent explicit disabled/default-cache selection;
 the source image bytes and instance identity remain unchanged. This establishes
@@ -908,7 +899,7 @@ after upgrade or a throughput gain.
 
 `send_full_index_on_upgrade` controls the native startup policy; saving it does
 not select or download another program. The dedicated case explicitly prepares
-the pinned v2.33.1 test source and uses `restart_with_program` to select the fixed
+the pinned v2.33.1 test source and uses `restart` to select the fixed
 v2.33.2 program. The public support baseline remains v2.33.2.
 
 Each disabled/enabled comparison uses a fresh isolated pair. The receiver stays
@@ -1041,7 +1032,7 @@ See the official [logind interface](https://www.freedesktop.org/software/systemd
 for the native inhibitor snapshot contract.
 
 
-Use `change_preferences_and_verify` with an explicit preference patch to keep
+Use `admin().change_preferences` with an explicit preference patch to keep
 the original response and the current settings in one report. It leaves
 matching fields untouched when the full selection already matches. Check the
 number of matching fields and the separate engine application flag. Template

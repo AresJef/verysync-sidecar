@@ -2,7 +2,8 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 use verysync_sidecar::{
-    ControlOperationReceipt, ControlSubmission, GuiListenAddress, GuiListenerPatch,
+    admin::GuiListenAddress, admin::GuiListenerPatch, operation::ControlOperationReceipt,
+    operation::ControlSubmission,
 };
 
 fn version() -> Reply {
@@ -25,24 +26,28 @@ async fn receipt_checkpoint_failure_proves_zero_writes() -> TestResult {
     let server = ScriptedServer::start(vec![version(), identity(), identity(), listener()]).await?;
     let client = Client::connect(server.options()?).await?;
     let patch = GuiListenerPatch::default().address(GuiListenAddress::tcp("127.0.0.1:41234")?);
-    let operation = client.prepare_gui_listener_change(&patch)?;
+    let operation = client.admin().prepare_gui_listener_change(&patch)?;
     let saved: Arc<Mutex<Vec<ControlOperationReceipt>>> = Arc::default();
     let report = client
-        .execute_gui_listener_change_persisted(operation, {
-            let observed = saved.clone();
-            move |receipt| {
-                let mut checkpoints = observed.lock().unwrap();
-                checkpoints.push(receipt);
-                let count = checkpoints.len();
-                async move {
-                    if count == 2 {
-                        Err(std::io::Error::other(KEY))
-                    } else {
-                        Ok(())
-                    }
+        .admin()
+        .execute_gui_listener_change(
+            operation,
+            Some(&mut {
+                let observed = saved.clone();
+                move |receipt| {
+                    let mut checkpoints = observed.lock().unwrap();
+                    checkpoints.push(receipt);
+                    let count = checkpoints.len();
+                    Box::pin(async move {
+                        if count == 2 {
+                            Err(std::io::Error::other(KEY))
+                        } else {
+                            Ok(())
+                        }
+                    })
                 }
-            }
-        })
+            }),
+        )
         .await;
     assert!(matches!(report.result, Err(Error::LocalIo { .. })));
     assert_eq!(report.receipt.submission(), ControlSubmission::NotSubmitted);
@@ -66,7 +71,7 @@ async fn receipt_is_versioned_bounded_and_redacted() -> TestResult {
     let server = ScriptedServer::start(vec![version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
     let address = "127.0.0.1:41234";
-    let operation = client.prepare_gui_listener_change(
+    let operation = client.admin().prepare_gui_listener_change(
         &GuiListenerPatch::default().address(GuiListenAddress::tcp(address)?),
     )?;
     let receipt = operation.receipt();
@@ -91,7 +96,8 @@ async fn receipt_is_versioned_bounded_and_redacted() -> TestResult {
 #[tokio::test]
 async fn receipt_distinguishes_acknowledgement_and_uncertain_transport() -> TestResult {
     use verysync_sidecar::{
-        OperationDispatch, OperationNextStep, OperationObservation, OperationReply,
+        operation::OperationDispatch, operation::OperationNextStep,
+        operation::OperationObservation, operation::OperationReply,
     };
     for acknowledged in [true, false] {
         let mut reply = Reply::json(serde_json::json!({}));
@@ -111,8 +117,11 @@ async fn receipt_distinguishes_acknowledgement_and_uncertain_transport() -> Test
         let options = server.options()?.request_timeout(Duration::from_secs(1))?;
         let client = Client::connect(options).await?;
         let patch = GuiListenerPatch::default().address(GuiListenAddress::tcp("127.0.0.1:41234")?);
-        let operation = client.prepare_gui_listener_change(&patch)?;
-        let report = client.execute_gui_listener_change(operation).await;
+        let operation = client.admin().prepare_gui_listener_change(&patch)?;
+        let report = client
+            .admin()
+            .execute_gui_listener_change(operation, None)
+            .await;
         let summary = report.operation_summary();
         assert_eq!(summary.observation, OperationObservation::Unverified);
         assert_eq!(summary.next_step, OperationNextStep::ReadCurrentState);
@@ -162,16 +171,21 @@ async fn receipt_cancellation_during_initial_save_leaves_zero_writes() -> TestRe
     let server = ScriptedServer::start(vec![version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
     let patch = GuiListenerPatch::default().address(GuiListenAddress::tcp("127.0.0.1:41234")?);
-    let prepared = client.prepare_gui_listener_change(&patch)?;
+    let prepared = client.admin().prepare_gui_listener_change(&patch)?;
     let saving = Arc::new(Notify::new());
-    let mut future = Box::pin(client.execute_gui_listener_change_persisted(prepared, {
-        let saving = saving.clone();
-        move |receipt| {
-            assert_eq!(receipt.submission(), ControlSubmission::Prepared);
-            saving.notify_one();
-            std::future::pending::<std::io::Result<()>>()
-        }
-    }));
+    let signal = saving.clone();
+    let mut checkpoint = |receipt: ControlOperationReceipt| -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>,
+    > {
+        assert_eq!(receipt.submission(), ControlSubmission::Prepared);
+        signal.notify_one();
+        Box::pin(std::future::pending())
+    };
+    let mut future = Box::pin(
+        client
+            .admin()
+            .execute_gui_listener_change(prepared, Some(&mut checkpoint)),
+    );
     tokio::select! {
         _ = saving.notified() => {}
         _ = &mut future => panic!("a pending save should suspend dispatch"),

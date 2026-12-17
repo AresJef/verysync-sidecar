@@ -11,9 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 use verysync_sidecar::{
-    Client, ConnectOptions, ControlSubmission, CreateFolderOptions, DeviceId, Error, FolderId,
-    FolderPatch, GuiListenAddress, GuiListenerPatch, ManagedInstance, ManagedOptions,
-    ManagementEndpoint, SettingsChange, SettingsFieldState as State, SettingsValue, TargetPath,
+    admin::GuiListenAddress, admin::GuiListenerPatch, folders::CreateFolderOptions,
+    folders::FolderPatch, operation::ControlSubmission, operation::SettingsChange,
+    operation::SettingsFieldState as State, operation::SettingsValue, Client, ConnectOptions,
+    DeviceId, Error, FolderId, ManagedInstance, ManagedOptions, ManagementEndpoint, TargetPath,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -52,14 +53,15 @@ async fn verify(core: &mut ManagedInstance, root: &Path, alternate_bind: &str) -
     let id = FolderId::parse("private-preview-resource")?;
     let client = core.client().clone();
     let expected: DeviceId = client.instance().device_id.clone();
-    let key = client.gui_authentication().await?.api_key()?;
+    let key = client.admin().gui_authentication().await?.api_key()?;
     let writer = Client::connect(
         ConnectOptions::new(client.endpoint().clone(), key.clone())
             .expected_device_id(expected.clone()),
     )
     .await?;
     client
-        .create_folder(
+        .folders()
+        .create(
             &CreateFolderOptions::new(id.clone(), TargetPath::local(&folder_path))
                 .label("Before preview")
                 .paused(true),
@@ -68,22 +70,23 @@ async fn verify(core: &mut ManagedInstance, root: &Path, alternate_bind: &str) -
 
     let folder_patch = FolderPatch::default().label("After preview");
     let preview = client
-        .preview_settings_changes(&[SettingsChange::Folder {
+        .preview_settings(&[SettingsChange::Folder {
             id: &id,
             patch: &folder_patch,
         }])
         .await?;
-    assert_eq!(client.folder(&id).await?.label, "Before preview");
+    assert_eq!(client.folders().get(&id).await?.label, "Before preview");
     assert!(
         matches!(&preview.steps()[0].fields()[0].previous, SettingsValue::Text(value) if value == "Before preview")
     );
     writer
-        .update_folder(&id, &FolderPatch::default().paused(false))
+        .folders()
+        .update(&id, &FolderPatch::default().paused(false))
         .await?;
     let report = client.commit_settings_preview(preview).await;
     assert_eq!(report.steps[0].fields[0].state, State::Confirmed);
     assert!(report.steps[0].error.is_none());
-    let after = client.folder(&id).await?;
+    let after = client.folders().get(&id).await?;
     assert_eq!(after.label, "After preview");
     assert!(!after.paused);
     assert_eq!(
@@ -93,13 +96,14 @@ async fn verify(core: &mut ManagedInstance, root: &Path, alternate_bind: &str) -
 
     let patch = FolderPatch::default().label("Stale requested label");
     let preview = client
-        .preview_settings_changes(&[SettingsChange::Folder {
+        .preview_settings(&[SettingsChange::Folder {
             id: &id,
             patch: &patch,
         }])
         .await?;
     writer
-        .update_folder(&id, &FolderPatch::default().label("Independent label"))
+        .folders()
+        .update(&id, &FolderPatch::default().label("Independent label"))
         .await?;
     let report = client.commit_settings_preview(preview).await;
     assert!(matches!(
@@ -108,20 +112,23 @@ async fn verify(core: &mut ManagedInstance, root: &Path, alternate_bind: &str) -
     ));
     assert_eq!(report.steps[0].submission, ControlSubmission::NotSubmitted);
     assert_eq!(report.steps[0].fields[0].state, State::Conflict);
-    assert_eq!(client.folder(&id).await?.label, "Independent label");
+    assert_eq!(client.folders().get(&id).await?.label, "Independent label");
 
     let engine = client.observe_control_identity().await?;
     assert_eq!(
         engine.engine_version().version,
         verysync_sidecar::BASELINE_ENGINE_VERSION
     );
-    let previous = client.gui_listener().await?;
+    let previous = client.admin().gui_listener().await?;
     let gui_patch = GuiListenerPatch::default().address(GuiListenAddress::tcp(alternate_bind)?);
     let preview = client
-        .preview_settings_changes(&[SettingsChange::GuiListener { patch: &gui_patch }])
+        .preview_settings(&[SettingsChange::GuiListener { patch: &gui_patch }])
         .await?;
     assert!(preview.steps()[0].may_interrupt_management());
-    assert_eq!(client.gui_listener().await?.address, previous.address);
+    assert_eq!(
+        client.admin().gui_listener().await?.address,
+        previous.address
+    );
 
     let pid = core.process_id();
     let mut report = client.commit_settings_preview(preview).await;
@@ -145,11 +152,14 @@ async fn verify(core: &mut ManagedInstance, root: &Path, alternate_bind: &str) -
         &expected
     );
     assert_eq!(core.process_id(), pid);
-    let confirmed = core.client().gui_listener().await?;
+    let confirmed = core.client().admin().gui_listener().await?;
     assert_eq!(confirmed.address.tcp_authority(), Some(alternate_bind));
     assert_eq!(confirmed.enabled, previous.enabled);
     assert_eq!(confirmed.use_tls, previous.use_tls);
-    assert_eq!(core.client().folder(&id).await?.label, "Independent label");
+    assert_eq!(
+        core.client().folders().get(&id).await?.label,
+        "Independent label"
+    );
     assert_eq!(std::fs::read(data)?, SAMPLE);
     println!("p4 native: selected folder values verified, unrelated pause preserved, independent edit retained, listener moved to trusted endpoint, device and process retained, sample matched");
     Ok(())
@@ -179,7 +189,10 @@ async fn native_settings_preview_retains_unrelated_state_and_moves_the_listener(
     drop(alternate);
 
     let result = verify(&mut core, root.path(), &second).await;
-    let cleanup = core.shutdown(WAIT).await;
+    let cleanup = core
+        .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
+        .await
+        .and_then(|report| report.original);
     if cleanup.is_err() {
         let forced = core.force_stop(WAIT).await?;
         assert!(forced.tree_stopped && forced.state_released);

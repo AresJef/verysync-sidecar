@@ -1,6 +1,8 @@
 //! Native action acknowledgements remain separate from actual core/FS effects.
 use super::*;
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    local_api::LocalApiClient, local_api::LocalApiConnectOptions, local_api::LocalApiExitAction, *,
+};
 fn version() -> Reply {
     Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}))
 }

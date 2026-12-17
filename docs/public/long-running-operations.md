@@ -6,22 +6,22 @@ Check peer transfer separately. Closing the observer stops your observation.
 
 The scan API observes actual folder state transitions on fixed VerySync v2.33.2.
 
-`Client::observe_next_scan` first establishes a bounded event subscription at
+`client.sync().observe_next_scan` first establishes a bounded event subscription at
 the current position, then admits only an idle folder. It submits no scan
-request. `Client::request_scan` explicitly requests one whole-folder scan after
+request. `client.folders().request_scan` explicitly requests one whole-folder scan after
 checking the connected identity and configured, unpaused target. It returns an
 acknowledgement, not a completion receipt; modifying requests are never retried
 automatically. Reconcile an unknown mutation outcome before choosing a retry.
 
 ```rust
 use std::time::Duration;
-use verysync_sidecar::{Client, FolderId, Result, ScanCompletion};
+use verysync_sidecar::{Client, FolderId, Result, operation::ScanCompletion};
 
 async fn request_and_observe(client: &Client, id: &FolderId) -> Result<ScanCompletion> {
     // Coordinate other scan initiators for this folder before admission.
-    let mut observation = client.observe_next_scan(id).await?;
+    let mut observation = client.sync().observe_next_scan(id).await?;
     let (request, observed) = tokio::join!(
-        client.request_scan(id),
+        client.folders().request_scan(id),
         observation.wait(Duration::from_secs(30)),
     );
     observation.close().await?;

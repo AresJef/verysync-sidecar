@@ -10,8 +10,8 @@ use tokio::{
     sync::oneshot,
 };
 use verysync_sidecar::{
-    Client, ConnectOptions, ManagedInstance, ManagementEndpoint, OperationOptions, ResourcePath,
-    ResourceUploadConflict, VerifiedUploadOutcome,
+    files::ResourcePath, files::ResourceUploadConflict, files::VerifiedUploadOutcome, Client,
+    ConnectOptions, ManagedInstance, ManagementEndpoint, OperationOptions,
 };
 
 const TARGET: &str = "controlled-upload-lost-reply.bin";
@@ -30,10 +30,10 @@ pub(super) async fn run(
     // The proxy uses the existing dedicated API key and origin; neither is logged.
     let raw = engine
         .client()
-        .raw_request(&verysync_sidecar::RawRequest::new(
-            verysync_sidecar::RawMethod::Get,
+        .raw_request(&verysync_sidecar::raw::RawRequest::new(
+            verysync_sidecar::raw::RawMethod::Get,
             ["rest", "config", "gui"],
-            verysync_sidecar::RequestEffect::ReadOnly,
+            verysync_sidecar::raw::RequestEffect::ReadOnly,
         )?)
         .await?;
     let settings: Value = serde_json::from_slice(raw.body_bytes())?;
@@ -110,6 +110,7 @@ pub(super) async fn run(
     assert!(!output.exists());
     let remote = selected_volume.clone().child(TARGET)?;
     let receipt = client
+        .files()
         .upload_file_and_verify(
             &remote,
             &source,

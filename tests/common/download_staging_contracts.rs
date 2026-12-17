@@ -2,9 +2,10 @@ use super::{Reply, ScriptedServer, TestResult, ID};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path, time::Duration};
 use verysync_sidecar::{
-    inspect_download_staging, reclaim_download_staging, Client, DownloadStagingEntry,
-    DownloadStagingId, DownloadStagingReclaim, DownloadStagingState, Error, OperationOptions,
-    PathStyle, ResourcePath, ResourceVolumeId, VerifiedDownloadOptions,
+    files::ResourcePath, files::ResourceVolumeId, files::VerifiedDownloadOptions,
+    managed::inspect_download_staging, managed::reclaim_download_staging,
+    managed::DownloadStagingEntry, managed::DownloadStagingId, managed::DownloadStagingReclaim,
+    managed::DownloadStagingState, Client, Error, OperationOptions, PathStyle,
 };
 
 const PREFIX: &[u8] = b"ordinary sy";
@@ -68,6 +69,7 @@ async fn staging_distinguishes_live_handed_off_abandoned_and_repeated_cleanup() 
         let dest = output.clone();
         let download = tokio::spawn(async move {
             client
+                .files()
                 .download_file_and_verify(
                     &path,
                     &dest,
@@ -166,6 +168,7 @@ async fn staging_process_fixture() -> TestResult {
     let output = root.join("never-published");
     let download = tokio::spawn(async move {
         client
+            .files()
             .download_file_and_verify(
                 &path,
                 &output,
@@ -186,7 +189,8 @@ async fn staging_process_fixture() -> TestResult {
     fs::write(root.join("writer-ready"), entry.id.as_str())?;
     // Keep both ends alive until the parent terminates this exact child.
     let _hold = (fixture, release);
-    download.await??;
+    let report = download.await??;
+    assert!(report.data_requests > 0);
     Err("the process test was expected to terminate this writer".into())
 }
 
@@ -275,6 +279,7 @@ async fn staging_registration_failure_never_opens_the_download_body() -> TestRes
     let path = ResourcePath::root(ResourceVolumeId::parse("test-volume")?, PathStyle::Unix)
         .child("item")?;
     let report = client
+        .files()
         .download_file_and_verify(
             &path,
             &output,

@@ -162,6 +162,8 @@ def resource_path(path):
 
 
 def rust_inputs(files):
+    # Only literal historical Rustdoc embeds leave the full input domain.
+    # External guides still affect release inputs, never resource compilation.
     docs = HUMAN.intersection(files)
     docs.update(p for p in files if p.startswith("docs/agents-md-refs/") and p.endswith(".md"))
     included = set()

@@ -19,7 +19,7 @@ native remote GUI port selection with the actual target listener. The library
 does not discover listeners, derive addresses from port numbers or silently
 grant permission. Matching configuration readback does not establish access.
 
-`Client::probe_device_tunnel()` checks the current local identity, requires an
+`client.network().probe_device_tunnel()` checks the current local identity, requires an
 exact configured remote device, and issues one native GET. This probe can
 initiate peer traffic, so clones serialize it with modifying operations. It
 uses the canonical trailing-slash route without following redirects. The result
@@ -35,7 +35,7 @@ use verysync_sidecar::{ApiKey, Client, ConnectOptions, DeviceId, ManagementEndpo
 # async fn connect_remote(
 #   local: &Client, gateway: ManagementEndpoint, target: DeviceId, target_key: ApiKey
 # ) -> verysync_sidecar::Result<()> {
-let probe = local.probe_device_tunnel(&target).await?;
+let probe = local.network().probe_device_tunnel(&target).await?;
 if probe.tunnel_available() {
     let remote = Client::connect(
         ConnectOptions::remote_tunnel(gateway, target.clone(), target_key)?

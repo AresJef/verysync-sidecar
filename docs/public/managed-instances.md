@@ -30,7 +30,7 @@ async fn open_dedicated(
     let program = LocalProgram::new(executable)?;
     // Use program.expected_sha256(digest) when a trusted executable digest is available.
     let options = ManagedOptions::new(program, new_or_owned_state, explicit_address)?;
-    ManagedInstance::start(options).await
+    ManagedInstance::start(options).await.map_err(verysync_sidecar::Error::from)
 }
 ```
 
@@ -97,7 +97,7 @@ of the explicitly selected official program.
 Startup returns only after authenticated management readiness and comparison
 with the persisted device identity. Spawn, HTTP acknowledgement, configuration
 readback and process-tree exit are separate observations. Use
-`ManagedInstance::start_detailed` when your application must distinguish a
+`ManagedInstance::start` when your application must distinguish a
 startup failure before the launch from a core that started without reaching
 authenticated readiness. Its error preserves the ordinary startup error in
 `cause()`, and an in-progress native launch can still be uncertain. Check the
@@ -226,15 +226,15 @@ the SDK does not promise independence from them. See the official
 [Windows nested Job rules](https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs).
 
 ```rust
-use verysync_sidecar::{ManagedInstance, ManagedLifetime, ManagedOptions, Result};
+use verysync_sidecar::{ManagedInstance, managed::ManagedLifetime, ManagedOptions, Result};
 
 async fn explicitly_persistent(settings: ManagedOptions) -> Result<()> {
     let settings = settings.lifetime(ManagedLifetime::Persistent);
-    let instance = ManagedInstance::start(settings.clone()).await?;
+    let instance = ManagedInstance::start(settings.clone()).await.map_err(verysync_sidecar::Error::from)?;
     drop(instance); // The explicitly persistent core keeps running.
     let client = settings.connect_existing().await?;
     let _status = client.system_status().await?;
-    client.request_shutdown().await?; // Acknowledgement, not observed OS exit.
+    client.admin().request_shutdown().await?; // Acknowledgement, not observed OS exit.
     Ok(())
 }
 ```
@@ -259,13 +259,13 @@ selected program. It returns a borrowed `Client`, whose drop does not stop the
 core. It does not adopt OS process ownership. A second owned startup against a
 still-running state is rejected instead of creating another owner.
 
-`Client::request_shutdown` sends one guarded normal shutdown request. Success
+`client.admin().request_shutdown` sends one guarded normal shutdown request. Success
 means the management response acknowledged it. `ManagedInstance::shutdown` also
 observes its retained process tree and lease release; `force_stop` is an explicit
 owned termination action. A borrowed Client cannot safely force a PID it does
 not own. Saved identity/configuration and local samples remain after shutdown.
 
-`Client::request_restart` is the distinct native `POST /rest/system/restart`
+`client.admin().request_restart` is the distinct native `POST /rest/system/restart`
 action. It checks identity, sends one request and validates the fixed engine's
 `ok: restarting` acknowledgement. It does not wait, retry, launch a replacement
 program or certify another management generation. A missing/malformed or
@@ -285,7 +285,7 @@ separately; successful command acknowledgement alone is insufficient.
 
 ```no_run
 # async fn request(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-client.request_restart().await?;
+client.admin().request_restart().await?;
 // Observe the caller's external monitor or owned lifecycle explicitly.
 # Ok(()) }
 ```
@@ -312,7 +312,7 @@ egress restriction, and the library does not install a global proxy or firewall.
 
 ## Explicit shutdown and termination
 
-Use `shutdown_and_verify(OperationOptions::new(total_timeout))` to request
+Use `shutdown(OperationOptions::new(total_timeout))` to request
 normal shutdown and confirm the original owned process has stopped. The first
 wait uses at most ten seconds or half of the total timeout. If that wait ends
 without a confirmed exit, the remaining time can observe the same generation.
@@ -320,8 +320,8 @@ The report retains the original error, the HTTP status and response
 completeness when available, and any later exit. Use `confirmed_exit()` to
 inspect the actual exit code, process tree and release of private state.
 
-Use `restart_and_verify` for the selected program or
-`restart_with_program_and_verify` to choose another trusted local executable.
+Use `restart(None, options)` for the selected program or
+`restart(Some(program), options)` to choose another trusted local executable.
 The restart report keeps the original shutdown outcome and reports startup
 separately. Startup checks the stopped generation and device under the state
 lease. A startup refusal leaves the previous shutdown evidence available.
@@ -340,18 +340,18 @@ example returns without confirming exit. Keep the private state and endpoint
 for a later check. The observation sends no shutdown request.
 
 
-`shutdown(total_timeout)` first rechecks the selected identity, sends one typed
+`shutdown(options)` first rechecks the selected identity, sends one typed
 normal-shutdown request, then waits for the exact process tree and state lease to
-finish. A successful HTTP response is only acknowledgement. Inspect the returned
+finish. A successful HTTP response is only acknowledgement. Inspect the confirmed
 `ManagedExit` code/signal, `tree_stopped` and `forced`; an already observed exit is
 returned without a second request.
 
 ```rust
 use std::time::Duration;
-use verysync_sidecar::{ManagedExit, ManagedInstance};
+use verysync_sidecar::{managed::ManagedExit, ManagedInstance};
 
 async fn close_dedicated(instance: &mut ManagedInstance) -> verysync_sidecar::Result<ManagedExit> {
-    instance.shutdown(Duration::from_secs(10)).await
+    instance.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await.and_then(|report| report.original)
 }
 ```
 
@@ -377,9 +377,8 @@ inspection remains a failure to confirm exit. The retained direct child is reape
 
 ## Restart the owned generation
 
-`restart(total_timeout)` normally shuts down the current generation and starts
-with its retained local program, state, endpoint and startup settings. It returns
-success only after the new generation authenticates as the persisted identity and
+`restart(None, options)` normally shuts down the current generation and starts
+with its retained local program, state, endpoint and startup settings. Its transition is present only after the new generation authenticates as the persisted identity and
 accepts management queries. The total deadline covers both phases; the configured
 startup timeout still bounds the new start. Restart rechecks the selected program
 and any expected SHA-256 before execution.
@@ -388,8 +387,11 @@ and any expected SHA-256 before execution.
 use std::time::Duration;
 use verysync_sidecar::ManagedInstance;
 
-async fn restart_dedicated(instance: &mut ManagedInstance) -> verysync_sidecar::Result<()> {
-    instance.restart(Duration::from_secs(30)).await?;
+async fn restart_dedicated(instance: &mut ManagedInstance) -> Result<(), Box<dyn std::error::Error>> {
+    let report = instance.restart(None, verysync_sidecar::OperationOptions::new(Duration::from_secs(30))).await?;
+    if report.transition.is_none() {
+        return Err(report.to_string().into());
+    }
     let fresh = instance.client().system_status().await?;
     println!("Restarted device: {}", fresh.device_id);
     Ok(())

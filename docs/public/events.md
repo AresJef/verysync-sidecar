@@ -10,7 +10,7 @@ relying on later updates. Store the position only after your application has
 processed the item and any required refresh.
 
 ```rust
-use verysync_sidecar::{Client, EventOptions, EventStreamItem, Result};
+use verysync_sidecar::{Client, sync::EventOptions, sync::EventStreamItem, Result};
 
 async fn observe(client: &Client) -> Result<()> {
     let options = EventOptions::default()
@@ -61,7 +61,7 @@ publishing `data()` and `extra()` indiscriminately.
 
 ## Disk changes
 
-`Client::subscribe_disk_events(EventOptions)` reads the separate fixed
+`Client::subscribe_events(EventOptions)` reads the separate fixed
 `GET /rest/events/disk` buffer. It shares the bounded queue, cancellation,
 generation checks, finite read recovery and explicit gap notifications described
 here. Its cursors use `EventSource::Disk`; ordinary subscriptions use
@@ -69,7 +69,7 @@ here. Its cursors use `EventSource::Disk`; ordinary subscriptions use
 
 `EventKind::LocalChangeDetected` and `RemoteChangeDetected` identify native disk
 change records. Inspect `data()` explicitly for the target-native `path`,
-`folder` / `folderID`, `action`, file `type`, `label`, `modifiedBy` and
+`folders().get` / `folderID`, `action`, file `type`, `label`, `modifiedBy` and
 `modifiedTime`. Strings and unknown fields are retained without controller-side
 filesystem access, path normalization, timestamp conversion or identity
 expansion. A native `modifiedBy` short identifier is not a full `DeviceId`.
@@ -96,18 +96,18 @@ endpoint. No event-name filter is invented for its fixed disk mask.
 
 ## Native name selections
 
-Use `EventFilter::new` and `Client::subscribe_filtered_events` to select event
+Use `EventFilter::new` and `Client::subscribe_events` to select event
 names on the native `GET /rest/events?events=...` endpoint:
 
 ```rust
-use verysync_sidecar::{Client, EventFilter, EventKind, EventOptions, Result};
+use verysync_sidecar::{Client, sync::EventFilter, sync::EventKind, sync::EventOptions, Result};
 
 async fn selected(client: &Client) -> Result<()> {
     let filter = EventFilter::new([
         EventKind::ConfigurationSaved,
         EventKind::StateChanged,
     ])?;
-    let stream = client.subscribe_filtered_events(filter, EventOptions::default()).await?;
+    let stream = client.subscribe_events( EventOptions::default().source(verysync_sidecar::sync::EventSource::Filtered(filter))?).await?;
     // Consume events and gaps before committing application state.
     stream.close().await
 }

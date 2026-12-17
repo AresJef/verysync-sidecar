@@ -3,7 +3,10 @@
 mod managed_fixture;
 use managed_fixture::{options, TestResult};
 use std::{path::Path, time::Duration};
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    sync::CreateLocalSyncJob, sync::LocalSyncCalendarRule, sync::LocalSyncJobPatch,
+    sync::LocalSyncMode, sync::LocalSyncSchedule, sync::StorageEndpoint, *,
+};
 async fn wait_file(path: &Path, bytes: &[u8]) -> TestResult {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -32,7 +35,8 @@ async fn public_native_enablement_and_startup_copy_actual_files_without_manual_r
     let identity = core.client().instance().device_id.clone();
     let job = core
         .client()
-        .create_local_sync_job(
+        .local_sync()
+        .create_job(
             &CreateLocalSyncJob::new(
                 "explicit startup",
                 StorageEndpoint::local(TargetPath::local(&a))?,
@@ -49,17 +53,25 @@ async fn public_native_enablement_and_startup_copy_actual_files_without_manual_r
     assert!(!b.join("first.txt").exists());
     let enabled = core
         .client()
-        .update_local_sync_job(&job.job_id, &LocalSyncJobPatch::default().enabled(true))
+        .local_sync()
+        .update_job(&job.job_id, &LocalSyncJobPatch::default().enabled(true))
         .await?;
     assert!(enabled.requested_fields_match && enabled.configuration.sync_on_startup);
     wait_file(&b.join("first.txt"), b"first automatic payload").await?;
     std::fs::write(a.join("second.txt"), b"after native restart")?;
     assert!(!b.join("second.txt").exists());
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     wait_file(&b.join("second.txt"), b"after native restart").await?;
     let updated = core
         .client()
-        .update_local_sync_job(
+        .local_sync()
+        .update_job(
             &job.job_id,
             &LocalSyncJobPatch::default()
                 .sync_on_startup(false)
@@ -83,7 +95,12 @@ async fn public_native_enablement_and_startup_copy_actual_files_without_manual_r
     );
     assert_eq!(std::fs::read(b.join("keep.txt"))?, b"target only");
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     println!(
         "public Local Sync automation evidence: {}",
@@ -137,12 +154,12 @@ async fn public_free_watch_and_schedules_are_reconciled_as_normalized_not_applie
                 )
             }
         };
-        assert!(core.client().local_sync_jobs().await?.is_empty());
+        assert!(core.client().local_sync().jobs().await?.is_empty());
         assert!(matches!(
-            core.client().create_local_sync_job(&input).await,
+            core.client().local_sync().create_job(&input).await,
             Err(Error::MutationOutcomeUnknown { .. })
         ));
-        let jobs = core.client().local_sync_jobs().await?;
+        let jobs = core.client().local_sync().jobs().await?;
         assert_eq!(jobs.len(), 1);
         let job = &jobs[0];
         assert!(!job.enabled && !job.sync_on_startup);
@@ -150,17 +167,23 @@ async fn public_free_watch_and_schedules_are_reconciled_as_normalized_not_applie
         assert_eq!(job.schedule_mode.as_deref(), Some("off"));
         let observed = core
             .client()
-            .update_local_sync_job(&job.job_id, &patch)
+            .local_sync()
+            .update_job(&job.job_id, &patch)
             .await?;
         assert!(!observed.requested_fields_match);
         assert_eq!(observed.configuration.label, kind);
         assert!(!observed.configuration.enabled);
         assert_eq!(std::fs::read(a.join("source.txt"))?, b"source must remain");
         assert!(!b.join("source.txt").exists());
-        core.client().delete_local_sync_job(&job.job_id).await?;
+        core.client().local_sync().delete_job(&job.job_id).await?;
     }
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     println!(
         "public Local Sync free automation guard evidence: {}",

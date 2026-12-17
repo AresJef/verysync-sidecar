@@ -9,9 +9,10 @@ use std::{
     time::Duration,
 };
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, CreateLocalSyncJob, DeviceId, LocalSyncActionRange,
-    LocalSyncMode, LocalSyncRunReceipt, LocalSyncSelection, LocalSyncWorkflowOptions,
-    ManagementEndpoint, OperationCompletion, OperationOptions, StorageEndpoint, TargetPath,
+    sync::CreateLocalSyncJob, sync::LocalSyncActionRange, sync::LocalSyncMode,
+    sync::LocalSyncRunReceipt, sync::LocalSyncSelection, sync::LocalSyncWorkflowOptions,
+    sync::StorageEndpoint, ApiKey, Client, ConnectOptions, DeviceId, ManagementEndpoint,
+    OperationCompletion, OperationOptions, TargetPath,
 };
 
 const USAGE: &str = "Usage: first_delivery <copy|observe> LOOPBACK_URL DEVICE_ID PRIVATE_WORKSPACE";
@@ -71,7 +72,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let receipt = LocalSyncRunReceipt::decode(&bytes)?;
         let report = client
-            .observe_local_sync_execution(&receipt, workflow())
+            .local_sync()
+            .observe_execution(&receipt, workflow())
             .await?;
         println!("Read the original run from its saved receipt.");
         report
@@ -87,7 +89,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         fs::write(source.join("leave-at-source.txt"), UNSELECTED)?;
         fs::write(received.join("keep-at-target.txt"), SENTINEL)?;
         let registration = client
-            .create_local_sync_job_and_verify(
+            .local_sync()
+            .create_job_and_verify(
                 &CreateLocalSyncJob::new(
                     "First synthetic delivery",
                     StorageEndpoint::local(TargetPath::local(source))?,
@@ -102,7 +105,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .observed
             .ok_or("The new Local Sync job could not be read back.")?;
         let preview = client
-            .preview_local_sync_and_verify(&job.job_id, workflow())
+            .local_sync()
+            .preview_and_verify(&job.job_id, workflow())
             .await?;
         if preview.completion() != OperationCompletion::Completed
             || received.join(SELECTED).exists()
@@ -131,7 +135,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let selection =
             LocalSyncSelection::including(vec![LocalSyncActionRange::single(action.id)])?;
         let report = client
-            .execute_local_sync_preview(&job.job_id, preview_id, &selection, workflow())
+            .local_sync()
+            .execute_preview(&job.job_id, preview_id, &selection, workflow())
             .await?;
         if let Some(receipt) = &report.receipt {
             save_receipt(&receipt_path, receipt)?;

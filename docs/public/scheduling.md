@@ -5,14 +5,14 @@ Choose pull order to decide which waiting files VerySync should handle first.
 A readback shows the configured order or speed limit. Observe a transfer under
 the relevant conditions to check the actual rate or file order.
 
-`folder_scheduling_configuration` reads the actual file pull order.
-`set_folder_pull_order` changes only that field and reports actual readback.
+`folders().scheduling_configuration` reads the actual file pull order.
+`folders().set_pull_order` changes only that field and reports actual readback.
 `FolderPullOrder` covers random, alphabetic, smallest/largest first and
 oldest/newest first. Unfamiliar readback values remain `Unknown`; typed writes
 reject them. Configuration does not preempt an active file or change block
 order and other advanced puller settings.
 
-`prioritize_file` submits one exact relative target filename and returns the
+`folders().prioritize_file` submits one exact relative target filename and returns the
 engine's actual need page. Paths follow the same target-syntax validation as
 subpath scans, and each filename/page query is encoded once. An absent,
 already active or nonqueued file does not become a completed transfer receipt.
@@ -27,7 +27,7 @@ ants/session mode has not shown this queue effect in the bounded investigation;
 its behavior remains separately unverified. The test's raw advanced-mode setup
 does not establish typed control or acceptance of those advanced fields.
 
-`bandwidth_configuration` and `update_bandwidth_configuration` expose global
+`network().bandwidth_configuration` and `admin().change_preferences` expose global
 upload/download limits and whether they include engine-classified local peers.
 `DeviceConfig`, `DeviceDefaults` and `DevicePatch` also expose independent
 per-device upload/download limits. Units are KiB/s: one unit is 1024 bytes per
@@ -39,11 +39,12 @@ hidden from Debug.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId, peer: &verysync_sidecar::DeviceId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{BandwidthPatch, DevicePatch, FolderPullOrder};
-client.set_folder_pull_order(folder, &FolderPullOrder::Alphabetic).await?;
-client.update_bandwidth_configuration(&BandwidthPatch::default()
-    .max_send_kib_per_second(256).limit_in_lan(true)).await?;
-client.update_device(peer, &DevicePatch::default()
+use verysync_sidecar::{folders::BandwidthPatch, devices::DevicePatch, folders::FolderPullOrder};
+client.folders().set_pull_order(folder, &FolderPullOrder::Alphabetic).await?;
+let bandwidth = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::Bandwidth(&BandwidthPatch::default()
+    .max_send_kib_per_second(256).limit_in_lan(true)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+println!("Bandwidth readback: {:?}", bandwidth.completion());
+client.devices().update(peer, &DevicePatch::default()
     .max_receive_kib_per_second(128)).await?;
 # Ok(()) }
 ```
@@ -82,7 +83,7 @@ v3 acceptance data. These are absolute functional observations, with no promised
 throughput, SLA, speedup, CPU filtering or time deduction.
 
 
-Use `prioritize_file_and_verify` with the first need page to check one waiting
+Use `folders().prioritize_file_and_verify` with the first need page to check one waiting
 file. The report shows the selected file's position before submission, in the
 original reply, and in a later verified page. A file already first or in progress
 needs no write. If the original reply shows that the file reached the front

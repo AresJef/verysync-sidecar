@@ -5,7 +5,7 @@ connection conditions. A tracker connection is an intermediate step. Check
 for the intended peer address and then verify an authenticated peer connection
 and file receipt when you need evidence about a transfer.
 
-`Client::transport_status()` returns the official program's tracker observations.
+`client.network().transport_status()` returns the official program's tracker observations.
 `TrackerStatus::connection_state` preserves the actual `connectStatus` label;
 an unfamiliar label remains unfamiliar. Version-specific `state`, `host` and
 `connectError` fields remain in `extra`. Tracker and peer connectivity are

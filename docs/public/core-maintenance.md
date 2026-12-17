@@ -12,32 +12,32 @@ These APIs operate on the authenticated official core selected by a
 `Client`. They do not install a logger, change global tracing, handle application
 signals, exit the caller, or automatically collect private diagnostic files.
 
-`core_errors()` returns the actual native error log. A native `null` is retained
-as `None`; missing or malformed containers are errors. `record_core_error(text)`
+`admin().core_errors()` returns the actual native error log. A native `null` is retained
+as `None`; missing or malformed containers are errors. `admin().record_core_error(text)`
 submits one explicit nonempty, NUL-free UTF-8 report of at most 8 KiB. The core
 wraps external reports in its own message format. The SDK preserves the observed
 message, timestamp and severity instead of replacing them with the input.
-`clear_core_errors()` explicitly clears the current target error log and reads
+`admin().clear_core_errors()` explicitly clears the current target error log and reads
 it back. Another writer or the core itself can add new errors concurrently.
 
-`core_log(since)` reads one bounded snapshot. `since` can use an exact native
+`admin().core_log(since)` reads one bounded snapshot. `since` can use an exact native
 timestamp from an earlier entry. The SDK preserves its offset and precision and
 encodes it as a query value. It performs no automatic polling, deduplication,
 pagination, or conversion to the controller's timezone. Native log rotation and
 concurrent writes can create gaps; this is not a durable logging subscription.
 
-`core_log_text(since)` reads the native `/rest/system/log.txt` snapshot once.
+`admin().core_log_text(since)` reads the native `/rest/system/log.txt` snapshot once.
 `CoreLogText.text` preserves exact UTF-8, native prefixes and line endings;
 it is neither reconstructed from JSON log entries nor written to a controller
 logger. Empty filtered output is valid. Invalid UTF-8 remains an error with
 bounded private response bytes. The timestamp has the same bounded,
-control-free input rules as `core_log`, retains its offset and precision, and is
+control-free input rules as `admin().core_log`, retains its offset and precision, and is
 encoded once. Reads check the target identity and retain normal response limits
 and deadlines without retry, polling or draining the native log. Ordinary Debug
 omits text values; inspect and redact the explicit field before logging it.
 
-`core_log_levels()` returns active native package identifiers, their levels and
-descriptions. `set_core_log_levels()` updates only 1–128 explicitly selected
+`admin().core_log_levels()` returns active native package identifiers, their levels and
+descriptions. `admin().set_core_log_levels()` updates only 1–128 explicitly selected
 existing packages. `Debug`, `Info`, `Warn` and `Error` map to the verified native
 configuration strings. Unknown response values remain `Other(String)` and cannot
 be submitted as verified settings. Unselected packages remain under native or
@@ -48,26 +48,26 @@ readback does not promise persistence across a program restart.
 ```rust,no_run
 # async fn inspect(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
 use std::collections::BTreeMap;
-use verysync_sidecar::CoreLogLevel;
+use verysync_sidecar::admin::CoreLogLevel;
 
-let text_snapshot = client.core_log_text(None).await?;
+let text_snapshot = client.admin().core_log_text(None).await?;
 // Inspect text_snapshot.text explicitly; redact it before application logging.
 # let _ = text_snapshot;
-let before = client.core_log_levels().await?;
-let changed = client.set_core_log_levels(&BTreeMap::from([
+let before = client.admin().core_log_levels().await?;
+let changed = client.admin().set_core_log_levels(&BTreeMap::from([
     ("main".to_owned(), CoreLogLevel::Debug),
 ])).await?;
 assert!(changed.requested_levels_match);
 // Explicitly restore a verified value when your diagnostic work is finished.
 if let Some(level) = before.levels.get("main") {
-    client.set_core_log_levels(&BTreeMap::from([
+    client.admin().set_core_log_levels(&BTreeMap::from([
         ("main".to_owned(), level.clone()),
     ])).await?;
 }
 # Ok(()) }
 ```
 
-`core_diagnostics()` exposes the exact native `databaseSize` metadata and
+`admin().core_diagnostics()` exposes the exact native `databaseSize` metadata and
 locations such as `confdir` and `datadir`. No undocumented size-unit conversion
 occurs. Locations are `TargetPath` values in the connected target's syntax,
 including when the controller runs on another OS. The SDK opens no such path on
@@ -89,7 +89,7 @@ filesystem access, or OS-wide isolation claim follows from these log APIs.
 
 ## Explicit native profiles and metrics
 
-`collect_core_profile(CoreProfileRequest::Heap)` explicitly triggers the official
+`admin().collect_core_profile(CoreProfileRequest::Heap)` explicitly triggers the official
 core's garbage collection and returns its gzip-compressed heap pprof data.
 `CoreProfileRequest::Cpu { duration_seconds }` collects 1–30 whole seconds of
 native CPU activity. Both GET endpoints are treated as mutations, use a fresh
@@ -112,7 +112,7 @@ members and checks CRCs; an HTTP-success JSON or HTML response is not a profile.
 Profiles can contain private target paths, addresses and symbols. `Debug` shows
 only the requested kind/duration and compressed size.
 
-`core_metrics()` reads one authenticated, bounded UTF-8 Prometheus exposition
+`admin().core_metrics()` reads one authenticated, bounded UTF-8 Prometheus exposition
 snapshot from `/metrics` under the selected management base path. The fixed
 program's `/rest/metrics` route returns 404. `CoreMetricsSnapshot::native_text()`
 preserves native families, values, labels and comments; callers can use their
@@ -136,7 +136,7 @@ pending; these observations are functional evidence, not a performance score.
 
 ## Explicit synchronization-index reset
 
-`request_index_reset(&IndexResetScope::Folder(id))` requests the native reset for
+`admin().request_index_reset(&IndexResetScope::Folder(id))` requests the native reset for
 one configured folder. `IndexResetScope::AllFolders` is a separate explicit
 choice. An absent folder never falls back to a global reset. Paused configured
 folders can be selected. The SDK verifies the exact native acknowledgement and
@@ -217,7 +217,7 @@ remain pending; no general database repair or licensed feature is implied.
 ```rust,no_run
 # async fn counts(core: &mut verysync_sidecar::ManagedInstance, folder: verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
 use std::time::Duration;
-use verysync_sidecar::{DatabaseCommand, DatabaseCommandOutcome};
+use verysync_sidecar::{managed::DatabaseCommand, managed::DatabaseCommandOutcome};
 
 // The caller has already confirmed this owned generation is stopped.
 let result = core.run_database_command(
@@ -235,7 +235,7 @@ if result.outcome == DatabaseCommandOutcome::Success {
 
 ## Explicit native support archive
 
-`Client::collect_core_support_bundle()` explicitly collects
+`client.admin().collect_core_support_bundle()` explicitly collects
 `GET /rest/debug/support` from the authenticated fixed v2.33.2 program. It
 returns `CoreSupportBundle` with unchanged private ZIP bytes through
 `body_bytes()` / `into_body_bytes()`. The SDK performs no file save, extraction,
@@ -275,7 +275,7 @@ Synthetic contracts cover exact bytes, malformed/empty acknowledgements, native
 errors, authorization refusal, response bounds and no automatic retries.
 
 
-Use `change_core_logging_and_verify` to record a correlated error, clear the
+Use `admin().change_core_logging_and_verify` to record a correlated error, clear the
 current error log, or edit active package levels. Use a unique non-secret
 correlation value, since the native log exposes the label. Clearing reports
 which previously observed entries remain and how many new entries appeared.

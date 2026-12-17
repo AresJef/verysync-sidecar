@@ -7,8 +7,8 @@ use managed_fixture::{options, TestResult};
 use serde_json::json;
 use std::time::Duration;
 use verysync_sidecar::{
-    Error, JoinFolderOptions, JoinPeerObservation, ManagedInstance, ShareKey, SharePermission,
-    TargetPath,
+    folders::JoinFolderOptions, folders::JoinPeerObservation, folders::ShareKey,
+    folders::SharePermission, Error, ManagedInstance, TargetPath,
 };
 
 #[tokio::test]
@@ -16,9 +16,17 @@ async fn actual_engine_keys_register_distinct_local_ids_and_preserve_permissions
     let root = tempfile::Builder::new().prefix("vsk-").tempdir()?.keep();
     let mut a = ManagedInstance::start(options(&root.join("first"))?).await?;
     let mut b = ManagedInstance::start(options(&root.join("second"))?).await?;
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     assert_eq!(rw.permission(), &SharePermission::ReadWrite);
     assert_eq!(ro.permission(), &SharePermission::ReadOnly);
     assert_eq!(rw.read_only_key(), &keys.read_only_key);
@@ -34,14 +42,16 @@ async fn actual_engine_keys_register_distinct_local_ids_and_preserve_permissions
     let ro_id = ro.registration_id().clone();
     let first = a
         .client()
-        .join_folder(
+        .folders()
+        .join(
             &JoinFolderOptions::new(rw, TargetPath::local(root.join("original files")))
                 .paused(true),
         )
         .await?;
     let second = b
         .client()
-        .join_folder(
+        .folders()
+        .join(
             &JoinFolderOptions::new(ro, TargetPath::local(root.join("joined files"))).paused(true),
         )
         .await?;
@@ -58,9 +68,19 @@ async fn actual_engine_keys_register_distinct_local_ids_and_preserve_permissions
     assert_eq!(second.configuration.id, ro_id);
     assert!(first.configuration.extra["readWriteSecret"] == keys.read_write_key.expose_secret());
     assert!(second.configuration.extra["readWriteSecret"] == "");
-    let exit = b.shutdown(Duration::from_secs(10)).await?;
+    let exit = b
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced);
-    let exit = a.shutdown(Duration::from_secs(10)).await?;
+    let exit = a
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced);
     std::fs::remove_dir_all(root)?;
     println!(
@@ -78,44 +98,63 @@ async fn rejected_keys_wrong_target_and_duplicate_groups_do_not_register() -> Te
     let invalid = ShareKey::new("synthetic-invalid-sharing-key")?;
     let error = a
         .client()
+        .folders()
         .validate_share_key(&invalid)
         .await
         .err()
         .ok_or("invalid key accepted")?;
     assert!(matches!(error, Error::ShareKeyRejected { .. }));
     assert!(!format!("{error:?} {error}").contains(invalid.expose_secret()));
-    assert!(a.client().folders().await?.is_empty());
-    let keys = a.client().generate_share().await?;
-    let prepared = a.client().validate_share_key(&keys.read_write_key).await?;
+    assert!(a.client().folders().list().await?.is_empty());
+    let keys = a.client().folders().generate_share().await?;
+    let prepared = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
     let options =
         JoinFolderOptions::new(prepared, TargetPath::local(root.join("kept sample"))).paused(true);
-    let wrong = b.client().join_folder(&options).await;
+    let wrong = b.client().folders().join(&options).await;
     assert!(matches!(wrong, Err(Error::IdentityMismatch { .. })));
-    assert!(b.client().folders().await?.is_empty());
-    let saved = a.client().join_folder(&options).await?;
+    assert!(b.client().folders().list().await?.is_empty());
+    let saved = a.client().folders().join(&options).await?;
     assert!(
         saved.submitted_key_matches && saved.read_only_key_matches && saved.read_write_key_matches
     );
-    let fresh = a.client().validate_share_key(&keys.read_only_key).await?;
+    let fresh = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let duplicate =
         JoinFolderOptions::new(fresh, TargetPath::local(root.join("not-created"))).paused(true);
     assert!(matches!(
-        a.client().join_folder(&duplicate).await,
+        a.client().folders().join(&duplicate).await,
         Err(Error::ShareAlreadyConfigured { .. })
     ));
     assert!(matches!(
-        a.client().join_folder(&options).await,
+        a.client().folders().join(&options).await,
         Err(Error::FolderAlreadyExists { .. })
     ));
-    assert_eq!(a.client().folders().await?.len(), 1);
+    assert_eq!(a.client().folders().list().await?.len(), 1);
     assert_eq!(
-        a.client().folder(options.folder_id()).await?.id,
+        a.client().folders().get(options.folder_id()).await?.id,
         saved.configuration.id
     );
     assert!(!root.join("not-created").exists());
-    let exit = b.shutdown(Duration::from_secs(10)).await?;
+    let exit = b
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced);
-    let exit = a.shutdown(Duration::from_secs(10)).await?;
+    let exit = a
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced);
     std::fs::remove_dir_all(root)?;
     println!(
@@ -127,7 +166,7 @@ async fn rejected_keys_wrong_target_and_duplicate_groups_do_not_register() -> Te
 
 #[tokio::test]
 async fn key_registered_folders_receive_real_data_over_private_loopback() -> TestResult {
-    use verysync_sidecar::{Client, RawMethod, RawRequest, RequestEffect};
+    use verysync_sidecar::{raw::RawMethod, raw::RawRequest, raw::RequestEffect, Client};
     async fn raw(
         client: &Client,
         method: RawMethod,
@@ -194,9 +233,17 @@ async fn key_registered_folders_receive_real_data_over_private_loopback() -> Tes
     eprintln!("private share join probe: both actual loopback listeners observed");
     let a_id = a.client().instance().device_id.clone();
     let b_id = b.client().instance().device_id.clone();
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let a_path = root.join("origin files");
     let b_path = root.join("joined files");
     std::fs::create_dir(&a_path)?;
@@ -204,11 +251,13 @@ async fn key_registered_folders_receive_real_data_over_private_loopback() -> Tes
     std::fs::write(a_path.join("sample.bin"), sample)?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(a_path.clone())).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(a_path.clone())).paused(true))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(b_path.clone())).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(b_path.clone())).paused(true))
         .await?;
     for (client, folder, peer_id, peer_address) in [
         (a.client(), &af.configuration, &b_id, &b_addr),
@@ -242,14 +291,17 @@ async fn key_registered_folders_receive_real_data_over_private_loopback() -> Tes
             Some(json!({"devices":devices})),
         )
         .await?;
-        client.resume_folder(&folder.id).await?;
-        assert!(client.folder(&folder.id).await?.extra["devices"]
+        client.folders().set_paused(&folder.id, false).await?;
+        assert!(client.folders().get(&folder.id).await?.extra["devices"]
             .as_array()
             .ok_or("association readback missing")?
             .iter()
             .any(|entry| entry["deviceID"] == peer_id.as_str()));
     }
-    a.client().request_scan(&af.configuration.id).await?;
+    a.client()
+        .folders()
+        .request_scan(&af.configuration.id)
+        .await?;
     eprintln!("private share join probe: direct peer and actual key registrations configured");
     let observed = tokio::time::timeout(Duration::from_secs(40), async {
         loop {
@@ -280,9 +332,19 @@ async fn key_registered_folders_receive_real_data_over_private_loopback() -> Tes
         "private key join probe effects: {}",
         json!({"actual_loopback_listeners":true,"distinct_local_ids":af.configuration.id!=bf.configuration.id,"origin_connected":connected_a,"receiver_connected":connected_b,"actual_received_sample_matches":observed.is_ok()})
     );
-    let exit = b.shutdown(Duration::from_secs(10)).await?;
+    let exit = b
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced);
-    let exit = a.shutdown(Duration::from_secs(10)).await?;
+    let exit = a
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced);
     observed?;
     assert!(connected_a && connected_b);

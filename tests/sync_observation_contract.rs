@@ -1,6 +1,9 @@
 //! Snapshot schema and privacy controls; native effects have a separate target.
 use serde_json::json;
-use verysync_sidecar::{CompletionSnapshot, FolderErrorPage, ListPage, NeedPage, SyncFilePage};
+use verysync_sidecar::{
+    sync::CompletionSnapshot, sync::FolderErrorPage, sync::ListPage, sync::NeedPage,
+    sync::SyncFilePage,
+};
 
 #[test]
 fn completion_percentage_does_not_replace_unknown_remote_or_missing_counters() {
@@ -51,7 +54,7 @@ fn explicit_pages_reject_zero_excessive_or_overflowing_requests() {
 
 #[test]
 fn scan_settings_preserve_fractional_seconds_and_patch_only_explicit_fields() {
-    use verysync_sidecar::{FolderScanConfig, FolderScanPatch};
+    use verysync_sidecar::{folders::FolderScanConfig, folders::FolderScanPatch};
     let config: FolderScanConfig = serde_json::from_value(json!({
         "rescanIntervalS":0,"fsWatcherEnabled":false,"fsWatcherDelayS":1.5,
         "fsWatcherTimeoutS":2,"scanProgressIntervalS":-1,"disableInitialScan":false,
@@ -74,7 +77,7 @@ fn scan_settings_preserve_fractional_seconds_and_patch_only_explicit_fields() {
 
 #[test]
 fn ignore_snapshots_preserve_null_patterns_parse_errors_and_private_directives() {
-    use verysync_sidecar::{IgnorePatterns, IgnoreSnapshot};
+    use verysync_sidecar::{folders::IgnorePatterns, folders::IgnoreSnapshot};
     let empty: IgnoreSnapshot =
         serde_json::from_value(json!({"ignore":null,"expanded":[],"error":null})).unwrap();
     assert!(empty.patterns.is_none());
@@ -110,7 +113,9 @@ fn ignore_snapshots_preserve_null_patterns_parse_errors_and_private_directives()
 
 #[test]
 fn scheduling_preserves_unknown_orders_and_bandwidth_patch_uses_kib_wire_fields() {
-    use verysync_sidecar::{BandwidthPatch, FolderPullOrder, GlobalBandwidthConfig};
+    use verysync_sidecar::{
+        folders::BandwidthPatch, folders::FolderPullOrder, folders::GlobalBandwidthConfig,
+    };
     let order: FolderPullOrder = serde_json::from_value(json!("future-private-order")).unwrap();
     assert!(matches!(order, FolderPullOrder::Unknown(_)));
     assert!(!format!("{order:?}").contains("private"));
@@ -130,7 +135,7 @@ fn scheduling_preserves_unknown_orders_and_bandwidth_patch_uses_kib_wire_fields(
 
 #[test]
 fn selective_tree_and_search_keep_untrusted_names_unknowns_and_missing_flags_fail() {
-    use verysync_sidecar::{SelectiveSearchPage, SelectiveTree};
+    use verysync_sidecar::{folders::SelectiveSearchPage, folders::SelectiveTree};
     let node = json!({"name":"../private-name","isdir":false,"size":15,"selectived":false,"exists":false,"private":"private-value"});
     let tree: SelectiveTree =
         serde_json::from_value(json!({"../private-key":node.clone()})).unwrap();

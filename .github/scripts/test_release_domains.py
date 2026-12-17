@@ -57,6 +57,14 @@ class ReleaseDomains(unittest.TestCase):
         self.git("commit", "-qm", "Synthetic release")
         return self.git("rev-parse", "HEAD")
 
+    def test_external_guides_are_not_compilation_inputs(self):
+        before = compute_release_digest(self.repo, self.commit({"src/lib.rs": ""}))
+        after = compute_release_digest(self.repo, self.commit({
+            "src/lib.rs": "", "docs/public/getting-started.md": "revised",
+        }))
+        self.assertNotEqual(before["input_digest"], after["input_digest"])
+        self.assertEqual(before["resource_input_digest"], after["resource_input_digest"])
+
     def test_complete_site_layouts(self):
         legacy, moved = SITE_LAYOUTS
         client = {"src/client.rs": None, "src/client/mod.rs": (self.repo / "src/client.rs").read_text()}

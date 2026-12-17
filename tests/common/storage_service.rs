@@ -10,7 +10,7 @@ use std::{
     sync::mpsc,
     time::Duration,
 };
-use verysync_sidecar::{StorageEndpoint, StorageProtocol};
+use verysync_sidecar::{sync::StorageEndpoint, sync::StorageProtocol};
 type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct Service {

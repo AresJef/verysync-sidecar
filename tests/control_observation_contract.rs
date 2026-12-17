@@ -8,8 +8,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, DeviceId, Error, EventGapReason, EventOptions, EventStreamItem,
-    FolderId, FolderObservation, FolderObservationPosition, FolderObservationRefresh, FolderState,
+    folders::FolderState, operation::FolderObservation, operation::FolderObservationPosition,
+    operation::FolderObservationRefresh, sync::EventGapReason, sync::EventOptions,
+    sync::EventStreamItem, ApiKey, Client, ConnectOptions, DeviceId, Error, FolderId,
     ManagementEndpoint,
 };
 
@@ -253,7 +254,7 @@ fn options() -> TestResult<EventOptions> {
 
 async fn next(
     observer: &mut FolderObservation,
-) -> TestResult<verysync_sidecar::FolderObservationUpdate> {
+) -> TestResult<verysync_sidecar::operation::FolderObservationUpdate> {
     Ok(observer
         .next_within(WAIT)
         .await?
@@ -279,7 +280,8 @@ async fn updates_during_snapshot_and_a_real_gap_preserve_the_consumed_positions(
     let client = origin.client.clone();
     let initial = tokio::spawn(async move {
         client
-            .observe_folder(&selected, Some(&peer), options().unwrap())
+            .folders()
+            .observe(&selected, Some(&peer), options().unwrap())
             .await
     });
     tokio::time::timeout(WAIT, origin.script.snapshot_started.notified()).await?;
@@ -347,7 +349,8 @@ async fn updates_during_snapshot_and_a_real_gap_preserve_the_consumed_positions(
     let persisted: FolderObservationPosition = serde_json::from_slice(&saved)?;
     let mut resumed = origin
         .client
-        .resume_folder_observation(persisted, options()?)
+        .folders()
+        .resume_observation(persisted, options()?)
         .await?;
     assert!(matches!(next(&mut resumed).await?.item,
         EventStreamItem::Gap(gap) if gap.reason == EventGapReason::ResumedContinuityUnverified));
@@ -378,7 +381,8 @@ async fn cancellation_and_disconnect_do_not_discard_events_or_schedule_writes() 
     let origin = Origin::start().await?;
     let mut observer = origin
         .client
-        .observe_folder(&FolderId::parse(SELECTED)?, None, options()?)
+        .folders()
+        .observe(&FolderId::parse(SELECTED)?, None, options()?)
         .await?;
     origin.script.state.lock().unwrap().hold_folder = true;
     origin.script.record(2, SELECTED, 2);
@@ -436,7 +440,11 @@ async fn cancellation_and_disconnect_do_not_discard_events_or_schedule_writes() 
 async fn resume_rejects_a_different_device_or_unscoped_cursor_before_reads() -> TestResult {
     let origin = Origin::start().await?;
     let id = FolderId::parse(SELECTED)?;
-    let observer = origin.client.observe_folder(&id, None, options()?).await?;
+    let observer = origin
+        .client
+        .folders()
+        .observe(&id, None, options()?)
+        .await?;
     let mut saved = serde_json::to_value(observer.position())?;
     let ordinary = observer.position().cursor().clone();
     observer.close().await?;
@@ -448,14 +456,16 @@ async fn resume_rejects_a_different_device_or_unscoped_cursor_before_reads() -> 
     assert!(matches!(
         origin
             .client
-            .resume_folder_observation(wrong, options()?)
+            .folders()
+            .resume_observation(wrong, options()?)
             .await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert!(matches!(
         origin
             .client
-            .observe_folder(&id, None, options()?.resume_from(ordinary)?)
+            .folders()
+            .observe(&id, None, options()?.resume_from(ordinary)?)
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
@@ -475,7 +485,8 @@ async fn a_queued_event_cannot_replace_the_snapshot_with_another_engine_generati
     let origin = Origin::start().await?;
     let mut observer = origin
         .client
-        .observe_folder(&FolderId::parse(SELECTED)?, None, options()?)
+        .folders()
+        .observe(&FolderId::parse(SELECTED)?, None, options()?)
         .await?;
     assert_eq!(observer.snapshot().status.local_files, Some(1));
     assert_eq!(
@@ -533,7 +544,8 @@ async fn a_queued_event_cannot_replace_the_snapshot_with_another_engine_generati
 
     let mut reopened = origin
         .client
-        .resume_folder_observation(saved, options()?)
+        .folders()
+        .resume_observation(saved, options()?)
         .await?;
     assert_eq!(reopened.position().cursor().last_id, 2);
     assert_eq!(

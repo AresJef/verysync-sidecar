@@ -10,9 +10,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, ControlSubmission, DeviceId, Error, FolderId, FolderPatch,
-    GuiListenAddress, GuiListenerPatch, ManagementEndpoint, SettingsChange, SettingsField,
-    SettingsFieldState as State, SettingsValue,
+    admin::GuiListenAddress, admin::GuiListenerPatch, folders::FolderPatch,
+    operation::ControlSubmission, operation::SettingsChange, operation::SettingsField,
+    operation::SettingsFieldState as State, operation::SettingsValue, ApiKey, Client,
+    ConnectOptions, DeviceId, Error, FolderId, ManagementEndpoint,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -270,7 +271,7 @@ async fn preview_is_read_only_and_commit_preserves_unselected_values() -> TestRe
     let id = FolderId::parse("test-a")?;
     let patch = FolderPatch::default().label(NEW_LABEL);
     let preview = client
-        .preview_settings_changes(&[SettingsChange::Folder {
+        .preview_settings(&[SettingsChange::Folder {
             id: &id,
             patch: &patch,
         }])
@@ -294,7 +295,8 @@ async fn preview_is_read_only_and_commit_preserves_unselected_values() -> TestRe
         assert!(!debug.contains(secret));
     }
     writer
-        .update_folder(&id, &FolderPatch::default().paused(true))
+        .folders()
+        .update(&id, &FolderPatch::default().paused(true))
         .await?;
     let report = client.commit_settings_preview(preview).await;
     assert_eq!(
@@ -322,7 +324,7 @@ async fn a_preexisting_conflict_on_later_target_prevents_every_write() -> TestRe
     let b = FolderId::parse("test-b")?;
     let patch = FolderPatch::default().label(NEW_LABEL).paused(true);
     let preview = client
-        .preview_settings_changes(&[
+        .preview_settings(&[
             SettingsChange::Folder {
                 id: &a,
                 patch: &patch,
@@ -334,7 +336,8 @@ async fn a_preexisting_conflict_on_later_target_prevents_every_write() -> TestRe
         ])
         .await?;
     writer
-        .update_folder(&b, &FolderPatch::default().label("Independent edit"))
+        .folders()
+        .update(&b, &FolderPatch::default().label("Independent edit"))
         .await?;
     let report = client.commit_settings_preview(preview).await;
     assert!(report
@@ -365,7 +368,7 @@ async fn later_unknown_keeps_one_confirmation_and_one_unexecuted_step() -> TestR
         let c = FolderId::parse("test-c")?;
         let patch = FolderPatch::default().label(NEW_LABEL);
         let preview = client
-            .preview_settings_changes(&[
+            .preview_settings(&[
                 SettingsChange::Folder {
                     id: &a,
                     patch: &patch,
@@ -421,7 +424,7 @@ async fn one_acknowledgement_can_have_one_matching_and_one_different_field() -> 
     let b = FolderId::parse("test-b")?;
     let patch = FolderPatch::default().label(NEW_LABEL).paused(true);
     let preview = client
-        .preview_settings_changes(&[
+        .preview_settings(&[
             SettingsChange::Folder {
                 id: &a,
                 patch: &patch,
@@ -449,7 +452,7 @@ async fn independent_writer_can_interleave_between_precondition_and_application(
     let id = FolderId::parse("test-a")?;
     let patch = FolderPatch::default().label(NEW_LABEL);
     let preview = client
-        .preview_settings_changes(&[SettingsChange::Folder {
+        .preview_settings(&[SettingsChange::Folder {
             id: &id,
             patch: &patch,
         }])
@@ -458,7 +461,8 @@ async fn independent_writer_can_interleave_between_precondition_and_application(
     let submit = tokio::spawn(async move { client.commit_settings_preview(preview).await });
     tokio::time::timeout(Duration::from_secs(1), fixture.entered_write.notified()).await?;
     let independent = writer
-        .update_folder(&id, &FolderPatch::default().label("Independent edit"))
+        .folders()
+        .update(&id, &FolderPatch::default().label("Independent edit"))
         .await?;
     assert_eq!(independent.configuration.label, "Independent edit");
     fixture.continue_write.notify_one();
@@ -477,7 +481,7 @@ async fn mismatch_identity_version_or_folder_id_rejects_the_write() -> TestResul
         let id = FolderId::parse("test-a")?;
         let patch = FolderPatch::default().paused(true);
         let preview = client
-            .preview_settings_changes(&[SettingsChange::Folder {
+            .preview_settings(&[SettingsChange::Folder {
                 id: &id,
                 patch: &patch,
             }])
@@ -516,7 +520,7 @@ async fn listener_retains_original_submission_and_reads_back_through_explicit_tr
         let client = fixture.connect(KEY).await?;
         let patch = GuiListenerPatch::default().address(GuiListenAddress::tcp(AFTER)?);
         let preview = client
-            .preview_settings_changes(&[SettingsChange::GuiListener { patch: &patch }])
+            .preview_settings(&[SettingsChange::GuiListener { patch: &patch }])
             .await?;
         assert!(preview.steps()[0].may_interrupt_management());
         assert!(!format!("{preview:?}").contains(AFTER));
@@ -561,7 +565,7 @@ async fn changed_listener_and_different_connection_cannot_dispatch_a_preview() -
     let patch = GuiListenerPatch::default().address(GuiListenAddress::tcp(AFTER)?);
     let input = [SettingsChange::GuiListener { patch: &patch }];
 
-    let preview = client.preview_settings_changes(&input).await?;
+    let preview = client.preview_settings(&input).await?;
     let before = replacement.state.lock().unwrap().requests.len();
     let report = replacement_client.commit_settings_preview(preview).await;
     assert_eq!(report.steps[0].submission, ControlSubmission::NotSubmitted);
@@ -571,13 +575,18 @@ async fn changed_listener_and_different_connection_cannot_dispatch_a_preview() -
     ));
     assert_eq!(before, replacement.state.lock().unwrap().requests.len());
 
-    let preview = client.preview_settings_changes(&input).await?;
+    let preview = client.preview_settings(&input).await?;
     let writer = fixture.connect(WRITER).await?;
     writer
-        .update_gui_listener(
-            &GuiListenerPatch::default().address(GuiListenAddress::tcp("127.0.0.1:44123")?),
+        .admin()
+        .execute_gui_listener_change(
+            client.admin().prepare_gui_listener_change(
+                &GuiListenerPatch::default().address(GuiListenAddress::tcp("127.0.0.1:44123")?),
+            )?,
+            None,
         )
-        .await?;
+        .await
+        .result?;
     let report = client.commit_settings_preview(preview).await;
     assert_eq!(report.steps[0].fields[0].state, State::Conflict);
     assert!(report.steps[0].listener_receipt.is_none());
@@ -595,7 +604,7 @@ async fn a_canceled_clone_waits_outside_the_shared_write_lock() -> TestResult {
     let b = FolderId::parse("test-b")?;
     let patch = FolderPatch::default().label(NEW_LABEL);
     let preview = client
-        .preview_settings_changes(&[SettingsChange::Folder {
+        .preview_settings(&[SettingsChange::Folder {
             id: &a,
             patch: &patch,
         }])
@@ -606,7 +615,7 @@ async fn a_canceled_clone_waits_outside_the_shared_write_lock() -> TestResult {
     let before = fixture.state.lock().unwrap().requests.len();
 
     assert!(
-        tokio::time::timeout(Duration::ZERO, clone.update_folder(&b, &patch))
+        tokio::time::timeout(Duration::ZERO, clone.folders().update(&b, &patch))
             .await
             .is_err()
     );

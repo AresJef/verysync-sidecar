@@ -31,17 +31,17 @@ async fn directory_helpers_preserve_target_encoding_native_spelling_and_private_
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let locations = client.target_directory_locations().await?;
+    let locations = client.admin().target_directory_locations().await?;
     assert_eq!(locations[0].path.to_protocol()?, "/target");
     assert_eq!(locations[0].path.style(), PathStyle::Unix);
     assert!(locations[0].path.local_path().is_none());
     assert_eq!(locations[0].extra["future"], KEY);
     assert!(!format!("{locations:?}").contains(KEY));
-    let entries = client.target_directories(&path).await?;
+    let entries = client.admin().target_directories(&path).await?;
     assert_eq!(entries[0].name, KEY);
     assert_eq!(entries[0].extra["future"], KEY);
     assert!(!format!("{entries:?}").contains(KEY));
-    let created = client.create_target_directory(&path).await?;
+    let created = client.admin().create_target_directory(&path).await?;
     assert_eq!(created.path.to_protocol()?, "/canonical-target");
     assert_eq!(created.native_message, KEY);
     assert_eq!(created.extra["future"], KEY);
@@ -90,7 +90,7 @@ async fn directory_errors_never_become_empty_success_or_retry_after_uncertain_cr
             ScriptedServer::start(vec![version(), identity(), identity(), Reply::json(body)])
                 .await?;
         let client = Client::connect(server.options()?).await?;
-        let e = client.target_directories(&path).await.unwrap_err();
+        let e = client.admin().target_directories(&path).await.unwrap_err();
         assert!(if native_error {
             matches!(e, Error::Api { .. })
         } else {
@@ -109,7 +109,11 @@ async fn directory_errors_never_become_empty_success_or_retry_after_uncertain_cr
             ScriptedServer::start(vec![version(), identity(), identity(), Reply::json(body)])
                 .await?;
         let client = Client::connect(server.options()?).await?;
-        let e = client.create_target_directory(&path).await.unwrap_err();
+        let e = client
+            .admin()
+            .create_target_directory(&path)
+            .await
+            .unwrap_err();
         assert!(matches!(e, Error::MutationOutcomeUnknown { .. }));
         assert!(!format!("{e:?}").contains(KEY));
         assert_eq!(server.finish().await?.len(), 4);
@@ -125,7 +129,7 @@ async fn directory_errors_never_become_empty_success_or_retry_after_uncertain_cr
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
-        client.create_target_directory(&path).await,
+        client.admin().create_target_directory(&path).await,
         Err(Error::MutationOutcomeUnknown { .. })
     ));
     let requests = server.finish().await?;
@@ -149,20 +153,21 @@ async fn directory_helpers_refuse_foreign_path_syntax_and_changed_identity_befor
     let client = Client::connect(server.options()?).await?;
     let wrong = TargetPath::remote(PathStyle::Windows, r"C:\synthetic")?;
     assert!(matches!(
-        client.target_directories(&wrong).await,
+        client.admin().target_directories(&wrong).await,
         Err(Error::InvalidPath { .. })
     ));
     assert!(matches!(
-        client.create_target_directory(&wrong).await,
+        client.admin().create_target_directory(&wrong).await,
         Err(Error::InvalidPath { .. })
     ));
     assert!(client
+        .admin()
         .create_target_directory(&TargetPath::local(""))
         .await
         .is_err());
     let path = TargetPath::remote(PathStyle::Unix, "/synthetic")?;
     assert!(matches!(
-        client.create_target_directory(&path).await,
+        client.admin().create_target_directory(&path).await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert_eq!(server.finish().await?.len(), 3);
@@ -172,7 +177,7 @@ async fn directory_helpers_refuse_foreign_path_syntax_and_changed_identity_befor
 #[tokio::test]
 async fn native_path_browse_preserves_target_paths_private_queries_and_empty_native_result(
 ) -> TestResult {
-    use verysync_sidecar::TargetPathBrowseOptions;
+    use verysync_sidecar::admin::TargetPathBrowseOptions;
     let prefix = TargetPath::remote(PathStyle::Unix, "/synthetic prefix/\u{4e8c} + %2F")?;
     let server = ScriptedServer::start(vec![
         version(),
@@ -187,13 +192,14 @@ async fn native_path_browse_preserves_target_paths_private_queries_and_empty_nat
     let options = TargetPathBrowseOptions::default()
         .current(prefix.clone())
         .filesystem("basic");
-    let paths = client.browse_target_paths(&options).await?;
+    let paths = client.admin().browse_target_paths(&options).await?;
     assert_eq!(paths.paths.len(), 2);
     assert_eq!(paths.paths[0].style(), PathStyle::Unix);
     assert!(paths.paths[0].local_path().is_none());
     assert_eq!(paths.paths[0].to_protocol()?, format!("/target/{KEY}"));
     assert!(!format!("{options:?} {paths:?}").contains(KEY));
     assert!(client
+        .admin()
         .browse_target_paths(&TargetPathBrowseOptions::default())
         .await?
         .paths
@@ -219,12 +225,13 @@ async fn native_path_browse_preserves_target_paths_private_queries_and_empty_nat
 #[tokio::test]
 async fn native_path_browse_guards_style_and_backend_before_io_and_rejects_bad_results(
 ) -> TestResult {
-    use verysync_sidecar::TargetPathBrowseOptions;
+    use verysync_sidecar::admin::TargetPathBrowseOptions;
     let server = ScriptedServer::start(vec![version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
     for backend in [String::new(), "bad\nselector".into(), "x".repeat(129)] {
         assert!(matches!(
             client
+                .admin()
                 .browse_target_paths(&TargetPathBrowseOptions::default().filesystem(backend))
                 .await,
             Err(Error::InvalidConfiguration { .. })
@@ -232,6 +239,7 @@ async fn native_path_browse_guards_style_and_backend_before_io_and_rejects_bad_r
     }
     assert!(matches!(
         client
+            .admin()
             .browse_target_paths(
                 &TargetPathBrowseOptions::default()
                     .current(TargetPath::remote(PathStyle::Windows, "C:\\prefix")?)
@@ -256,6 +264,7 @@ async fn native_path_browse_guards_style_and_backend_before_io_and_rejects_bad_r
         .await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
+            .admin()
             .browse_target_paths(&TargetPathBrowseOptions::default())
             .await
             .expect_err("invalid native paths are not empty successes");
@@ -279,6 +288,7 @@ async fn native_path_browse_guards_style_and_backend_before_io_and_rejects_bad_r
         .await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
+            .admin()
             .browse_target_paths(&TargetPathBrowseOptions::default())
             .await
             .unwrap_err();

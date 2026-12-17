@@ -1,7 +1,10 @@
 //! Observe permissions on files transferred by two owned VerySync instances.
 use super::{configuration_policy_listener, options, TestResult};
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    devices::CreateDeviceOptions, devices::DevicePatch, folders::FolderAdvancedPatch,
+    folders::FolderState, folders::JoinFolderOptions, network::DeviceTransport, *,
+};
 
 #[tokio::test]
 async fn native_receiver_permission_selection_controls_actual_file_modes() -> TestResult {
@@ -25,7 +28,8 @@ async fn native_receiver_permission_selection_controls_actual_file_modes() -> Te
             .addresses(vec![endpoint])
             .allowed_transports(vec![DeviceTransport::Tcp]);
         client
-            .create_device(&CreateDeviceOptions::new(peer.clone()).settings(settings))
+            .devices()
+            .create(&CreateDeviceOptions::new(peer.clone()).settings(settings))
             .await?;
     }
     let samples = [
@@ -52,24 +56,28 @@ async fn native_receiver_permission_selection_controls_actual_file_modes() -> Te
             fs::set_permissions(&source, fs::Permissions::from_mode(*mode))?;
             assert_eq!(fs::metadata(source)?.permissions().mode() & 0o777, *mode);
         }
-        let keys = sender.client().generate_share().await?;
+        let keys = sender.client().folders().generate_share().await?;
         let rw = sender
             .client()
+            .folders()
             .validate_share_key(&keys.read_write_key)
             .await?;
         let receiver_key = receiver
             .client()
+            .folders()
             .validate_share_key(&keys.read_write_key)
             .await?;
         let src = sender
             .client()
-            .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&from)).paused(true))
+            .folders()
+            .join(&JoinFolderOptions::new(rw, TargetPath::local(&from)).paused(true))
             .await?
             .configuration
             .id;
         let dst = receiver
             .client()
-            .join_folder(&JoinFolderOptions::new(receiver_key, TargetPath::local(&to)).paused(true))
+            .folders()
+            .join(&JoinFolderOptions::new(receiver_key, TargetPath::local(&to)).paused(true))
             .await?
             .configuration
             .id;
@@ -78,11 +86,13 @@ async fn native_receiver_permission_selection_controls_actual_file_modes() -> Te
             ("receiver", receiver.client(), &dst, ignore),
         ] {
             let previous = client
-                .folder_advanced_configuration(folder)
+                .folders()
+                .advanced_configuration(folder)
                 .await?
                 .ignore_permissions;
             let reply = client
-                .update_folder_advanced_configuration(
+                .folders()
+                .update_advanced_configuration(
                     folder,
                     &FolderAdvancedPatch::default().ignore_permissions(ignore),
                 )
@@ -96,14 +106,16 @@ async fn native_receiver_permission_selection_controls_actual_file_modes() -> Te
         }
         sender
             .client()
-            .share_folder_with(&src, &receiver_id)
+            .folders()
+            .share_with(&src, &receiver_id)
             .await?;
         receiver
             .client()
-            .share_folder_with(&dst, &sender_id)
+            .folders()
+            .share_with(&dst, &sender_id)
             .await?;
-        sender.client().resume_folder(&src).await?;
-        receiver.client().resume_folder(&dst).await?;
+        sender.client().folders().set_paused(&src, false).await?;
+        receiver.client().folders().set_paused(&dst, false).await?;
         tokio::time::timeout(Duration::from_secs(25), async {
             loop {
                 let first = to.join(samples[0].0);
@@ -112,7 +124,8 @@ async fn native_receiver_permission_selection_controls_actual_file_modes() -> Te
                     && second.is_file()
                     && fs::read(first)? == samples[0].2
                     && fs::read(second)? == samples[1].2
-                    && receiver.client().folder_status(&dst).await?.state == Some(FolderState::Idle)
+                    && receiver.client().folders().status(&dst).await?.state
+                        == Some(FolderState::Idle)
                 {
                     return TestResult::Ok(());
                 }
@@ -136,7 +149,12 @@ async fn native_receiver_permission_selection_controls_actual_file_modes() -> Te
         receiver_id
     );
     for core in [&mut sender, &mut receiver] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     fs::remove_dir_all(root)?;

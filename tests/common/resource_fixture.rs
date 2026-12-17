@@ -1,6 +1,6 @@
 //! Select a native file-manager path resolving to only the task-owned profile.
 use std::path::{Path, PathBuf};
-use verysync_sidecar::{ManagedInstance, ResourcePath, ResourceVolume, TargetPath};
+use verysync_sidecar::{files::ResourcePath, files::ResourceVolume, ManagedInstance, TargetPath};
 type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     #[cfg(windows)]

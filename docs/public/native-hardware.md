@@ -1,7 +1,7 @@
 # Native hardware observations
 
-`native_cpu_hardware()`, `native_memory_hardware()`, `native_block_hardware()`
-and `native_network_hardware()` read the connected program's hardware inventory.
+`admin().native_cpu_hardware()`, `admin().native_memory_hardware()`, `admin().native_block_hardware()`
+and `admin().native_network_hardware()` read the connected program's hardware inventory.
 They use the selected connection, identity checks, deadline and response bound.
 They install no collector, change no device setting, send no report and perform
 no controller filesystem inspection. The fixed core uses ghw v0.13.0; the
@@ -10,8 +10,8 @@ native field formats, while actual platform results require separate evidence.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-let cpu = client.native_cpu_hardware().await?;
-let block = client.native_block_hardware().await?;
+let cpu = client.admin().native_cpu_hardware().await?;
+let block = client.admin().native_block_hardware().await?;
 for disk in block.disks.iter().flatten().flatten() {
     for partition in disk.partitions.iter().flatten().flatten() {
         let target_mount = partition.mount_point()?;

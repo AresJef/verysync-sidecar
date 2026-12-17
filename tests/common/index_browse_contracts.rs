@@ -1,6 +1,8 @@
 //! Native indexed browsing, separate from selective metadata and resource files.
 use super::*;
-use verysync_sidecar::{FolderId, IndexBrowseOptions, PathStyle, SyncFileKind, TargetPath};
+use verysync_sidecar::{
+    sync::IndexBrowseOptions, sync::SyncFileKind, FolderId, PathStyle, TargetPath,
+};
 fn version() -> Reply {
     Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}))
 }
@@ -25,7 +27,8 @@ async fn indexed_browse_preserves_recursive_native_metadata_unknowns_and_exact_q
     let server = ScriptedServer::start(replies).await?;
     let client = Client::connect(server.options()?).await?;
     let folder = FolderId::parse("indexed ?%")?;
-    let tree: verysync_sidecar::IndexTree = client
+    let tree: verysync_sidecar::sync::IndexTree = client
+        .sync()
         .browse_index(&folder, &IndexBrowseOptions::default())
         .await?;
     assert_eq!(tree.entries.len(), 2);
@@ -48,11 +51,13 @@ async fn indexed_browse_preserves_recursive_native_metadata_unknowns_and_exact_q
         .levels(None)
         .directories_only(true);
     assert!(client
+        .sync()
         .browse_index(&folder, &options)
         .await?
         .entries
         .is_empty());
     assert!(client
+        .sync()
         .browse_index(
             &folder,
             &IndexBrowseOptions::default()
@@ -121,6 +126,7 @@ async fn indexed_browse_validates_relative_target_paths_and_folder_before_native
     ] {
         assert!(matches!(
             client
+                .sync()
                 .browse_index(&folder, &IndexBrowseOptions::default().prefix(path))
                 .await,
             Err(Error::InvalidPath { .. })
@@ -128,6 +134,7 @@ async fn indexed_browse_validates_relative_target_paths_and_folder_before_native
     }
     assert!(matches!(
         client
+            .sync()
             .browse_index(&folder, &IndexBrowseOptions::default())
             .await,
         Err(Error::FolderNotFound { .. })
@@ -162,6 +169,7 @@ async fn indexed_browse_keeps_native_errors_and_rejects_malformed_trees_without_
         let client = Client::connect(server.options()?).await?;
         let folder = FolderId::parse("indexed ?%")?;
         let error = client
+            .sync()
             .browse_index(&folder, &IndexBrowseOptions::default())
             .await
             .expect_err("malformed index is not a successful empty tree");

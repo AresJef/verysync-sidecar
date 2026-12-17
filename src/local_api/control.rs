@@ -365,10 +365,10 @@ impl LocalApiClient {
     /// Clones of this client share the lock from the folder check through the request.
     ///
     /// ```no_run
-    /// # async fn example(client: &verysync_sidecar::LocalApiClient,
+    /// # async fn example(client: &verysync_sidecar::local_api::LocalApiClient,
     /// # folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
     /// let receipt = client.request_scan(folder,
-    ///     &verysync_sidecar::SelectiveScope::FolderRoot).await?;
+    ///     &verysync_sidecar::folders::SelectiveScope::FolderRoot).await?;
     /// assert_eq!(receipt.response.status(), 200);
     /// // Observe actual index/events separately; this is an acknowledgement.
     /// # Ok(())

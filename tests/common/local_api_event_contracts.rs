@@ -1,6 +1,10 @@
 //! Separate index-buffer source and shared bounded stream semantics.
 use super::*;
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    local_api::LocalApiClient, local_api::LocalApiConnectOptions, sync::EventCursor,
+    sync::EventFilter, sync::EventGapReason, sync::EventKind, sync::EventOptions,
+    sync::EventSource, sync::EventStreamItem, *,
+};
 fn version() -> Reply {
     Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}))
 }

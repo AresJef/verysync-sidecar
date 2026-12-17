@@ -2,7 +2,12 @@
 use super::managed_fixture::{options, TestResult};
 use sha2::Digest;
 use std::{path::PathBuf, time::Duration};
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    admin::ConfigurationSnapshot, admin::GeneralOptionsPatch, devices::CreateDeviceOptions,
+    devices::DeviceAdvancedPatch, devices::DeviceCompression, devices::DevicePatch,
+    folders::BandwidthPatch, folders::FolderState, folders::JoinFolderOptions,
+    network::DeviceTransport, *,
+};
 struct Receiver {
     core: ManagedInstance,
     folder: FolderId,
@@ -18,27 +23,31 @@ fn credentials(core: &ManagedInstance) -> TestResult<Vec<Vec<u8>>> {
         .collect::<std::io::Result<_>>()?)
 }
 async fn prepare(core: &ManagedInstance) -> TestResult {
-    let transport = core.client().transport_configuration().await?;
+    let transport = core.client().network().transport_configuration().await?;
     assert!(
         !transport.tracker_enabled
             && !transport.relays_enabled
             && !transport.nat_enabled
             && !transport.udp_enabled
     );
-    assert!(
-        core.client()
-            .update_general_options(
+    assert!(core
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::General(
                 &GeneralOptionsPatch::default()
                     .overwrite_remote_device_names_on_connect(false)
                     .disable_system_sleep_on_sync(false)
-            )
-            .await?
-            .requested_fields_match
-    );
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     Ok(())
 }
 async fn same_sections(core: &ManagedInstance, before: &ConfigurationSnapshot) -> TestResult {
-    let after = core.client().configuration().await?;
+    let after = core.client().admin().configuration().await?;
     for section in ["folders", "devices", "gui", "defaults", "ldap"] {
         assert!(
             before.native_document()[section] == after.native_document()[section],
@@ -74,7 +83,8 @@ async fn wait_for_complete_receiver_files(
             let status = receiver
                 .core
                 .client()
-                .folder_status(&receiver.folder)
+                .folders()
+                .status(&receiver.folder)
                 .await?;
             all_complete &= status.state == Some(FolderState::Idle) && status.need_bytes == Some(0);
         }
@@ -102,7 +112,8 @@ async fn verify_held(receivers: &[Receiver], name: &str) -> TestResult {
         let status = receiver
             .core
             .client()
-            .folder_status(&receiver.folder)
+            .folders()
+            .status(&receiver.folder)
             .await?;
         if status.state != Some(FolderState::Syncing) || receiver.path.join(name).try_exists()? {
             return Err("receiver did not remain syncing with an unfinished payload".into());
@@ -165,11 +176,16 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
     prepare(&a).await?;
     let aid = a.client().instance().device_id.clone();
     let akeys = credentials(&a)?;
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)))
         .await?;
     let mut receivers = Vec::new();
     for index in 0..3 {
@@ -185,7 +201,8 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
             (core.client(), &aid, vec!["dynamic".into()]),
         ] {
             client
-                .create_device(
+                .devices()
+                .create(
                     &CreateDeviceOptions::new(peer.clone()).settings(
                         DevicePatch::default()
                             .name("controlled cap peer")
@@ -200,7 +217,7 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                     ),
                 )
                 .await?;
-            let config = client.configuration().await?;
+            let config = client.admin().configuration().await?;
             let row = config.native_document()["devices"]
                 .as_array()
                 .ok_or("native device array required")?
@@ -212,20 +229,23 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
         }
         let ro = core
             .client()
+            .folders()
             .validate_share_key(&keys.read_only_key)
             .await?;
         let path = root.join(format!("received-{index}"));
         let folder = core
             .client()
-            .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&path)).paused(true))
+            .folders()
+            .join(&JoinFolderOptions::new(ro, TargetPath::local(&path)).paused(true))
             .await?
             .configuration
             .id;
         a.client()
-            .share_folder_with(&af.configuration.id, &id)
+            .folders()
+            .share_with(&af.configuration.id, &id)
             .await?;
-        core.client().share_folder_with(&folder, &aid).await?;
-        let before = core.client().configuration().await?;
+        core.client().folders().share_with(&folder, &aid).await?;
+        let before = core.client().admin().configuration().await?;
         let credentials = credentials(&core)?;
         receivers.push(Receiver {
             core,
@@ -236,37 +256,49 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
             before,
         });
     }
-    let before = a.client().configuration().await?;
+    let before = a.client().admin().configuration().await?;
     let mut payloads = Vec::new();
     let mut source_pids = Vec::new();
     let mut all_hashes = std::collections::BTreeSet::new();
     for (phase, selected) in [32768_i64, 65536].into_iter().enumerate() {
         let patch = GeneralOptionsPatch::default().max_concurrent_incoming_request_kib(selected);
         if phase == 1 {
-            let mut snapshot = a.client().configuration().await?;
+            let mut snapshot = a.client().admin().configuration().await?;
             snapshot.set_general_options(&patch)?;
             assert!(
                 a.client()
+                    .admin()
                     .replace_configuration(&snapshot)
                     .await?
                     .requested_fields_match
             );
         } else {
-            assert!(
-                a.client()
-                    .update_general_options(&patch)
-                    .await?
-                    .requested_fields_match
-            );
+            assert!(a
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(&patch),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                )
+                .await?
+                .completion()
+                .eq(&verysync_sidecar::OperationCompletion::Completed));
         }
         println!(
             "native incoming admission phase setup stage: {}",
             serde_json::json!({"selected": selected, "stage": "restart-sender"})
         );
-        a.restart(Duration::from_secs(30)).await?;
+        a.restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
         assert_eq!(a.client().instance().device_id, aid);
         assert_eq!(
             a.client()
+                .admin()
                 .general_options()
                 .await?
                 .max_concurrent_incoming_request_kib,
@@ -284,21 +316,26 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                 receiver
                     .core
                     .client()
-                    .folder(&receiver.folder)
+                    .folders()
+                    .get(&receiver.folder)
                     .await?
                     .paused
             );
         }
-        assert!(
-            a.client()
-                .update_bandwidth_configuration(
+        assert!(a
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Bandwidth(
                     &BandwidthPatch::default()
                         .max_send_kib_per_second(512)
                         .limit_in_lan(true)
-                )
-                .await?
-                .requested_fields_match
-        );
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
         let name = format!("admission-cap-{phase}-二 %.bin");
         let mut bytes = vec![0u8; 96 * 1024 * 1024];
         let mut state =
@@ -329,9 +366,13 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
             "native incoming admission phase setup stage: {}",
             serde_json::json!({"selected": selected, "stage": "scan-and-index-new-file"})
         );
-        a.client().request_scan(&af.configuration.id).await?;
+        a.client()
+            .folders()
+            .request_scan(&af.configuration.id)
+            .await?;
         let indexed = a
             .client()
+            .sync()
             .index_file_info(&af.configuration.id, &TargetPath::local(&name))
             .await?;
         assert_eq!(indexed.global.size, 96 * 1024 * 1024);
@@ -353,7 +394,8 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                             || !receiver
                                 .core
                                 .client()
-                                .resume_folder(&receiver.folder)
+                                .folders()
+                                .set_paused(&receiver.folder, false)
                                 .await?
                                 .requested_fields_match
                         {
@@ -368,7 +410,8 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                             all_syncing &= receiver
                                 .core
                                 .client()
-                                .folder_status(&receiver.folder)
+                                .folders()
+                                .status(&receiver.folder)
                                 .await?
                                 .state
                                 == Some(FolderState::Syncing);
@@ -382,11 +425,13 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                         let status = receiver
                             .core
                             .client()
-                            .folder_status(&receiver.folder)
+                            .folders()
+                            .status(&receiver.folder)
                             .await?;
                         let indexed = receiver
                             .core
                             .client()
+                            .sync()
                             .index_file_info(&receiver.folder, &TargetPath::local(&name))
                             .await?;
                         if status.global_files != Some(phase as u64 + 1)
@@ -406,12 +451,12 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
             let stage = format!("hold_and_snapshot[{index}]");
             let limits = serde_json::json!({"request":10,"inspect":10});
             admission.observe(&stage, limits, async {
-                if !a.client().update_bandwidth_configuration(&BandwidthPatch::default().max_send_kib_per_second(1).limit_in_lan(true)).await?.requested_fields_match {
+                if !a.client().admin().change_preferences(verysync_sidecar::admin::PreferenceChange::Bandwidth(&BandwidthPatch::default().max_send_kib_per_second(1).limit_in_lan(true)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?.completion().eq(&verysync_sidecar::OperationCompletion::Completed) {
                     return Err("sender throttle did not match".into());
                 }
                 tokio::time::sleep(Duration::from_millis(settle_ms)).await;
                 verify_held(&receivers, &name).await?;
-                let profile = a.client().collect_core_support_bundle().await.inspect_err(|_| {
+                let profile = a.client().admin().collect_core_support_bundle().await.inspect_err(|_| {
                     eprintln!("admission support bundle request failed at snapshot {index}");
                 })?;
                 let archive = evidence.join(format!("cap-{selected}-admission-{index}.zip"));
@@ -432,13 +477,18 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
             .observe("release_limit", serde_json::json!({"request":10}), async {
                 if !a
                     .client()
-                    .update_bandwidth_configuration(
-                        &BandwidthPatch::default()
-                            .max_send_kib_per_second(0)
-                            .limit_in_lan(true),
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                            &BandwidthPatch::default()
+                                .max_send_kib_per_second(0)
+                                .limit_in_lan(true),
+                        ),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
                     )
                     .await?
-                    .requested_fields_match
+                    .completion()
+                    .eq(&verysync_sidecar::OperationCompletion::Completed)
                 {
                     return Err("sender limit was not released".into());
                 }
@@ -450,15 +500,23 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                 "restart_sender",
                 serde_json::json!({"restart":30,"request":10}),
                 async {
-                    a.restart(Duration::from_secs(30)).await?;
+                    a.restart(
+                        None,
+                        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+                    )
+                    .await?
+                    .transition
+                    .expect("restart must reach authenticated readiness");
                     if a.client().instance().device_id != aid
                         || source_pids.contains(&a.process_id())
                         || a.client()
+                            .network()
                             .bandwidth_configuration()
                             .await?
                             .max_send_kib_per_second
                             != 0
                         || a.client()
+                            .admin()
                             .general_options()
                             .await?
                             .max_concurrent_incoming_request_kib
@@ -512,7 +570,8 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                 receiver
                     .core
                     .client()
-                    .pause_folder(&receiver.folder)
+                    .folders()
+                    .set_paused(&receiver.folder, true)
                     .await?
                     .requested_fields_match
             );
@@ -528,7 +587,7 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
     assert_eq!(credentials(&a)?, akeys);
     for receiver in &receivers {
         same_sections(&receiver.core, &receiver.before).await?;
-        let after = receiver.core.client().configuration().await?;
+        let after = receiver.core.client().admin().configuration().await?;
         assert!(
             receiver.before.native_document()["options"] == after.native_document()["options"],
             "receiver options changed"
@@ -553,10 +612,13 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
     let started = tokio::time::Instant::now();
     let budget = Duration::from_secs(30);
     let exits = tokio::join!(
-        a.shutdown(budget),
-        r0.core.shutdown(budget),
-        r1.core.shutdown(budget),
-        r2.core.shutdown(budget),
+        a.shutdown(verysync_sidecar::OperationOptions::new(budget)),
+        r0.core
+            .shutdown(verysync_sidecar::OperationOptions::new(budget)),
+        r1.core
+            .shutdown(verysync_sidecar::OperationOptions::new(budget)),
+        r2.core
+            .shutdown(verysync_sidecar::OperationOptions::new(budget)),
     );
     let mut first_error = None;
     for (actor, result) in [
@@ -565,7 +627,7 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
         ("receiver-1", exits.2),
         ("receiver-2", exits.3),
     ] {
-        let receipt: TestResult = match result {
+        let receipt: TestResult = match result.and_then(|report| report.original) {
             Ok(exit) => {
                 println!(
                     "native incoming admission normal-stop receipt: {}",
@@ -674,7 +736,7 @@ async fn diagnose_failure(
     for receiver in receivers {
         let observation = match tokio::time::timeout(
             Duration::from_secs(2),
-            receiver.core.client().folder_status(&receiver.folder),
+            receiver.core.client().folders().status(&receiver.folder),
         )
         .await
         {

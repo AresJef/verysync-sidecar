@@ -15,21 +15,21 @@ operation. Existing data can be overwritten by a restore.
 ```rust,no_run
 # async fn restore(client: &verysync_sidecar::Client,
 # folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{FileVersionRestore, FolderVersioningPolicy, TargetPath};
-let update = client.set_folder_versioning(folder, FolderVersioningPolicy::Simple {
+use verysync_sidecar::{files::FileVersionRestore, files::FolderVersioningPolicy, TargetPath};
+let update = client.files().set_folder_versioning(folder, FolderVersioningPolicy::Simple {
     keep: 2, cleanout_days: 0, cleanup_interval_seconds: 3600,
 }).await?;
 if !update.requested_fields_match {
     return Ok(()); // Inspect the actual configuration before proceeding.
 }
-let history = client.folder_versions(folder, None).await?;
+let history = client.files().folder_versions(folder, None).await?;
 if let Some(versions) = history.0.get("report.txt") {
     if let Some(version) = versions.first() {
         let selection = FileVersionRestore::new(
             TargetPath::local(std::path::Path::new("report.txt")),
             version.version_time.clone(),
         )?;
-        let report = client.restore_file_versions(folder, &[selection]).await?;
+        let report = client.files().restore_file_versions(folder, &[selection]).await?;
         // Inspect report.0 for native per-path errors, then verify actual bytes.
         assert_eq!(report.error_count(), 0);
     }
@@ -72,7 +72,7 @@ existing receiver, newer source and both earlier archives. Native synchronizatio
 can retry independently; a configuration readback is not a callback-completion
 or cancellation receipt.
 
-`set_version_archive_location(folder, &VersionArchiveLocation)` selects either
+`files().set_version_archive_location(folder, &VersionArchiveLocation)` selects either
 `FolderDefault`, `BasicDirectory(TargetPath)`, or an explicit `RemoteUri(Url)`.
 `VersionArchiveLocation::remote_uri(text)` parses a bounded native FTP/SFTP URI
 without performing I/O. It rejects other schemes, missing hosts, fragments and
@@ -240,7 +240,7 @@ future does not establish that a native operation stopped. A failure after POST
 can leave an unknown outcome. A later synchronization can change restored data
 again.
 
-`restore_directory_versions(folder, scope, order)` requests the native
+`files().restore_directory_versions(folder, scope, order)` requests the native
 items-based directory planner with `DirectoryVersionOrder::Newest` or `Oldest`.
 Select one explicit `VersionedDirectory::Path(TargetPath)` or
 `VersionedDirectory::FolderRoot`. The latter uses the observed dot-root spelling;
@@ -270,29 +270,29 @@ isolated instance did not retain an attempted enable. Positive licensed history
 recording, pagination and reset are pending and are not implied by file-version
 restoration.
 
-`audit_history_settings` observes global audit configuration. Call
+`files().audit_history_settings` observes global audit configuration. Call
 `AuditHistorySettings::retention()` to distinguish recording turned off,
 a positive record limit, a zero limit meaning unlimited, and an unrecognized
 native value. A disabled flag takes precedence over the stored limit.
 If the read returns an authorization error, report that you could not read
 the policy and check read access before trying again. These settings describe
 the configuration. Verify actual recording and expiry separately.
-`set_audit_history_settings` submits only the enabled flag and retention ceiling,
+`files().set_audit_history_settings` submits only the enabled flag and retention ceiling,
 then reports actual readback. Zero retention explicitly requests unlimited native
 history. An attempted enable can remain false on a free instance; a successful
-HTTP response does not establish entitlement. `audit_history(page, per_page)`
+HTTP response does not establish entitlement. `files().audit_history(page, per_page)`
 reads one positive numbered page of 1–1000 requested records. Native null, empty
 arrays, reported totals and errors remain distinguishable. Record contents stay
 opaque until their separate licensed schema/effects have been verified. The raw
 request entry point remains available for unmodeled native filters.
 
-`reset_audit_history` deliberately treats native GET `/rest/history/reset` as a
+`files().reset_audit_history` deliberately treats native GET `/rest/history/reset` as a
 mutation. It checks fresh identity, serializes with other writes, requires the
 native error-free response, and never retries. It clears the global audit log,
 independently from version archives. Follow-up totals are a separate observation;
 an empty free-instance reset is not evidence of removing real recorded history.
 
-`reset_audit_history_and_verify` checks the first page before and after the
+`files().reset_audit_history_and_verify` checks the first page before and after the
 request within one deadline. A device that reports an already empty history
 needs no reset. The report preserves the original reply. If the later page
 contains records, check their timestamps and scope before considering another
@@ -300,11 +300,11 @@ reset because new activity can have added them.
 
 ## Whole-folder version inventory
 
-`folder_version_inventory(folder)` reads the distinct `/rest/folder/versions`
+`files().folder_version_inventory(folder)` reads the distinct `/rest/folder/versions`
 endpoint once. It returns the existing `FolderVersionHistory` and
 `ArchivedFileVersion` types for the versioner's whole-folder map, without a
 prefix parameter, SDK recursive traversal, automatic paging or restore.
-`folder_versions(folder, prefix)` keeps its separate `/versions/browse`
+`files().folder_versions(folder, prefix)` keeps its separate `/versions/browse`
 semantics, including descendant-prefix behavior. Neither method substitutes a
 file-manager resource listing or global audit records for archived versions.
 
@@ -324,7 +324,7 @@ not silently return a partial map or select an archive version automatically.
 
 ```no_run
 # async fn versions(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-let inventory = client.folder_version_inventory(folder).await?;
+let inventory = client.files().folder_version_inventory(folder).await?;
 // Explicitly inspect inventory.0 and redact private names/timestamps before logging.
 # let _ = inventory;
 # Ok(()) }
@@ -341,7 +341,7 @@ paging and deletion of licensed global audit records remain deferred.
 [Native test run](https://github.com/AresJef/verysync-sidecar/actions/runs/44998190581)
 
 
-Use `restore_versions_and_verify` when you have the expected length and
+Use `files().restore_versions_and_verify` when you have the expected length and
 SHA-256 of every selected version. Supply one checksum per path and native
 archive timestamp for a file selection. For a directory, supply checksums for
 the complete set of files in the archive inventory under that directory.
@@ -352,7 +352,7 @@ bytes, it leaves them and the archive unchanged. These checks describe the
 selected device. Verify any intended updates on other devices separately.
 
 
-Use `change_versioning_and_verify` to edit the policy, archive location, or
+Use `files().change_versioning_and_verify` to edit the policy, archive location, or
 both in one request. Choose an existing folder or the future-folder template.
 If the selected settings already match, there is no write. Check the
 independent archive inventory for an existing folder when it is available.

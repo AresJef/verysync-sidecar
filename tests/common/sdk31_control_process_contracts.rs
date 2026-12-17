@@ -8,10 +8,11 @@ use std::{
     process::{Child, Command, Stdio},
 };
 use verysync_sidecar::{
-    ControlOperationKind, ControlOperationReceipt, ControlSubmission, DeviceId, GuiListenAddress,
-    GuiListenerPatch, LocalSyncActionRange, LocalSyncJobId, LocalSyncPreviewId,
-    LocalSyncRunReceipt, LocalSyncSelection, LocalSyncWorkflowOptions, OperationCompletion,
-    OperationDispatch, OperationObservation, OperationOptions,
+    admin::GuiListenAddress, admin::GuiListenerPatch, operation::ControlOperationKind,
+    operation::ControlOperationReceipt, operation::ControlSubmission, operation::OperationDispatch,
+    operation::OperationObservation, sync::LocalSyncActionRange, sync::LocalSyncJobId,
+    sync::LocalSyncPreviewId, sync::LocalSyncRunReceipt, sync::LocalSyncSelection,
+    sync::LocalSyncWorkflowOptions, DeviceId, OperationCompletion, OperationOptions,
 };
 
 #[path = "sdk31_process_window.rs"]
@@ -496,7 +497,8 @@ async fn local_sync_actor(
         let receipt = LocalSyncRunReceipt::decode(&bytes)?;
         let client = Client::connect(options).await?;
         let report = client
-            .observe_local_sync_execution(&receipt, LocalSyncWorkflowOptions::new(2, limits()))
+            .local_sync()
+            .observe_execution(&receipt, LocalSyncWorkflowOptions::new(2, limits()))
             .await?;
         let summary = report.operation_summary();
         assert_eq!(summary.dispatch, OperationDispatch::NotApplicable);
@@ -522,7 +524,8 @@ async fn local_sync_actor(
     });
     let client = Client::connect(options).await?;
     let report = client
-        .execute_local_sync_preview(
+        .local_sync()
+        .execute_preview(
             &LocalSyncJobId::parse("job-a")?,
             &LocalSyncPreviewId::parse("preview-a")?,
             &LocalSyncSelection::including(vec![LocalSyncActionRange::single(1)])?,
@@ -610,9 +613,11 @@ async fn sdk31_control_receipt_child() -> TestResult {
 
     assert_eq!(role, "A");
     let client = Client::connect(options).await?;
-    let save = |receipt: ControlOperationReceipt| {
+    let mut save = |receipt: ControlOperationReceipt| -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
+    > {
         let root = root.clone();
-        async move {
+        Box::pin(async move {
             let slot = match receipt.submission() {
                 ControlSubmission::Prepared => "prepared.json",
                 ControlSubmission::PossiblySubmitted => "possible.json",
@@ -627,21 +632,26 @@ async fn sdk31_control_receipt_child() -> TestResult {
                 std::future::pending::<()>().await;
             }
             Ok(())
-        }
+        })
     };
     let acknowledged = if family == "listener" {
         let patch = GuiListenerPatch::default().address(GuiListenAddress::tcp(SELECTED_ADDRESS)?);
-        let operation = client.prepare_gui_listener_change(&patch)?;
+        let operation = client.admin().prepare_gui_listener_change(&patch)?;
         let report = client
-            .execute_gui_listener_change_persisted(operation, save)
+            .admin()
+            .execute_gui_listener_change(operation, Some(&mut save))
             .await;
         report.result?;
         report.receipt
     } else {
         assert_eq!(family, "device");
-        let operation = client.prepare_device_removal(&DeviceId::parse(PEER)?)?;
+        let operation = client.devices().prepare_removal(
+            &DeviceId::parse(PEER)?,
+            verysync_sidecar::devices::DeviceRemovalMode::Direct,
+        )?;
         let report = client
-            .execute_device_removal_persisted(operation, save)
+            .devices()
+            .execute_removal(operation, Some(&mut save))
             .await;
         assert!(report.result?.configuration_absent);
         report.receipt

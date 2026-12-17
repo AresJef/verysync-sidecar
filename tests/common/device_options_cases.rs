@@ -1,5 +1,7 @@
 //! Native additional peer defaults and independent existing-peer configuration.
 use super::*;
+use verysync_sidecar::devices::IntroductionSource;
+use verysync_sidecar::folders::IgnoredFolder;
 
 #[tokio::test]
 async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity_and_data(
@@ -18,7 +20,8 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
     std::fs::write(&sentinel, b"retained native device options")?;
     let existing = core
         .client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(old.clone()).settings(
                 DevicePatch::default()
                     .paused(true)
@@ -27,11 +30,12 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
         )
         .await?
         .configuration;
-    let before = core.client().configuration().await?;
+    let before = core.client().admin().configuration().await?;
     for selected in [true, false] {
         let response = core
             .client()
-            .update_device(
+            .devices()
+            .update(
                 &old,
                 &DevicePatch::default().advanced_configuration(
                     DeviceAdvancedPatch::default().self_classification(selected),
@@ -49,16 +53,26 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
     }
     let default_source = core
         .client()
-        .update_device_defaults(&DevicePatch::default().advanced_configuration(
-            DeviceAdvancedPatch::default().introduced_by(Some(old.clone())),
-        )?)
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::DeviceDefaults(
+                &DevicePatch::default().advanced_configuration(
+                    DeviceAdvancedPatch::default().introduced_by(Some(old.clone())),
+                )?,
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
         .await?;
-    assert!(!default_source.requested_fields_match);
+    assert!(!default_source
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     assert!(matches!(
-        default_source
-            .configuration
-            .advanced_configuration()?
-            .introduced_by,
+        (match &default_source.current {
+            Some(verysync_sidecar::admin::PreferenceReadback::DeviceDefaults(value)) => value,
+            _ => panic!("missing DeviceDefaults readback"),
+        })
+        .advanced_configuration()?
+        .introduced_by,
         Some(IntroductionSource::None)
     ));
     let ignored = IgnoredFolder {
@@ -83,9 +97,24 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
         .paused(true)
         .advanced_configuration(advanced)?;
     let requested = serde_json::to_value(&patch)?;
-    let defaults = core.client().update_device_defaults(&patch).await?;
-    if !defaults.requested_fields_match {
-        let actual = serde_json::to_value(&defaults.configuration)?;
+    let defaults = core
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::DeviceDefaults(&patch),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?;
+    let Some(verysync_sidecar::admin::PreferenceReadback::DeviceDefaults(defaults_settings)) =
+        &defaults.current
+    else {
+        panic!("missing DeviceDefaults readback");
+    };
+    if !defaults
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed)
+    {
+        let actual = serde_json::to_value(defaults_settings)?;
         for (key, value) in requested.as_object().ok_or("device patch absent")? {
             if key == "introducedBy" {
                 println!(
@@ -99,21 +128,21 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
             );
         }
     }
-    assert!(defaults.requested_fields_match);
+    assert!(defaults
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     assert_eq!(
-        defaults
-            .configuration
-            .advanced_configuration()?
-            .num_connections,
+        defaults_settings.advanced_configuration()?.num_connections,
         Some(3)
     );
     assert!(
-        core.client().device(&old).await?.extra == existing.extra,
+        core.client().devices().get(&old).await?.extra == existing.extra,
         "existing peer inherited future defaults"
     );
     let inherited = core
         .client()
-        .create_device(&CreateDeviceOptions::new(new.clone()))
+        .devices()
+        .create(&CreateDeviceOptions::new(new.clone()))
         .await?;
     assert!(inherited.requested_fields_match && inherited.configuration.paused);
     for (key, value) in requested.as_object().ok_or("device patch absent")? {
@@ -124,10 +153,14 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
             );
         }
     }
-    assert_eq!(core.client().ignored_folders(&new).await?.len(), 1);
+    assert_eq!(
+        core.client().folders().ignored_folders(&new).await?.len(),
+        1
+    );
     let introduction = core
         .client()
-        .update_device(
+        .devices()
+        .update(
             &new,
             &DevicePatch::default().advanced_configuration(
                 DeviceAdvancedPatch::default().introduced_by(Some(old.clone())),
@@ -150,14 +183,21 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
         matches!(introduction.configuration.advanced_configuration()?.introduced_by,
         Some(IntroductionSource::Device(ref id)) if id==&old)
     );
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert!(
-        matches!(core.client().device(&new).await?.advanced_configuration()?.introduced_by,
+        matches!(core.client().devices().get(&new).await?.advanced_configuration()?.introduced_by,
         Some(IntroductionSource::Device(ref id)) if id==&old)
     );
     let changed = core
         .client()
-        .update_device(
+        .devices()
+        .update(
             &old,
             &DevicePatch::default().advanced_configuration(
                 DeviceAdvancedPatch::default()
@@ -183,13 +223,14 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
     ));
     assert_eq!(
         core.client()
-            .device(&new)
+            .devices()
+            .get(&new)
             .await?
             .advanced_configuration()?
             .untrusted,
         Some(false)
     );
-    let after = core.client().configuration().await?;
+    let after = core.client().admin().configuration().await?;
     for section in ["folders", "gui", "ldap", "relayServer", "options"] {
         assert!(
             before.native_document()[section] == after.native_document()[section],
@@ -203,22 +244,35 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
     )?;
     assert!(
         core.client()
+            .admin()
             .replace_configuration(&snapshot)
             .await?
             .requested_fields_match
     );
-    let stopped = core.shutdown(Duration::from_secs(10)).await?;
+    let stopped = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(
         stopped.tree_stopped
             && stopped.state_released
             && !stopped.forced
             && stopped.code == Some(0)
     );
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(core.client().instance().device_id, identity);
     assert_eq!(
         core.client()
-            .device_defaults()
+            .devices()
+            .defaults()
             .await?
             .advanced_configuration()?
             .num_connections,
@@ -226,7 +280,8 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
     );
     assert_eq!(
         core.client()
-            .device(&new)
+            .devices()
+            .get(&new)
             .await?
             .advanced_configuration()?
             .num_connections,
@@ -234,18 +289,34 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
     );
     assert_eq!(
         core.client()
-            .device(&old)
+            .devices()
+            .get(&old)
             .await?
             .advanced_configuration()?
             .num_connections,
         Some(2)
     );
     for id in [&old, &new] {
-        assert!(core.client().remove_device(id).await?.configuration_absent);
+        assert!(
+            core.client()
+                .devices()
+                .remove(
+                    id,
+                    verysync_sidecar::devices::DeviceRemovalMode::Direct,
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                )
+                .await?
+                .configuration_absent
+        );
     }
     assert_eq!(std::fs::read(&sentinel)?, b"retained native device options");
     for owned in [&mut core, &mut first, &mut second] {
-        let stopped = owned.shutdown(Duration::from_secs(10)).await?;
+        let stopped = owned
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(
             stopped.tree_stopped
                 && stopped.state_released

@@ -2,7 +2,11 @@
 use super::{configuration_policy_listener, options, TestResult};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path, time::Duration};
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    devices::CreateDeviceOptions, devices::DeviceAdvancedPatch, devices::DevicePatch,
+    folders::CreateFolderOptions, folders::FolderAdvancedPatch, folders::FolderPeerChange,
+    folders::FolderState, folders::FolderType, network::DeviceTransport, *,
+};
 
 fn receive_payloads(path: &Path, sample: &[u8]) -> TestResult<(Vec<[u8; 32]>, bool)> {
     let mut pending = vec![path.to_path_buf()];
@@ -46,13 +50,15 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
     let folder_id = FolderId::parse("903369745331104675")?;
     let send = sender
         .client()
-        .create_folder(
+        .folders()
+        .create(
             &CreateFolderOptions::new(folder_id.clone(), TargetPath::local(&source)).paused(true),
         )
         .await?;
     let receive = receiver
         .client()
-        .create_folder(
+        .folders()
+        .create(
             &CreateFolderOptions::new(folder_id, TargetPath::local(&stored))
                 .paused(true)
                 .advanced_configuration(
@@ -77,13 +83,15 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
             .paused(true);
         assert!(
             client
-                .create_device(&CreateDeviceOptions::new(peer.clone()).settings(peer_options))
+                .devices()
+                .create(&CreateDeviceOptions::new(peer.clone()).settings(peer_options))
                 .await?
                 .requested_fields_match
         );
         assert!(
             client
-                .share_folder_with(directory, peer)
+                .folders()
+                .share_with(directory, peer)
                 .await?
                 .association_present
         );
@@ -91,7 +99,8 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
     let synthetic_password = "private isolated receive-encrypted fixture password";
     let encryption = sender
         .client()
-        .change_folder_peer_and_verify(
+        .folders()
+        .change_peer_and_verify(
             &send.id,
             &receiver_id,
             FolderPeerChange::EncryptionPassword(Some(synthetic_password)),
@@ -111,18 +120,35 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         assert!(
             sender
                 .client()
-                .update_device(&receiver_id, &mark_untrusted)
+                .devices()
+                .update(&receiver_id, &mark_untrusted)
                 .await?
                 .requested_fields_match
         );
         fs::write(source.join(name), &fixture)?;
-        sender.client().resume_folder(&send.id).await?;
-        receiver.client().resume_folder(&receive.id).await?;
-        sender.client().resume_device(&receiver_id).await?;
-        receiver.client().resume_device(&sender_id).await?;
+        sender
+            .client()
+            .folders()
+            .set_paused(&send.id, false)
+            .await?;
+        receiver
+            .client()
+            .folders()
+            .set_paused(&receive.id, false)
+            .await?;
+        sender
+            .client()
+            .devices()
+            .set_paused(&receiver_id, false)
+            .await?;
+        receiver
+            .client()
+            .devices()
+            .set_paused(&sender_id, false)
+            .await?;
         let result = tokio::time::timeout(Duration::from_secs(25), async {
             loop {
-                let status = receiver.client().folder_status(&receive.id).await?;
+                let status = receiver.client().folders().status(&receive.id).await?;
                 let (files, plaintext) = receive_payloads(&stored, sample)?;
                 if status.local_files == Some(1)
                     && status.global_files == Some(1)
@@ -142,7 +168,12 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         assert_eq!(fs::read(source.join(name))?, fixture);
     }
     assert_eq!(fs::read(sentinel)?, b"unrelated caller data");
-    let stop = sender.shutdown(Duration::from_secs(10)).await?;
+    let stop = sender
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(stop.code == Some(0) && stop.tree_stopped && stop.state_released && !stop.forced);
     let mut exact_recovery_after_source_exit = false;
     let mut third_normal_exit = false;
@@ -164,7 +195,8 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         assert_ne!(restorer_id, receiver_id);
         let local = restore
             .client()
-            .create_folder(
+            .folders()
+            .create(
                 &CreateFolderOptions::new(receive.id.clone(), TargetPath::local(&recovered))
                     .paused(true),
             )
@@ -176,14 +208,16 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         assert!(
             restore
                 .client()
-                .create_device(&CreateDeviceOptions::new(receiver_id.clone()).settings(remote))
+                .devices()
+                .create(&CreateDeviceOptions::new(receiver_id.clone()).settings(remote))
                 .await?
                 .requested_fields_match
         );
         assert!(
             restore
                 .client()
-                .share_folder_with(&local.id, &receiver_id)
+                .folders()
+                .share_with(&local.id, &receiver_id)
                 .await?
                 .association_present
         );
@@ -194,21 +228,24 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         assert!(
             receiver
                 .client()
-                .create_device(&CreateDeviceOptions::new(restorer_id.clone()).settings(reciprocal))
+                .devices()
+                .create(&CreateDeviceOptions::new(restorer_id.clone()).settings(reciprocal))
                 .await?
                 .requested_fields_match
         );
         assert!(
             receiver
                 .client()
-                .share_folder_with(&receive.id, &restorer_id)
+                .folders()
+                .share_with(&receive.id, &restorer_id)
                 .await?
                 .association_present
         );
         let wrong_password = "independent incorrect fixture password";
         let configured = restore
             .client()
-            .set_folder_peer_encryption_password(&local.id, &receiver_id, Some(wrong_password))
+            .folders()
+            .set_peer_encryption_password(&local.id, &receiver_id, Some(wrong_password))
             .await?;
         assert!(configured.requested_password_matches);
         assert_eq!(configured.password_is_set, Some(true));
@@ -217,19 +254,32 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         assert!(
             restore
                 .client()
-                .update_device(&receiver_id, &mark_untrusted)
+                .devices()
+                .update(&receiver_id, &mark_untrusted)
                 .await?
                 .requested_fields_match
         );
 
         assert!(!recovered.join(name).exists());
-        restore.client().resume_folder(&local.id).await?;
-        receiver.client().resume_device(&restorer_id).await?;
-        restore.client().resume_device(&receiver_id).await?;
+        restore
+            .client()
+            .folders()
+            .set_paused(&local.id, false)
+            .await?;
+        receiver
+            .client()
+            .devices()
+            .set_paused(&restorer_id, false)
+            .await?;
+        restore
+            .client()
+            .devices()
+            .set_paused(&receiver_id, false)
+            .await?;
         eprintln!("native encrypted phase: wrong password on the fresh restorer");
         if let Ok(result) = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                let log = restore.client().core_log(None).await?;
+                let log = restore.client().admin().core_log(None).await?;
                 for entry in log.messages.into_iter().flatten() {
                     let lower = entry.message.to_ascii_lowercase();
                     if lower.contains("encrypt")
@@ -264,7 +314,7 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
             wrong_password_rejected = result?;
         }
         if !wrong_password_rejected {
-            let log = restore.client().core_log(None).await?;
+            let log = restore.client().admin().core_log(None).await?;
             for entry in log
                 .messages
                 .into_iter()
@@ -291,11 +341,16 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
             !recovered.join(name).exists() && receive_payloads(&recovered, sample)?.0.is_empty();
         assert_eq!(receive_payloads(&stored, sample)?, original_replica);
 
-        restore.client().pause_folder(&local.id).await?;
+        restore
+            .client()
+            .folders()
+            .set_paused(&local.id, true)
+            .await?;
         assert!(
             restore
                 .client()
-                .pause_device(&receiver_id)
+                .devices()
+                .set_paused(&receiver_id, true)
                 .await?
                 .configuration
                 .paused
@@ -303,28 +358,55 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         assert!(
             receiver
                 .client()
-                .pause_device(&restorer_id)
+                .devices()
+                .set_paused(&restorer_id, true)
                 .await?
                 .configuration
                 .paused
         );
         let corrected = restore
             .client()
-            .set_folder_peer_encryption_password(&local.id, &receiver_id, Some(synthetic_password))
+            .folders()
+            .set_peer_encryption_password(&local.id, &receiver_id, Some(synthetic_password))
             .await?;
         assert!(corrected.requested_password_matches && corrected.password_is_set == Some(true));
         eprintln!("native encrypted phase: restart with the corrected password");
-        restore.restart(Duration::from_secs(20)).await?;
+        restore
+            .restart(
+                None,
+                verysync_sidecar::OperationOptions::new(Duration::from_secs(20)),
+            )
+            .await?
+            .transition
+            .expect("restart must reach authenticated readiness");
         restarter_retained_identity = restore.client().instance().device_id == restorer_id;
         assert!(restarter_retained_identity);
-        restore.client().resume_folder(&local.id).await?;
-        receiver.client().resume_device(&restorer_id).await?;
-        restore.client().resume_device(&receiver_id).await?;
+        restore
+            .client()
+            .folders()
+            .set_paused(&local.id, false)
+            .await?;
+        receiver
+            .client()
+            .devices()
+            .set_paused(&restorer_id, false)
+            .await?;
+        restore
+            .client()
+            .devices()
+            .set_paused(&receiver_id, false)
+            .await?;
         if let Ok(checked) = tokio::time::timeout(Duration::from_secs(25), async {
             loop {
                 if recovered.join(name).is_file()
                     && fs::read(recovered.join(name))? == fixture
-                    && restore.client().folder_status(&local.id).await?.need_bytes == Some(0)
+                    && restore
+                        .client()
+                        .folders()
+                        .status(&local.id)
+                        .await?
+                        .need_bytes
+                        == Some(0)
                 {
                     return TestResult::Ok(());
                 }
@@ -337,11 +419,16 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
             exact_recovery_after_source_exit = true;
         }
         ciphertext_preserved = receive_payloads(&stored, sample)? == original_replica;
-        restore.client().pause_folder(&local.id).await?;
+        restore
+            .client()
+            .folders()
+            .set_paused(&local.id, true)
+            .await?;
         assert!(
             restore
                 .client()
-                .pause_device(&receiver_id)
+                .devices()
+                .set_paused(&receiver_id, true)
                 .await?
                 .configuration
                 .paused
@@ -351,29 +438,42 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         assert!(
             restore
                 .client()
-                .update_device(&receiver_id, &clear_untrusted)
+                .devices()
+                .update(&receiver_id, &clear_untrusted)
                 .await?
                 .requested_fields_match
         );
         let cleared = restore
             .client()
-            .set_folder_peer_encryption_password(&local.id, &receiver_id, None)
+            .folders()
+            .set_peer_encryption_password(&local.id, &receiver_id, None)
             .await?;
         password_clear_matches =
             cleared.requested_password_matches && cleared.password_is_set == Some(false);
         assert_eq!(
             restore
                 .client()
-                .folder_peer_encryption_password_is_set(&local.id, &receiver_id)
+                .folders()
+                .peer_encryption_password_is_set(&local.id, &receiver_id)
                 .await?,
             cleared.password_is_set
         );
         assert_eq!(fs::read(recovered.join(name))?, fixture);
-        let stop = restore.shutdown(Duration::from_secs(10)).await?;
+        let stop = restore
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(stop.code == Some(0) && stop.tree_stopped && stop.state_released && !stop.forced);
         third_normal_exit = true;
     }
-    let stop = receiver.shutdown(Duration::from_secs(10)).await?;
+    let stop = receiver
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(stop.code == Some(0) && stop.tree_stopped && stop.state_released && !stop.forced);
     fs::remove_dir_all(root)?;
     println!(

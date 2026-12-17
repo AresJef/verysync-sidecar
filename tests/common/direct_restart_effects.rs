@@ -1,7 +1,7 @@
 //! The native inner-process restart exit and explicit owned relaunch are distinct.
 use super::managed_fixture::{options, TestResult};
 use std::time::Duration;
-use verysync_sidecar::{CreateFolderOptions, FolderId, ManagedInstance, TargetPath};
+use verysync_sidecar::{folders::CreateFolderOptions, FolderId, ManagedInstance, TargetPath};
 
 #[tokio::test]
 async fn actual_native_restart_request_exits_inner_core_and_explicit_relaunch_retains_state(
@@ -25,12 +25,11 @@ async fn actual_native_restart_request_exits_inner_core_and_explicit_relaunch_re
     let folder = FolderId::parse("direct-restart-effect")?;
     owner
         .client()
-        .create_folder(
-            &CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true),
-        )
+        .folders()
+        .create(&CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true))
         .await?;
     let borrowed = owner.client().clone();
-    borrowed.request_restart().await?;
+    borrowed.admin().request_restart().await?;
     let exited = tokio::time::timeout(Duration::from_secs(10), owner.wait_for_exit()).await??;
     assert_eq!(exited.code, Some(3));
     assert!(exited.tree_stopped && exited.state_released && !exited.forced);
@@ -40,17 +39,29 @@ async fn actual_native_restart_request_exits_inner_core_and_explicit_relaunch_re
         std::fs::read(&sentinel)?,
         b"explicit restart retains synthetic data"
     );
-    owner.restart(Duration::from_secs(30)).await?;
+    owner
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
     let after = owner.client().system_status().await?;
     assert_eq!(after.device_id, identity);
     assert_ne!(after.start_time.as_deref(), Some(before.as_str()));
     assert!(after.start_time.is_some());
-    assert!(owner.client().folder(&folder).await?.paused);
+    assert!(owner.client().folders().get(&folder).await?.paused);
     assert_eq!(
         std::fs::read(&sentinel)?,
         b"explicit restart retains synthetic data"
     );
-    let exited = owner.shutdown(Duration::from_secs(10)).await?;
+    let exited = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert_eq!(exited.code, Some(0));
     assert!(exited.tree_stopped && exited.state_released && !exited.forced);
     std::fs::remove_dir_all(root)?;

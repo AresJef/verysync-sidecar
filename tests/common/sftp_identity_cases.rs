@@ -2,8 +2,8 @@
 use super::{execute, options, storage_service, TestResult};
 use std::{path::Path, process::Command, time::Duration};
 use verysync_sidecar::{
-    CreateLocalSyncJob, Error, LocalSyncMode, ManagedInstance, StorageEndpoint, StorageProtocol,
-    TargetPath,
+    sync::CreateLocalSyncJob, sync::LocalSyncMode, sync::StorageEndpoint, sync::StorageProtocol,
+    Error, ManagedInstance, TargetPath,
 };
 
 const WORKER: &str = "VERYSYNC_SYNTHETIC_SFTP_IDENTITY_WORKER";
@@ -93,8 +93,16 @@ async fn worker(root: &Path) -> TestResult {
                 let profile = state.join("profile").join(".ssh");
                 std::fs::create_dir_all(&profile)?;
                 std::fs::write(profile.join("known_hosts"), &policy)?;
-                let probe = core.client().probe_storage_endpoint(&endpoint).await;
-                let browse = core.client().browse_storage_endpoint(&endpoint, "").await;
+                let probe = core
+                    .client()
+                    .local_sync()
+                    .probe_storage_endpoint(&endpoint)
+                    .await;
+                let browse = core
+                    .client()
+                    .local_sync()
+                    .browse_storage_endpoint(&endpoint, "")
+                    .await;
                 let probe_outcome = native_outcome(&probe)?;
                 let browse_outcome = native_outcome(&browse)?;
                 if kind == "matching" {
@@ -110,7 +118,8 @@ async fn worker(root: &Path) -> TestResult {
                     std::fs::write(source.join(&name), &payload)?;
                     let job = core
                         .client()
-                        .create_local_sync_job(
+                        .local_sync()
+                        .create_job(
                             &CreateLocalSyncJob::new(
                                 format!("synthetic {kind} host policy"),
                                 StorageEndpoint::local(TargetPath::local(&source))?,
@@ -123,7 +132,7 @@ async fn worker(root: &Path) -> TestResult {
                     execute(&core, &job.job_id).await?;
                     assert_eq!(std::fs::read(share.join(&name))?, payload);
                     assert_eq!(std::fs::read(source.join(&name))?, payload);
-                    core.client().delete_local_sync_job(&job.job_id).await?;
+                    core.client().local_sync().delete_job(&job.job_id).await?;
                     assert_eq!(std::fs::read(share.join(&name))?, payload);
                     copied = true;
                 }
@@ -146,7 +155,12 @@ async fn worker(root: &Path) -> TestResult {
                 }))
             }
             .await;
-            let exit = core.shutdown(Duration::from_secs(15)).await?;
+            let exit = core
+                .shutdown(verysync_sidecar::OperationOptions::new(
+                    Duration::from_secs(15),
+                ))
+                .await?
+                .original?;
             assert_eq!(exit.code, Some(0));
             assert!(!exit.forced && exit.tree_stopped && exit.state_released);
             let mut record = effect?;

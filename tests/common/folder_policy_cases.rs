@@ -1,5 +1,9 @@
 //! Actual typed native policy selection; platform data effects are separate.
 use super::*;
+use verysync_sidecar::{
+    folders::BlockPullOrder, folders::CopyRangeMethod, folders::ExtendedAttributeFilter,
+    folders::ExtendedAttributeRule, folders::FolderAdvancedPatch, folders::FolderType,
+};
 
 #[tokio::test]
 async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files() -> TestResult {
@@ -14,9 +18,8 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
     std::fs::create_dir(&data)?;
     std::fs::write(data.join("sentinel.bin"), b"retained native policy data")?;
     core.client()
-        .create_folder(
-            &CreateFolderOptions::new(id.clone(), TargetPath::local(data.clone())).paused(true),
-        )
+        .folders()
+        .create(&CreateFolderOptions::new(id.clone(), TargetPath::local(data.clone())).paused(true))
         .await?;
     for kind in [
         FolderType::SendOnly,
@@ -25,7 +28,8 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
     ] {
         let update = core
             .client()
-            .update_folder_advanced_configuration(
+            .folders()
+            .update_advanced_configuration(
                 &id,
                 &FolderAdvancedPatch::default().folder_type(kind.clone()),
             )
@@ -40,7 +44,8 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
     ] {
         let update = core
             .client()
-            .update_folder_advanced_configuration(
+            .folders()
+            .update_advanced_configuration(
                 &id,
                 &FolderAdvancedPatch::default().block_pull_order(order.clone()),
             )
@@ -58,7 +63,8 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
     ] {
         let update = core
             .client()
-            .update_folder_advanced_configuration(
+            .folders()
+            .update_advanced_configuration(
                 &id,
                 &FolderAdvancedPatch::default().copy_range_method(method.clone()),
             )
@@ -79,15 +85,22 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
         .block_pull_order(BlockPullOrder::InOrder)
         .copy_range_method(CopyRangeMethod::All)
         .extended_attribute_filter(filter.clone());
-    assert!(
-        core.client()
-            .update_folder_defaults(&FolderDefaultsPatch::default().advanced_configuration(patch)?)
-            .await?
-            .requested_fields_match
-    );
+    assert!(core
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::FolderDefaults(
+                &FolderDefaultsPatch::default().advanced_configuration(patch)?
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     assert_eq!(
         core.client()
-            .folder_advanced_configuration(&id)
+            .folders()
+            .advanced_configuration(&id)
             .await?
             .folder_type,
         Some(FolderType::SendReceive)
@@ -97,7 +110,8 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
     std::fs::create_dir(&future_path)?;
     let created = core
         .client()
-        .create_folder(
+        .folders()
+        .create(
             &CreateFolderOptions::new(future.clone(), TargetPath::local(future_path)).paused(true),
         )
         .await?;
@@ -107,10 +121,11 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
     let encrypted = FolderId::parse("synthetic-policy-encrypted")?;
     let encrypted_path = root.join("encrypted");
     std::fs::create_dir(&encrypted_path)?;
-    let before = core.client().folder_defaults().await?;
+    let before = core.client().admin().folder_defaults().await?;
     let initial = core
         .client()
-        .create_folder(
+        .folders()
+        .create(
             &CreateFolderOptions::new(encrypted.clone(), TargetPath::local(encrypted_path))
                 .paused(true)
                 .advanced_configuration(
@@ -123,12 +138,13 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
         Some(FolderType::ReceiveEncrypted)
     );
     assert_eq!(
-        serde_json::to_value(&core.client().folder_defaults().await?)?,
+        serde_json::to_value(&core.client().admin().folder_defaults().await?)?,
         serde_json::to_value(before)?
     );
     assert!(
         core.client()
-            .update_folder_advanced_configuration(
+            .folders()
+            .update_advanced_configuration(
                 &encrypted,
                 &FolderAdvancedPatch::default().folder_type(FolderType::ReceiveEncrypted)
             )
@@ -141,7 +157,8 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
     ] {
         assert!(matches!(
             core.client()
-                .update_folder_advanced_configuration(
+                .folders()
+                .update_advanced_configuration(
                     folder,
                     &FolderAdvancedPatch::default().folder_type(kind)
                 )
@@ -149,22 +166,34 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
             Err(Error::InvalidConfiguration { .. })
         ));
     }
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(core.client().instance().device_id, identity);
     assert_eq!(
         core.client()
-            .folder_advanced_configuration(&encrypted)
+            .folders()
+            .advanced_configuration(&encrypted)
             .await?
             .folder_type,
         Some(FolderType::ReceiveEncrypted)
     );
-    let persisted = core.client().folder_advanced_configuration(&future).await?;
+    let persisted = core
+        .client()
+        .folders()
+        .advanced_configuration(&future)
+        .await?;
     assert_eq!(persisted.folder_type, Some(FolderType::SendOnly));
     assert_eq!(persisted.extended_attribute_filter, Some(filter));
     for folder in [&id, &future, &encrypted] {
         assert!(
             core.client()
-                .remove_folder_keep_files(folder)
+                .folders()
+                .remove_keep_files(folder)
                 .await?
                 .configuration_absent
         );
@@ -173,7 +202,12 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
         std::fs::read(data.join("sentinel.bin"))?,
         b"retained native policy data"
     );
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!("native_folder_policy_effects=20 initial_encrypted_registration=true metadata_copy_path_encrypted_transfer_not_claimed=true");
     Ok(())

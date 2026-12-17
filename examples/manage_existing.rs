@@ -2,8 +2,9 @@
 
 use std::path::PathBuf;
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, CreateFolderOptions, DeviceId, FolderId, FolderPatch,
-    ManagementEndpoint, RawMethod, RawRequest, RequestEffect, TargetPath,
+    folders::CreateFolderOptions, folders::FolderPatch, raw::RawMethod, raw::RawRequest,
+    raw::RequestEffect, ApiKey, Client, ConnectOptions, DeviceId, FolderId, ManagementEndpoint,
+    TargetPath,
 };
 
 #[tokio::main]
@@ -57,7 +58,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let report = client.capabilities();
     let created = client
-        .create_folder(
+        .folders()
+        .create(
             &CreateFolderOptions::new(id.clone(), TargetPath::local(path))
                 .label("Example initial label")
                 .paused(true),
@@ -67,7 +69,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("VerySync has a folder registration. It did not report the requested pause. Check the folder before repeating the request.".into());
     }
     let updated = client
-        .update_folder(&id, &FolderPatch::default().label("Example updated label"))
+        .folders()
+        .update(&id, &FolderPatch::default().label("Example updated label"))
         .await?;
     if !updated.requested_fields_match {
         return Err(
@@ -75,15 +78,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     }
-    let resumed = client.resume_folder(&id).await?;
+    let resumed = client.folders().set_paused(&id, false).await?;
     if !resumed.requested_fields_match {
         return Err("The folder did not report that it resumed. Check its current pause setting before trying again.".into());
     }
-    let paused = client.pause_folder(&id).await?;
+    let paused = client.folders().set_paused(&id, true).await?;
     if !paused.requested_fields_match {
         return Err("The folder did not report the requested pause. Check its current pause setting before continuing.".into());
     }
-    let removed = client.remove_folder_keep_files(&id).await?;
+    let removed = client.folders().remove_keep_files(&id).await?;
     if !removed.configuration_absent {
         return Err("The folder is still registered. Check its current registration before requesting removal again.".into());
     }
@@ -95,7 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("The final read showed the registration was removed. The example requested that local files be kept.");
     if matches!(
         report.target_validation,
-        verysync_sidecar::TargetValidation::OutsideNativeEvidence
+        verysync_sidecar::capabilities::TargetValidation::OutsideNativeEvidence
     ) {
         println!("This system or connection is outside the recorded native test coverage.");
     }

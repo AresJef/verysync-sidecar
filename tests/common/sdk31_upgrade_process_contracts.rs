@@ -2,7 +2,7 @@
 
 use super::*;
 use std::process::{Child, Command, Stdio};
-use verysync_sidecar::ManagedLifetime;
+use verysync_sidecar::managed::ManagedLifetime;
 
 #[path = "sdk31_process_window.rs"]
 mod process_window;
@@ -131,9 +131,12 @@ async fn sdk31_upgrade_receipt_child() -> TestResult {
         let case = format!("s31-upgrade-{phase}");
         process_window::begin(&case).await?;
         let receipt = UpgradeReceipt::decode(&std::fs::read(&before)?)?;
-        let current = fixture_settings(&root, proxy)?
-            .observe_current_upgrade_program(&receipt, Duration::from_secs(5))
-            .await?;
+        let current = verysync_sidecar::managed::observe_current_upgrade_program(
+            &fixture_settings(&root, proxy)?,
+            &receipt,
+            Duration::from_secs(5),
+        )
+        .await?;
         assert_eq!(receipt.dispatch(), UpgradeDispatch::Preparing);
         let request = receipt.request_evidence(UpgradeCheckpointStage::BeforeUpload);
         assert_eq!(request.dispatch, OperationDispatch::PossiblyDispatched);
@@ -316,7 +319,7 @@ async fn sdk31_native_upgrade_reopen_after_three_real_initiator_exits() -> TestR
                 return Err("the fixture native process exited before the selected cleanup".into());
             }
             // The witness owns this setup and stops it explicitly outside B's interval.
-            settings.connect_existing().await?.request_shutdown().await?;
+            settings.connect_existing().await?.admin().request_shutdown().await?;
         }
         tokio::time::timeout(Duration::from_secs(20), async {
             while !original.exited()? || !exact_program_pids(&program).await?.is_empty() {
@@ -380,6 +383,7 @@ async fn sdk31_native_upgrade_reopen_after_three_real_initiator_exits() -> TestR
                 settings
                     .connect_existing()
                     .await?
+                    .admin()
                     .request_shutdown()
                     .await?;
                 tokio::time::timeout(Duration::from_secs(20), async {

@@ -1,7 +1,7 @@
 //! Native signed configuration domain; negative runtime effects remain separate.
 use super::managed_fixture::{options, TestResult};
 use std::time::Duration;
-use verysync_sidecar::*;
+use verysync_sidecar::{admin::GeneralOptionsPatch, *};
 
 #[tokio::test]
 async fn native_general_signed_integer_domains_survive_partial_full_saves_and_restart() -> TestResult
@@ -16,8 +16,8 @@ async fn native_general_signed_integer_domains_survive_partial_full_saves_and_re
     )?;
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     let identity = core.client().instance().device_id.clone();
-    let before = core.client().configuration().await?;
-    let original = core.client().general_options().await?;
+    let before = core.client().admin().configuration().await?;
+    let original = core.client().admin().general_options().await?;
     let protected = ["key.pem", "cert.pem"];
     let original_credentials = protected
         .iter()
@@ -38,33 +38,57 @@ async fn native_general_signed_integer_domains_survive_partial_full_saves_and_re
             .temp_index_min_blocks(selected)
             .traffic_class(selected);
         if phase == 1 {
-            let mut snapshot = core.client().configuration().await?;
+            let mut snapshot = core.client().admin().configuration().await?;
             snapshot.set_general_options(&patch)?;
             assert!(
                 core.client()
+                    .admin()
                     .replace_configuration(&snapshot)
                     .await?
                     .requested_fields_match
             );
         } else {
-            let receipt = core.client().update_general_options(&patch).await?;
+            let receipt = core
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(&patch),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?;
+            let Some(verysync_sidecar::admin::PreferenceReadback::General(receipt_settings)) =
+                &receipt.current
+            else {
+                panic!("missing General readback");
+            };
             println!(
                 "native general domain save diagnostic: {}",
                 serde_json::json!({
-                    "requested":selected,"requested_fields_match":receipt.requested_fields_match,
-                    "keepTemporariesH":receipt.configuration.keep_temporaries_hours,
-                    "maxFolderConcurrency":receipt.configuration.max_folder_concurrency,
-                    "maxDialConcurrent":receipt.configuration.max_dial_concurrent,
-                    "tempIndexMinBlocks":receipt.configuration.temp_index_min_blocks,
-                    "trafficClass":receipt.configuration.traffic_class
+                    "requested":selected,"requested_fields_match":receipt.completion().eq(&verysync_sidecar::OperationCompletion::Completed),
+                    "keepTemporariesH":receipt_settings.keep_temporaries_hours,
+                    "maxFolderConcurrency":receipt_settings.max_folder_concurrency,
+                    "maxDialConcurrent":receipt_settings.max_dial_concurrent,
+                    "tempIndexMinBlocks":receipt_settings.temp_index_min_blocks,
+                    "trafficClass":receipt_settings.traffic_class
                 })
             );
             // The fixed native configuration normalizes tempIndexMinBlocks=0
             // to 2 immediately; retain its exact mismatch instead of hiding it.
-            assert_eq!(receipt.requested_fields_match, selected != 0);
+            assert_eq!(
+                receipt
+                    .completion()
+                    .eq(&verysync_sidecar::OperationCompletion::Completed),
+                selected != 0
+            );
         }
-        core.restart(Duration::from_secs(30)).await?;
-        let read = core.client().general_options().await?;
+        core.restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
+        let read = core.client().admin().general_options().await?;
         assert_eq!(
             (
                 read.keep_temporaries_hours,
@@ -81,7 +105,7 @@ async fn native_general_signed_integer_domains_survive_partial_full_saves_and_re
                 Some(selected)
             )
         );
-        let actual = core.client().configuration().await?;
+        let actual = core.client().admin().configuration().await?;
         for (section, value) in before
             .native_document()
             .as_object()
@@ -130,15 +154,31 @@ async fn native_general_signed_integer_domains_survive_partial_full_saves_and_re
                 .traffic_class
                 .ok_or("fixed baseline traffic-class selection absent")?,
         );
+    assert!(core
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::General(&restore),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert!(
-        core.client()
-            .update_general_options(&restore)
-            .await?
-            .requested_fields_match
-    );
-    core.restart(Duration::from_secs(30)).await?;
-    assert!(
-        before.native_document() == core.client().configuration().await?.native_document(),
+        before.native_document()
+            == core
+                .client()
+                .admin()
+                .configuration()
+                .await?
+                .native_document(),
         "original configuration not restored"
     );
     for (path, bytes) in protected.iter().zip(original_credentials) {
@@ -151,7 +191,12 @@ async fn native_general_signed_integer_domains_survive_partial_full_saves_and_re
         std::fs::read(root.join("caller-sentinel"))?,
         b"signed general option caller data"
     );
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("native general signed-domain cleanup evidence: actual_original_configuration_identity_credentials_sentinel_retained=true actual_normal_owned_tree_and_state_exit=true negative_runtime_effects_not_inferred=true");

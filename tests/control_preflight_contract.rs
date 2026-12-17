@@ -10,10 +10,12 @@ use tokio::{
     task::JoinHandle,
 };
 use verysync_sidecar::{
-    ApiKey, BuildVariant, Client, ConnectOptions, Error, FolderId, ListPage, LocalApiClient,
-    LocalApiConnectOptions, ManagementEndpoint, PinnedVersion, PreflightLicense,
-    PreflightReadAccess, PreflightReads, ProgramArchitecture, ProgramOs, ProgramTarget,
-    UpgradePreflightSource, UpgradeSourceEvidence, VersionCompatibility, VersionPolicy,
+    capabilities::PreflightLicense, capabilities::PreflightReadAccess,
+    capabilities::PreflightReads, capabilities::UpgradePreflightSource,
+    capabilities::UpgradeSourceEvidence, local_api::LocalApiClient,
+    local_api::LocalApiConnectOptions, releases::BuildVariant, releases::ProgramArchitecture,
+    releases::ProgramOs, sync::ListPage, ApiKey, Client, ConnectOptions, Error, FolderId,
+    ManagementEndpoint, PinnedVersion, ProgramTarget, VersionCompatibility, VersionPolicy,
 };
 
 const DEVICE: &str = "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA";
@@ -138,7 +140,10 @@ async fn static_preflight_has_no_wire_effect_and_scopes_windows_arm64_archive_ga
     )
     .await;
     let gui = native.gui().await;
-    let static_gui = gui.preflight_gui_listener(PreflightReads::None).await;
+    let static_gui = gui
+        .admin()
+        .preflight_gui_listener(PreflightReads::None)
+        .await;
     assert_eq!(static_gui.version, VersionCompatibility::ValidatedBaseline);
     assert!(static_gui.observation.is_none());
     assert_eq!(static_gui.device_id(), &gui.instance().device_id);
@@ -146,6 +151,7 @@ async fn static_preflight_has_no_wire_effect_and_scopes_windows_arm64_archive_ga
     assert!(!ordinary_debug.contains(DEVICE));
     assert!(!ordinary_debug.contains(KEY));
     let provider = gui
+        .upgrades()
         .preflight_upgrade(UpgradePreflightSource::ServerProvider, PreflightReads::None)
         .await
         .unwrap();
@@ -164,6 +170,7 @@ async fn static_preflight_has_no_wire_effect_and_scopes_windows_arm64_archive_ga
         BuildVariant::Standard,
     );
     let fixed = gui
+        .upgrades()
         .preflight_upgrade(
             UpgradePreflightSource::FixedArchive {
                 version: &pinned,
@@ -181,6 +188,7 @@ async fn static_preflight_has_no_wire_effect_and_scopes_windows_arm64_archive_ga
         }
     ));
     let url = gui
+        .upgrades()
         .preflight_upgrade(UpgradePreflightSource::ExplicitUrl, PreflightReads::None)
         .await
         .unwrap();
@@ -200,6 +208,7 @@ async fn static_preflight_has_no_wire_effect_and_scopes_windows_arm64_archive_ga
     .await;
     let gui = unknown.gui().await;
     let report = gui
+        .upgrades()
         .preflight_upgrade(UpgradePreflightSource::ServerProvider, PreflightReads::None)
         .await
         .unwrap();
@@ -457,6 +466,7 @@ async fn gui_preflight_reports_a_refused_read_without_inferring_entitlement() {
     let witness = Witness::start(true, script).await;
     let gui = witness.gui().await;
     let observed = gui
+        .admin()
         .preflight_gui_listener(PreflightReads::SelectedOperation)
         .await
         .observation
@@ -475,6 +485,7 @@ async fn gui_preflight_reports_a_refused_read_without_inferring_entitlement() {
     let witness = Witness::start(true, script).await;
     let gui = witness.gui().await;
     let observed = gui
+        .admin()
         .preflight_gui_listener(PreflightReads::SelectedOperation)
         .await
         .observation
@@ -513,6 +524,7 @@ async fn provider_read_does_not_trigger_upgrade_and_retains_observed_release_or_
         let witness = Witness::start(true, script).await;
         let gui = witness.gui().await;
         let report = gui
+            .upgrades()
             .preflight_upgrade(
                 UpgradePreflightSource::ServerProvider,
                 PreflightReads::SelectedOperation,
@@ -548,7 +560,7 @@ async fn provider_read_does_not_trigger_upgrade_and_retains_observed_release_or_
 
 #[tokio::test]
 async fn general_preflight_distinguishes_observed_identity_from_recorded_risks() {
-    use verysync_sidecar::AdvisoryStatus::{Observed, StaticRisk, Unverified};
+    use verysync_sidecar::capabilities::AdvisoryStatus::{Observed, StaticRisk, Unverified};
     for reads in [PreflightReads::None, PreflightReads::SelectedOperation] {
         let mut script = gui_handshake();
         if reads == PreflightReads::SelectedOperation {

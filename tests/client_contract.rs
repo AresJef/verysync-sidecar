@@ -8,7 +8,8 @@ use verysync_sidecar::{
 #[test]
 fn capabilities_catalog_keeps_planned_work_separate_from_verified_interfaces() {
     use verysync_sidecar::{
-        library_capabilities, Capability, ImplementationStatus, VerificationStatus,
+        capabilities::library_capabilities, capabilities::Capability,
+        capabilities::ImplementationStatus, capabilities::VerificationStatus,
     };
     let catalog = library_capabilities();
     let runtime = catalog
@@ -35,7 +36,8 @@ fn capabilities_catalog_keeps_planned_work_separate_from_verified_interfaces() {
 #[test]
 fn capabilities_catalog_records_native_peer_encryption_and_introduction() {
     use verysync_sidecar::{
-        library_capabilities, Capability, ImplementationStatus, VerificationStatus,
+        capabilities::library_capabilities, capabilities::Capability,
+        capabilities::ImplementationStatus, capabilities::VerificationStatus,
     };
 
     for (capability, effect) in [
@@ -88,7 +90,7 @@ fn connection_without_a_tokio_runtime_returns_an_error() -> Result<(), Box<dyn s
 #[test]
 fn raw_request_requires_structured_paths_and_protects_connection_headers(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use verysync_sidecar::{RawMethod, RawRequest, RequestEffect};
+    use verysync_sidecar::{raw::RawMethod, raw::RawRequest, raw::RequestEffect};
     let request = RawRequest::new(
         RawMethod::Get,
         ["rest", "system", "version"],
@@ -276,7 +278,7 @@ fn path_rejects_unpaired_native_surrogates_without_replacement() {
 
 #[test]
 fn resource_paths_use_explicit_target_syntax_without_native_or_url_traversal() {
-    use verysync_sidecar::{ResourcePath, ResourceVolumeId};
+    use verysync_sidecar::{files::ResourcePath, files::ResourceVolumeId};
     let id = ResourceVolumeId::parse("synthetic-volume").unwrap();
     for value in ["../x", "x/../y", "x/./y", "/rooted", "x//y", "x/"] {
         assert!(ResourcePath::relative(
@@ -328,7 +330,7 @@ fn resource_paths_use_explicit_target_syntax_without_native_or_url_traversal() {
 
 #[test]
 fn finite_resource_byte_ranges_preserve_offsets_and_refuse_overflow_or_reversal() {
-    use verysync_sidecar::ResourceByteRange;
+    use verysync_sidecar::files::ResourceByteRange;
     for (first, last) in [(0, 0), (10, 19), (u64::MAX - 2, u64::MAX - 1)] {
         let range = ResourceByteRange::new(first, last).unwrap();
         assert_eq!(range.first(), first);

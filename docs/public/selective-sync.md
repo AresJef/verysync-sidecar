@@ -6,7 +6,7 @@ explicitly when you want those files. If a selection is cancelled, check the
 destination for already received files. Verify the selected files after they
 appear on disk.
 
-`browse_selective` reads one actual tree for an exact configured folder. Choose
+`folders().browse_selective` reads one actual tree for an exact configured folder. Choose
 `SelectiveScope::FolderRoot` or an explicit target-relative file/directory path.
 `SelectiveBrowseOptions` defaults to one level and bounds depth to 1..=32.
 Directory filtering is sent only when enabled: the fixed engine treats the
@@ -20,7 +20,7 @@ than fabricated false values. Returned names and paths are untrusted index
 data; the SDK never joins them to a native path or uses them for file operations.
 Debug omits keys, names, cursor values and unknown metadata.
 
-`search_selective` reads one explicit `SelectiveSearchPage`, distinct from the
+`folders().search_selective` reads one explicit `SelectiveSearchPage`, distinct from the
 tree format. `SelectiveSearchOptions` defaults to 100 requested results, allows
 1..=1000, bounds search text/cursor size and preserves exact values. The caller
 can send the returned opaque cursor in `after_cursor`; no host path conversion
@@ -31,16 +31,16 @@ changed-identity errors do not become empty trees/pages.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{SelectiveBrowseOptions, SelectiveScope, SelectiveSearchOptions};
-let tree = client.browse_selective(folder,
+use verysync_sidecar::{folders::SelectiveBrowseOptions, folders::SelectiveScope, folders::SelectiveSearchOptions};
+let tree = client.folders().browse_selective(folder,
     &SelectiveBrowseOptions::new(SelectiveScope::FolderRoot).levels(2)).await?;
-let page = client.search_selective(folder,
+let page = client.folders().search_selective(folder,
     &SelectiveSearchOptions::new("sample")?.limit(20)).await?;
 # let _ = (tree, page);
 # Ok(()) }
 ```
 
-`folder_selective_configuration` and `set_folder_selective_enabled` expose only
+`folders().selective_configuration` and `folders().set_selective_enabled` expose only
 the mode flag and its actual readback. Enabling selective mode can leave files
 unselected; it neither grants a Pro entitlement nor requests file selection.
 Disabling it restores ordinary folder synchronization policy. Native tests
@@ -48,13 +48,13 @@ explicitly restart the owned core after restoring that mode, then verify all
 three complete source/destination samples. Readback alone does not establish
 hot application, downloaded content or peer completion.
 
-`request_selection` sends an explicit `SelectiveAction::Select`, `Deselect` or
+`folders().request_selection` sends an explicit `SelectiveAction::Select`, `Deselect` or
 `RemoveFromAll`. The latter is a distinct potentially destructive intent that
 sends `selected=false&removefromall=true`. It can affect other nodes; never
 infer retained files from an acknowledgement. Mutations recheck identity and
 configured scope, share the Client clone lock and are never retried.
 
-`set_selective_path_and_verify` checks the requested path's selection after
+`folders().set_selective_path_and_verify` checks the requested path's selection after
 one change. Its local availability field is the core's report at that moment.
 Check the intended recipient's file when you need to verify the delivered
 bytes.

@@ -1,19 +1,26 @@
 //! Native default inheritance with real selected-archive browsing and restore.
 use super::*;
+use verysync_sidecar::folders::FolderConfig;
+use verysync_sidecar::{
+    files::FileVersionRestore, files::FolderVersioningPolicy, files::VersionArchiveLocation,
+    files::VersioningTarget,
+};
 
 async fn join(
     core: &ManagedInstance,
     path: &std::path::Path,
     paused: bool,
 ) -> verysync_sidecar::Result<FolderConfig> {
-    let share = core.client().generate_share().await?;
+    let share = core.client().folders().generate_share().await?;
     let prepared = core
         .client()
+        .folders()
         .validate_share_key(&share.read_write_key)
         .await?;
     Ok(core
         .client()
-        .join_folder(&JoinFolderOptions::new(prepared, TargetPath::local(path)).paused(paused))
+        .folders()
+        .join(&JoinFolderOptions::new(prepared, TargetPath::local(path)).paused(paused))
         .await?
         .configuration)
 }
@@ -35,7 +42,7 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
         std::fs::create_dir(path)?;
     }
     let old = join(&core, &old_path, true).await?;
-    let old_policy = core.client().folder_versioning(&old.id).await?;
+    let old_policy = core.client().files().folder_versioning(&old.id).await?;
     let policy = FolderVersioningPolicy::Simple {
         keep: 2,
         cleanout_days: 0,
@@ -45,6 +52,7 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
     for expected_write in [true, false] {
         let report = core
             .client()
+            .files()
             .change_versioning_and_verify(
                 VersioningTarget::FutureFolders,
                 Some(&policy),
@@ -62,13 +70,16 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
         assert!(report.archive.is_none());
     }
     println!("native_versioner_template original_and_exact_readback=true repeat_zero=true");
-    assert_eq!(core.client().folder_versioning(&old.id).await?, old_policy);
+    assert_eq!(
+        core.client().files().folder_versioning(&old.id).await?,
+        old_policy
+    );
     std::fs::write(
         fresh_path.join("versioned.txt"),
         b"current synthetic contents",
     )?;
     let fresh = join(&core, &fresh_path, false).await?;
-    let inherited = core.client().folder_versioning(&fresh.id).await?;
+    let inherited = core.client().files().folder_versioning(&fresh.id).await?;
     assert_eq!(inherited.kind, "simple");
     assert_eq!(inherited.params["keep"], "2");
     assert_eq!(
@@ -77,7 +88,7 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
     );
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let state = core.client().folder_status(&fresh.id).await?;
+            let state = core.client().folders().status(&fresh.id).await?;
             if state.state == Some(FolderState::Idle) && state.local_files == Some(1) {
                 return Ok::<_, Error>(());
             }
@@ -99,12 +110,17 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
         ignored_default.join("unselected~20000101-000000.bin"),
         b"unselected default archive bytes",
     )?;
-    let versions = core.client().folder_versions(&fresh.id, None).await?;
+    let versions = core
+        .client()
+        .files()
+        .folder_versions(&fresh.id, None)
+        .await?;
     assert!(versions.0.contains_key("versioned.txt"));
     assert!(!versions.0.contains_key("unselected.bin"));
     let stamp = versions.0["versioned.txt"][0].version_time.clone();
     let restored = core
         .client()
+        .files()
         .restore_file_versions(
             &fresh.id,
             &[FileVersionRestore::new(
@@ -120,22 +136,24 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
     );
     assert!(
         core.client()
-            .set_folder_default_archive_location(&VersionArchiveLocation::FolderDefault)
+            .folders()
+            .set_default_archive_location(&VersionArchiveLocation::FolderDefault)
             .await?
             .requested_fields_match
     );
     assert_eq!(
         core.client()
+            .files()
             .folder_versioning(&fresh.id)
             .await?
             .filesystem_path,
         inherited.filesystem_path
     );
     let later = join(&core, &later_path, true).await?;
-    let later_policy = core.client().folder_versioning(&later.id).await?;
+    let later_policy = core.client().files().folder_versioning(&later.id).await?;
     assert_eq!(later_policy.kind, "simple");
     assert_eq!(later_policy.filesystem_path, "");
-    let mut snapshot = core.client().configuration().await?;
+    let mut snapshot = core.client().admin().configuration().await?;
     snapshot.set_folder_default_versioning(FolderVersioningPolicy::Disabled)?;
     let future_archive = root.join("snapshot future archive");
     snapshot.set_folder_default_archive_location(&VersionArchiveLocation::BasicDirectory(
@@ -156,7 +174,11 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
     old_document["versioning"]["params"] = native_default_params.clone();
     let mut normalized_old_policy = old_policy.clone();
     normalized_old_policy.params = serde_json::from_value(native_default_params)?;
-    let saved = core.client().replace_configuration(&snapshot).await?;
+    let saved = core
+        .client()
+        .admin()
+        .replace_configuration(&snapshot)
+        .await?;
     // Complete native decoding fills these previously empty inactive parameters.
     // The exact full-document mismatch must remain visible to the caller.
     assert!(!saved.requested_fields_match);
@@ -164,24 +186,31 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
         saved.configuration.native_document() == &expected_normalized,
         "native full save differed beyond the verified inactive-parameter normalization"
     );
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(core.client().instance().device_id, identity);
-    let template = core.client().folder_default_versioning().await?;
+    let template = core.client().folders().default_versioning().await?;
     assert_eq!(template.kind, "");
     assert_eq!(
         template.filesystem_path,
         future_archive.to_str().ok_or("synthetic path not UTF8")?
     );
     assert_eq!(
-        core.client().folder_versioning(&old.id).await?,
+        core.client().files().folder_versioning(&old.id).await?,
         normalized_old_policy
     );
     assert_eq!(
-        core.client().folder_versioning(&later.id).await?,
+        core.client().files().folder_versioning(&later.id).await?,
         later_policy
     );
     assert_eq!(
         core.client()
+            .files()
             .folder_versioning(&fresh.id)
             .await?
             .filesystem_path,
@@ -191,7 +220,8 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
     for folder in [&old.id, &fresh.id, &later.id] {
         assert!(
             core.client()
-                .remove_folder_keep_files(folder)
+                .folders()
+                .remove_keep_files(folder)
                 .await?
                 .configuration_absent
         );
@@ -200,7 +230,12 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
         std::fs::read(fresh_path.join("versioned.txt"))?,
         b"selected synthetic archived bytes"
     );
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!("native_default_versioning_effects=18 actual_archive_selection_and_restore=true remotely_generated_fixture_versions_not_claimed=true");
     Ok(())

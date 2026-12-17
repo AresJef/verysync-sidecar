@@ -70,8 +70,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => println!("VerySync did not report its running time."),
     }
     if let Some(folder) = folder {
-        use verysync_sidecar::FolderState;
-        let status = client.folder_status(&folder).await?;
+        use verysync_sidecar::folders::FolderState;
+        let status = client.folders().status(&folder).await?;
         let activity = match status.state {
             Some(FolderState::Idle) => "VerySync reports the folder is idle.",
             Some(FolderState::Scanning) => "VerySync is scanning the folder.",

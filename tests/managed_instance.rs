@@ -4,8 +4,8 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::Duration;
 use verysync_sidecar::{
-    DeviceId, Error, LocalProgram, ManagedInstance, ManagedOptions, ManagementEndpoint,
-    OperationCompletion, OperationOptions, RawMethod, RawRequest, RequestEffect,
+    raw::RawMethod, raw::RawRequest, raw::RequestEffect, DeviceId, Error, LocalProgram,
+    ManagedInstance, ManagedOptions, ManagementEndpoint, OperationCompletion, OperationOptions,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -42,7 +42,10 @@ fn options(program: LocalProgram, path: &std::path::Path) -> TestResult<ManagedO
 
 async fn start_checked(settings: ManagedOptions) -> verysync_sidecar::Result<ManagedInstance> {
     let state = settings.state_directory().to_owned();
-    match ManagedInstance::start(settings).await {
+    match ManagedInstance::start(settings)
+        .await
+        .map_err(verysync_sidecar::Error::from)
+    {
         Ok(instance) => Ok(instance),
         Err(error) => {
             if let Error::ManagedProcessExited {
@@ -138,8 +141,9 @@ async fn start_authenticate_reuse_identity_and_reject_state_conflict() -> TestRe
     let folder_id = verysync_sidecar::FolderId::parse("managed-state-reuse")?;
     instance
         .client()
-        .create_folder(
-            &verysync_sidecar::CreateFolderOptions::new(
+        .folders()
+        .create(
+            &verysync_sidecar::folders::CreateFolderOptions::new(
                 folder_id.clone(),
                 verysync_sidecar::TargetPath::local(&sample),
             )
@@ -158,7 +162,9 @@ async fn start_authenticate_reuse_identity_and_reject_state_conflict() -> TestRe
     let key_hash = Sha256::digest(std::fs::read(path.join("key.pem"))?);
     let cert_hash = Sha256::digest(std::fs::read(path.join("cert.pem"))?);
     assert!(matches!(
-        ManagedInstance::start(settings.clone()).await,
+        ManagedInstance::start(settings.clone())
+            .await
+            .map_err(verysync_sidecar::Error::from),
         Err(Error::ManagedStateInUse { .. })
     ));
     instance.client().system_status().await?;
@@ -180,7 +186,9 @@ async fn start_authenticate_reuse_identity_and_reject_state_conflict() -> TestRe
     std::fs::File::try_lock(&upstream_lock)?;
     let config_before_rejection = Sha256::digest(std::fs::read(path.join("setting.dat"))?);
     assert!(matches!(
-        ManagedInstance::start(settings.clone()).await,
+        ManagedInstance::start(settings.clone())
+            .await
+            .map_err(verysync_sidecar::Error::from),
         Err(Error::ManagedStateInUse { .. })
     ));
     assert_eq!(
@@ -212,7 +220,10 @@ async fn start_authenticate_reuse_identity_and_reject_state_conflict() -> TestRe
     )?;
     assert_eq!(reused_config["devices"], original_config["devices"]);
     assert_eq!(reused_config["options"], original_config["options"]);
-    assert_eq!(second.client().folder(&folder_id).await?.id, folder_id);
+    assert_eq!(
+        second.client().folders().get(&folder_id).await?.id,
+        folder_id
+    );
     assert_eq!(
         Sha256::digest(std::fs::read(sample.join("retained.txt"))?),
         sample_hash
@@ -231,7 +242,9 @@ async fn start_wrong_executable_checksum_never_generates_identity() -> TestResul
     let root = tempfile::tempdir()?;
     let path = root.path().join("state");
     assert!(matches!(
-        ManagedInstance::start(options(binary, &path)?).await,
+        ManagedInstance::start(options(binary, &path)?)
+            .await
+            .map_err(verysync_sidecar::Error::from),
         Err(Error::ProgramRejected { .. })
     ));
     assert!(!path.join("key.pem").exists());
@@ -253,7 +266,9 @@ async fn start_refuses_existing_application_state_without_rewriting_files() -> T
         b"synthetic existing application state; must stay untouched",
     )?;
     let before = Sha256::digest(std::fs::read(&canary)?);
-    let result = ManagedInstance::start(options(binary, path)?).await;
+    let result = ManagedInstance::start(options(binary, path)?)
+        .await
+        .map_err(verysync_sidecar::Error::from);
     assert!(matches!(
         result,
         Err(Error::UnmanagedState | Error::LocalIo { .. })
@@ -290,7 +305,13 @@ async fn shutdown_confirms_exit_keeps_files_and_another_instance() -> TestResult
     std::fs::write(path_a.join("retained.bin"), b"synthetic shutdown sample")?;
     let before = Sha256::digest(std::fs::read(path_a.join("retained.bin"))?);
     let identity = first.client().instance().device_id.clone();
-    let exit = match first.shutdown(Duration::from_secs(10)).await {
+    let exit = match first
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await
+        .and_then(|report| report.original)
+    {
         Ok(exit) => exit,
         Err(error) => {
             print_owned_group(first.process_id());
@@ -305,11 +326,22 @@ async fn shutdown_confirms_exit_keeps_files_and_another_instance() -> TestResult
         before
     );
     other.client().system_status().await?;
-    let already = first.shutdown(Duration::from_secs(1)).await?;
+    let already = first
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(1),
+        ))
+        .await?
+        .original?;
     assert_eq!(already.code, Some(0));
     let mut reused = start_checked(settings_a).await?;
     assert_eq!(reused.client().instance().device_id, identity);
-    if let Err(error) = reused.shutdown(Duration::from_secs(10)).await {
+    if let Err(error) = reused
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await
+        .and_then(|report| report.original)
+    {
         print_owned_group(reused.process_id());
         return Err(error.into());
     }
@@ -333,19 +365,31 @@ async fn shutdown_timeout_retains_owner_until_the_real_root_resumes() -> TestRes
     let mut instance = start_checked(settings.clone()).await?;
     let paused = managed_pause::PausedRoot::new(instance.process_id())?;
     let start = std::time::Instant::now();
-    let result = instance.shutdown(Duration::from_millis(300)).await;
+    let result = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_millis(300),
+        ))
+        .await
+        .and_then(|report| report.original);
     assert!(matches!(result, Err(Error::Timeout { .. })), "{result:?}");
     assert!(start.elapsed() < Duration::from_secs(3));
     assert!(paused.is_paused()?);
     assert!(matches!(
-        ManagedInstance::start(settings).await,
+        ManagedInstance::start(settings)
+            .await
+            .map_err(verysync_sidecar::Error::from),
         Err(Error::ManagedStateInUse { .. })
     ));
     drop(paused);
     // Direct Linux/Windows inner mode freezes the API itself. macOS freezes
     // its monitor while the worker can acknowledge the shutdown request.
     #[cfg(any(target_os = "linux", windows))]
-    let exit = instance.shutdown(Duration::from_secs(10)).await?;
+    let exit = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     #[cfg(not(any(target_os = "linux", windows)))]
     let exit = tokio::time::timeout(Duration::from_secs(10), instance.wait_for_exit()).await??;
     assert_eq!(exit.code, Some(0));
@@ -421,7 +465,12 @@ async fn shutdown_management_failure_does_not_force_the_owned_instance() -> Test
             }
         }
     }
-    let result = instance.shutdown(Duration::from_secs(2)).await;
+    let result = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(2),
+        ))
+        .await
+        .and_then(|report| report.original);
     let failure_kind = match result {
         Err(Error::Transport { .. }) => "transport",
         Err(Error::Authentication { .. } | Error::AccessDenied { .. }) => "authentication",
@@ -435,7 +484,9 @@ async fn shutdown_management_failure_does_not_force_the_owned_instance() -> Test
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(paused.is_paused()?);
     assert!(matches!(
-        ManagedInstance::start(settings).await,
+        ManagedInstance::start(settings)
+            .await
+            .map_err(verysync_sidecar::Error::from),
         Err(Error::ManagedStateInUse { .. })
     ));
     assert!(instance.force_stop(Duration::ZERO).await.is_err());
@@ -511,8 +562,9 @@ async fn restart_preserves_identity_folders_settings_and_samples() -> TestResult
     let folder_id = verysync_sidecar::FolderId::parse("restart-retained")?;
     instance
         .client()
-        .create_folder(
-            &verysync_sidecar::CreateFolderOptions::new(
+        .folders()
+        .create(
+            &verysync_sidecar::folders::CreateFolderOptions::new(
                 folder_id.clone(),
                 verysync_sidecar::TargetPath::local(&sample),
             )
@@ -527,10 +579,23 @@ async fn restart_preserves_identity_folders_settings_and_samples() -> TestResult
             .await?
             .body_bytes(),
     )?;
-    assert!(instance.restart(Duration::ZERO).await.is_err());
+    assert!(instance
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::ZERO)
+        )
+        .await
+        .is_err());
     assert_eq!(instance.process_id(), old_pid);
     instance.client().system_status().await?;
-    instance.restart(Duration::from_secs(25)).await?;
+    instance
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(25)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
     let restarted_ui = managed_ui::observe(
         Some(instance.process_id()),
         root.path(),
@@ -558,7 +623,7 @@ async fn restart_preserves_identity_folders_settings_and_samples() -> TestResult
         Sha256::digest(std::fs::read(sample.join("data.bin"))?),
         sample_hash
     );
-    assert!(instance.client().folder(&folder_id).await?.paused);
+    assert!(instance.client().folders().get(&folder_id).await?.paused);
     let after: serde_json::Value = serde_json::from_slice(
         instance
             .client()
@@ -572,7 +637,12 @@ async fn restart_preserves_identity_folders_settings_and_samples() -> TestResult
         .as_str()
         .is_some_and(|key| !key.is_empty()));
     assert_eq!(after["gui"]["apiKey"], before["gui"]["apiKey"]);
-    instance.shutdown(Duration::from_secs(10)).await?;
+    instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     println!("public managed restart evidence: {{\"invalid_deadline_no_effect\":true,\"new_process_generation\":true,\"authenticated_same_identity\":true,\"actual_management_ready\":true,\"key_sha_unchanged\":true,\"cert_sha_unchanged\":true,\"folder_retained\":true,\"devices_and_options_unchanged\":true,\"sample_sha_unchanged\":true,\"api_key_unchanged\":true}}");
     Ok(())
 }
@@ -580,7 +650,7 @@ async fn restart_preserves_identity_folders_settings_and_samples() -> TestResult
 #[tokio::test]
 async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_identity(
 ) -> TestResult {
-    use verysync_sidecar::OperationNextStep;
+    use verysync_sidecar::operation::OperationNextStep;
     let root = tempfile::Builder::new().prefix("vss-r30-").tempdir()?;
     let private = root.path().join("owned");
     let program = source()?;
@@ -592,9 +662,7 @@ async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_i
     std::fs::write(&retained, sample)?;
     let plan = || OperationOptions::new(Duration::from_secs(35));
     let incorrect = LocalProgram::new(program.path())?.expected_sha256([0; 32]);
-    let partial = core
-        .restart_with_program_and_verify(incorrect, plan())
-        .await?;
+    let partial = core.restart(Some(incorrect), plan()).await?;
     assert_eq!(
         partial.completion(),
         OperationCompletion::PartiallyCompleted
@@ -626,9 +694,7 @@ async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_i
         DeviceId::parse("BAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA")?;
     assert_ne!(foreign, original_device);
     std::fs::write(&identity_file, foreign.as_str())?;
-    let refused = core
-        .restart_with_program_and_verify(program.clone(), plan())
-        .await?;
+    let refused = core.restart(Some(program.clone()), plan()).await?;
     assert_eq!(
         refused.completion(),
         OperationCompletion::PartiallyCompleted
@@ -646,7 +712,7 @@ async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_i
     assert_eq!(std::fs::read(&identity_file)?, foreign.as_str().as_bytes());
 
     std::fs::write(&identity_file, original_recorded_id)?;
-    let ready = core.restart_and_verify(plan()).await?;
+    let ready = core.restart(None, plan()).await?;
     assert_eq!(ready.completion(), OperationCompletion::Completed);
     let summary = ready.operation_summary();
     assert_eq!(summary.next_step, OperationNextStep::Done);
@@ -664,7 +730,12 @@ async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_i
         transition.previous_program.sha256
     );
     assert_eq!(std::fs::read(retained)?, sample);
-    let stopped = core.shutdown(Duration::from_secs(15)).await?;
+    let stopped = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(15),
+        ))
+        .await?
+        .original?;
     assert!(
         stopped.tree_stopped
             && stopped.state_released
@@ -711,14 +782,25 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
         .await?
         .contains(&instance.process_id()));
     let identity = instance.client().instance().device_id.clone();
-    instance.shutdown(Duration::from_secs(10)).await?;
+    instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     std::fs::write(
         &copy,
         b"synthetic changed executable, rejected before launch",
     )?;
-    let rejected = instance.restart(Duration::from_secs(5)).await;
+    let rejected = instance
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(5)),
+        )
+        .await?;
+    assert!(rejected.transition.is_none());
     assert!(
-        matches!(rejected, Err(Error::ProgramRejected { .. })),
+        matches!(rejected.startup_error, Some(Error::ProgramRejected { .. })),
         "{rejected:?}"
     );
     assert_eq!(instance.wait_for_exit().await?.code, Some(0));
@@ -726,11 +808,17 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
     // Occupy only the exact explicit endpoint after its old owner has stopped.
     // The new core cannot become authenticated/ready; no false success is allowed.
     let blocker = std::net::TcpListener::bind(address)?;
-    let not_ready = instance.restart(Duration::from_secs(2)).await;
+    let not_ready = instance
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(2)),
+        )
+        .await?;
+    assert!(not_ready.transition.is_none());
     assert!(
         matches!(
-            not_ready,
-            Err(Error::Timeout { .. } | Error::ManagedProcessExited { .. })
+            not_ready.startup_error,
+            Some(Error::Timeout { .. } | Error::ManagedProcessExited { .. })
         ),
         "{not_ready:?}"
     );
@@ -756,10 +844,22 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    instance.restart(Duration::from_secs(25)).await?;
+    instance
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(25)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
     assert_eq!(instance.client().instance().device_id, identity);
     instance.client().system_status().await?;
-    instance.shutdown(Duration::from_secs(10)).await?;
+    instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     #[cfg(windows)]
     let python = "python";
     #[cfg(unix)]
@@ -793,12 +893,23 @@ async fn restart_stop_timeout_retains_the_old_owner_without_a_second_start() -> 
     let old_pid = instance.process_id();
     let identity = instance.client().instance().device_id.clone();
     let paused = managed_pause::PausedRoot::new(old_pid)?;
-    let result = instance.restart(Duration::from_millis(300)).await;
-    assert!(matches!(result, Err(Error::Timeout { .. })), "{result:?}");
+    let result = instance
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_millis(300)),
+        )
+        .await?;
+    assert!(!result.startup_attempted && result.transition.is_none());
+    assert!(
+        matches!(result.shutdown.original, Err(Error::Timeout { .. })),
+        "{result:?}"
+    );
     assert_eq!(instance.process_id(), old_pid);
     assert!(paused.is_paused()?);
     assert!(matches!(
-        ManagedInstance::start(settings).await,
+        ManagedInstance::start(settings)
+            .await
+            .map_err(verysync_sidecar::Error::from),
         Err(Error::ManagedStateInUse { .. })
     ));
     drop(paused);
@@ -806,12 +917,29 @@ async fn restart_stop_timeout_retains_the_old_owner_without_a_second_start() -> 
     let old_exit =
         tokio::time::timeout(Duration::from_secs(10), instance.wait_for_exit()).await??;
     #[cfg(any(target_os = "linux", windows))]
-    let old_exit = instance.shutdown(Duration::from_secs(10)).await?;
+    let old_exit = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert_eq!(old_exit.code, Some(0));
     assert!(!old_exit.forced && old_exit.tree_stopped);
-    instance.restart(Duration::from_secs(25)).await?;
+    instance
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(25)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
     assert_eq!(instance.client().system_status().await?.device_id, identity);
-    instance.shutdown(Duration::from_secs(10)).await?;
+    instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     println!("public managed restart stop-timeout evidence: {{\"actual_root_paused\":true,\"deadline_not_success\":true,\"old_owner_and_pid_retained\":true,\"state_still_exclusive\":true,\"no_implicit_force_or_second_start\":true,\"explicit_retry_authenticated\":true}}");
     Ok(())
 }
@@ -819,7 +947,7 @@ async fn restart_stop_timeout_retains_the_old_owner_without_a_second_start() -> 
 #[tokio::test]
 async fn supervisor_records_real_capture_reset_and_keeps_management_responsive() -> TestResult {
     use std::io::Write;
-    use verysync_sidecar::ManagedLogHealth;
+    use verysync_sidecar::managed::ManagedLogHealth;
 
     let root = tempfile::Builder::new().prefix("vlh-").tempdir()?;
     let mut instance = start_checked(options(source()?, &root.path().join("c"))?).await?;
@@ -848,7 +976,12 @@ async fn supervisor_records_real_capture_reset_and_keeps_management_responsive()
         println!("native log supervisor reset the actual private capture and retained management identity");
         TestResult::Ok(())
     }.await;
-    let exit = instance.shutdown(Duration::from_secs(15)).await?;
+    let exit = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(15),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced);
     root.close()?;
     outcome

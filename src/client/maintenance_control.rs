@@ -112,7 +112,7 @@ impl crate::admin::AdminClient<'_> {
     ///
     /// ```rust,no_run
     /// # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-    /// use verysync_sidecar::CoreProfileRequest;
+    /// use verysync_sidecar::admin::CoreProfileRequest;
     /// let profile = client.admin().collect_core_profile(CoreProfileRequest::Cpu {
     ///     duration_seconds: 1,
     /// }).await?;
@@ -359,7 +359,7 @@ impl crate::admin::AdminClient<'_> {
     /// ```rust,no_run
     /// # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
     /// use std::collections::BTreeMap;
-    /// use verysync_sidecar::CoreLogLevel;
+    /// use verysync_sidecar::admin::CoreLogLevel;
     /// let result = client.admin().set_core_log_levels(&BTreeMap::from([
     ///     ("main".to_owned(), CoreLogLevel::Info),
     /// ])).await?;

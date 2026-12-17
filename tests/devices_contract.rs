@@ -1,5 +1,5 @@
 //! Schema evolution and diagnostic privacy, not native engine acceptance.
-use verysync_sidecar::{DeviceCompression, DeviceConfig, DevicePatch};
+use verysync_sidecar::{devices::DeviceCompression, devices::DeviceConfig, devices::DevicePatch};
 
 #[test]
 fn future_device_fields_and_compression_are_preserved_without_debug_exposure() {

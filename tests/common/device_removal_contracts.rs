@@ -19,8 +19,11 @@ async fn explicit_removal_requires_present_disconnected_peer_before_single_delet
     let server = ScriptedServer::start(vec![
         version(),
         identity(),
+        version(),
         identity(),
         configured(peer.as_str(), false),
+        version(),
+        identity(),
         Reply::json(serde_json::json!({})),
         configured(peer.as_str(), true),
         identity(),
@@ -29,20 +32,34 @@ async fn explicit_removal_requires_present_disconnected_peer_before_single_delet
         Reply::json(serde_json::json!({"connections":{peer.as_str():{"connected":true}}})),
         identity(),
         Reply::json(serde_json::json!({"connections":{peer.as_str():{"connected":false}}})),
+        version(),
+        identity(),
+        identity(),
+        Reply::json(serde_json::json!({"connections":{peer.as_str():{"connected":false}}})),
         Reply::json(serde_json::json!({})),
+        identity(),
         Reply::json(serde_json::json!({"devices":[],"folders":[]})),
+        version(),
+        identity(),
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
     let result = client
-        .disconnect_and_remove_device(&peer, Duration::from_secs(3))
+        .devices()
+        .remove(
+            &peer,
+            verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
+                timeout: Duration::from_secs(3),
+            },
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
         .await?;
     assert!(result.configuration_absent && result.remaining_folder_associations.is_empty());
     assert!(!result.previous_configuration.paused);
     assert_eq!(result.previous_configuration.extra["unrelatedPrivate"], KEY);
     let requests = server.finish().await?;
-    assert_eq!(requests.len(), 14);
-    assert!(requests[12].starts_with("DELETE "));
+    assert_eq!(requests.len(), 24);
+    assert!(requests[19].starts_with("DELETE "));
     assert_eq!(
         requests.iter().filter(|r| r.starts_with("DELETE ")).count(),
         1
@@ -65,22 +82,40 @@ async fn explicit_removal_rejects_self_and_deadlines_before_writing() -> TestRes
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
         client
-            .disconnect_and_remove_device(
+            .devices()
+            .remove(
                 &verysync_sidecar::DeviceId::parse(ID)?,
-                Duration::from_secs(1)
+                verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
+                    timeout: Duration::from_secs(1)
+                },
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
             )
             .await,
         Err(Error::LocalDeviceProtected)
     ));
     assert!(matches!(
         client
-            .disconnect_and_remove_device(&peer, Duration::ZERO)
+            .devices()
+            .remove(
+                &peer,
+                verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
+                    timeout: Duration::ZERO
+                },
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
     assert!(matches!(
         client
-            .disconnect_and_remove_device(&peer, Duration::from_nanos(1))
+            .devices()
+            .remove(
+                &peer,
+                verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
+                    timeout: Duration::from_nanos(1)
+                },
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
             .await,
         Err(Error::Timeout { .. })
     ));
@@ -95,8 +130,11 @@ async fn failure_after_pause_preserves_unknown_outcome_and_does_not_delete_or_re
     let server = ScriptedServer::start(vec![
         version(),
         identity(),
+        version(),
         identity(),
         configured(peer.as_str(), false),
+        version(),
+        identity(),
         Reply::json(serde_json::json!({})),
         configured(peer.as_str(), true),
         identity(),
@@ -108,14 +146,21 @@ async fn failure_after_pause_preserves_unknown_outcome_and_does_not_delete_or_re
     .await?;
     let client = Client::connect(server.options()?).await?;
     let failure = client
-        .disconnect_and_remove_device(&peer, Duration::from_secs(3))
+        .devices()
+        .remove(
+            &peer,
+            verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
+                timeout: Duration::from_secs(3),
+            },
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
         .await
         .err()
         .ok_or("failure expected")?;
     assert!(matches!(failure, Error::MutationOutcomeUnknown { .. }));
     assert!(!format!("{failure:?} {failure}").contains(KEY));
     let requests = server.finish().await?;
-    assert_eq!(requests.len(), 8);
+    assert_eq!(requests.len(), 11);
     assert_eq!(
         requests.iter().filter(|r| r.starts_with("PATCH ")).count(),
         1

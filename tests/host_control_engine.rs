@@ -15,7 +15,8 @@ use managed_fixture::{options, TestResult};
 use std::path::Path;
 use std::{path::PathBuf, time::Duration};
 use verysync_sidecar::{
-    ManagedInstance, NativeWatchLimitObservation as O, NativeWatchLimitOutcome as R,
+    managed::NativeWatchLimitObservation as O, managed::NativeWatchLimitOutcome as R,
+    ManagedInstance,
 };
 
 async fn stopped_owner() -> TestResult<(PathBuf, ManagedInstance)> {
@@ -30,7 +31,12 @@ async fn stopped_owner() -> TestResult<(PathBuf, ManagedInstance)> {
             .await,
         Err(verysync_sidecar::Error::ManagedFailure { .. })
     ));
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     Ok((root, core))
 }

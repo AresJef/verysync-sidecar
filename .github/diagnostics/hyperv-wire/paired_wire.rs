@@ -9,10 +9,11 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 use verysync_sidecar::{
-    Client, ConfigurationSnapshot, CreateDeviceOptions, DeviceAdvancedPatch, DeviceCompression,
-    DeviceId, DevicePatch, DeviceTransport, FolderId, FolderState, GeneralOptionsPatch,
-    JoinFolderOptions, LocalProgram, ManagedInstance, ManagedOptions, ManagementEndpoint,
-    NetworkPatch, PeerConnectionType, ShareKey, TargetPath,
+    admin::ConfigurationSnapshot, admin::GeneralOptionsPatch, devices::CreateDeviceOptions,
+    devices::DeviceAdvancedPatch, devices::DeviceCompression, devices::DevicePatch,
+    folders::FolderState, folders::JoinFolderOptions, folders::ShareKey, network::DeviceTransport,
+    network::NetworkPatch, network::PeerConnectionType, Client, DeviceId, FolderId, LocalProgram,
+    ManagedInstance, ManagedOptions, ManagementEndpoint, TargetPath,
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -141,7 +142,12 @@ fn managed(state: &Path, binary: &Path, sha: &str) -> Result<ManagedOptions> {
 }
 
 async fn closed(instance: &mut ManagedInstance) -> Result {
-    let report = instance.shutdown(Duration::from_secs(10)).await?;
+    let report = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     ensure(
         report.tree_stopped
             && report.state_released
@@ -160,10 +166,24 @@ async fn preconfigure(client: &Client, listener: Option<SocketAddr>) -> Result {
     if let Some(addr) = listener {
         network = network.listen_addresses(vec![format!("tcp://{addr}")]);
     }
-    client.update_network_configuration(&network).await?;
     client
-        .update_general_options(&GeneralOptionsPatch::default().disable_system_sleep_on_sync(false))
-        .await?;
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(&network),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?
+        .original?;
+    client
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::General(
+                &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?
+        .original?;
     Ok(())
 }
 
@@ -193,12 +213,12 @@ async fn add_peer(client: &Client, peer: &DeviceId, address: String) -> Result {
             .allowed_transports(vec![DeviceTransport::Tcp])
             .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))?,
     );
-    client.create_device(&options).await?;
+    client.devices().create(&options).await?;
     Ok(())
 }
 
 async fn connected(client: &Client, id: &DeviceId, kind: PeerConnectionType) -> Result<SocketAddr> {
-    let snapshot = client.connections().await?;
+    let snapshot = client.network().connections().await?;
     let peer = snapshot
         .connections
         .get(id)
@@ -283,6 +303,7 @@ async fn listener(client: &Client, address: SocketAddr) -> Result {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if client
+                .network()
                 .listener_status()
                 .await?
                 .values()
@@ -302,7 +323,7 @@ async fn file_received(client: &Client, folder: &FolderId, path: &Path, bytes: &
         loop {
             if path.is_file()
                 && fs::read(path)? == bytes
-                && client.folder_status(folder).await?.state == Some(FolderState::Idle)
+                && client.folders().status(folder).await?.state == Some(FolderState::Idle)
             {
                 return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
             }
@@ -331,24 +352,32 @@ async fn inspect_guest(
     let keys = credentials(guest)?;
     preconfigure(guest.client(), Some(bind)).await?;
     println!("WIRE_GUEST_PHASE configured_listener={bind}");
-    guest.restart(Duration::from_secs(25)).await?;
+    guest
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(25)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
     println!("WIRE_GUEST_PHASE exact_core_restarted");
     let client = guest.client();
-    let before = client.configuration().await?;
+    let before = client.admin().configuration().await?;
     listener(client, bind).await.map_err(|error| {
         format!("fixed guest listener {bind} did not become observable: {error}")
     })?;
     println!("WIRE_GUEST_PHASE actual_listener={bind}");
     add_peer(client, &offer.sender, "dynamic".to_string()).await?;
     let key = ShareKey::new(offer.read_only_key)?;
-    let authorized = client.validate_share_key(&key).await?;
+    let authorized = client.folders().validate_share_key(&key).await?;
     let folder = client
-        .join_folder(&JoinFolderOptions::new(authorized, TargetPath::local(target)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(authorized, TargetPath::local(target)).paused(true))
         .await?
         .configuration
         .id;
-    client.share_folder_with(&folder, &offer.sender).await?;
-    client.resume_folder(&folder).await?;
+    client.folders().share_with(&folder, &offer.sender).await?;
+    client.folders().set_paused(&folder, false).await?;
     println!("WIRE_GUEST_PHASE folder_shared_and_resumed");
     let capture = Capture::start(case.0, source, bind)?;
     println!("WIRE_GUEST_PHASE independent_observer_ready");
@@ -402,7 +431,7 @@ async fn inspect_guest(
         "authenticated flow lacks real TCP data headers",
     )?;
     let classes = headers.iter().map(|h| h.class_octet & 0xfc).collect();
-    retained(&before, &client.configuration().await?)?;
+    retained(&before, &client.admin().configuration().await?)?;
     ensure(
         client.system_status().await?.device_id == account && credentials(guest)? == keys,
         "receiver identity or credentials changed",
@@ -438,27 +467,44 @@ async fn inspect_sender(
     let file = source.join(FILE);
     fs::write(&file, &bytes)?;
     preconfigure(sender.client(), None).await?;
-    let before = sender.client().configuration().await?;
+    let before = sender.client().admin().configuration().await?;
     let identity = sender.client().instance().device_id.clone();
     let cert = credentials(sender)?;
     let patched = sender
         .client()
-        .update_general_options(&GeneralOptionsPatch::default().traffic_class(case.1))
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::General(
+                &GeneralOptionsPatch::default().traffic_class(case.1),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
         .await?;
     ensure(
-        patched.requested_fields_match,
+        patched.completion() == verysync_sidecar::OperationCompletion::Completed,
         "sender traffic-class patch did not match",
     )?;
-    sender.restart(Duration::from_secs(30)).await?;
+    sender
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
     let client = sender.client();
     ensure(
-        client.general_options().await?.traffic_class == Some(case.1),
+        client.admin().general_options().await?.traffic_class == Some(case.1),
         "restart lost the selected traffic class",
     )?;
-    let keys = client.generate_share().await?;
-    let write_key = client.validate_share_key(&keys.read_write_key).await?;
+    let keys = client.folders().generate_share().await?;
+    let write_key = client
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
     let folder = client
-        .join_folder(&JoinFolderOptions::new(write_key, TargetPath::local(source)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(write_key, TargetPath::local(source)).paused(true))
         .await?
         .configuration
         .id;
@@ -477,8 +523,8 @@ async fn inspect_sender(
         "guest did not announce the expected explicit test address and unique identity",
     )?;
     add_peer(client, &guest.peer, format!("tcp://{}", guest.listener)).await?;
-    client.share_folder_with(&folder, &guest.peer).await?;
-    client.resume_folder(&folder).await?;
+    client.folders().share_with(&folder, &guest.peer).await?;
+    client.folders().set_paused(&folder, false).await?;
     let observed: Observation = receive(stream)?;
     ensure(
         (observed.family, observed.requested) == case
@@ -501,7 +547,7 @@ async fn inspect_sender(
             && client.system_status().await?.device_id == identity,
         "sender data or identity changed",
     )?;
-    retained(&before, &client.configuration().await?)?;
+    retained(&before, &client.admin().configuration().await?)?;
     Ok(observed)
 }
 
@@ -559,8 +605,9 @@ async fn guest() -> Result {
             "WIRE_GUEST_PHASE start_native_engine family={} value={}",
             case.0, case.1
         );
-        let mut node =
-            ManagedInstance::start(managed(&folder.join("state"), &binary, LINUX_SHA)?).await?;
+        let mut node = ManagedInstance::start(managed(&folder.join("state"), &binary, LINUX_SHA)?)
+            .await
+            .map_err(verysync_sidecar::Error::from)?;
         println!("WIRE_GUEST_PHASE native_engine_authenticated");
         let seen = inspect_guest(&mut node, &mut stream, case, &target).await;
         let stop = closed(&mut node).await;
@@ -672,7 +719,9 @@ async fn sender(guest_core: &Path, approved_amd64_boundary: bool) -> Result {
         let data = folder.join("data");
         fs::create_dir(&data)?;
         let mut node =
-            ManagedInstance::start(managed(&folder.join("state"), windows, WINDOWS_SHA)?).await?;
+            ManagedInstance::start(managed(&folder.join("state"), windows, WINDOWS_SHA)?)
+                .await
+                .map_err(verysync_sidecar::Error::from)?;
         let observed = inspect_sender(&mut node, &mut stream, case, &data).await;
         let stop = closed(&mut node).await;
         let observed = observed?;

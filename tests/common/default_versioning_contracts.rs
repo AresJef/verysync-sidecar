@@ -1,6 +1,8 @@
 //! Future-folder version policies retain native unknown values and target paths.
 use super::*;
-use verysync_sidecar::{FolderVersioningPolicy, PathStyle, TargetPath, VersionArchiveLocation};
+use verysync_sidecar::{
+    files::FolderVersioningPolicy, files::VersionArchiveLocation, PathStyle, TargetPath,
+};
 fn original() -> serde_json::Value {
     serde_json::json!({"label":"","paused":false,"rescanIntervalS":3600,
     "fsWatcherEnabled":true,"secretKey":KEY,"versioning":{"type":"simple","params":{"keep":"1","privateFuture":KEY},
@@ -30,7 +32,8 @@ async fn default_versioning_policy_preserves_location_and_private_inactive_param
     .await?;
     let client = Client::connect(server.options()?).await?;
     let receipt = client
-        .set_folder_default_versioning(FolderVersioningPolicy::Simple {
+        .folders()
+        .set_default_versioning(FolderVersioningPolicy::Simple {
             keep: 3,
             cleanout_days: 0,
             cleanup_interval_seconds: 3600,
@@ -72,7 +75,8 @@ async fn default_archive_location_uses_target_syntax_and_unknown_readback_is_not
         .await?;
         let client = Client::connect(server.options()?).await?;
         let result = client
-            .set_folder_default_archive_location(&VersionArchiveLocation::BasicDirectory(
+            .folders()
+            .set_default_archive_location(&VersionArchiveLocation::BasicDirectory(
                 TargetPath::remote(PathStyle::Windows, r"D:\Chosen Archive")?,
             ))
             .await;
@@ -102,7 +106,8 @@ async fn invalid_default_archive_and_policy_inputs_do_not_send_requests() -> Tes
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
         client
-            .set_folder_default_versioning(FolderVersioningPolicy::Simple {
+            .folders()
+            .set_default_versioning(FolderVersioningPolicy::Simple {
                 keep: 0,
                 cleanout_days: 0,
                 cleanup_interval_seconds: 3600
@@ -112,7 +117,8 @@ async fn invalid_default_archive_and_policy_inputs_do_not_send_requests() -> Tes
     ));
     assert!(matches!(
         client
-            .set_folder_default_archive_location(&VersionArchiveLocation::BasicDirectory(
+            .folders()
+            .set_default_archive_location(&VersionArchiveLocation::BasicDirectory(
                 TargetPath::remote(PathStyle::Unix, "/wrong-target-syntax")?
             ))
             .await,

@@ -1,5 +1,5 @@
 //! Explicit static artifact acceptance for every in-scope fixed catalog asset.
-use verysync_sidecar::{official_programs, DownloadOptions};
+use verysync_sidecar::{releases::official_programs, DownloadOptions};
 
 #[tokio::test]
 async fn every_fixed_official_archive_has_the_exact_regular_core_and_matching_format(

@@ -31,7 +31,7 @@ effects from the report. Saving it separately does not submit another Run.
 
 Run the [reopen_receipt example](../../examples/reopen_receipt.rs) from the
 matching development checkout or copy it into an application using the same
-0.1.2 package. Set `VERYSYNC_EXAMPLE_API_KEY` locally for management reads.
+0.2.0 package. Set `VERYSYNC_EXAMPLE_API_KEY` locally for management reads.
 Use the address and expected device from a trusted source.
 
 ```sh

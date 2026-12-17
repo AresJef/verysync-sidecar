@@ -2,7 +2,8 @@
 use super::managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{
-    DirectoryTarget, Error, ManagedInstance, OperationCompletion, OperationOptions, TargetPath,
+    files::DirectoryTarget, Error, ManagedInstance, OperationCompletion, OperationOptions,
+    TargetPath,
 };
 
 #[tokio::test]
@@ -15,7 +16,7 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
     std::fs::create_dir(data.join("child"))?;
     let sentinel = data.join("sample.txt");
     std::fs::write(&sentinel, b"native directory helpers preserve file bytes")?;
-    let locations = owner.client().target_directory_locations().await?;
+    let locations = owner.client().admin().target_directory_locations().await?;
     assert!(!locations.is_empty());
     for location in &locations {
         assert_eq!(location.path.style(), TargetPath::local(&data).style());
@@ -25,6 +26,7 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
     }
     let entries = owner
         .client()
+        .admin()
         .target_directories(&TargetPath::local(&data))
         .await?;
     assert_eq!(entries.len(), 1);
@@ -37,6 +39,7 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
     for expect_write in [true, false] {
         let report = owner
             .client()
+            .files()
             .create_directory_and_verify(
                 DirectoryTarget::NativePicker(&requested),
                 OperationOptions::new(Duration::from_secs(10)),
@@ -54,6 +57,7 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
     let existing_file = TargetPath::local(&sentinel);
     let rejected = owner
         .client()
+        .files()
         .create_directory_and_verify(
             DirectoryTarget::NativePicker(&existing_file),
             OperationOptions::new(Duration::from_secs(10)),
@@ -68,17 +72,20 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
     println!("verified_directory_namespace=native-picker originals_and_readback=true repeated_zero_write=true existing_file_zero_write=true");
     assert!(owner
         .client()
+        .admin()
         .target_directories(&TargetPath::local(&added))
         .await?
         .is_empty());
     // Existing directories are native idempotent success; files are preserved.
     owner
         .client()
+        .admin()
         .create_target_directory(&TargetPath::local(&added))
         .await?;
     assert!(matches!(
         owner
             .client()
+            .admin()
             .target_directories(&TargetPath::local(&sentinel))
             .await,
         Err(Error::Api { .. })
@@ -86,6 +93,7 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
     assert!(matches!(
         owner
             .client()
+            .admin()
             .create_target_directory(&TargetPath::local(&sentinel))
             .await,
         Err(Error::MutationOutcomeUnknown { .. })
@@ -94,6 +102,7 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
     assert!(matches!(
         owner
             .client()
+            .admin()
             .target_directories(&TargetPath::local(&absent))
             .await,
         Err(Error::Api { .. })
@@ -103,8 +112,13 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
         std::fs::read(&sentinel)?,
         b"native directory helpers preserve file bytes"
     );
-    assert!(owner.client().folders().await?.is_empty());
-    let exit = owner.shutdown(Duration::from_secs(10)).await?;
+    assert!(owner.client().folders().list().await?.is_empty());
+    let exit = owner
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     assert!(added.is_dir());
     assert_eq!(

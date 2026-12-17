@@ -5,7 +5,7 @@ Use the server settings to run an explicitly selected relay. Use the client
 settings to let an instance use a relay. After changing either, read the
 settings and check the live connection before treating the relay as usable.
 
-`relay_server_configuration` and `RelayServerPatch` manage the official engine's
+`network().relay_server_configuration` and `RelayServerPatch` manage the official engine's
 own relay server. This is independent of `TransportPatch::relay_client` and
 `relay_addresses`. Starting a server can open listeners and contact pools;
 the caller chooses those settings explicitly. The SDK does not create an
@@ -13,9 +13,9 @@ additional daemon or helper for production relay operation.
 
 Updates send only selected fields after a fresh identity check. Client clones
 serialize mutations, and independent configuration writers must coordinate.
-No write is retried. An acknowledged write followed by failed readback reports
-`MutationOutcomeUnknown`. `requested_fields_match` describes stored settings;
-inspect `relay_server_status` for actual operation. Disabled runtime responses
+No write is retried. An acknowledged write followed by failed readback leaves
+`completion()` unconfirmed. Compare `matching_fields` with `selected_fields` and
+inspect `network().relay_server_status` for actual operation. Disabled runtime responses
 omit counters, runtime options and the relay URL rather than inventing zeros.
 
 Stored zero timeout selectors can produce nonzero runtime defaults. Explicit
@@ -24,7 +24,7 @@ values are modeled separately in `RelayRuntimeOptions`. Session and aggregate
 limits use bytes per second; zero is the engine's unlimited selector. Settings
 and effective options do not constitute a throughput measurement.
 
-`relay_rate_samples` preserves the actual bounded numeric history array. It
+`network().relay_rate_samples` preserves the actual bounded numeric history array. It
 does not invent sample units, observation timestamps or an interval. An empty
 array, a disabled server and a failed request remain separate observations.
 Fields not yet verified remain in the actual configuration/statistics `extra`
@@ -32,8 +32,8 @@ maps; the raw request API is available for caller-verified advanced operations.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client, selected_relay: &str) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::RelayProbeResult;
-let result = client.probe_relay(selected_relay).await?;
+use verysync_sidecar::network::RelayProbeResult;
+let result = client.network().probe_relay(selected_relay).await?;
 match result.result {
     RelayProbeResult::Success => { /* Inspect result.error as well. */ }
     RelayProbeResult::Failed => { /* The engine reported a failed probe. */ }
@@ -64,7 +64,7 @@ positive evidence. Server URLs and tokens may be sensitive even when readback
 does not match the requested authentication policy.
 
 
-`change_preferences_and_verify` with `PreferenceChange::RelayServer` returns
+`admin().change_preferences` with `PreferenceChange::RelayServer` returns
 the stored relay settings and a separate reading of the service. Check that
 the service is listening at the intended address before giving the URL to a
 peer. An explicit probe can verify the selected URL. Check actual files and

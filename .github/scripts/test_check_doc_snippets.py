@@ -1,0 +1,49 @@
+"""Exercise guide classification and fail-closed Rustdoc accounting."""
+from pathlib import Path
+import runpy
+import unittest
+import subprocess
+from unittest.mock import patch
+
+
+CHECK = runpy.run_path(str(Path(__file__).with_name("check-doc-snippets.py")))
+
+
+class GuideTests(unittest.TestCase):
+    def blocks(self, text, guide="events"):
+        return list(CHECK["discover"](Path(guide + ".md"), text))
+
+    def test_categories_and_hidden_feature_lines(self):
+        body = '# #[cfg(feature = "download")]\n# fn demo() {}'
+        for guide, category in (("events", "former"), ("external", "other"),
+                                (CHECK["MIGRATION"], "migration")):
+            for tag in ("rust", "no_run", "rust,no_run", "compile_fail", "rust,compile_fail"):
+                with self.subTest(guide=guide, tag=tag):
+                    self.assertEqual(self.blocks(f"```{tag}\n{body}\n```", guide),
+                                     [(category, tag, 1, body)])
+        history = "```text,0.1\nold()\n```"
+        self.assertEqual(self.blocks(history, CHECK["MIGRATION"])[0][1], "text,0.1")
+        with self.assertRaises(ValueError):
+            self.blocks(history)
+
+    def test_invalid_or_empty_fence(self):
+        for text in ("```\nx\n```", "```rust\nx", "```rust\n```", "~~~ignore\nx\n~~~"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                self.blocks(text)
+
+    def test_failed_missing_and_ignored_tests(self):
+        good = "test result: ok. 1 passed; 0 failed; 0 ignored"
+        CHECK["verify"](good, 1)
+        for output in ("", good.replace("ok.", "FAILED."), good.replace("0 ignored", "1 ignored"),
+                       "error[E0425]: cannot find value"):
+            with self.assertRaises(ValueError):
+                CHECK["verify"](output, 1)
+        with self.assertRaises(ValueError):
+            CHECK["verify"](good, 2)
+
+
+    def test_broken_snippet_propagates_compiler_exit(self):
+        failure = subprocess.CompletedProcess(["rustdoc"], 101, "error[E0425]")
+        with patch("subprocess.run", return_value=failure), patch("builtins.print"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                CHECK["run_tests"](["rustdoc"], ".", 1)

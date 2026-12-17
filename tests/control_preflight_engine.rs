@@ -13,11 +13,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use verysync_sidecar::{
-    BuildVariant, Client, CoreLogLevel, CreateFolderOptions, Error, FolderId, LocalApiClient,
-    LocalApiConnectOptions, ManagedInstance, ManagedOptions, ManagementEndpoint, PinnedVersion,
-    PreflightLicense, PreflightReadAccess, PreflightReads, ProgramArchitecture, ProgramOs,
-    ProgramTarget, RawMethod, RawRequest, RequestEffect, TargetPath, UpgradePreflightSource,
-    UpgradeSourceEvidence, BASELINE_ENGINE_VERSION,
+    admin::CoreLogLevel, capabilities::PreflightLicense, capabilities::PreflightReadAccess,
+    capabilities::PreflightReads, capabilities::UpgradePreflightSource,
+    capabilities::UpgradeSourceEvidence, folders::CreateFolderOptions, local_api::LocalApiClient,
+    local_api::LocalApiConnectOptions, raw::RawMethod, raw::RawRequest, raw::RequestEffect,
+    releases::BuildVariant, releases::ProgramArchitecture, releases::ProgramOs, Client, Error,
+    FolderId, ManagedInstance, ManagedOptions, ManagementEndpoint, PinnedVersion, ProgramTarget,
+    TargetPath, BASELINE_ENGINE_VERSION,
 };
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -228,12 +230,14 @@ async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -
         std::fs::write(&file, DATA)?;
         let folder = FolderId::parse(FOLDER)?;
         core.client()
-            .create_folder(
+            .folders()
+            .create(
                 &CreateFolderOptions::new(folder.clone(), TargetPath::local(&sample)).paused(true),
             )
             .await?;
         let changed = core
             .client()
+            .admin()
             .set_core_log_levels(&BTreeMap::from([("api".to_owned(), CoreLogLevel::Debug)]))
             .await?;
         assert!(changed.requested_levels_match);
@@ -258,11 +262,13 @@ async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -
         };
         let start = marker(gui, &state, "p5-static-start").await?;
         assert!(gui
+            .admin()
             .preflight_gui_listener(PreflightReads::None)
             .await
             .observation
             .is_none());
         assert!(gui
+            .upgrades()
             .preflight_upgrade(source, PreflightReads::None)
             .await?
             .observation
@@ -277,6 +283,7 @@ async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -
 
         let start = marker(gui, &state, "p5-gui-start").await?;
         let observation = gui
+            .admin()
             .preflight_gui_listener(PreflightReads::SelectedOperation)
             .await
             .observation
@@ -301,6 +308,7 @@ async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -
 
         let start = marker(gui, &state, "p5-fixed-start").await?;
         let archive = gui
+            .upgrades()
             .preflight_upgrade(source, PreflightReads::SelectedOperation)
             .await?;
         assert!(
@@ -326,6 +334,7 @@ async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -
 
         let start = marker(gui, &state, "p5-provider-start").await?;
         let provider = gui
+            .upgrades()
             .preflight_upgrade(
                 UpgradePreflightSource::ServerProvider,
                 PreflightReads::SelectedOperation,
@@ -388,12 +397,15 @@ async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -
         assert_window(&state, &start, &end, &consumer_reads)?;
         assert_eq!(core.process_id(), pid);
         assert_eq!(gui.system_status().await?.device_id, id);
-        assert!(gui.folder(&folder).await?.paused);
+        assert!(gui.folders().get(&folder).await?.paused);
         assert_eq!(std::fs::read(&file)?, DATA);
         Ok(())
     }
     .await;
-    let exit = core.shutdown(WAIT).await;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
+        .await
+        .and_then(|report| report.original);
     operation?;
     let exit = exit?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));

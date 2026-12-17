@@ -31,7 +31,7 @@ fn folder(peers: &Value) -> Reply {
 #[tokio::test]
 async fn folder_peer_workflow_does_not_repeat_writes_or_treat_changed_neighbors_as_preserved(
 ) -> TestResult {
-    use verysync_sidecar::{FolderPeerChange, OperationCompletion, OperationOptions};
+    use verysync_sidecar::{folders::FolderPeerChange, OperationCompletion, OperationOptions};
     let generation = || Reply::json(json!({"myID":ID,"startTime":"owned-generation"}));
     let peer = ID.replacen('A', "B", 1);
     let other = ID.replacen('A', "C", 1);
@@ -79,7 +79,8 @@ async fn folder_peer_workflow_does_not_repeat_writes_or_treat_changed_neighbors_
         let change = FolderPeerChange::EncryptionPassword(Some(PASSWORD));
         assert!(!format!("{change:?}").contains(PASSWORD));
         let report = client
-            .change_folder_peer_and_verify(
+            .folders()
+            .change_peer_and_verify(
                 &FolderId::parse(FOLDER)?,
                 &DeviceId::parse(&peer)?,
                 change,
@@ -154,13 +155,15 @@ async fn folder_peer_encryption_preserves_other_settings_and_reports_actual_pass
         let folder_id = FolderId::parse(FOLDER)?;
         let peer_id = DeviceId::parse(&peer)?;
         let update = client
-            .set_folder_peer_encryption_password(&folder_id, &peer_id, requested)
+            .folders()
+            .set_peer_encryption_password(&folder_id, &peer_id, requested)
             .await?;
         assert_eq!(update.password_is_set, expected_state);
         assert_eq!(update.requested_password_matches, expected_match);
         assert_eq!(
             client
-                .folder_peer_encryption_password_is_set(&folder_id, &peer_id)
+                .folders()
+                .peer_encryption_password_is_set(&folder_id, &peer_id)
                 .await?,
             expected_state
         );
@@ -197,7 +200,8 @@ async fn folder_peer_encryption_requires_a_unique_existing_association_before_wr
         .await?;
         let client = Client::connect(server.options()?).await?;
         let result = client
-            .set_folder_peer_encryption_password(
+            .folders()
+            .set_peer_encryption_password(
                 &FolderId::parse(FOLDER)?,
                 &DeviceId::parse(&peer)?,
                 Some(PASSWORD),
@@ -237,7 +241,8 @@ async fn folder_peer_encryption_invalid_post_write_readback_is_uncertain_and_red
         .await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
-            .set_folder_peer_encryption_password(
+            .folders()
+            .set_peer_encryption_password(
                 &FolderId::parse(FOLDER)?,
                 &DeviceId::parse(&peer)?,
                 Some(PASSWORD),
@@ -333,7 +338,8 @@ async fn s301_legacy_introduction_keeps_exact_error_and_no_writes() -> TestResul
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let report = client
-            .observe_folder_introduction(
+            .folders()
+            .observe_introduction(
                 &FolderId::parse(FOLDER)?,
                 &DeviceId::parse(&introducer)?,
                 &DeviceId::parse(&peer)?,
@@ -342,10 +348,21 @@ async fn s301_legacy_introduction_keeps_exact_error_and_no_writes() -> TestResul
             .await;
         match case {
             "stable withdrawal" => assert!(report?.both_absent()),
-            "read refused" => assert!(matches!(report, Err(Error::AccessDenied { .. }))),
+            "read refused" => assert!(matches!(
+                report,
+                Err(
+                    verysync_sidecar::folders::FolderIntroductionObservationError::ReadFailed {
+                        source: Error::AccessDenied { .. },
+                        ..
+                    }
+                )
+            )),
             _ => {
                 let error = report.unwrap_err();
-                assert!(matches!(error, Error::ConfigurationChanged));
+                assert!(matches!(
+                    error,
+                    verysync_sidecar::folders::FolderIntroductionObservationError::Changed { .. }
+                ));
                 println!("s301 legacy {case}: {error}");
             }
         }
@@ -361,8 +378,9 @@ async fn s301_legacy_introduction_keeps_exact_error_and_no_writes() -> TestResul
 async fn s301_detailed_introduction_reports_stage_changes_source_and_no_writes() -> TestResult {
     use std::error::Error as _;
     use verysync_sidecar::{
-        FolderIntroductionChange as Change, FolderIntroductionObservationError as Failure,
-        FolderIntroductionReadStage as Stage, OperationOptions,
+        folders::FolderIntroductionChange as Change,
+        folders::FolderIntroductionObservationError as Failure,
+        folders::FolderIntroductionReadStage as Stage, OperationOptions,
     };
     let introducer = ID.replacen('A', "B", 1);
     let peer = ID.replacen('A', "C", 1);
@@ -390,7 +408,8 @@ async fn s301_detailed_introduction_reports_stage_changes_source_and_no_writes()
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let result = client
-            .observe_folder_introduction_detailed(
+            .folders()
+            .observe_introduction(
                 &FolderId::parse(FOLDER)?,
                 &DeviceId::parse(&introducer)?,
                 &DeviceId::parse(&peer)?,

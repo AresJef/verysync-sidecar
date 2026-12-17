@@ -6,19 +6,19 @@ shown. Read the license again and verify the particular operation you need.
 If Local-API returns code 3001, check that the selected instance has permission
 for that Local-API operation.
 
-`license_status()` reads the selected core's `myLicense` object with a fresh
+`admin().license_status()` reads the selected core's `myLicense` object with a fresh
 device identity check. An empty object means that the response advertises no
 license data. Missing/null/nonobject metadata is an error. Reported null, list
 and keyed collection containers remain distinct; unknown private values and
 opaque keys are preserved without ordinary Debug disclosure.
 
 ```rust,no_run
-use verysync_sidecar::{Client, LicenseEntries, LicenseExpiry};
+use verysync_sidecar::{Client, admin::LicenseEntries, admin::LicenseExpiry};
 
 async fn inspect(client: &Client, reference_unix_seconds: i64)
     -> verysync_sidecar::Result<()>
 {
-    let status = client.license_status().await?;
+    let status = client.admin().license_status().await?;
     if let Some(LicenseEntries::List(records)) = status.licenses() {
         for record in records {
             if record.is_pro() {
@@ -42,8 +42,8 @@ an explicit caller-provided reference and reads no controller/target clock. It
 does not validate a signature, machine/account binding, issue time, revocation
 or whether any paid operation actually works.
 
-`fetch_licenses()` explicitly asks the native core to refresh license data.
-`request_pro_trial()` explicitly asks it for a Pro trial and can consume trial
+`admin().fetch_licenses()` explicitly asks the native core to refresh license data.
+`admin().request_pro_trial()` explicitly asks it for a Pro trial and can consume trial
 eligibility. Both are state-changing GET requests, serialized between clones of
 one connection, with one native request and fresh license readback. They can
 contact VerySync and persist authorization data. The SDK never activates a
@@ -57,7 +57,7 @@ outcomes. Changing requests are not automatically retried, rolled back or
 followed by account login or program restart. Reconcile account/license state
 before another explicit attempt after uncertainty.
 
-`request_license_and_verify` also retains the license state before the
+`admin().request_license_and_verify` also retains the license state before the
 request. Its bounded report shows the original reply and the later native
 records separately. `LicenseStatus::pro_at(reference_unix_seconds)` describes
 whether those records show a current non-trial license, a trial, or an unclear

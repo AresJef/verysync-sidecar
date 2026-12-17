@@ -1,7 +1,8 @@
 //! Synthetic Local-API transport boundaries; native effects have separate tests.
 use super::*;
 use verysync_sidecar::{
-    DeviceId, LocalApiClient, LocalApiConnectOptions, RawMethod, RawRequest, RequestEffect,
+    local_api::LocalApiClient, local_api::LocalApiConnectOptions, raw::RawMethod, raw::RawRequest,
+    raw::RequestEffect, DeviceId,
 };
 
 fn options(server: &ScriptedServer) -> verysync_sidecar::Result<LocalApiConnectOptions> {
@@ -220,7 +221,9 @@ async fn local_api_typed_folder_projection_does_not_invent_a_gui_label_or_expose
 
 #[tokio::test]
 async fn local_api_typed_license_envelopes_are_distinct_from_raw_and_http_denials() -> TestResult {
-    use verysync_sidecar::{FolderId, ListPage, SelectiveAction, SelectiveScope};
+    use verysync_sidecar::{
+        folders::SelectiveAction, folders::SelectiveScope, sync::ListPage, FolderId,
+    };
     for operation in 0..3 {
         let replies = vec![
             local_version(),
@@ -268,7 +271,7 @@ async fn local_api_typed_license_envelopes_are_distinct_from_raw_and_http_denial
 #[tokio::test]
 async fn local_api_scan_uses_encoded_target_subpath_and_requires_native_scanning_marker(
 ) -> TestResult {
-    use verysync_sidecar::{FolderId, PathStyle, SelectiveScope, TargetPath};
+    use verysync_sidecar::{folders::SelectiveScope, FolderId, PathStyle, TargetPath};
     for valid in [true, false] {
         let acknowledgement = if valid {
             serde_json::json!({"ok":"scanning"})
@@ -304,7 +307,7 @@ async fn local_api_scan_uses_encoded_target_subpath_and_requires_native_scanning
 
 #[tokio::test]
 async fn local_api_paused_or_invalid_scope_never_submits_a_scan() -> TestResult {
-    use verysync_sidecar::{FolderId, PathStyle, SelectiveScope, TargetPath};
+    use verysync_sidecar::{folders::SelectiveScope, FolderId, PathStyle, TargetPath};
     let server = ScriptedServer::start(vec![
         local_version(),
         identity(),
@@ -374,7 +377,7 @@ async fn local_api_native_device_projection_is_typed_and_keeps_names_private() -
 #[tokio::test]
 async fn local_api_plain_http_denial_and_future_envelopes_do_not_invent_entitlement_errors(
 ) -> TestResult {
-    use verysync_sidecar::{FolderId, ListPage};
+    use verysync_sidecar::{sync::ListPage, FolderId};
     for status in [200, 403] {
         let mut response = Reply::json(serde_json::json!({"code":3002,"error":KEY}));
         response.status = status;
@@ -407,7 +410,7 @@ async fn local_api_plain_http_denial_and_future_envelopes_do_not_invent_entitlem
 async fn local_api_scan_and_selection_wait_for_the_shared_write_before_preflight() -> TestResult {
     use std::future::{poll_fn, Future};
     use std::task::Poll;
-    use verysync_sidecar::{FolderId, SelectiveAction, SelectiveScope};
+    use verysync_sidecar::{folders::SelectiveAction, folders::SelectiveScope, FolderId};
 
     for selection in [false, true] {
         let (body_started, start) = tokio::sync::oneshot::channel();

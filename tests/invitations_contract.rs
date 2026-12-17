@@ -1,5 +1,5 @@
 //! Candidate evolution and privacy contracts, separate from native effects.
-use verysync_sidecar::{PendingDeviceInfo, PendingFolderOffers};
+use verysync_sidecar::{folders::PendingDeviceInfo, folders::PendingFolderOffers};
 
 #[test]
 fn pending_folder_schema_retains_future_fields_without_logging_offer_data() {

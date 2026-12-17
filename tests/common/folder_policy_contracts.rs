@@ -1,8 +1,9 @@
 //! Native policy selectors, encrypted initial registration and transition protection.
 use super::*;
 use verysync_sidecar::{
-    BlockPullOrder, CopyRangeMethod, CreateFolderOptions, ExtendedAttributeFilter,
-    ExtendedAttributeRule, FolderAdvancedPatch, FolderId, FolderType, TargetPath,
+    folders::BlockPullOrder, folders::CopyRangeMethod, folders::CreateFolderOptions,
+    folders::ExtendedAttributeFilter, folders::ExtendedAttributeRule, folders::FolderAdvancedPatch,
+    folders::FolderType, FolderId, TargetPath,
 };
 fn version() -> Reply {
     Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"}))
@@ -30,7 +31,8 @@ async fn encrypted_initial_create_overrides_only_selected_defaults_without_a_tem
     .await?;
     let client = Client::connect(server.options()?).await?;
     let created = client
-        .create_folder(
+        .folders()
+        .create(
             &CreateFolderOptions::new(
                 FolderId::parse("encrypted-initial")?,
                 TargetPath::remote(verysync_sidecar::PathStyle::Unix, "/synthetic")?,
@@ -73,7 +75,8 @@ async fn encrypted_existing_transition_is_refused_before_patch_in_both_direction
         let client = Client::connect(server.options()?).await?;
         assert!(matches!(
             client
-                .update_folder_advanced_configuration(
+                .folders()
+                .update_advanced_configuration(
                     &FolderId::parse("synthetic")?,
                     &FolderAdvancedPatch::default().folder_type(desired)
                 )
@@ -96,7 +99,8 @@ async fn policy_unknown_values_and_invalid_filters_cannot_be_submitted() -> Test
     ] {
         assert!(matches!(
             client
-                .update_folder_advanced_configuration(&FolderId::parse("synthetic")?, &patch)
+                .folders()
+                .update_advanced_configuration(&FolderId::parse("synthetic")?, &patch)
                 .await,
             Err(Error::InvalidConfiguration { .. })
         ));
@@ -124,7 +128,8 @@ async fn malformed_filter_readback_after_write_remains_unknown_without_replay() 
     .await?;
     let client = Client::connect(server.options()?).await?;
     let result = client
-        .update_folder_advanced_configuration(
+        .folders()
+        .update_advanced_configuration(
             &FolderId::parse("synthetic")?,
             &FolderAdvancedPatch::default().extended_attribute_filter(
                 ExtendedAttributeFilter::new(

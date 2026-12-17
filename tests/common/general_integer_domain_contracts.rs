@@ -1,5 +1,6 @@
 //! Signed general-option domains, without interpreting negative runtime policy.
 use super::{complete_configuration_fixture, Client, Reply, ScriptedServer, TestResult, ID};
+use super::{generation_status, preference_observation};
 
 #[tokio::test]
 async fn general_integer_domains_decode_native_signed_values_without_unsigned_narrowing(
@@ -22,7 +23,7 @@ async fn general_integer_domains_decode_native_signed_values_without_unsigned_na
             ])
             .await?;
             let client = Client::connect(server.options()?).await?;
-            match client.general_options().await {
+            match client.admin().general_options().await {
                 Ok(actual) => assert_eq!(serde_json::to_value(actual)?[field], selected),
                 Err(_) => rejected.push(field),
             }
@@ -41,7 +42,7 @@ async fn general_integer_domains_decode_native_signed_values_without_unsigned_na
 
 #[tokio::test]
 async fn general_integer_domains_keep_exact_signed_patch_and_snapshot_fields() -> TestResult {
-    use verysync_sidecar::GeneralOptionsPatch;
+    use verysync_sidecar::admin::GeneralOptionsPatch;
     for selected in [-1_i64, 0, i64::MAX] {
         let mut options = complete_configuration_fixture()["options"].clone();
         let mut expected = serde_json::Map::new();
@@ -55,15 +56,24 @@ async fn general_integer_domains_keep_exact_signed_patch_and_snapshot_fields() -
             options[field] = selected.into();
             expected.insert(field.into(), selected.into());
         }
-        let server = ScriptedServer::start(vec![
-            Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
-            Reply::json(serde_json::json!({"myID":ID})),
-            Reply::json(serde_json::json!({"myID":ID})),
-            Reply::json(serde_json::json!({})),
-            Reply::json(options),
-            Reply::json(serde_json::json!({"myID":ID})),
-            Reply::json(complete_configuration_fixture()),
-        ])
+        let server = ScriptedServer::start({
+            let mut replies = vec![
+                Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+                Reply::json(serde_json::json!({"myID":ID})),
+                Reply::json(serde_json::json!({"version":"v2.33.2","os":"linux","arch":"amd64"})),
+                Reply::json(serde_json::json!({"myID":ID})),
+                generation_status(),
+                Reply::json(complete_configuration_fixture()["options"].clone()),
+                generation_status(),
+                Reply::json(serde_json::json!({})),
+            ];
+            replies.extend(preference_observation(Reply::json(options), 0, true));
+            replies.extend([
+                Reply::json(serde_json::json!({"myID":ID})),
+                Reply::json(complete_configuration_fixture()),
+            ]);
+            replies
+        })
         .await?;
         let client = Client::connect(server.options()?).await?;
         let patch = GeneralOptionsPatch::default()
@@ -72,9 +82,17 @@ async fn general_integer_domains_keep_exact_signed_patch_and_snapshot_fields() -
             .max_dial_concurrent(selected)
             .temp_index_min_blocks(selected)
             .traffic_class(selected);
-        let update = client.update_general_options(&patch).await?;
-        assert!(update.requested_fields_match);
-        let mut snapshot = client.configuration().await?;
+        let update = client
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(&patch),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?;
+        assert!(update
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        let mut snapshot = client.admin().configuration().await?;
         snapshot.set_general_options(&patch)?;
         for (name, value) in &expected {
             assert_eq!(&snapshot.native_document()["options"][name], value);

@@ -14,9 +14,10 @@ use tokio::{
     task::JoinHandle,
 };
 use verysync_sidecar::{
-    official_programs, BuildVariant, CacheGenerationRole, CachePolicy, CacheProgramReference,
-    CacheStatus, Error, ManagedInstance, ManagedOptions, ManagementEndpoint, OfficialProgram,
-    ProgramArchitecture, ProgramCache, ProgramOs,
+    managed::CacheGenerationRole, managed::CachePolicy, managed::CacheProgramReference,
+    managed::CacheStatus, releases::official_programs, releases::BuildVariant,
+    releases::ProgramArchitecture, releases::ProgramOs, Error, ManagedInstance, ManagedOptions,
+    ManagementEndpoint, OfficialProgram, ProgramCache,
 };
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -403,7 +404,12 @@ async fn shared_preparation_offline_hit_and_corrupt_index_repair_preserve_a_runn
         );
         return Err(error.into());
     }
-    let exit = instance.shutdown(Duration::from_secs(10)).await?;
+    let exit = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     verify_cache_after_owner_exit(&root, &cache, first.program().path(), old_digest).await?;
     println!(
@@ -633,7 +639,7 @@ const PERSISTENT_DIGEST: &str = "VERYSYNC_CACHE_PERSISTENT_TEST_SHA256";
 
 #[tokio::test]
 async fn persistent_cache_test_child() -> TestResult {
-    use verysync_sidecar::{LocalProgram, ManagedLifetime};
+    use verysync_sidecar::{managed::ManagedLifetime, LocalProgram};
     let Some(root) = std::env::var_os(PERSISTENT_ROOT) else {
         return Ok(());
     };
@@ -779,7 +785,7 @@ async fn verify_cache_after_owner_exit(
         Ok(())
     }
     .await;
-    client.request_shutdown().await?;
+    client.admin().request_shutdown().await?;
     #[cfg(unix)]
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {

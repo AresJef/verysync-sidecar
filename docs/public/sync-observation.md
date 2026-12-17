@@ -14,7 +14,7 @@ selected recipient. Supply the source device and folder, the expected length
 and SHA-256 of each file, and the actual folder ID on each recipient. The core
 can use different local folder IDs for different members of a share.
 
-`observe_delivery_batch` reads one round. Provide authorized management clients
+`sync().observe_delivery_batch` reads one round. Provide authorized management clients
 for recipients whose files the SDK may read. The SDK checks the recipient's
 identity and uses a native local file-manager mount that contains its configured
 folder. If that path is unavailable, a trusted `DeliveryReceipt` can record an
@@ -29,21 +29,21 @@ recipient needs matching bytes for every selected file. Read again to check
 late arrivals. This operation leaves native synchronization running and does
 not send a scan, start a transfer, or retry either one.
 
-After configuring native sharing, use `scan_delivery_batch_and_verify` for up
+After configuring native sharing, use `sync().scan_delivery_batch_and_verify` for up
 to 256 selected source paths. It checks the source bytes and sends one scan
 request if the batch still needs delivery. With `RequireReceiverReads`,
 missing recipient access prevents dispatch. `BestEffort` allows the request
 with incomplete access and keeps any unverified files in the report. If all
 recipients already match, it can return without a scan.
 
-`folder_completion`, `folder_completions` and `batch_folder_status` read actual
+`sync().folder_completion`, `sync().folder_completions` and `sync().batch_folder_status` read actual
 engine snapshots. A completion value is a reported percentage for an index;
 even 100 can accompany `remote_state = Some("unknown")`. It does not establish
 live peer presence, a durable generation or completion of a caller's business
 batch. Missing counters stay `None`, unknown labels/fields are retained, and
 malformed percentages do not become zero or success.
 
-`folder_need`, `remote_need`, `local_changes` and `folder_errors` read exactly
+`sync().folder_need`, `sync().remote_need`, `sync().local_changes` and `sync().folder_errors` read exactly
 one explicitly selected page. `ListPage::new` requires nonzero values, requests
 at most 1000 items per page and keeps the requested item offset in signed
 32-bit range. These are SDK input bounds, not a claim that every engine array
@@ -52,13 +52,13 @@ No method automatically follows another page or starts a scan/transfer.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId, peer: &verysync_sidecar::DeviceId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::ListPage;
+use verysync_sidecar::sync::ListPage;
 let first = ListPage::new(1, 100)?;
-let completion = client.folder_completion(folder, peer).await?;
-let needed = client.folder_need(folder, first).await?;
-let remote = client.remote_need(folder, peer, first).await?;
-let changes = client.local_changes(folder, first).await?;
-let errors = client.folder_errors(folder, first).await?;
+let completion = client.sync().folder_completion(folder, peer).await?;
+let needed = client.sync().folder_need(folder, first).await?;
+let remote = client.sync().remote_need(folder, peer, first).await?;
+let changes = client.sync().local_changes(folder, first).await?;
+let errors = client.sync().folder_errors(folder, first).await?;
 # let _ = (completion, needed, remote, changes, errors);
 # Ok(()) }
 ```
@@ -77,7 +77,7 @@ Null/absent error lists stay `None`, distinct from an actual empty array.
 HTTP/schema/identity errors remain errors. Multiple calls, including the
 configuration preflight, are separate observations rather than an atomic read.
 
-`device_statistics` and `folder_statistics` retain actual timestamps, optional
+`sync().device_statistics` and `sync().folder_statistics` retain actual timestamps, optional
 counters and unknown fields. Epoch or year-one placeholder timestamps are not
 rewritten into recent activity. `last_connection_duration_seconds` uses the
 engine's reported seconds. Folder incoming/outgoing/sending integers retain
@@ -105,7 +105,7 @@ owned process trees and state leases to exit normally.
 
 ## Native index tree
 
-`browse_index(folder, options)` reads the distinct `/rest/db/browse` native index
+`sync().browse_index(folder, options)` reads the distinct `/rest/db/browse` native index
 snapshot. It is separate from selective-mode metadata and file-manager resource
 listing. The read checks the current identity and configured folder, sends one
 browse request and starts no scan or transfer. Its preflight and result are
@@ -138,9 +138,9 @@ access, local existence, selection, peer connectivity or completed transfers.
 
 ```no_run
 # async fn indexed(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{IndexBrowseOptions, TargetPath};
+use verysync_sidecar::{sync::IndexBrowseOptions, TargetPath};
 let prefix = std::path::Path::new("reports").join("annual");
-let tree = client.browse_index(folder,
+let tree = client.sync().browse_index(folder,
     &IndexBrowseOptions::default()
         .prefix(TargetPath::local(prefix))
         .levels(Some(1))
@@ -161,7 +161,7 @@ acceptance, which remains pending.
 
 ## Full native indexed-file metadata
 
-`index_file_info(folder, path)` reads the distinct `/rest/db/file` observation.
+`sync().index_file_info(folder, path)` reads the distinct `/rest/db/file` observation.
 It checks the authenticated identity and current configured folder, validates a
 strictly relative TargetPath in the target's syntax, and sends one GET with the
 exact once-encoded file name. It performs no controller filesystem lookup,
@@ -200,7 +200,7 @@ peer IDs and extension values. Explicitly redact those fields before logging.
 # async fn indexed_file(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
 use verysync_sidecar::TargetPath;
 let path = std::path::Path::new("reports").join("annual.bin");
-let info = client.index_file_info(folder, &TargetPath::local(path)).await?;
+let info = client.sync().index_file_info(folder, &TargetPath::local(path)).await?;
 // Inspect actual global/local records; availability is not a download receipt.
 # let _ = info;
 # Ok(()) }
@@ -217,7 +217,7 @@ The release checks specify the validated platform and network scope.
 
 ## Native index-file diagnostic route
 
-`Client::index_file_diagnostics(folder, &TargetPath)` reads the independent
+`client.sync().index_file_diagnostics(folder, &TargetPath)` reads the independent
 `GET /rest/debug/file` endpoint once after current identity, configured-folder
 and strict target-relative path checks. It reuses `IndexFileInfo`,
 `IndexFileMetadata`, `IndexFileSignature` and `IndexFileAvailability` because the
@@ -228,7 +228,7 @@ hash/signature fields are retained with the same private Debug policy.
 The endpoints have different missing-file behavior. A native diagnostic lookup
 can return HTTP success with both global and local zero records: empty names and
 version vectors, size/block count zero, null hashes and an empty signature.
-These records are not existing zero-byte files. The ordinary `index_file_info`
+These records are not existing zero-byte files. The ordinary `sync().index_file_info`
 endpoint instead returns a native 404 for a missing file in the exercised
 baseline. Neither route causes a scan or reads the controller's filesystem.
 An unscanned newly written file can remain a zero diagnostic record until the
@@ -246,7 +246,7 @@ this endpoint is not a support-file download.
 
 ## Native per-file download progress
 
-`folder_download_progress(&folder)` reads `/rest/folder/downloadprogress` once
+`sync().folder_download_progress(&folder)` reads `/rest/folder/downloadprogress` once
 after fresh identity and configured-folder checks. This is separate from index
 need, advertised sources, folder state, selective browsing and peer completion.
 It returns `FolderDownloadProgress.files`, keyed by exact, untrusted native file
@@ -281,7 +281,7 @@ evidence, with current-source platform acceptance and real WAN tests separate.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-let snapshot = client.folder_download_progress(folder).await?;
+let snapshot = client.sync().folder_download_progress(folder).await?;
 for (untrusted_name, native) in &snapshot.files {
     // Display explicitly as private data; do not infer a completed file here.
     let _ = (untrusted_name, native.pulled_blocks, native.pulling_blocks);

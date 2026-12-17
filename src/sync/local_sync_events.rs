@@ -194,7 +194,7 @@ impl crate::sync::LocalSyncClient<'_> {
     /// native missed/reset flags remain visible. No network read starts here.
     ///
     /// ```no_run
-    /// use verysync_sidecar::{Client, LocalSyncEventOptions, Result};
+    /// use verysync_sidecar::{Client, sync::LocalSyncEventOptions, Result};
     /// # async fn observe(client: &Client) -> Result<()> {
     /// let mut events = client.local_sync().subscribe_events(LocalSyncEventOptions::default())?;
     /// let cancellation = events.cancellation_handle();

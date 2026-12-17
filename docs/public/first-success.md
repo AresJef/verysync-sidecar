@@ -6,7 +6,7 @@ Choose a task based on who owns the test instance:
 - [Start and stop your own instance](#start-and-stop-your-own-instance) when your application should manage the process.
 - [Deliver one file](#deliver-one-file) when you want to review a Local Sync preview and check the file at its destination.
 
-Use Rust 1.85 or later, an isolated official VerySync v2.33.2 instance, and synthetic files. Keep the verified official program separate from your Rust project. Cargo builds the code without starting the program.
+Use Rust 1.89 or later, an isolated official VerySync v2.33.2 instance, and synthetic files. Keep the verified official program separate from your Rust project. Cargo builds the code without starting the program.
 
 ## Set up an empty project
 
@@ -17,11 +17,11 @@ cargo new --bin --edition 2021 first-verysync-task
 cd first-verysync-task
 ```
 
-Add `rust-version = "1.85"` and `resolver = "3"` under `[package]` in `Cargo.toml`. Under `[dependencies]`, use the absolute path to the development checkout or the unpacked 0.1.2 crate. Set `VSS_SOURCE` to the same directory in your shell so the copy commands use the matching examples. For the released crate, use the [0.1.1 getting-started guide](https://github.com/AresJef/verysync-sidecar/blob/v0.1.1/docs/public/getting-started.md).
+Add `rust-version = "1.89"` and `resolver = "3"` under `[package]` in `Cargo.toml`. Under `[dependencies]`, use the absolute path to the development checkout or the unpacked 0.2.0 crate. Set `VSS_SOURCE` to the same directory in your shell so the copy commands use the matching examples. For the released crate, use the [0.1.1 getting-started guide](https://github.com/AresJef/verysync-sidecar/blob/v0.1.1/docs/public/getting-started.md).
 
 ```toml
 [dependencies]
-verysync-sidecar = { path = "/absolute/path/to/verysync-sidecar", version = "=0.1.2" }
+verysync-sidecar = { path = "/absolute/path/to/verysync-sidecar", version = "=0.2.0" }
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 ```
 

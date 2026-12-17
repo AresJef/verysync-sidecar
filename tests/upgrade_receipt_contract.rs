@@ -12,8 +12,8 @@ use tokio::{
     sync::{mpsc, watch},
 };
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, Error, ManagementEndpoint, OperationOptions, OperationPhase,
-    UpgradeDispatch, UpgradeOutcome,
+    managed::UpgradeDispatch, managed::UpgradeOutcome, operation::OperationPhase, ApiKey, Client,
+    ConnectOptions, Error, ManagementEndpoint, OperationOptions,
 };
 
 const DEVICE: &str = "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA";
@@ -150,7 +150,8 @@ async fn opted_in_version_query_recovers_one_timeout_and_keeps_its_evidence(
         peer_with_replies(|attempt| (attempt == 1).then_some(RELEASE)).await?;
     let report = client
         .with_transient_read_retries()
-        .query_kernel_upgrade(OperationOptions::new(DEADLINE))
+        .upgrades()
+        .query_provider(OperationOptions::new(DEADLINE))
         .await?;
     let first = report
         .first_failed_attempt
@@ -184,7 +185,8 @@ async fn per_operation_opt_out_and_complete_denial_send_only_one_query(
         };
         let report = client
             .with_transient_read_retries()
-            .query_kernel_upgrade(options)
+            .upgrades()
+            .query_provider(options)
             .await?;
         assert!(report.first_failed_attempt.is_none());
         if disable {
@@ -213,7 +215,8 @@ async fn slow_viable_query_and_native_no_release_stop_after_one_request(
                 .await?;
         let report = client
             .with_transient_read_retries()
-            .query_kernel_upgrade(OperationOptions::new(DEADLINE))
+            .upgrades()
+            .query_provider(OperationOptions::new(DEADLINE))
             .await?;
         assert!(report.first_failed_attempt.is_none());
         if reply == RELEASE {
@@ -242,7 +245,8 @@ async fn a_slow_initial_response_can_finish_before_the_reserved_retry_window(
             client
         };
         let report = client
-            .query_kernel_upgrade(OperationOptions::new(DEADLINE))
+            .upgrades()
+            .query_provider(OperationOptions::new(DEADLINE))
             .await?;
         assert!(report.first_failed_attempt.is_none(), "{report:?}");
         assert_eq!(report.final_attempt.result?.latest, "v2.33.3");
@@ -269,7 +273,8 @@ async fn bounded_read_retries_never_query_a_replacement_identity(
     .await?;
     let report = client
         .with_transient_read_retries()
-        .query_kernel_upgrade(OperationOptions::new(DEADLINE))
+        .upgrades()
+        .query_provider(OperationOptions::new(DEADLINE))
         .await?;
     assert!(matches!(
         report
@@ -298,7 +303,8 @@ async fn run_read_burst(client: &Client, count: usize, budget: Duration) -> (Vec
         tasks.spawn(async move {
             let start = tokio::time::Instant::now();
             let report = client
-                .query_kernel_upgrade(OperationOptions::new(budget))
+                .upgrades()
+                .query_provider(OperationOptions::new(budget))
                 .await
                 .unwrap();
             (
@@ -439,7 +445,8 @@ async fn permanent_silence_stops_at_one_retry_and_cancellation_stops_during_back
     let started = tokio::time::Instant::now();
     let report = client
         .with_transient_read_retries()
-        .query_kernel_upgrade(OperationOptions::new(DEADLINE))
+        .upgrades()
+        .query_provider(OperationOptions::new(DEADLINE))
         .await?;
     assert!(report.first_failed_attempt.is_some());
     assert!(matches!(
@@ -456,7 +463,7 @@ async fn permanent_silence_stops_at_one_retry_and_cancellation_stops_during_back
     let (cancel, signal) = watch::channel(false);
     let (progress, mut phases) = mpsc::channel(8);
     let client = client.with_transient_read_retries();
-    let job = client.query_kernel_upgrade(
+    let job = client.upgrades().query_provider(
         OperationOptions::new(DEADLINE)
             .cancel_wait_on(signal)
             .report_progress_to(progress),
@@ -504,7 +511,8 @@ async fn full_or_closed_progress_queue_does_not_delay_the_query(
             Some(receiver)
         };
         let report = client
-            .query_kernel_upgrade(OperationOptions::new(DEADLINE).report_progress_to(progress))
+            .upgrades()
+            .query_provider(OperationOptions::new(DEADLINE).report_progress_to(progress))
             .await?;
         assert!(report.final_attempt.result.is_ok());
         assert_eq!(requests.try_recv()?, "GET");
@@ -516,7 +524,7 @@ async fn full_or_closed_progress_queue_does_not_delay_the_query(
 #[tokio::test]
 async fn query_expiry_reports_no_installation() -> Result<(), Box<dyn std::error::Error>> {
     let (client, mut observed) = peer(None).await?;
-    let attempt = client.check_kernel_upgrade_with_receipt(DEADLINE).await?;
+    let attempt = client.upgrades().query_provider_once(DEADLINE).await?;
     assert!(matches!(attempt.result, Err(Error::Timeout { .. })));
     assert_eq!(attempt.receipt.outcome(), UpgradeOutcome::QueryFailed);
     assert_eq!(
@@ -541,7 +549,7 @@ async fn installation_preserves_distinct_application_response_stages(
         ("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 36\r\n\r\ncouldn't find a release to download\n", 500, true, UpgradeOutcome::ReleaseUnavailable),
     ] {
         let (client, mut observed) = peer(Some(reply)).await?;
-        let attempt = client.request_server_selected_upgrade_with_receipt(DEADLINE).await?;
+        let attempt = client.upgrades().request_provider_upgrade(DEADLINE).await?;
         assert_eq!(attempt.receipt.dispatch(), UpgradeDispatch::Http { status: Some(status), complete });
         assert_eq!(attempt.receipt.outcome(), outcome);
         match outcome {
@@ -561,18 +569,25 @@ async fn installation_preserves_distinct_application_response_stages(
 async fn fixed_archive_preflight_preserves_legacy_error_and_sends_no_upgrade_request(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (client, mut observed) = peer(None).await?;
-    let target = verysync_sidecar::official_programs()?
+    let target = verysync_sidecar::releases::official_programs()?
         .into_iter()
         .next()
         .ok_or("fixed catalog is empty")?;
     assert!(matches!(
         client
-            .upload_kernel_upgrade("relative-archive.zip", &target)
-            .await,
+            .upgrades()
+            .upload_archive(
+                "relative-archive.zip",
+                &target,
+                std::time::Duration::from_secs(30)
+            )
+            .await
+            .and_then(|report| report.result),
         Err(Error::InvalidPath { .. })
     ));
     let attempt = client
-        .upload_kernel_upgrade_with_receipt("relative-archive.zip", &target, DEADLINE)
+        .upgrades()
+        .upload_archive("relative-archive.zip", &target, DEADLINE)
         .await?;
     assert!(matches!(attempt.result, Err(Error::InvalidPath { .. })));
     assert_eq!(attempt.receipt.outcome(), UpgradeOutcome::NotSubmitted);

@@ -43,7 +43,7 @@ impl EventFilter {
     /// can be supplied through [`EventKind::Unknown`] without losing spelling.
     ///
     /// ```
-    /// use verysync_sidecar::{EventFilter, EventKind};
+    /// use verysync_sidecar::{sync::EventFilter, sync::EventKind};
     /// let filter = EventFilter::new([
     ///     EventKind::StateChanged,
     ///     EventKind::ConfigurationSaved,

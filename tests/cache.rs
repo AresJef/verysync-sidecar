@@ -1,6 +1,6 @@
 //! Public cache admission, offline and fixed identity contracts.
 #![cfg(feature = "download")]
-use verysync_sidecar::{official_programs, CachePolicy, Error, ProgramCache};
+use verysync_sidecar::{managed::CachePolicy, releases::official_programs, Error, ProgramCache};
 
 #[tokio::test]
 async fn an_offline_miss_does_not_create_directories_or_contact_a_source() {

@@ -6,7 +6,11 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    admin::GeneralOptionsPatch, devices::CreateDeviceOptions, devices::DeviceAdvancedPatch,
+    devices::DevicePatch, folders::JoinFolderOptions, network::DeviceTransport,
+    network::NetworkPatch, *,
+};
 
 #[derive(Default)]
 struct Counts {
@@ -149,13 +153,26 @@ async fn native_dial_concurrency_limits_one_device_pending_targets_and_recovers_
         .iter()
         .map(|n| std::fs::read(b.state_directory().join(n)))
         .collect::<std::io::Result<Vec<_>>>()?;
-    let exit = b.shutdown(Duration::from_secs(10)).await?;
+    let exit = b
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     a.client()
-        .update_network_configuration(&NetworkPatch::default().reconnection_interval_seconds(5))
-        .await?;
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(
+                &NetworkPatch::default().reconnection_interval_seconds(5),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?
+        .original?;
     a.client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(bid.clone()).settings(
                 DevicePatch::default()
                     .paused(true)
@@ -165,13 +182,20 @@ async fn native_dial_concurrency_limits_one_device_pending_targets_and_recovers_
             ),
         )
         .await?;
-    let before = a.client().configuration().await?;
+    let before = a.client().admin().configuration().await?;
     for limit in [1_i64, 2] {
-        assert!(a.client().pause_device(&bid).await?.requested_fields_match);
+        assert!(
+            a.client()
+                .devices()
+                .set_paused(&bid, true)
+                .await?
+                .requested_fields_match
+        );
         let canaries = Canaries::start().await?;
         assert!(
             a.client()
-                .update_device(
+                .devices()
+                .update(
                     &bid,
                     &DevicePatch::default()
                         .paused(true)
@@ -180,15 +204,31 @@ async fn native_dial_concurrency_limits_one_device_pending_targets_and_recovers_
                 .await?
                 .requested_fields_match
         );
-        assert!(
-            a.client()
-                .update_general_options(&GeneralOptionsPatch::default().max_dial_concurrent(limit))
-                .await?
-                .requested_fields_match
-        );
-        a.restart(Duration::from_secs(30)).await?;
+        assert!(a
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
+                    &GeneralOptionsPatch::default().max_dial_concurrent(limit)
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        a.restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
         assert_eq!(
-            a.client().general_options().await?.max_dial_concurrent,
+            a.client()
+                .admin()
+                .general_options()
+                .await?
+                .max_dial_concurrent,
             limit
         );
         assert_eq!(
@@ -196,7 +236,13 @@ async fn native_dial_concurrency_limits_one_device_pending_targets_and_recovers_
             0,
             "paused peer must not dial any controlled target"
         );
-        assert!(a.client().resume_device(&bid).await?.requested_fields_match);
+        assert!(
+            a.client()
+                .devices()
+                .set_paused(&bid, false)
+                .await?
+                .requested_fields_match
+        );
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let (active, peak, _, errors, _) = canaries.snapshot()?;
@@ -228,6 +274,7 @@ async fn native_dial_concurrency_limits_one_device_pending_targets_and_recovers_
             assert_eq!(errors, 0);
             assert!(!a
                 .client()
+                .network()
                 .connections()
                 .await?
                 .connections
@@ -237,8 +284,20 @@ async fn native_dial_concurrency_limits_one_device_pending_targets_and_recovers_
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(samples > 0);
-        assert!(a.client().pause_device(&bid).await?.requested_fields_match);
-        a.restart(Duration::from_secs(30)).await?;
+        assert!(
+            a.client()
+                .devices()
+                .set_paused(&bid, true)
+                .await?
+                .requested_fields_match
+        );
+        a.restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
         tokio::time::timeout(Duration::from_secs(3), async {
             while canaries.snapshot()?.0 != 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -259,10 +318,17 @@ async fn native_dial_concurrency_limits_one_device_pending_targets_and_recovers_
             })
         );
     }
-    b.restart(Duration::from_secs(30)).await?;
+    b.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     let address = super::configuration_policy_listener(&b).await?;
     b.client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(aid.clone()).settings(
                 DevicePatch::default()
                     .addresses(vec!["dynamic".into()])
@@ -271,7 +337,8 @@ async fn native_dial_concurrency_limits_one_device_pending_targets_and_recovers_
         )
         .await?;
     a.client()
-        .update_device(
+        .devices()
+        .update(
             &bid,
             &DevicePatch::default()
                 .paused(false)
@@ -285,33 +352,54 @@ async fn native_dial_concurrency_limits_one_device_pending_targets_and_recovers_
     let bytes: Vec<u8> = (0..32768).map(|i| (i % 251) as u8).collect();
     let name = "dial-recovery-二 %.bin";
     std::fs::write(source.join(name), &bytes)?;
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
         .await?;
     a.client()
-        .share_folder_with(&af.configuration.id, &bid)
+        .folders()
+        .share_with(&af.configuration.id, &bid)
         .await?;
     b.client()
-        .share_folder_with(&bf.configuration.id, &aid)
+        .folders()
+        .share_with(&bf.configuration.id, &aid)
         .await?;
-    a.client().resume_folder(&af.configuration.id).await?;
-    b.client().resume_folder(&bf.configuration.id).await?;
-    a.client().request_scan(&af.configuration.id).await?;
+    a.client()
+        .folders()
+        .set_paused(&af.configuration.id, false)
+        .await?;
+    b.client()
+        .folders()
+        .set_paused(&bf.configuration.id, false)
+        .await?;
+    a.client()
+        .folders()
+        .request_scan(&af.configuration.id)
+        .await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         while !std::fs::read(received.join(name)).is_ok_and(|x| x == bytes) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await?;
-    let after = a.client().configuration().await?;
+    let after = a.client().admin().configuration().await?;
     for key in ["gui", "defaults", "ldap"] {
         assert!(before.native_document()[key] == after.native_document()[key]);
     }
@@ -325,7 +413,12 @@ async fn native_dial_concurrency_limits_one_device_pending_targets_and_recovers_
     assert_eq!(std::fs::read(received.join(name))?, bytes);
     assert_eq!(std::fs::read(sentinel)?, b"concurrent dial caller data");
     for core in [&mut a, &mut b] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;

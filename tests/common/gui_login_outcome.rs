@@ -1,7 +1,9 @@
 //! Distinguish GUI login stages while preserving the original error contract.
 use super::*;
 use serde_json::json;
-use verysync_sidecar::{GuiCredentials, GuiLoginOptions, GuiLoginPhase, GuiSession};
+use verysync_sidecar::{
+    admin::GuiCredentials, admin::GuiLoginOptions, admin::GuiLoginPhase, admin::GuiSession,
+};
 
 const USER: &str = "synthetic-phase-user";
 const PASSWORD: &str = "synthetic-phase-password";
@@ -60,8 +62,8 @@ fn options(server: &ScriptedServer) -> TestResult<GuiLoginOptions> {
 #[tokio::test]
 async fn gui_logout_workflow_preserves_request_and_fresh_cookie_evidence() -> TestResult {
     use verysync_sidecar::{
-        GuiLogoutOutcome as Outcome, OperationNextStep, OperationObservation, OperationOptions,
-        OperationReply,
+        admin::GuiLogoutOutcome as Outcome, operation::OperationNextStep,
+        operation::OperationObservation, operation::OperationReply, OperationOptions,
     };
     let identity = || Reply::json(json!({"myID":ID}));
     for (before, original, after, expected) in [
@@ -285,9 +287,7 @@ async fn preserves_legacy_errors_and_reports_the_phase_on_the_additive_entry_poi
             let request_count = replies.len();
             let server = ScriptedServer::start(replies).await?;
             let display = if detailed {
-                let error = GuiSession::login_with_outcome(options(&server)?)
-                    .await
-                    .unwrap_err();
+                let error = GuiSession::login(options(&server)?).await.unwrap_err();
                 assert_eq!(error.phase(), phase);
                 assert_eq!(kind(error.cause()), expected_cause, "{phase:?}");
                 let cause = std::error::Error::source(&error)
@@ -301,7 +301,10 @@ async fn preserves_legacy_errors_and_reports_the_phase_on_the_additive_entry_poi
                 println!("GUI message: stage={phase:?} {error}");
                 format!("{error} {error:?} {cause} {cause:?}")
             } else {
-                let error = GuiSession::login(options(&server)?).await.unwrap_err();
+                let error = GuiSession::login(options(&server)?)
+                    .await
+                    .map_err(Error::from)
+                    .unwrap_err();
                 assert_eq!(kind(&error), expected_legacy, "{phase:?}");
                 format!("{error} {error:?}")
             };
@@ -363,7 +366,7 @@ async fn refusal_status_is_certain_even_when_its_body_exceeds_the_limit() -> Tes
                     "access denied"
                 };
                 let accurate = if detailed {
-                    let error = GuiSession::login_with_outcome(options).await.unwrap_err();
+                    let error = GuiSession::login(options).await.unwrap_err();
                     println!(
                         "GUI refusal: status={status} limit={limit} detailed=true phase={:?} possible={} cause={}",
                         error.phase(),
@@ -382,7 +385,10 @@ async fn refusal_status_is_certain_even_when_its_body_exceeds_the_limit() -> Tes
                             error.rejection_body_error().is_none()
                         }
                 } else {
-                    let error = GuiSession::login(options).await.unwrap_err();
+                    let error = GuiSession::login(options)
+                        .await
+                        .map_err(Error::from)
+                        .unwrap_err();
                     println!(
                         "GUI refusal: status={status} limit={limit} detailed=false error={}",
                         kind(&error)
@@ -433,8 +439,7 @@ async fn reports_a_verified_session_under_the_explicit_version_policy() -> TestR
             Reply::json(json!({"myID":ID})),
         ])
         .await?;
-        let session =
-            GuiSession::login_with_outcome(options(&server)?.version_policy(policy)).await?;
+        let session = GuiSession::login(options(&server)?.version_policy(policy)).await?;
         assert_eq!(session.instance().device_id.as_str(), ID);
         assert_eq!(session.instance().version.version, version);
         assert_eq!(session.instance().compatibility, compatibility);
@@ -453,8 +458,9 @@ async fn reports_a_verified_session_under_the_explicit_version_policy() -> TestR
 #[tokio::test]
 async fn gui_credential_workflow_reauthenticates_only_an_eligible_read() -> TestResult {
     use verysync_sidecar::{
-        OperationCompletion, OperationDiagnosticCause, OperationDiagnosticEventKind,
-        OperationDiagnosticWrite, OperationDiagnostics, OperationOptions, ReadRetryDecision,
+        operation::OperationDiagnosticCause, operation::OperationDiagnosticEventKind,
+        operation::OperationDiagnosticWrite, operation::OperationDiagnostics,
+        operation::ReadRetryDecision, OperationCompletion, OperationOptions,
     };
     let identity = || Reply::json(json!({"myID":ID,"startTime":"generation-one"}));
     let gui = || {
@@ -516,7 +522,8 @@ async fn gui_credential_workflow_reauthenticates_only_an_eligible_read() -> Test
             options.without_read_retry()
         };
         let report = client
-            .set_local_gui_credentials_and_verify(&GuiCredentials::new(USER, PASSWORD)?, options)
+            .admin()
+            .change_gui_credentials(&GuiCredentials::new(USER, PASSWORD)?, options)
             .await?;
         assert_eq!(report.retry_decision, Some(decision), "{report:?}");
         assert_eq!(report.reconnect_attempts, 1 + u8::from(recover));
@@ -537,7 +544,7 @@ async fn gui_credential_workflow_reauthenticates_only_an_eligible_read() -> Test
         let summary = report.operation_summary();
         assert_eq!(
             summary.reply,
-            verysync_sidecar::OperationReply::HttpComplete { status: Some(200) }
+            verysync_sidecar::operation::OperationReply::HttpComplete { status: Some(200) }
         );
         assert_eq!(summary.effect, recover.then_some(true));
         println!("sdk31 12 recovered={recover}: {}", summary.next_step);

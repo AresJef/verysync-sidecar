@@ -8,7 +8,15 @@ mod storage_service;
 use managed_fixture::{options, TestResult};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path, time::Duration};
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    operation::OperationPhase, sync::CreateLocalSyncJob, sync::EventGapReason,
+    sync::LocalSyncActionRange, sync::LocalSyncEventOptions, sync::LocalSyncEventStreamItem,
+    sync::LocalSyncJobId, sync::LocalSyncJobPatch, sync::LocalSyncMode,
+    sync::LocalSyncOperationControl, sync::LocalSyncOperationId, sync::LocalSyncPreview,
+    sync::LocalSyncRun, sync::LocalSyncRunControlOutcome, sync::LocalSyncRunId,
+    sync::LocalSyncRunOutcome, sync::LocalSyncRunReceipt, sync::LocalSyncSelection,
+    sync::LocalSyncWorkflowOptions, sync::StorageEndpoint, sync::StorageProtocol, *,
+};
 
 #[tokio::test]
 async fn public_backend_requests_preserve_actual_outage_errors_and_data() -> TestResult {
@@ -88,10 +96,12 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     let identity = core.client().instance().device_id.clone();
     let mut events = core
         .client()
-        .subscribe_local_sync_events(LocalSyncEventOptions::default().wait_seconds(0)?)?;
+        .local_sync()
+        .subscribe_events(LocalSyncEventOptions::default().wait_seconds(0)?)?;
     let job = core
         .client()
-        .create_local_sync_job(
+        .local_sync()
+        .create_job(
             &CreateLocalSyncJob::new(
                 "explicit inflight run",
                 StorageEndpoint::local(TargetPath::local(&source))?,
@@ -101,10 +111,14 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
             .ignore_permissions(true),
         )
         .await?;
-    let analysis = core.client().start_local_sync_preview(&job.job_id).await?;
+    let analysis = core
+        .client()
+        .local_sync()
+        .start_preview(&job.job_id)
+        .await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let s = core.client().local_sync_status(&job.job_id).await?;
+            let s = core.client().local_sync().status(&job.job_id).await?;
             assert_eq!(s.operation_id.as_ref(), Some(&analysis.id));
             if s.state == "idle" {
                 return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
@@ -113,10 +127,11 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
         }
     })
     .await??;
-    let preview = core.client().local_sync_preview(&job.job_id).await?;
+    let preview = core.client().local_sync().preview(&job.job_id).await?;
     let actions = core
         .client()
-        .local_sync_preview_actions(&job.job_id, &preview.id, 0, 100)
+        .local_sync()
+        .preview_actions(&job.job_id, &preview.id, 0, 100)
         .await?;
     let unselected_id = actions
         .iter()
@@ -131,7 +146,8 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     let wait_job = job.job_id.clone();
     let mut waiting = tokio::spawn(async move {
         waiting_client
-            .execute_local_sync_preview(
+            .local_sync()
+            .execute_preview(
                 &wait_job,
                 &preview.id,
                 &selection,
@@ -151,7 +167,7 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
         Err("native run was not acknowledged before its waiter exited".into())
     })
     .await??;
-    let run = control_client.local_sync_run(&job.job_id).await?;
+    let run = control_client.local_sync().run(&job.job_id).await?;
     assert!(!waiting.is_finished());
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -162,7 +178,7 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
         }
     })
     .await??;
-    let running = core.client().local_sync_status(&job.job_id).await?;
+    let running = core.client().local_sync().status(&job.job_id).await?;
     assert_eq!(running.state, "running");
     let operation = running
         .operation_id
@@ -170,13 +186,15 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     let wrong = LocalSyncOperationId::parse("another-private-operation")?;
     assert!(matches!(
         core.client()
-            .control_local_sync_operation(&job.job_id, &wrong, LocalSyncOperationControl::Stop)
+            .local_sync()
+            .control_operation(&job.job_id, &wrong, LocalSyncOperationControl::Stop)
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
     let pause = core
         .client()
-        .control_local_sync_run_and_verify(
+        .local_sync()
+        .control_run(
             &job.job_id,
             &operation,
             &run.id,
@@ -202,7 +220,7 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     let pause_drain_started = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let status = core.client().local_sync_status(&job.job_id).await?;
+            let status = core.client().local_sync().status(&job.job_id).await?;
             assert_eq!(status.state, "paused");
             assert_eq!(status.operation_id.as_ref(), Some(&operation));
             let entries = std::fs::read_dir(&peer.share)?.collect::<std::io::Result<Vec<_>>>()?;
@@ -226,12 +244,13 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(snapshot(&peer.share)?, paused);
     assert_eq!(
-        core.client().local_sync_status(&job.job_id).await?.state,
+        core.client().local_sync().status(&job.job_id).await?.state,
         "paused"
     );
     let resumed = core
         .client()
-        .control_local_sync_run_and_verify(
+        .local_sync()
+        .control_run(
             &job.job_id,
             &operation,
             &run.id,
@@ -266,7 +285,8 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
         "the original SDK waiter must still be observing when Stop starts"
     );
     let stopped = control_client
-        .control_local_sync_run_and_verify(
+        .local_sync()
+        .control_run(
             &job.job_id,
             &operation,
             &run.id,
@@ -306,7 +326,7 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
         .results
         .iter()
         .any(|row| row.action_id == unselected_id));
-    let final_run = core.client().local_sync_run(&job.job_id).await?;
+    let final_run = core.client().local_sync().run(&job.job_id).await?;
     assert_eq!(final_run.id, run.id);
     assert_eq!(final_run.cancelled, Some(true));
     assert!(!final_run.finished.starts_with("0001-"));
@@ -367,10 +387,11 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     let cursor = events.cursor().clone();
     let future = core
         .client()
-        .local_sync_events(cursor.last_sequence + 100, 0)
+        .local_sync()
+        .events(cursor.last_sequence + 100, 0)
         .await?;
     assert!(future.reset);
-    let mut pending = core.client().subscribe_local_sync_events(
+    let mut pending = core.client().local_sync().subscribe_events(
         LocalSyncEventOptions::default()
             .resume(cursor.clone())
             .wait_seconds(55)?,
@@ -387,7 +408,7 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
         .await??
         .is_none());
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let mut resumed_stream = core.client().subscribe_local_sync_events(
+    let mut resumed_stream = core.client().local_sync().subscribe_events(
         LocalSyncEventOptions::default()
             .resume(cursor.clone())
             .wait_seconds(0)?,
@@ -396,7 +417,13 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
         matches!(resumed_stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g))) if g.reason==EventGapReason::ResumedContinuityUnverified)
     );
     assert!(cursor.engine_started_at.is_some());
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     let gap = tokio::time::timeout(Duration::from_secs(3), resumed_stream.next())
         .await?
         .ok_or("resumed stream ended")??;
@@ -426,7 +453,12 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
             "stop_ack_complete": stopped.write.response_complete,
         })
     );
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     peer.stop()?;
     std::fs::remove_dir_all(root)?;
@@ -459,10 +491,10 @@ async fn ready_preview(
     core: &ManagedInstance,
     job: &LocalSyncJobId,
 ) -> TestResult<LocalSyncPreview> {
-    let op = core.client().start_local_sync_preview(job).await?;
+    let op = core.client().local_sync().start_preview(job).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let status = core.client().local_sync_status(job).await?;
+            let status = core.client().local_sync().status(job).await?;
             assert_eq!(status.operation_id.as_ref(), Some(&op.id));
             if status.state == "idle" {
                 assert!(status.last_error.as_deref().unwrap_or_default().is_empty());
@@ -473,7 +505,7 @@ async fn ready_preview(
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     })
     .await??;
-    let preview = core.client().local_sync_preview(job).await?;
+    let preview = core.client().local_sync().preview(job).await?;
     assert_eq!(preview.operation_id, op.id);
     assert_eq!(preview.scan_issue_count, 0);
     Ok(preview)
@@ -486,7 +518,7 @@ async fn finished_run(
     let mut last = None;
     let result = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let run = core.client().local_sync_run(job).await?;
+            let run = core.client().local_sync().run(job).await?;
             assert_eq!(&run.id, id);
             last = Some(serde_json::json!({"finished":run.finished,"completed":run.summary.completed,"failed":run.summary.failed,"skipped":run.summary.skipped,"extra_fields":run.extra.keys().collect::<Vec<_>>() }));
             if !run.finished.starts_with("0001-") {
@@ -497,7 +529,7 @@ async fn finished_run(
     })
     .await;
     if result.is_err() {
-        let status = core.client().local_sync_status(job).await?;
+        let status = core.client().local_sync().status(job).await?;
         eprintln!("disconnect run did not finish within original bound: last={last:?} state={} error_present={} progress={:?}",status.state,status.last_error.as_deref().is_some_and(|e|!e.is_empty()),status.progress.as_ref().map(|p|(p.finished_files,p.finished_actions,p.bytes_transferred)));
     }
     result?
@@ -551,7 +583,8 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
     let identity = core.client().instance().device_id.clone();
     let job = core
         .client()
-        .create_local_sync_job(
+        .local_sync()
+        .create_job(
             &CreateLocalSyncJob::new(
                 "explicit disconnect",
                 StorageEndpoint::local(TargetPath::local(&source))?,
@@ -563,15 +596,26 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         .await?;
     // Establish actual persisted registration before intentionally interrupting
     // a later run. An in-memory create/readback is not an fsync receipt.
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(
-        core.client().local_sync_job(&job.job_id).await?.job_id,
+        core.client().local_sync().job(&job.job_id).await?.job_id,
         job.job_id
     );
     let preview = ready_preview(&core, &job.job_id).await?;
     let receipt = core
         .client()
-        .run_local_sync_preview_all(&job.job_id, &preview.id)
+        .local_sync()
+        .run_preview(
+            &job.job_id,
+            &preview.id,
+            &verysync_sidecar::sync::LocalSyncSelection::all(),
+        )
         .await?;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -586,25 +630,22 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
     })
     .await??;
     assert_eq!(
-        core.client().local_sync_status(&job.job_id).await?.state,
+        core.client().local_sync().status(&job.job_id).await?.state,
         "running"
     );
     peer.stop()?;
     if terminal_before_stop {
         // Explicitly finish this owned interrupted run before probing its
         // terminal control boundary; this is not a retry after uncertainty.
-        let current = core.client().local_sync_status(&job.job_id).await?;
+        let current = core.client().local_sync().status(&job.job_id).await?;
         let operation = current
             .operation_id
             .ok_or("owned interrupted operation absent")?;
         if current.state != "error" {
             if let Err(error) = core
                 .client()
-                .control_local_sync_operation(
-                    &job.job_id,
-                    &operation,
-                    LocalSyncOperationControl::Stop,
-                )
+                .local_sync()
+                .control_operation(&job.job_id, &operation, LocalSyncOperationControl::Stop)
                 .await
             {
                 if !completed_stop_error(&error) {
@@ -619,7 +660,7 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
             .as_deref()
             .is_some_and(|error| !error.is_empty()));
     }
-    let interrupted = core.client().local_sync_status(&job.job_id).await?;
+    let interrupted = core.client().local_sync().status(&job.job_id).await?;
     let operation = interrupted
         .operation_id
         .ok_or("interrupted operation absent")?;
@@ -634,7 +675,8 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         );
         let stopped = core
             .client()
-            .control_local_sync_operation(&job.job_id, &operation, LocalSyncOperationControl::Stop)
+            .local_sync()
+            .control_operation(&job.job_id, &operation, LocalSyncOperationControl::Stop)
             .await;
         match stopped {
             Ok(observed) => {
@@ -658,10 +700,10 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
                 // A 404 alone could also mean a missing job. Independently
                 // reconcile the exact existing job, operation and finished run;
                 // this is caller-side recovery, never a successful Stop receipt.
-                let status = core.client().local_sync_status(&job.job_id).await?;
-                let failed = core.client().local_sync_run(&job.job_id).await?;
+                let status = core.client().local_sync().status(&job.job_id).await?;
+                let failed = core.client().local_sync().run(&job.job_id).await?;
                 assert_eq!(
-                    core.client().local_sync_job(&job.job_id).await?.job_id,
+                    core.client().local_sync().job(&job.job_id).await?.job_id,
                     job.job_id
                 );
                 assert_eq!(status.operation_id.as_ref(), Some(&operation));
@@ -690,7 +732,8 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
             .is_some_and(|error| !error.is_empty()));
         saved_results = core
             .client()
-            .local_sync_run_results(&job.job_id, &failed.id, 0, 100)
+            .local_sync()
+            .run_results(&job.job_id, &failed.id, 0, 100)
             .await?;
         assert!(saved_results.iter().any(|result| result
             .extra
@@ -702,7 +745,7 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         observed_old_cancellation = None;
         // Deliberately selected by this test caller. A protocol I/O wait may
         // outlive a native stop request; the SDK never escalates automatically.
-        let unfinished = core.client().local_sync_run(&job.job_id).await?;
+        let unfinished = core.client().local_sync().run(&job.job_id).await?;
         assert_eq!(unfinished.id, receipt.id);
         assert!(unfinished.finished.starts_with("0001-"));
         // Capture a real run receipt. Action pages can still be unavailable
@@ -710,7 +753,13 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         saved_results = Vec::new();
         let terminated = core.force_stop(Duration::from_secs(10)).await?;
         assert!(terminated.tree_stopped && terminated.state_released && terminated.forced);
-        if let Err(error) = core.restart(Duration::from_secs(30)).await {
+        if let Err(error) = core
+            .restart(
+                None,
+                verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            )
+            .await
+        {
             for name in [".verysync-sidecar-lease", "verysync.lock"] {
                 let file = std::fs::OpenOptions::new()
                     .read(true)
@@ -741,7 +790,8 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
     let mut recovered_peer = storage_service::Service::start(protocol, &root, Duration::ZERO)?;
     let updated = core
         .client()
-        .update_local_sync_job(
+        .local_sync()
+        .update_job(
             &job.job_id,
             &LocalSyncJobPatch::default().side_b(recovered_peer.endpoint.clone()),
         )
@@ -754,14 +804,20 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
     assert_eq!(snapshot(&recovered_peer.share)?, partial);
     let next = core
         .client()
-        .run_local_sync_preview_all(&job.job_id, &repaired.id)
+        .local_sync()
+        .run_preview(
+            &job.job_id,
+            &repaired.id,
+            &verysync_sidecar::sync::LocalSyncSelection::all(),
+        )
         .await?;
     assert_ne!(next.id, receipt.id);
     let complete = finished_run(&core, &job.job_id, &next.id).await?;
     if complete.summary.failed != 0 {
         let results = core
             .client()
-            .local_sync_run_results(&job.job_id, &next.id, 0, 100)
+            .local_sync()
+            .run_results(&job.job_id, &next.id, 0, 100)
             .await?;
         let mut private = vec![root.to_string_lossy().into_owned()];
         fn collect(value: &serde_json::Value, out: &mut Vec<String>) {
@@ -821,10 +877,15 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
     // return the current run's results or be retried under another identity.
     assert!(recovered_by_force || !saved_results.is_empty());
     assert!(
-        matches!(core.client().local_sync_run_results(&job.job_id, &receipt.id, 0, 100).await, Err(Error::Http{response}) if response.status()==409)
+        matches!(core.client().local_sync().run_results(&job.job_id, &receipt.id, 0, 100).await, Err(Error::Http{response}) if response.status()==409)
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     recovered_peer.stop()?;
     println!(

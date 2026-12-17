@@ -1,5 +1,8 @@
 //! Actual TLS and explicit proxy behavior against a separate official core.
 use super::*;
+#[cfg(unix)]
+use verysync_sidecar::admin::GuiSocketPermissions;
+use verysync_sidecar::{admin::GuiListenAddress, admin::GuiListenerPatch};
 #[path = "management_service.rs"]
 mod management_service;
 
@@ -26,10 +29,16 @@ async fn trusted_management_tls_and_explicit_proxies_preserve_authentication_and
     )
     .await?;
     let identity = core.client().instance().device_id.clone();
-    let key = core.client().gui_authentication().await?.api_key()?;
+    let key = core
+        .client()
+        .admin()
+        .gui_authentication()
+        .await?
+        .api_key()?;
     let credentials =
         GuiCredentials::new("synthetic-management-gui", "synthetic-private-gui-password")?;
     core.client()
+        .admin()
         .set_local_gui_credentials(&credentials, Duration::from_secs(10))
         .await?;
     let mut peer =
@@ -61,13 +70,12 @@ async fn trusted_management_tls_and_explicit_proxies_preserve_authentication_and
     std::fs::write(&sentinel, b"TLS management retains exact synthetic bytes")?;
     let folder = FolderId::parse("synthetic-tls-management")?;
     let created = secure
-        .create_folder(
-            &CreateFolderOptions::new(folder.clone(), TargetPath::local(data)).paused(true),
-        )
+        .folders()
+        .create(&CreateFolderOptions::new(folder.clone(), TargetPath::local(data)).paused(true))
         .await?;
     assert_eq!(created.id, folder);
     assert!(created.paused);
-    assert!(core.client().folder(&folder).await?.paused);
+    assert!(core.client().folders().get(&folder).await?.paused);
     for (encrypted_target, encrypted_proxy) in [(false, false), (true, false), (true, true)] {
         let target = if encrypted_target {
             endpoint.clone()
@@ -92,8 +100,8 @@ async fn trusted_management_tls_and_explicit_proxies_preserve_authentication_and
         )
         .await?;
         assert_eq!(client.system_status().await?.device_id, identity);
-        let reconnected = client.reconnect_with_api_key(key.clone()).await?;
-        assert!(reconnected.folder(&folder).await?.paused);
+        let reconnected = client.admin().reconnect_with_api_key(key.clone()).await?;
+        assert!(reconnected.folders().get(&folder).await?.paused);
         let after = peer
             .observations()?
             .iter()
@@ -146,7 +154,8 @@ async fn trusted_management_tls_and_explicit_proxies_preserve_authentication_and
     assert!(session.logout().await?.session_rejected);
     assert!(
         secure
-            .remove_folder_keep_files(&folder)
+            .folders()
+            .remove_keep_files(&folder)
             .await?
             .configuration_absent
     );
@@ -172,7 +181,12 @@ async fn trusted_management_tls_and_explicit_proxies_preserve_authentication_and
         }
     }
     peer.stop()?;
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!("native_management_tls_effects=24 tls_frontend=controlled_reverse_proxy real_core_backend=true system_trust_unchanged=true helper_platform={}", peer.python_platform);
     Ok(())
@@ -242,14 +256,30 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     )?)
     .await?;
     let id = core.client().instance().device_id.clone();
-    let key = core.client().gui_authentication().await?.api_key()?;
-    let before = core.client().configuration().await?.native_document()["gui"].clone();
+    let key = core
+        .client()
+        .admin()
+        .gui_authentication()
+        .await?
+        .api_key()?;
+    let before = core
+        .client()
+        .admin()
+        .configuration()
+        .await?
+        .native_document()["gui"]
+        .clone();
     let sentinel = root.join("sentinel.bin");
     std::fs::write(&sentinel, b"native listener changes retain caller data")?;
     let mut certificates =
         management_service::ManagementService::start(&root.join("peer"), initial.port())?;
     let ca = certificates.pem()?;
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::write(
         core.state_directory().join("https-cert.pem"),
@@ -260,19 +290,30 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
         std::fs::read(root.join("peer/server.key"))?,
     )?;
     certificates.stop()?;
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     let changed = listener.local_addr()?;
     assert_ne!(changed.port(), 18886);
     drop(listener);
     let update = core
         .client()
-        .update_gui_listener(
-            &GuiListenerPatch::default()
-                .address(GuiListenAddress::tcp(&changed.to_string())?)
-                .use_tls(true),
+        .admin()
+        .execute_gui_listener_change(
+            core.client().admin().prepare_gui_listener_change(
+                &GuiListenerPatch::default()
+                    .address(GuiListenAddress::tcp(&changed.to_string())?)
+                    .use_tls(true),
+            )?,
+            None,
         )
-        .await?;
+        .await
+        .result?;
     println!("native_gui_listener_stage=tls_reconnect");
     assert_eq!(
         update.previous_configuration.address.tcp_authority(),
@@ -290,7 +331,7 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
             .request_timeout(Duration::from_secs(2))?,
     )
     .await?;
-    assert!(update.requested_fields_match(&tls.gui_listener().await?));
+    assert!(update.requested_fields_match(&tls.admin().gui_listener().await?));
     assert_eq!(tls.system_status().await?.device_id, id);
     println!("native_gui_listener_stage=http_restore");
     let initial_guard = std::net::TcpListener::bind(initial)?;
@@ -322,7 +363,17 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     let restore_patch = GuiListenerPatch::default()
         .address(GuiListenAddress::tcp(&initial.to_string())?)
         .use_tls(false);
-    let restore = match request_client.update_gui_listener(&restore_patch).await {
+    let restore = match request_client
+        .admin()
+        .execute_gui_listener_change(
+            core.client()
+                .admin()
+                .prepare_gui_listener_change(&restore_patch)?,
+            None,
+        )
+        .await
+        .result
+    {
         Ok(receipt) => Some(receipt),
         Err(error @ Error::MutationOutcomeUnknown { .. }) => {
             // The previous listener can close before sending its reply. Resolve
@@ -357,7 +408,7 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
             .request_timeout(Duration::from_secs(2))?,
     )
     .await?;
-    let readback = http.gui_listener().await?;
+    let readback = http.admin().gui_listener().await?;
     assert_eq!(
         readback.address.tcp_authority(),
         Some(initial.to_string().as_str())
@@ -368,7 +419,7 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
         assert!(receipt.requested_fields_match(&readback));
     }
     assert!(
-        http.configuration().await?.native_document()["gui"] == before,
+        http.admin().configuration().await?.native_document()["gui"] == before,
         "listener update changed unrelated GUI configuration"
     );
     println!(
@@ -400,8 +451,15 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
         "owned listener must be observed before the request"
     );
     let disabled = http
-        .update_gui_listener(&GuiListenerPatch::default().enabled(false))
-        .await;
+        .admin()
+        .execute_gui_listener_change(
+            core.client()
+                .admin()
+                .prepare_gui_listener_change(&GuiListenerPatch::default().enabled(false))?,
+            None,
+        )
+        .await
+        .result;
     if let Err(error) = &disabled {
         let (uncertain, cause) = match error {
             verysync_sidecar::Error::MutationOutcomeUnknown { source, .. } => {
@@ -483,14 +541,25 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     // write fallback. It must still stop and release the exact owned process tree.
     let forced = core.force_stop(Duration::from_secs(10)).await?;
     assert!(forced.forced && forced.tree_stopped && forced.state_released);
-    core.restart(Duration::from_secs(30)).await?;
-    assert!(core.client().gui_listener().await?.enabled);
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
+    assert!(core.client().admin().gui_listener().await?.enabled);
     assert_eq!(core.client().instance().device_id, id);
     assert_eq!(
         std::fs::read(&sentinel)?,
         b"native listener changes retain caller data"
     );
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!("native_gui_listener_effects=18 direct_native_tls=true stored_disable_verified=true runtime_hot_disable_supported=false passive_observation_without_address_reservation=true disable_is_not_process_exit=true explicit_force_cleanup_separate=true");
     std::fs::remove_dir_all(root)?;
@@ -507,9 +576,20 @@ async fn native_gui_socket_modes_are_observed_on_the_actual_owned_socket() -> Te
         .keep();
     let mut core = ManagedInstance::start(options(&root.join("c"))?).await?;
     let id = core.client().instance().device_id.clone();
-    let key = core.client().gui_authentication().await?.api_key()?;
-    let before = core.client().gui_listener().await?;
-    let original_gui = core.client().configuration().await?.native_document()["gui"].clone();
+    let key = core
+        .client()
+        .admin()
+        .gui_authentication()
+        .await?
+        .api_key()?;
+    let before = core.client().admin().gui_listener().await?;
+    let original_gui = core
+        .client()
+        .admin()
+        .configuration()
+        .await?
+        .native_document()["gui"]
+        .clone();
     let path = core.state_directory().join("gui.sock");
     // Both names are known local paths in this owned fixture. Keep the native
     // configuration spelling intact; compare filesystem identity via Path APIs.
@@ -538,10 +618,15 @@ async fn native_gui_socket_modes_are_observed_on_the_actual_owned_socket() -> Te
         };
         let result = core
             .client()
-            .update_gui_listener(
-                &GuiListenerPatch::default().unix_socket_permissions(permissions.clone()),
+            .admin()
+            .execute_gui_listener_change(
+                core.client().admin().prepare_gui_listener_change(
+                    &GuiListenerPatch::default().unix_socket_permissions(permissions.clone()),
+                )?,
+                None,
             )
-            .await;
+            .await
+            .result;
         let update = match result {
             Ok(update) => Some(update),
             Err(Error::MutationOutcomeUnknown { source, .. })
@@ -566,13 +651,13 @@ async fn native_gui_socket_modes_are_observed_on_the_actual_owned_socket() -> Te
                 .request_timeout(Duration::from_secs(2))?,
         )
         .await?;
-        let actual = client.gui_listener().await?;
+        let actual = client.admin().gui_listener().await?;
         assert_eq!(actual.unix_socket_permissions, permissions);
         if let Some(update) = update {
             assert!(update.requested_fields_match(&actual));
         }
         assert!(
-            client.configuration().await?.native_document()["gui"] == expected_gui,
+            client.admin().configuration().await?.native_document()["gui"] == expected_gui,
             "socket mode write changed unrelated GUI configuration"
         );
         let expected = match actual.unix_socket_permissions {
@@ -591,7 +676,12 @@ async fn native_gui_socket_modes_are_observed_on_the_actual_owned_socket() -> Te
         .await??;
     }
     assert_eq!(core.client().system_status().await?.device_id, id);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!("native_gui_socket_mode_effects=8");
     Ok(())
@@ -616,13 +706,23 @@ async fn owned_https_adoption_restart_and_existing_connection_retain_identity_an
     )?;
     let mut core = ManagedInstance::start(base.clone()).await?;
     let id = core.client().instance().device_id.clone();
-    let key = core.client().gui_authentication().await?.api_key()?;
+    let key = core
+        .client()
+        .admin()
+        .gui_authentication()
+        .await?
+        .api_key()?;
     let sentinel = root.join("sentinel.bin");
     std::fs::write(&sentinel, b"owned HTTPS transitions retain original data")?;
     let mut certificates =
         management_service::ManagementService::start(&root.join("peer"), initial.port())?;
     let trust = ManagementTransport::default().trusted_certificates_pem(&certificates.pem()?)?;
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::write(
         core.state_directory().join("https-cert.pem"),
@@ -633,7 +733,13 @@ async fn owned_https_adoption_restart_and_existing_connection_retain_identity_an
         std::fs::read(root.join("peer/server.key"))?,
     )?;
     certificates.stop()?;
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     let first_tls = ManagementEndpoint::http(&format!("https://{initial}/"))?;
     let mut foreign = id.as_str().as_bytes().to_vec();
     foreign[0] = if foreign[0] == b'A' { b'B' } else { b'A' };
@@ -662,8 +768,15 @@ async fn owned_https_adoption_restart_and_existing_connection_retain_identity_an
     assert!(core.reconnect_management(wrong_key).await.is_err());
     assert_eq!(core.client().system_status().await?.device_id, id);
     core.client()
-        .update_gui_listener(&GuiListenerPatch::default().use_tls(true))
-        .await?;
+        .admin()
+        .execute_gui_listener_change(
+            core.client()
+                .admin()
+                .prepare_gui_listener_change(&GuiListenerPatch::default().use_tls(true))?,
+            None,
+        )
+        .await
+        .result?;
     let adoption_pid = core.process_id();
     let options = ConnectOptions::new(first_tls.clone(), key.clone())
         .transport(trust.clone())
@@ -684,12 +797,18 @@ async fn owned_https_adoption_restart_and_existing_connection_retain_identity_an
     .await??;
     assert_eq!(core.process_id(), adoption_pid);
     assert_eq!(core.client().endpoint(), &first_tls);
-    assert!(core.client().gui_listener().await?.use_tls);
+    assert!(core.client().admin().gui_listener().await?.use_tls);
     let before_pid = core.process_id();
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_ne!(core.process_id(), before_pid);
     assert_eq!(core.client().endpoint(), &first_tls);
-    assert!(core.client().gui_listener().await?.use_tls);
+    assert!(core.client().admin().gui_listener().await?.use_tls);
     assert_eq!(core.client().instance().device_id, id);
     let existing = ManagedOptions::new(
         base.program().clone(),
@@ -705,16 +824,26 @@ async fn owned_https_adoption_restart_and_existing_connection_retain_identity_an
         ),
         "plaintext selection accepted persisted native TLS policy"
     );
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     let mut secure = ManagedInstance::start(existing).await?;
     assert_eq!(secure.client().instance().device_id, id);
-    assert!(secure.client().gui_listener().await?.use_tls);
+    assert!(secure.client().admin().gui_listener().await?.use_tls);
     assert_eq!(
         std::fs::read(&sentinel)?,
         b"owned HTTPS transitions retain original data"
     );
-    let exit = secure.shutdown(Duration::from_secs(10)).await?;
+    let exit = secure
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     assert!(matches!(
         secure

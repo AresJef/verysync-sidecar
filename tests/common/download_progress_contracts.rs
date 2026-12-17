@@ -34,8 +34,8 @@ async fn native_download_progress_preserves_private_records_signed_counters_and_
     .await?;
     let client = Client::connect(server.options()?).await?;
     let folder = FolderId::parse("download ?%")?;
-    let progress: verysync_sidecar::FolderDownloadProgress =
-        client.folder_download_progress(&folder).await?;
+    let progress: verysync_sidecar::sync::FolderDownloadProgress =
+        client.sync().folder_download_progress(&folder).await?;
     let file = &progress.files[&filename];
     assert_eq!(file.total_blocks, 32);
     assert_eq!(file.reused_blocks, 0);
@@ -49,6 +49,7 @@ async fn native_download_progress_preserves_private_records_signed_counters_and_
     assert_eq!(file.extra["future"], KEY);
     assert!(!format!("{progress:?} {file:?}").contains(KEY));
     assert!(client
+        .sync()
         .folder_download_progress(&folder)
         .await?
         .files
@@ -106,6 +107,7 @@ async fn native_download_progress_rejects_incomplete_records_and_keeps_native_er
                 .await?;
         let client = Client::connect(server.options()?.response_limit(512)?).await?;
         let error = client
+            .sync()
             .folder_download_progress(&FolderId::parse("download ?%")?)
             .await
             .expect_err("bad snapshot is never an empty map");
@@ -133,6 +135,7 @@ async fn native_download_progress_requires_configured_folder_before_endpoint_rea
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
         client
+            .sync()
             .folder_download_progress(&FolderId::parse("download ?%")?)
             .await,
         Err(Error::FolderNotFound { .. })

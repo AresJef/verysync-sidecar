@@ -1,8 +1,8 @@
 use super::*;
 use serde_json::json;
 use verysync_sidecar::{
-    LocalSyncJobId, LocalSyncPreviewId, LocalSyncRunOutcome, LocalSyncSelection,
-    LocalSyncWorkflowOptions, OperationOptions,
+    sync::LocalSyncJobId, sync::LocalSyncPreviewId, sync::LocalSyncRunOutcome,
+    sync::LocalSyncSelection, sync::LocalSyncWorkflowOptions, OperationOptions,
 };
 
 fn identity() -> Reply {
@@ -20,8 +20,9 @@ fn connection() -> Vec<Reply> {
 async fn local_sync_registration_never_adopts_old_id_or_same_label_with_other_endpoints(
 ) -> TestResult {
     use verysync_sidecar::{
-        CreateLocalSyncJob, LocalSyncMode, LocalSyncRegistrationOutcome as Outcome, PathStyle,
-        StorageEndpoint, TargetPath,
+        sync::CreateLocalSyncJob, sync::LocalSyncMode,
+        sync::LocalSyncRegistrationOutcome as Outcome, sync::StorageEndpoint, PathStyle,
+        TargetPath,
     };
     let input = CreateLocalSyncJob::new(
         "synthetic repeated name",
@@ -76,11 +77,15 @@ async fn local_sync_registration_never_adopts_old_id_or_same_label_with_other_en
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let report = client
-            .create_local_sync_job_and_verify(&input, OperationOptions::new(Duration::from_secs(3)))
+            .local_sync()
+            .create_job_and_verify(&input, OperationOptions::new(Duration::from_secs(3)))
             .await?;
         assert_eq!(report.outcome, want, "{name}: {report:?}");
         let summary = report.operation_summary();
-        assert_eq!(summary.reply, verysync_sidecar::OperationReply::Unobserved);
+        assert_eq!(
+            summary.reply,
+            verysync_sidecar::operation::OperationReply::Unobserved
+        );
         assert_eq!(summary.effect, want);
         println!("sdk31 50 {name}: {report} {}", summary.next_step);
         assert!(matches!(
@@ -181,7 +186,8 @@ async fn local_sync_business_reports_exact_pages_and_preserves_partial_failures(
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let report = client
-            .execute_local_sync_preview(
+            .local_sync()
+            .execute_preview(
                 &LocalSyncJobId::parse("job-a")?,
                 &LocalSyncPreviewId::parse("preview-a")?,
                 &LocalSyncSelection::all(),
@@ -236,7 +242,8 @@ async fn rejected_or_expired_local_sync_preview_never_submits_run() -> TestResul
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let report = client
-            .execute_local_sync_preview(
+            .local_sync()
+            .execute_preview(
                 &LocalSyncJobId::parse("job-a")?,
                 &LocalSyncPreviewId::parse("preview-a")?,
                 &LocalSyncSelection::all(),
@@ -253,7 +260,8 @@ async fn rejected_or_expired_local_sync_preview_never_submits_run() -> TestResul
 #[tokio::test]
 async fn local_sync_run_control_does_not_adopt_a_replacement_operation() -> TestResult {
     use verysync_sidecar::{
-        LocalSyncOperationControl, LocalSyncOperationId, LocalSyncRunControlOutcome, LocalSyncRunId,
+        sync::LocalSyncOperationControl, sync::LocalSyncOperationId,
+        sync::LocalSyncRunControlOutcome, sync::LocalSyncRunId,
     };
     let generation = || Reply::json(json!({"myID": ID, "startTime": "generation-one"}));
     let status = |operation: &str, state: &str, cancelled: bool| {
@@ -340,7 +348,8 @@ async fn local_sync_run_control_does_not_adopt_a_replacement_operation() -> Test
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let report = client
-            .control_local_sync_run_and_verify(
+            .local_sync()
+            .control_run(
                 &LocalSyncJobId::parse("job-a")?,
                 &LocalSyncOperationId::parse(own)?,
                 &LocalSyncRunId::parse("run-a")?,
@@ -407,7 +416,7 @@ fn s301_action(id: u64, error: Option<&str>) -> serde_json::Value {
 
 #[tokio::test]
 async fn s301_selected_action_identity_and_native_summary_must_agree() -> TestResult {
-    use verysync_sidecar::LocalSyncActionRange;
+    use verysync_sidecar::sync::LocalSyncActionRange;
     use LocalSyncRunOutcome as Outcome;
     let include = LocalSyncSelection::including(vec![LocalSyncActionRange::single(1)])?;
     let exclude = LocalSyncSelection::all_except(vec![LocalSyncActionRange::single(0)])?;
@@ -524,7 +533,8 @@ async fn s301_selected_action_identity_and_native_summary_must_agree() -> TestRe
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let report = client
-            .execute_local_sync_preview(
+            .local_sync()
+            .execute_preview(
                 &LocalSyncJobId::parse("job-a")?,
                 &LocalSyncPreviewId::parse("preview-a")?,
                 selection,
@@ -570,7 +580,7 @@ const RC14_SUBSET_RECEIPT: &[u8] = br#"{"schema":1,"device":"AAAAAAA-AAAAAAA-AAA
 
 #[tokio::test]
 async fn s301_rc14_receipt_is_read_only_and_reports_unknown_selection() -> TestResult {
-    use verysync_sidecar::LocalSyncRunReceipt;
+    use verysync_sidecar::sync::LocalSyncRunReceipt;
     let old = LocalSyncRunReceipt::decode(RC14_SUBSET_RECEIPT)?;
     assert_eq!(old.encode()?, RC14_SUBSET_RECEIPT);
     let old: LocalSyncRunReceipt = serde_json::from_slice(RC14_SUBSET_RECEIPT)?;
@@ -588,7 +598,8 @@ async fn s301_rc14_receipt_is_read_only_and_reports_unknown_selection() -> TestR
     let server = ScriptedServer::start(replies).await?;
     let client = Client::connect(server.options()?).await?;
     let report = client
-        .observe_local_sync_execution(
+        .local_sync()
+        .observe_execution(
             &old,
             LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4))),
         )
@@ -607,7 +618,7 @@ async fn s301_rc14_receipt_is_read_only_and_reports_unknown_selection() -> TestR
 
 #[test]
 fn s301_receipt_accepts_exact_range_bound_and_rejects_bad_or_oversize_proof() -> TestResult {
-    use verysync_sidecar::LocalSyncRunReceipt;
+    use verysync_sidecar::sync::LocalSyncRunReceipt;
     let mut raw: serde_json::Value = serde_json::from_slice(RC14_SUBSET_RECEIPT)?;
     raw["schema"] = json!(2);
     raw["preview_count"] = json!(u64::MAX);
@@ -672,7 +683,8 @@ fn s301_cancelled() -> Reply {
 #[tokio::test]
 async fn s301_stop_reaches_original_run_while_same_client_is_awaiting_it() -> TestResult {
     use verysync_sidecar::{
-        LocalSyncOperationControl, LocalSyncOperationId, LocalSyncRunControlOutcome, LocalSyncRunId,
+        sync::LocalSyncOperationControl, sync::LocalSyncOperationId,
+        sync::LocalSyncRunControlOutcome, sync::LocalSyncRunId,
     };
     let mut replies = connection();
     let generation = || s301_generation("generation-one");
@@ -717,7 +729,7 @@ async fn s301_stop_reaches_original_run_while_same_client_is_awaiting_it() -> Te
     let wait_budget = Duration::from_secs(5);
     let stop_budget = Duration::from_millis(1600);
     let started = std::time::Instant::now();
-    let waiting = client.execute_local_sync_preview(
+    let waiting = client.local_sync().execute_preview(
         &job,
         &preview,
         &selection,
@@ -728,7 +740,8 @@ async fn s301_stop_reaches_original_run_while_same_client_is_awaiting_it() -> Te
         pending.await?;
         let stopping = client
             .clone()
-            .control_local_sync_run_and_verify(
+            .local_sync()
+            .control_run(
                 &job,
                 &operation,
                 &run_id,
@@ -761,9 +774,12 @@ async fn s301_stop_reaches_original_run_while_same_client_is_awaiting_it() -> Te
         let summary = stop.operation_summary();
         assert_eq!(
             summary.observation,
-            verysync_sidecar::OperationObservation::OriginalOperation
+            verysync_sidecar::operation::OperationObservation::OriginalOperation
         );
-        assert_eq!(summary.next_step, verysync_sidecar::OperationNextStep::Done);
+        assert_eq!(
+            summary.next_step,
+            verysync_sidecar::operation::OperationNextStep::Done
+        );
         println!("sdk31 54 original run: {}", summary.next_step);
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
@@ -799,7 +815,8 @@ async fn s301_stop_reaches_original_run_while_same_client_is_awaiting_it() -> Te
 #[tokio::test]
 async fn s301_wrong_run_generation_or_ended_run_never_sends_stop() -> TestResult {
     use verysync_sidecar::{
-        LocalSyncOperationControl, LocalSyncOperationId, LocalSyncRunControlOutcome, LocalSyncRunId,
+        sync::LocalSyncOperationControl, sync::LocalSyncOperationId,
+        sync::LocalSyncRunControlOutcome, sync::LocalSyncRunId,
     };
     for (name, observed_run, generation, final_generation, ended) in [
         (
@@ -848,7 +865,8 @@ async fn s301_wrong_run_generation_or_ended_run_never_sends_stop() -> TestResult
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let report = client
-            .control_local_sync_run_and_verify(
+            .local_sync()
+            .control_run(
                 &LocalSyncJobId::parse("job-a")?,
                 &LocalSyncOperationId::parse("operation-a")?,
                 &LocalSyncRunId::parse("run-a")?,
@@ -865,7 +883,7 @@ async fn s301_wrong_run_generation_or_ended_run_never_sends_stop() -> TestResult
         let summary = report.operation_summary();
         assert_eq!(
             summary.dispatch,
-            verysync_sidecar::OperationDispatch::NotDispatched
+            verysync_sidecar::operation::OperationDispatch::NotDispatched
         );
         println!("sdk31 54 {name}: {}", summary.next_step);
         let requests = server.finish().await?;
@@ -878,7 +896,8 @@ async fn s301_wrong_run_generation_or_ended_run_never_sends_stop() -> TestResult
 #[tokio::test]
 async fn s301_cancel_wait_sends_no_stop_and_pre_ack_lock_still_serializes_control() -> TestResult {
     use verysync_sidecar::{
-        LocalSyncOperationControl, LocalSyncOperationId, LocalSyncRunControlOutcome, LocalSyncRunId,
+        sync::LocalSyncOperationControl, sync::LocalSyncOperationId,
+        sync::LocalSyncRunControlOutcome, sync::LocalSyncRunId,
     };
     for waiting_cancel_only in [true, false] {
         let mut replies = connection();
@@ -904,7 +923,7 @@ async fn s301_cancel_wait_sends_no_stop_and_pre_ack_lock_still_serializes_contro
         let job = LocalSyncJobId::parse("job-a")?;
         let preview = LocalSyncPreviewId::parse("preview-a")?;
         let selection = LocalSyncSelection::all();
-        let waiting = client.execute_local_sync_preview(
+        let waiting = client.local_sync().execute_preview(
             &job,
             &preview,
             &selection,
@@ -920,7 +939,8 @@ async fn s301_cancel_wait_sends_no_stop_and_pre_ack_lock_still_serializes_contro
             } else {
                 let control = client
                     .clone()
-                    .control_local_sync_run_and_verify(
+                    .local_sync()
+                    .control_run(
                         &job,
                         &LocalSyncOperationId::parse("operation-a")?,
                         &LocalSyncRunId::parse("run-a")?,
@@ -973,7 +993,8 @@ async fn s301_changed_generation_cannot_supply_result_pages_for_original_receipt
     let server = ScriptedServer::start(replies).await?;
     let client = Client::connect(server.options()?).await?;
     let report = client
-        .execute_local_sync_preview(
+        .local_sync()
+        .execute_preview(
             &LocalSyncJobId::parse("job-a")?,
             &LocalSyncPreviewId::parse("preview-a")?,
             &LocalSyncSelection::all(),
@@ -993,7 +1014,7 @@ async fn s301_changed_generation_cannot_supply_result_pages_for_original_receipt
 #[tokio::test]
 async fn s311_result_pages_only_credit_the_acknowledged_generation_and_run() -> TestResult {
     use std::error::Error as _;
-    use verysync_sidecar::{LocalSyncActionRange, OperationCompletion};
+    use verysync_sidecar::{sync::LocalSyncActionRange, OperationCompletion};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Boundary {
@@ -1075,7 +1096,8 @@ async fn s311_result_pages_only_credit_the_acknowledged_generation_and_run() -> 
         let client = Client::connect(server.options()?).await?;
         let time_limit = if boundary == Deadline { 2 } else { 8 };
         let report = client
-            .execute_local_sync_preview(
+            .local_sync()
+            .execute_preview(
                 &LocalSyncJobId::parse("job-a")?,
                 &LocalSyncPreviewId::parse("preview-a")?,
                 &selection,
@@ -1195,8 +1217,8 @@ async fn s311_result_pages_only_credit_the_acknowledged_generation_and_run() -> 
 #[tokio::test]
 async fn sdk31_summary_keeps_confirmed_cancel_and_only_the_first_verified_action() -> TestResult {
     use verysync_sidecar::{
-        OperationCompletion, OperationDispatch, OperationNextStep, OperationObservation,
-        OperationReply,
+        operation::OperationDispatch, operation::OperationNextStep,
+        operation::OperationObservation, operation::OperationReply, OperationCompletion,
     };
     let generation = || s301_generation("the-original-generation");
     let cancelled = || {
@@ -1225,7 +1247,8 @@ async fn sdk31_summary_keeps_confirmed_cancel_and_only_the_first_verified_action
     let server = ScriptedServer::start(replies).await?;
     let client = Client::connect(server.options()?).await?;
     let report = client
-        .execute_local_sync_preview(
+        .local_sync()
+        .execute_preview(
             &LocalSyncJobId::parse("job-a")?,
             &LocalSyncPreviewId::parse("preview-a")?,
             &LocalSyncSelection::all(),
@@ -1304,7 +1327,8 @@ async fn sdk31_receipt_save_failure_keeps_the_original_run_and_its_verified_term
             async { Err(std::io::Error::other("synthetic caller disk refusal")) }
         });
     let report = client
-        .execute_local_sync_preview(
+        .local_sync()
+        .execute_preview(
             &LocalSyncJobId::parse("job-a")?,
             &LocalSyncPreviewId::parse("preview-a")?,
             &LocalSyncSelection::all(),
@@ -1341,8 +1365,8 @@ async fn sdk31_receipt_save_failure_keeps_the_original_run_and_its_verified_term
 async fn s312_zero_page_cancellation_requires_a_verified_terminal() -> TestResult {
     use std::error::Error as _;
     use verysync_sidecar::{
-        OperationCompletion, OperationDispatch, OperationNextStep, OperationObservation,
-        OperationReply,
+        operation::OperationDispatch, operation::OperationNextStep,
+        operation::OperationObservation, operation::OperationReply, OperationCompletion,
     };
 
     const STATUS: &str = "GET /prefix/rest/system/status HTTP/1.1";
@@ -1428,7 +1452,8 @@ async fn s312_zero_page_cancellation_requires_a_verified_terminal() -> TestResul
         let client = Client::connect(server.options()?).await?;
         let timeout = if case == "C3 deadline" { 2 } else { 8 };
         let report = client
-            .execute_local_sync_preview(
+            .local_sync()
+            .execute_preview(
                 &LocalSyncJobId::parse("job-a")?,
                 &LocalSyncPreviewId::parse("preview-a")?,
                 &LocalSyncSelection::all(),
@@ -1513,7 +1538,7 @@ async fn s312_zero_page_cancellation_requires_a_verified_terminal() -> TestResul
 
 #[tokio::test]
 async fn s301_new_receipt_is_reopened_by_a_separate_process_with_zero_writes() -> TestResult {
-    use verysync_sidecar::LocalSyncActionRange;
+    use verysync_sidecar::sync::LocalSyncActionRange;
     let single = || s301_terminal("run-a", 1, 1, 0, 1);
     let observed_replies = || {
         [
@@ -1536,7 +1561,8 @@ async fn s301_new_receipt_is_reopened_by_a_separate_process_with_zero_writes() -
     let original = ScriptedServer::start(original_replies).await?;
     let client = Client::connect(original.options()?).await?;
     let report = client
-        .execute_local_sync_preview(
+        .local_sync()
+        .execute_preview(
             &LocalSyncJobId::parse("job-a")?,
             &LocalSyncPreviewId::parse("preview-a")?,
             &LocalSyncSelection::including(vec![LocalSyncActionRange::single(1)])?,

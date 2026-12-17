@@ -9,8 +9,9 @@ use managed_fixture::{options, TestResult};
 use serde_json::{json, Value};
 use std::time::Duration;
 use verysync_sidecar::{
-    Client, CreateDeviceOptions, DeviceCompression, DeviceId, DevicePatch, Error,
-    JoinFolderOptions, ManagedInstance, RawMethod, RawRequest, RequestEffect, TargetPath,
+    devices::CreateDeviceOptions, devices::DeviceCompression, devices::DevicePatch,
+    folders::JoinFolderOptions, raw::RawMethod, raw::RawRequest, raw::RequestEffect, Client,
+    DeviceId, Error, ManagedInstance, TargetPath,
 };
 
 async fn raw(
@@ -235,10 +236,10 @@ async fn actual_peer_defaults_creation_patch_conflicts_and_self_protection() -> 
     let mut b = ManagedInstance::start(options(&root.join("b"))?).await?;
     let own = a.client().instance().device_id.clone();
     let peer = b.client().instance().device_id.clone();
-    let defaults = a.client().device_defaults().await?;
+    let defaults = a.client().devices().defaults().await?;
     let before = serde_json::to_value(&defaults)?;
-    assert_eq!(a.client().devices().await?.len(), 1);
-    assert_eq!(a.client().device(&own).await?.device_id, own);
+    assert_eq!(a.client().devices().list().await?.len(), 1);
+    assert_eq!(a.client().devices().get(&own).await?.device_id, own);
     let patch = DevicePatch::default()
         .name("Synthetic peer")
         .addresses(vec![address(b.client()).await?])
@@ -247,8 +248,8 @@ async fn actual_peer_defaults_creation_patch_conflicts_and_self_protection() -> 
     let create = CreateDeviceOptions::new(peer.clone()).settings(patch);
     let cloned = a.client().clone();
     let (first, second) = tokio::join!(
-        a.client().create_device(&create),
-        cloned.create_device(&create)
+        a.client().devices().create(&create),
+        cloned.devices().create(&create)
     );
     assert!(matches!(
         (&first, &second),
@@ -267,11 +268,12 @@ async fn actual_peer_defaults_creation_patch_conflicts_and_self_protection() -> 
             assert_eq!(created.configuration.extra.get(key), Some(value));
         }
     }
-    assert_eq!(b.client().devices().await?.len(), 1);
+    assert_eq!(b.client().devices().list().await?.len(), 1);
     for compression in [DeviceCompression::Always, DeviceCompression::Metadata] {
         let updated = a
             .client()
-            .update_device(
+            .devices()
+            .update(
                 &peer,
                 &DevicePatch::default()
                     .name("Changed synthetic peer")
@@ -290,38 +292,63 @@ async fn actual_peer_defaults_creation_patch_conflicts_and_self_protection() -> 
     // The separate two-sided case below proves actual disconnect/reconnect.
     let changed_address = a
         .client()
-        .update_device(
+        .devices()
+        .update(
             &peer,
             &DevicePatch::default().addresses(vec!["dynamic".into()]),
         )
         .await?;
     assert!(changed_address.requested_fields_match);
     assert_eq!(changed_address.configuration.addresses, ["dynamic"]);
-    assert!(!a.client().resume_device(&peer).await?.configuration.paused);
-    assert!(a.client().pause_device(&peer).await?.configuration.paused);
+    assert!(
+        !a.client()
+            .devices()
+            .set_paused(&peer, false)
+            .await?
+            .configuration
+            .paused
+    );
+    assert!(
+        a.client()
+            .devices()
+            .set_paused(&peer, true)
+            .await?
+            .configuration
+            .paused
+    );
     assert!(matches!(
         a.client()
-            .create_device(&CreateDeviceOptions::new(own.clone()))
+            .devices()
+            .create(&CreateDeviceOptions::new(own.clone()))
             .await,
         Err(Error::LocalDeviceProtected)
     ));
     assert!(matches!(
-        a.client().pause_device(&own).await,
-        Err(Error::LocalDeviceProtected)
-    ));
-    assert!(matches!(
-        a.client().remove_device(&own).await,
+        a.client().devices().set_paused(&own, true).await,
         Err(Error::LocalDeviceProtected)
     ));
     assert!(matches!(
         a.client()
-            .update_device(&peer, &DevicePatch::default())
+            .devices()
+            .remove(
+                &own,
+                verysync_sidecar::devices::DeviceRemovalMode::Direct,
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await,
+        Err(Error::LocalDeviceProtected)
+    ));
+    assert!(matches!(
+        a.client()
+            .devices()
+            .update(&peer, &DevicePatch::default())
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
     assert!(matches!(
         a.client()
-            .update_device(
+            .devices()
+            .update(
                 &peer,
                 &DevicePatch::default()
                     .compression(DeviceCompression::Unknown("synthetic-future".into()))
@@ -331,30 +358,51 @@ async fn actual_peer_defaults_creation_patch_conflicts_and_self_protection() -> 
     ));
     assert!(matches!(
         a.client()
-            .update_device(
+            .devices()
+            .update(
                 &peer,
                 &DevicePatch::default().addresses(vec!["bad\naddress".into()])
             )
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
-    let removed = a.client().remove_device(&peer).await?;
+    let removed = a
+        .client()
+        .devices()
+        .remove(
+            &peer,
+            verysync_sidecar::devices::DeviceRemovalMode::Direct,
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?;
     assert!(removed.configuration_absent && removed.remaining_folder_associations.is_empty());
     assert!(matches!(
-        a.client().device(&peer).await,
+        a.client().devices().get(&peer).await,
         Err(Error::DeviceNotFound { .. })
     ));
     assert!(matches!(
-        a.client().remove_device(&peer).await,
+        a.client()
+            .devices()
+            .remove(
+                &peer,
+                verysync_sidecar::devices::DeviceRemovalMode::Direct,
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await,
         Err(Error::DeviceNotFound { .. })
     ));
     assert_eq!(
-        serde_json::to_value(a.client().device_defaults().await?)?,
+        serde_json::to_value(a.client().devices().defaults().await?)?,
         before
     );
-    assert_eq!(a.client().devices().await?.len(), 1);
+    assert_eq!(a.client().devices().list().await?.len(), 1);
     for instance in [&mut b, &mut a] {
-        let exit = instance.shutdown(Duration::from_secs(10)).await?;
+        let exit = instance
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -387,7 +435,7 @@ enum RemovalCase {
 }
 
 async fn device_control_effects(case: RemovalCase) -> TestResult {
-    use verysync_sidecar::{DeviceWorkflowOutcome, OperationOptions};
+    use verysync_sidecar::{devices::DeviceWorkflowOutcome, OperationOptions};
     let explicit_disconnect = !matches!(case, RemovalCase::Single);
     let root = tempfile::Builder::new().prefix("vsdp-").tempdir()?.keep();
     let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
@@ -415,17 +463,27 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
     std::fs::create_dir(&a_path)?;
     let sample: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
     std::fs::write(a_path.join("sample.bin"), &sample)?;
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(a_path.clone())).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(a_path.clone())).paused(true))
         .await?
         .configuration;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(b_path.clone())).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(b_path.clone())).paused(true))
         .await?
         .configuration;
     println!("synthetic device effect stage: discover owned listeners");
@@ -442,7 +500,8 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
         );
         if matches!(case, RemovalCase::Receipt) {
             let admitted = client
-                .create_device_and_verify(&create, OperationOptions::new(Duration::from_secs(15)))
+                .devices()
+                .create_and_verify(&create, OperationOptions::new(Duration::from_secs(15)))
                 .await?;
             assert_eq!(
                 admitted.outcome,
@@ -451,7 +510,13 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
             );
             assert!(admitted.write.dispatched && admitted.write.response_complete);
         } else {
-            assert!(client.create_device(&create).await?.requested_fields_match);
+            assert!(
+                client
+                    .devices()
+                    .create(&create)
+                    .await?
+                    .requested_fields_match
+            );
         }
         let mut associations = folder.extra["devices"]
             .as_array()
@@ -466,10 +531,10 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
             Some(json!({"devices":associations})),
         )
         .await?;
-        client.resume_folder(&folder.id).await?;
+        client.folders().set_paused(&folder.id, false).await?;
     }
     println!("synthetic device effect stage: scan and establish both initial connections");
-    a.client().request_scan(&af.id).await?;
+    a.client().folders().request_scan(&af.id).await?;
     connected(a.client(), &b_id, true).await?;
     connected(b.client(), &a_id, true).await?;
     println!("synthetic device effect stage: receive exact initial payload within original 40s");
@@ -484,7 +549,8 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
         let budget = || OperationOptions::new(Duration::from_secs(15));
         let paused = a
             .client()
-            .set_device_pause_and_verify(&b_id, true, Some(false), budget())
+            .devices()
+            .set_paused_and_verify(&b_id, true, Some(false), budget())
             .await?;
         assert_eq!(
             paused.outcome,
@@ -495,22 +561,30 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
         assert_eq!(paused.expected_connection_observed, Some(true));
         let matching = a
             .client()
-            .set_device_pause_and_verify(&b_id, true, Some(false), budget())
+            .devices()
+            .set_paused_and_verify(&b_id, true, Some(false), budget())
             .await?;
         assert_eq!(matching.outcome, DeviceWorkflowOutcome::AlreadyMatched);
         assert!(!matching.write.dispatched);
         assert_eq!(matching.expected_connection_observed, Some(true));
     } else {
-        assert!(a.client().pause_device(&b_id).await?.requested_fields_match);
+        assert!(
+            a.client()
+                .devices()
+                .set_paused(&b_id, true)
+                .await?
+                .requested_fields_match
+        );
     }
     connected(a.client(), &b_id, false).await?;
     connected(b.client(), &a_id, false).await?;
     println!("synthetic device effect stage: resume device and reconnect both sides");
-    assert!(!a.client().folder(&af.id).await?.paused);
+    assert!(!a.client().folders().get(&af.id).await?.paused);
     if matches!(case, RemovalCase::Receipt) {
         let resumed = a
             .client()
-            .set_device_pause_and_verify(
+            .devices()
+            .set_paused_and_verify(
                 &b_id,
                 false,
                 Some(true),
@@ -527,7 +601,8 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
     } else {
         assert!(
             a.client()
-                .resume_device(&b_id)
+                .devices()
+                .set_paused(&b_id, false)
                 .await?
                 .requested_fields_match
         );
@@ -537,24 +612,51 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
     println!("synthetic device effect stage: perform explicitly selected removal semantics");
     let removal_started = std::time::SystemTime::now();
     let removed = match case {
-        RemovalCase::Single => a.client().remove_device(&b_id).await?,
+        RemovalCase::Single => {
+            a.client()
+                .devices()
+                .remove(
+                    &b_id,
+                    verysync_sidecar::devices::DeviceRemovalMode::Direct,
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?
+        }
         RemovalCase::Explicit => {
             a.client()
-                .disconnect_and_remove_device(&b_id, Duration::from_secs(20))
+                .devices()
+                .remove(
+                    &b_id,
+                    verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
+                        timeout: Duration::from_secs(20),
+                    },
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
                 .await?
         }
         RemovalCase::Receipt => {
-            use verysync_sidecar::{ControlOperationReceipt, ControlSubmission};
-            let prepared = a
-                .client()
-                .prepare_device_disconnect_and_remove(&b_id, Duration::from_secs(20))?;
+            use verysync_sidecar::{
+                operation::ControlOperationReceipt, operation::ControlSubmission,
+            };
+            let prepared = a.client().devices().prepare_removal(
+                &b_id,
+                verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
+                    timeout: Duration::from_secs(20),
+                },
+            )?;
             let mut checkpoints = Vec::new();
             let finished = a
                 .client()
-                .execute_device_removal_persisted(prepared, |receipt| {
-                    checkpoints.push(receipt);
-                    std::future::ready(Ok(()))
-                })
+                .devices()
+                .execute_removal(
+                    prepared,
+                    Some(&mut |receipt| {
+                        Box::pin({
+                            checkpoints.push(receipt);
+                            std::future::ready(Ok(()))
+                        })
+                    }),
+                )
                 .await;
             assert_eq!(checkpoints.len(), 3);
             let saved = ControlOperationReceipt::decode(&checkpoints[2].encode()?)?;
@@ -587,7 +689,7 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
         // native readmission and delivery of NEW bytes, not just a stale row.
         let canary = b"new post-DELETE bytes transferred under the retained shared key";
         std::fs::write(a_path.join("post-removal-canary.txt"), canary)?;
-        a.client().request_scan(&af.id).await?;
+        a.client().folders().request_scan(&af.id).await?;
         // Each connected observation owns its 20-second deadline.
         tokio::try_join!(
             connected(a.client(), &b_id, true),
@@ -595,7 +697,7 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
         )?;
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                let folder = a.client().folder(&af.id).await?;
+                let folder = a.client().folders().get(&af.id).await?;
                 let associated = folder
                     .extra
                     .get("devices")
@@ -605,7 +707,7 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
                             .iter()
                             .any(|value| value["deviceID"] == b_id.as_str())
                     });
-                if a.client().device(&b_id).await.is_ok()
+                if a.client().devices().get(&b_id).await.is_ok()
                     && associated
                     && std::fs::read(b_path.join("post-removal-canary.txt"))
                         .is_ok_and(|bytes| bytes == canary)
@@ -694,11 +796,16 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
     let disconnect_observed = disconnect.as_ref().map(Result::is_ok);
     assert_eq!(std::fs::read(a_path.join("sample.bin"))?, sample);
     assert_eq!(std::fs::read(b_path.join("sample.bin"))?, sample);
-    assert_eq!(a.client().folder(&af.id).await?.id, af.id);
-    assert_eq!(b.client().folder(&bf.id).await?.id, bf.id);
-    assert!(b.client().device(&a_id).await.is_ok());
+    assert_eq!(a.client().folders().get(&af.id).await?.id, af.id);
+    assert_eq!(b.client().folders().get(&bf.id).await?.id, bf.id);
+    assert!(b.client().devices().get(&a_id).await.is_ok());
     for instance in [&mut b, &mut a] {
-        let exit = instance.shutdown(Duration::from_secs(10)).await?;
+        let exit = instance
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;

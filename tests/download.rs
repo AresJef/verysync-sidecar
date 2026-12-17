@@ -7,7 +7,7 @@ use tokio::{
     net::TcpListener,
     task::JoinHandle,
 };
-use verysync_sidecar::{official_programs, DownloadOptions, Error};
+use verysync_sidecar::{releases::official_programs, DownloadOptions, Error};
 
 async fn source(status: u16, length: u64, stall: bool) -> (url::Url, JoinHandle<()>) {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))

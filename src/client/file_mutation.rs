@@ -399,7 +399,7 @@ impl crate::files::FilesClient<'_> {
     /// Metadata readback is separate from recursive content verification.
     ///
     /// ```no_run
-    /// use verysync_sidecar::{Client, Error, ResourceConflictPolicy, ResourcePath};
+    /// use verysync_sidecar::{Client, Error, files::ResourceConflictPolicy, files::ResourcePath};
     /// # async fn copy_selected(client: &Client, source: &ResourcePath,
     /// # destination: &ResourcePath) -> Result<(), Error> {
     /// let copied = client.files().copy_resource(

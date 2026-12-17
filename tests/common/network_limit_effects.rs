@@ -1,9 +1,9 @@
 //! Actual incoming maxima and outgoing thresholds, separate from receipts.
 use super::*;
-use verysync_sidecar::DeviceAdvancedPatch;
+use verysync_sidecar::devices::DeviceAdvancedPatch;
 
 async fn connected_count(client: &Client, peers: &[&DeviceId]) -> TestResult<usize> {
-    let snapshot = client.connections().await?;
+    let snapshot = client.network().connections().await?;
     Ok(peers
         .iter()
         .filter(|id| snapshot.connections.get(*id).is_some_and(|p| p.connected))
@@ -23,7 +23,7 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
             NetworkPatch::default().connection_limit_max(value)
         }
     };
-    let selected = |config: &verysync_sidecar::NetworkConfig| {
+    let selected = |config: &verysync_sidecar::network::NetworkConfig| {
         if outgoing {
             config.connection_limit_enough
         } else {
@@ -37,21 +37,36 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
     let aid = a.client().instance().device_id.clone();
     let bid = b.client().instance().device_id.clone();
     let cid = c.client().instance().device_id.clone();
-    let original = b.client().network_configuration().await?;
+    let original = b.client().network().network_configuration().await?;
     assert_eq!(original.connection_limit_enough, Some(0));
     assert_eq!(original.connection_limit_max, Some(0));
     let original_limit = selected(&original).ok_or("original connection limit absent")?;
     let mut unrelated_before =
-        b.client().configuration().await?.native_document()["options"].clone();
+        b.client().admin().configuration().await?.native_document()["options"].clone();
     unrelated_before
         .as_object_mut()
         .ok_or("options missing")?
         .remove(key);
-    let update = b.client().update_network_configuration(&patch(1)).await?;
-    assert!(update.requested_fields_match);
-    assert_eq!(selected(&update.configuration), Some(1));
+    let update = b
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(&patch(1)),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?;
+    assert!(update
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    assert_eq!(
+        selected(match &update.current {
+            Some(verysync_sidecar::admin::PreferenceReadback::Network(value)) => value,
+            _ => panic!("missing Network readback"),
+        }),
+        Some(1)
+    );
     let mut unrelated_after =
-        b.client().configuration().await?.native_document()["options"].clone();
+        b.client().admin().configuration().await?.native_document()["options"].clone();
     unrelated_after
         .as_object_mut()
         .ok_or("options missing")?
@@ -77,10 +92,18 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
     };
     for (client, id, addresses) in topology {
         client
-            .update_network_configuration(&NetworkPatch::default().reconnection_interval_seconds(5))
-            .await?;
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
+                    &NetworkPatch::default().reconnection_interval_seconds(5),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?
+            .original?;
         let device = client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(id).settings(
                     DevicePatch::default()
                         .addresses(addresses)
@@ -119,28 +142,36 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
         samples += 1;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        b.client()
-            .update_network_configuration(&patch(0))
-            .await?
-            .requested_fields_match
-    );
+    assert!(b
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(&patch(0)),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     connection(b.client(), &aid, true).await?;
     connection(b.client(), &cid, true).await?;
     assert_eq!(connected_count(b.client(), &[&aid, &cid]).await?, 2);
-    assert!(
-        b.client()
-            .update_network_configuration(&patch(2))
-            .await?
-            .requested_fields_match
-    );
+    assert!(b
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(&patch(2)),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     for (client, id) in [
         (a.client(), &bid),
         (c.client(), &bid),
         (b.client(), &aid),
         (b.client(), &cid),
     ] {
-        client.pause_device(id).await?;
+        client.devices().set_paused(id, true).await?;
     }
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -154,23 +185,38 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
         }
     })
     .await??;
-    b.restart(Duration::from_secs(30)).await?;
+    b.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(b.client().instance().device_id, bid);
     assert_eq!(
-        selected(&b.client().network_configuration().await?),
+        selected(&b.client().network().network_configuration().await?),
         Some(2)
     );
-    assert!(
-        b.client()
-            .update_network_configuration(
+    assert!(b
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(
                 &patch(original_limit)
                     .reconnection_interval_seconds(original.reconnection_interval_seconds)
-            )
-            .await?
-            .requested_fields_match
-    );
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     for core in [&mut a, &mut c, &mut b] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;

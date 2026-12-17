@@ -1,7 +1,7 @@
 
 ## Exact ignore patterns and default restoration
 
-`ignore_patterns` reads the selected folder's actual file lines, expanded engine
+`folders().ignore_patterns` reads the selected folder's actual file lines, expanded engine
 patterns and parser diagnostic. It preserves null file lines separately from an
 empty array. Missing schema fields and HTTP failures remain errors. A stored
 invalid file remains observable with `parse_error`; a GET does not silently
@@ -16,21 +16,21 @@ the SDK does not guess equivalent patterns or expand included files itself.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::IgnorePatterns;
+use verysync_sidecar::folders::IgnorePatterns;
 let rules = IgnorePatterns::new(vec![
     "// Keep one temporary file".into(), "!keep.tmp".into(), "*.tmp".into(),
 ])?;
-let changed = client.set_ignore_patterns(folder, &rules).await?;
-let defaults = client.reset_ignore_patterns(folder).await?;
+let changed = client.folders().set_ignore_patterns(folder, &rules).await?;
+let defaults = client.folders().reset_ignore_patterns(folder).await?;
 # let _ = (changed, defaults);
 # Ok(()) }
 ```
 
-`set_ignore_patterns` replaces the whole selected ignore file once, then reads
+`folders().set_ignore_patterns` replaces the whole selected ignore file once, then reads
 actual state and reports exact ordered equality through
 `requested_patterns_match`. An empty input explicitly removes all patterns.
 The fixed engine returns null file lines and an empty expansion for that case.
-`reset_ignore_patterns` instead restores the engine's built-in defaults; those
+`folders().reset_ignore_patterns` instead restores the engine's built-in defaults; those
 defaults include temporary-file exclusions. The library embeds no vendor list.
 Changing rules can expose previously ignored files to synchronization. The
 methods do not issue a local file-delete command or certify peer completion.
@@ -46,7 +46,7 @@ Every mutation uses a fresh identity/existence preflight and the shared Client
 clone lock. Separate requests and external writers are not one transaction.
 Debug output omits file lines, expanded rules, parser text and unknown metadata.
 
-Use `change_ignore_patterns_and_verify` to keep the first reply and the
+Use `folders().change_ignore_patterns_and_verify` to keep the first reply and the
 later rule read in one report. `IgnoreChange::Folder` replaces selected rules
 and skips the write when the file already matches. `RestoreFolderDefaults`
 checks the engine's returned defaults against a later read. When its first
@@ -66,14 +66,14 @@ Global default templates have their own native GET/PUT interface:
 
 ```rust,no_run
 # async fn defaults(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::IgnorePatterns;
+use verysync_sidecar::folders::IgnorePatterns;
 let rules = IgnorePatterns::new(vec!["*.temporary".into()])?;
-let stored = client.set_default_ignore_patterns(&rules).await?;
+let stored = client.folders().set_default_ignore_patterns(&rules).await?;
 assert!(stored.requested_fields_match);
-let template = client.default_ignore_patterns().await?;
+let template = client.folders().default_ignore_patterns().await?;
 // Explicitly choose a folder and apply these rules to its actual ignore file.
 let selected = IgnorePatterns::new(template.lines)?;
-let applied = client.set_ignore_patterns(folder, &selected).await?;
+let applied = client.folders().set_ignore_patterns(folder, &selected).await?;
 assert!(applied.requested_patterns_match);
 # Ok(()) }
 ```
@@ -84,15 +84,15 @@ template, sends one complete PUT retaining unknown values, and compares the full
 typed readback. Independent writers are not one transaction. A failed readback
 after a possible write is `MutationOutcomeUnknown`; no write is retried.
 `ConfigurationSnapshot::default_ignore_patterns` and
-`set_default_ignore_patterns` also support an explicit complete configuration
+`folders().set_default_ignore_patterns` also support an explicit complete configuration
 save. Empty lines clear the template without rewriting existing ignore files.
 
 Saving a template does not establish parsing or automatic folder inheritance.
 On the six tested native v2.33.2 macOS, Windows and Linux AMD64/ARM64 profiles,
 the core stores and persists it, including invalid include syntax, but folders
-newly registered through `Client::create_folder` still use the vendor's rules.
+newly registered through `client.folders().create` still use the vendor's rules.
 Other targets and final integrated acceptance retain their separate gates. Select an
-existing folder and call `set_ignore_patterns` explicitly when applying the
+existing folder and call `folders().set_ignore_patterns` explicitly when applying the
 stored lines; inspect its parser result and actual indexing separately. Native
 tests retain existing ignore-file bytes, synthetic data and identity, demonstrate
 real index exclusion after explicit application, and require normal restart

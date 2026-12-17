@@ -21,7 +21,7 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
             let client = Client::connect(
                 ConnectOptions::new(
                     client.endpoint().clone(),
-                    client.gui_authentication().await?.api_key()?,
+                    client.admin().gui_authentication().await?.api_key()?,
                 )
                 .expected_device_id(client.instance().device_id.clone())
                 .response_limit(MANAGEMENT_LIMIT)?,
@@ -38,7 +38,7 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
             let batch = volume.clone().child("batch")?;
             let directory_archive = output_root.join("directory.zip");
             let directory_receipt = client
-                .download_resource_archive(
+                .files().download_resource_archive(
                     &batch,
                     ResourceArchiveFormat::Zip,
                     &directory_archive,
@@ -52,7 +52,7 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
 
             let selected = output_root.join("selected.zip");
             let selected_receipt = client
-                .download_selected_resources(
+                .files().download_selected_resources(
                     &volume,
                     &[TargetPath::local(Path::new("batch").join("first.txt"))],
                     ResourceArchiveFormat::Zip,
@@ -85,7 +85,7 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
                 let item = volume.clone().child(name)?;
                 let output = output_root.join(format!("received-{name}"));
                 let receipt = client
-                    .download_resource(&item, &output, None, &limits)
+                    .files().download_resource(&item, &output, None, &limits)
                     .await?;
                 assert_eq!(receipt.content_range(), None, "{name}");
                 assert_eq!(receipt.bytes, fixture.len() as u64, "{name}");
@@ -96,7 +96,7 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
             let file = volume.clone().child("plain.txt")?;
             let output = output_root.join("range.bin");
             let range = client
-                .download_resource(
+                .files().download_resource(
                     &file,
                     &output,
                     Some(ResourceByteRange::new(2, 8)?),
@@ -113,7 +113,7 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
             let sentinel = b"existing output must remain";
             std::fs::write(&sentinel_path, sentinel)?;
             assert!(client
-                .download_resource(&file, &sentinel_path, None, &limits)
+                .files().download_resource(&file, &sentinel_path, None, &limits)
                 .await
                 .is_err());
             #[cfg(unix)]
@@ -121,7 +121,7 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
                 let link = output_root.join("existing-link");
                 std::os::unix::fs::symlink(&sentinel_path, &link)?;
                 assert!(client
-                    .download_resource(&file, &link, None, &limits)
+                    .files().download_resource(&file, &link, None, &limits)
                     .await
                     .is_err());
                 assert!(std::fs::symlink_metadata(link)?.file_type().is_symlink());
@@ -131,7 +131,7 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
             let original = b"the preflight file stays intact";
             std::fs::write(profile.join("switch"), original)?;
             let switched = volume.clone().child("switch")?;
-            assert!(!client.resource_info(&switched).await?.is_dir);
+            assert!(!client.files().resource_info(&switched).await?.is_dir);
             let retained = profile.join("original-kept");
             std::fs::rename(profile.join("switch"), &retained)?;
             std::fs::create_dir(profile.join("switch"))?;
@@ -145,7 +145,7 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
             ] {
                 let destination = output_root.join(format!("unexpected-{case}"));
                 let result = client
-                    .download_resource(&path, &destination, None, &limits)
+                    .files().download_resource(&path, &destination, None, &limits)
                     .await;
                 let output_created = match std::fs::symlink_metadata(&destination) {
                     Ok(_) => true,
@@ -181,7 +181,12 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
         .await?
     }
     .await;
-    let exit = core.shutdown(Duration::from_secs(15)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(15),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     temp.close()?;
     println!("file-only transfer owned cleanup: normal_exit=true state_removed=true");

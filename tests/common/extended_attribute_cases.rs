@@ -3,7 +3,11 @@ use super::{configuration_policy_listener, options, TestResult};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    devices::CreateDeviceOptions, devices::DevicePatch, folders::ExtendedAttributeFilter,
+    folders::ExtendedAttributeRule, folders::FolderAdvancedPatch, folders::FolderState,
+    folders::JoinFolderOptions, network::DeviceTransport, *,
+};
 
 const KEEP: &str = "user.verysync-sidecar.keep";
 const EXCLUDE: &str = "user.verysync-sidecar.exclude";
@@ -129,7 +133,8 @@ async fn transfer_with_filter(exclude_first: bool) -> TestResult {
         (receiver.client(), &sender_id, "dynamic".into()),
     ] {
         client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
                         .addresses(vec![address])
@@ -138,24 +143,28 @@ async fn transfer_with_filter(exclude_first: bool) -> TestResult {
             )
             .await?;
     }
-    let share = sender.client().generate_share().await?;
+    let share = sender.client().folders().generate_share().await?;
     let rw = sender
         .client()
+        .folders()
         .validate_share_key(&share.read_write_key)
         .await?;
     let ro = receiver
         .client()
+        .folders()
         .validate_share_key(&share.read_only_key)
         .await?;
     let send_folder = sender
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&from)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&from)).paused(true))
         .await?
         .configuration
         .id;
     let recv_folder = receiver
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&to)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(&to)).paused(true))
         .await?
         .configuration
         .id;
@@ -170,7 +179,8 @@ async fn transfer_with_filter(exclude_first: bool) -> TestResult {
     let filter = ExtendedAttributeFilter::new(rules, 2048, 8192)?;
     let sent = sender
         .client()
-        .update_folder_advanced_configuration(
+        .folders()
+        .update_advanced_configuration(
             &send_folder,
             &FolderAdvancedPatch::default()
                 .send_extended_attributes(true)
@@ -180,7 +190,8 @@ async fn transfer_with_filter(exclude_first: bool) -> TestResult {
     assert!(sent.requested_fields_match);
     let applied = receiver
         .client()
-        .update_folder_advanced_configuration(
+        .folders()
+        .update_advanced_configuration(
             &recv_folder,
             &FolderAdvancedPatch::default().sync_extended_attributes(true),
         )
@@ -189,20 +200,35 @@ async fn transfer_with_filter(exclude_first: bool) -> TestResult {
 
     sender
         .client()
-        .share_folder_with(&send_folder, &receiver_id)
+        .folders()
+        .share_with(&send_folder, &receiver_id)
         .await?;
     receiver
         .client()
-        .share_folder_with(&recv_folder, &sender_id)
+        .folders()
+        .share_with(&recv_folder, &sender_id)
         .await?;
-    sender.client().resume_folder(&send_folder).await?;
-    receiver.client().resume_folder(&recv_folder).await?;
+    sender
+        .client()
+        .folders()
+        .set_paused(&send_folder, false)
+        .await?;
+    receiver
+        .client()
+        .folders()
+        .set_paused(&recv_folder, false)
+        .await?;
     let received = to.join(name);
     tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             if received.is_file()
                 && std::fs::read(&received)? == body
-                && receiver.client().folder_status(&recv_folder).await?.state
+                && receiver
+                    .client()
+                    .folders()
+                    .status(&recv_folder)
+                    .await?
+                    .state
                     == Some(FolderState::Idle)
             {
                 return TestResult::Ok(());
@@ -228,7 +254,12 @@ async fn transfer_with_filter(exclude_first: bool) -> TestResult {
         receiver_id
     );
     for core in [&mut sender, &mut receiver] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     assert_eq!(

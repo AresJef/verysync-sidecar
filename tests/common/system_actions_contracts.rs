@@ -26,7 +26,7 @@ async fn native_restart_validates_its_receipt_without_relaunch_polling_or_retry(
         ])
         .await?;
         let client = Client::connect(server.options()?).await?;
-        let result = client.request_restart().await;
+        let result = client.admin().request_restart().await;
         if success {
             result?;
         } else {
@@ -65,7 +65,7 @@ async fn native_restart_refuses_changed_identity_and_retains_uncertain_http_fail
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
-        let error = client.request_restart().await.unwrap_err();
+        let error = client.admin().request_restart().await.unwrap_err();
         assert!(if changed {
             matches!(error, Error::IdentityMismatch { .. })
         } else {

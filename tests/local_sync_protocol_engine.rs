@@ -10,8 +10,8 @@ mod storage_service;
 use managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{
-    CreateLocalSyncJob, LocalSyncJobId, LocalSyncMode, LocalSyncRun, ManagedInstance,
-    StorageEndpoint, StorageProtocol, TargetPath,
+    sync::CreateLocalSyncJob, sync::LocalSyncJobId, sync::LocalSyncMode, sync::LocalSyncRun,
+    sync::StorageEndpoint, sync::StorageProtocol, ManagedInstance, TargetPath,
 };
 
 #[tokio::test]
@@ -21,10 +21,10 @@ async fn public_sftp_server_identity_reports_actual_wrong_and_matching_host_poli
 }
 
 async fn execute(core: &ManagedInstance, id: &LocalSyncJobId) -> TestResult<LocalSyncRun> {
-    let operation = core.client().start_local_sync_preview(id).await?;
+    let operation = core.client().local_sync().start_preview(id).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let status = core.client().local_sync_status(id).await?;
+            let status = core.client().local_sync().status(id).await?;
             assert_eq!(status.operation_id.as_ref(), Some(&operation.id));
             assert!(status.last_error.as_deref().unwrap_or_default().is_empty());
             if status.state == "idle" {
@@ -34,16 +34,21 @@ async fn execute(core: &ManagedInstance, id: &LocalSyncJobId) -> TestResult<Loca
         }
     })
     .await??;
-    let preview = core.client().local_sync_preview(id).await?;
+    let preview = core.client().local_sync().preview(id).await?;
     assert_eq!(preview.operation_id, operation.id);
     assert!(preview.count > 0);
     let receipt = core
         .client()
-        .run_local_sync_preview_all(id, &preview.id)
+        .local_sync()
+        .run_preview(
+            id,
+            &preview.id,
+            &verysync_sidecar::sync::LocalSyncSelection::all(),
+        )
         .await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let run = core.client().local_sync_run(id).await?;
+            let run = core.client().local_sync().run(id).await?;
             assert_eq!(run.id, receipt.id);
             if !run.finished.starts_with("0001-") {
                 assert_eq!(run.summary.failed, 0);
@@ -81,6 +86,7 @@ async fn protocol_effects(protocol: StorageProtocol) -> TestResult {
     let authentication_started = std::time::Instant::now();
     let bad = core
         .client()
+        .local_sync()
         .probe_storage_endpoint(&server.bad_endpoint)
         .await;
     let error = bad.expect_err("native core accepted incorrect remote credentials");
@@ -100,15 +106,18 @@ async fn protocol_effects(protocol: StorageProtocol) -> TestResult {
     let authentication_refusal_elapsed_ms = authentication_started.elapsed().as_millis();
     let probe = core
         .client()
+        .local_sync()
         .probe_storage_endpoint(&server.endpoint)
         .await?;
     assert!(!probe.time_precision.is_empty());
     core.client()
+        .local_sync()
         .create_storage_directory(&server.endpoint, "", "created 中文 %")
         .await?;
     assert!(server.share.join("created 中文 %").is_dir());
     let listed = core
         .client()
+        .local_sync()
         .browse_storage_endpoint(&server.endpoint, "")
         .await?;
     assert!(listed
@@ -123,7 +132,7 @@ async fn protocol_effects(protocol: StorageProtocol) -> TestResult {
         LocalSyncMode::MirrorAToB,
     )?
     .ignore_permissions(true);
-    let job = core.client().create_local_sync_job(&options).await?;
+    let job = core.client().local_sync().create_job(&options).await?;
     let completed = match execute(&core, &job.job_id).await {
         Ok(run) => run,
         Err(error) => {
@@ -147,19 +156,25 @@ async fn protocol_effects(protocol: StorageProtocol) -> TestResult {
     );
     let results = core
         .client()
-        .local_sync_run_results(&job.job_id, &completed.id, 0, 100)
+        .local_sync()
+        .run_results(&job.job_id, &completed.id, 0, 100)
         .await?;
     assert!(results
         .iter()
         .any(|r| r.path == "nested/payload 中文 %.txt" && r.bytes == Some(payload.len() as u64)));
-    core.client().delete_local_sync_job(&job.job_id).await?;
+    core.client().local_sync().delete_job(&job.job_id).await?;
     assert_eq!(
         std::fs::read(server.share.join("nested").join("payload 中文 %.txt"))?,
         payload
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let core_arch = core.client().instance().version.arch.clone();
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     server.stop()?;
     println!(
@@ -211,6 +226,7 @@ async fn public_ftp_anonymous_authentication_has_actual_refusal_and_data_effects
     let identity = core.client().instance().device_id.clone();
     let denied = core
         .client()
+        .local_sync()
         .browse_storage_endpoint(&peer.bad_endpoint, "")
         .await
         .expect_err("anonymous-only peer must refuse an ordinary named user");
@@ -225,15 +241,20 @@ async fn public_ftp_anonymous_authentication_has_actual_refusal_and_data_effects
         ),
         "actual native authentication refusal, not a timeout, required"
     );
-    core.client().probe_storage_endpoint(&peer.endpoint).await?;
+    core.client()
+        .local_sync()
+        .probe_storage_endpoint(&peer.endpoint)
+        .await?;
     let listing = core
         .client()
+        .local_sync()
         .browse_storage_endpoint(&peer.endpoint, "")
         .await?;
     assert!(listing.entries.iter().any(|x| x.path == "sentinel.bin"));
     let job = core
         .client()
-        .create_local_sync_job(
+        .local_sync()
+        .create_job(
             &CreateLocalSyncJob::new(
                 "explicit anonymous FTP",
                 StorageEndpoint::local(TargetPath::local(&source))?,
@@ -246,8 +267,14 @@ async fn public_ftp_anonymous_authentication_has_actual_refusal_and_data_effects
     let first = execute(&core, &job.job_id).await?;
     assert_eq!(first.summary.failed, 0);
     assert_eq!(std::fs::read(peer.share.join("anonymous %.bin"))?, payload);
-    core.restart(Duration::from_secs(30)).await?;
-    let retained = core.client().local_sync_job(&job.job_id).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
+    let retained = core.client().local_sync().job(&job.job_id).await?;
     assert_eq!(retained.side_b.extra()["user"], "anonymous");
     let next = vec![0x36; 65536];
     std::fs::write(source.join("after-restart.bin"), &next)?;
@@ -262,10 +289,15 @@ async fn public_ftp_anonymous_authentication_has_actual_refusal_and_data_effects
         std::fs::read(peer.share.join("sentinel.bin"))?,
         b"anonymous target-only"
     );
-    core.client().delete_local_sync_job(&job.job_id).await?;
+    core.client().local_sync().delete_job(&job.job_id).await?;
     assert_eq!(std::fs::read(peer.share.join("after-restart.bin"))?, next);
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     peer.stop()?;
     let observations = std::fs::read_to_string(&peer.observation_log)?
@@ -312,6 +344,7 @@ async fn public_https_webdav_rejects_untrusted_certificate_and_requires_explicit
     let checked = peer.endpoint.clone().insecure_tls(false)?;
     let refused = core
         .client()
+        .local_sync()
         .probe_storage_endpoint(&checked)
         .await
         .unwrap_err();
@@ -332,9 +365,13 @@ async fn public_https_webdav_rejects_untrusted_certificate_and_requires_explicit
     );
     assert!(!peer.share.join("tls-payload.bin").exists());
     let permitted = checked.insecure_tls(true)?;
-    core.client().probe_storage_endpoint(&permitted).await?;
+    core.client()
+        .local_sync()
+        .probe_storage_endpoint(&permitted)
+        .await?;
     let credentials_error = core
         .client()
+        .local_sync()
         .probe_storage_endpoint(&peer.bad_endpoint.clone().insecure_tls(true)?)
         .await
         .expect_err("TLS bypass must not bypass authentication");
@@ -351,7 +388,8 @@ async fn public_https_webdav_rejects_untrusted_certificate_and_requires_explicit
     );
     let job = core
         .client()
-        .create_local_sync_job(
+        .local_sync()
+        .create_job(
             &CreateLocalSyncJob::new(
                 "explicit synthetic TLS",
                 StorageEndpoint::local(TargetPath::local(&source))?,
@@ -369,10 +407,15 @@ async fn public_https_webdav_rejects_untrusted_certificate_and_requires_explicit
         std::fs::read(peer.share.join("sentinel.bin"))?,
         b"TLS target-only"
     );
-    core.client().delete_local_sync_job(&job.job_id).await?;
+    core.client().local_sync().delete_job(&job.job_id).await?;
     assert_eq!(std::fs::read(peer.share.join("tls-payload.bin"))?, payload);
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     peer.stop()?;
     println!(
@@ -410,6 +453,7 @@ async fn public_smb_domain_ntlm_and_guest_selection_have_actual_peer_and_data_ef
         };
         let refusal = core
             .client()
+            .local_sync()
             .probe_storage_endpoint(&bad)
             .await
             .expect_err("private SMB authentication policy was ignored");
@@ -428,6 +472,7 @@ async fn public_smb_domain_ntlm_and_guest_selection_have_actual_peer_and_data_ef
             let wrong_password = peer.bad_endpoint.clone().smb_domain("VS-SYNTHETIC")?;
             let error = core
                 .client()
+                .local_sync()
                 .probe_storage_endpoint(&wrong_password)
                 .await
                 .expect_err("domain selection must not replace password verification");
@@ -440,10 +485,14 @@ async fn public_smb_domain_ntlm_and_guest_selection_have_actual_peer_and_data_ef
                 Error::Api { .. } | Error::Http { .. } | Error::AccessDenied { .. }
             ));
         }
-        core.client().probe_storage_endpoint(&peer.endpoint).await?;
+        core.client()
+            .local_sync()
+            .probe_storage_endpoint(&peer.endpoint)
+            .await?;
         let job = core
             .client()
-            .create_local_sync_job(
+            .local_sync()
+            .create_job(
                 &CreateLocalSyncJob::new(
                     "explicit SMB authentication",
                     StorageEndpoint::local(TargetPath::local(&source))?,
@@ -461,7 +510,12 @@ async fn public_smb_domain_ntlm_and_guest_selection_have_actual_peer_and_data_ef
             b"authentication target-only"
         );
         assert_eq!(core.client().system_status().await?.device_id, identity);
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
         peer.stop()?;
         let records = std::fs::read_to_string(root.join("smb-auth-observations.jsonl"))?
@@ -530,6 +584,7 @@ async fn public_sftp_inline_key_copies_real_bytes_and_preserves_native_probe_bou
     let started = std::time::Instant::now();
     let bad = core
         .client()
+        .local_sync()
         .browse_storage_endpoint(&wrong, "")
         .await
         .unwrap_err();
@@ -543,6 +598,7 @@ async fn public_sftp_inline_key_copies_real_bytes_and_preserves_native_probe_bou
     let wrong_key_refusal_ms = started.elapsed().as_millis();
     let probe = core
         .client()
+        .local_sync()
         .probe_storage_endpoint(&good)
         .await
         .unwrap_err();
@@ -558,14 +614,19 @@ async fn public_sftp_inline_key_copies_real_bytes_and_preserves_native_probe_bou
     assert!(native["error"]
         .as_str()
         .is_some_and(|s| s.contains("no key found")));
-    let listing = core.client().browse_storage_endpoint(&good, "").await?;
+    let listing = core
+        .client()
+        .local_sync()
+        .browse_storage_endpoint(&good, "")
+        .await?;
     assert!(listing
         .entries
         .iter()
         .any(|entry| entry.path == "sentinel.bin"));
     let job = core
         .client()
-        .create_local_sync_job(
+        .local_sync()
+        .create_job(
             &CreateLocalSyncJob::new(
                 "explicit inline key",
                 StorageEndpoint::local(TargetPath::local(&source))?,
@@ -583,10 +644,15 @@ async fn public_sftp_inline_key_copies_real_bytes_and_preserves_native_probe_bou
         std::fs::read(peer.share.join("sentinel.bin"))?,
         b"retained destination bytes"
     );
-    core.client().delete_local_sync_job(&job.job_id).await?;
+    core.client().local_sync().delete_job(&job.job_id).await?;
     assert_eq!(std::fs::read(peer.share.join("key-auth.bin"))?, bytes);
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(15)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(15),
+        ))
+        .await?
+        .original?;
     assert_eq!(exit.code, Some(0));
     assert!(!exit.forced && exit.tree_stopped && exit.state_released);
     peer.stop()?;
@@ -685,9 +751,13 @@ async fn dav_child(root: std::path::PathBuf, payload: Vec<u8>, prefix: &str) -> 
     let bad = endpoint("uri", "bad")?;
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     let identity = core.client().instance().device_id.clone();
-    core.client().probe_storage_endpoint(&checked).await?;
+    core.client()
+        .local_sync()
+        .probe_storage_endpoint(&checked)
+        .await?;
     let refused = core
         .client()
+        .local_sync()
         .probe_storage_endpoint(&wrong_host)
         .await
         .expect_err("trusted chain must not bypass hostname validation");
@@ -710,6 +780,7 @@ async fn dav_child(root: std::path::PathBuf, payload: Vec<u8>, prefix: &str) -> 
     );
     let denied = core
         .client()
+        .local_sync()
         .probe_storage_endpoint(&bad)
         .await
         .expect_err("strict TLS must retain credential validation");
@@ -727,7 +798,8 @@ async fn dav_child(root: std::path::PathBuf, payload: Vec<u8>, prefix: &str) -> 
     assert!(!share.join("trusted TLS %.bin").exists());
     let job = core
         .client()
-        .create_local_sync_job(
+        .local_sync()
+        .create_job(
             &CreateLocalSyncJob::new(
                 "strict trusted HTTPS",
                 StorageEndpoint::local(TargetPath::local(&source))?,
@@ -741,10 +813,17 @@ async fn dav_child(root: std::path::PathBuf, payload: Vec<u8>, prefix: &str) -> 
     let first = execute(&core, &job.job_id).await?;
     assert_eq!(first.summary.failed, 0);
     assert_eq!(std::fs::read(share.join("trusted TLS %.bin"))?, payload);
-    core.restart(Duration::from_secs(30)).await?;
-    let retained = core.client().local_sync_job(&job.job_id).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
+    let retained = core.client().local_sync().job(&job.job_id).await?;
     assert_disabled_insecure_tls_readback(&retained.side_b);
     core.client()
+        .local_sync()
         .probe_storage_endpoint(&retained.side_b)
         .await?;
     let next_payload = vec![0x93; 131072];
@@ -760,13 +839,18 @@ async fn dav_child(root: std::path::PathBuf, payload: Vec<u8>, prefix: &str) -> 
         std::fs::read(share.join("sentinel.bin"))?,
         b"trusted TLS target-only"
     );
-    core.client().delete_local_sync_job(&job.job_id).await?;
+    core.client().local_sync().delete_job(&job.job_id).await?;
     assert_eq!(
         std::fs::read(share.join("after-restart.bin"))?,
         next_payload
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!(
         "{prefix}{}",
@@ -787,7 +871,7 @@ fn assert_disabled_insecure_tls_readback(endpoint: &StorageEndpoint) {
 
 #[tokio::test]
 async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> TestResult {
-    use verysync_sidecar::{Error, LocalSyncJobPatch};
+    use verysync_sidecar::{sync::LocalSyncJobPatch, Error};
     for protocol in [StorageProtocol::Sftp, StorageProtocol::WebDav] {
         let root = tempfile::Builder::new()
             .prefix("vs-strict-flag-")
@@ -815,7 +899,8 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
         let identity = core.client().instance().device_id.clone();
         let job = core
             .client()
-            .create_local_sync_job(
+            .local_sync()
+            .create_job(
                 &CreateLocalSyncJob::new(
                     "explicit strict TLS flag",
                     StorageEndpoint::local(TargetPath::local(&source))?,
@@ -830,7 +915,8 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
         assert_disabled_insecure_tls_readback(&job.side_b);
         let bypass = core
             .client()
-            .update_local_sync_job(
+            .local_sync()
+            .update_job(
                 &job.job_id,
                 &LocalSyncJobPatch::default().side_b(peer.endpoint.clone().insecure_tls(true)?),
             )
@@ -842,15 +928,22 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
         );
         let strict = core
             .client()
-            .update_local_sync_job(
+            .local_sync()
+            .update_job(
                 &job.job_id,
                 &LocalSyncJobPatch::default().side_b(selected.clone()),
             )
             .await?;
         assert!(strict.requested_fields_match);
         assert_disabled_insecure_tls_readback(&strict.configuration.side_b);
-        core.restart(Duration::from_secs(30)).await?;
-        let retained = core.client().local_sync_job(&job.job_id).await?;
+        core.restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
+        let retained = core.client().local_sync().job(&job.job_id).await?;
         assert!(!retained.enabled);
         assert_eq!(retained.side_b.uri(), selected.uri());
         assert_disabled_insecure_tls_readback(&retained.side_b);
@@ -863,6 +956,7 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
         if protocol == StorageProtocol::WebDav {
             let refusal = core
                 .client()
+                .local_sync()
                 .probe_storage_endpoint(&retained.side_b)
                 .await
                 .expect_err("omitted false default must not bypass untrusted certificates");
@@ -889,10 +983,15 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
             std::fs::read(peer.share.join("sentinel.bin"))?,
             b"destination-only TLS configuration sentinel"
         );
-        core.client().delete_local_sync_job(&job.job_id).await?;
-        assert!(core.client().local_sync_jobs().await?.is_empty());
+        core.client().local_sync().delete_job(&job.job_id).await?;
+        assert!(core.client().local_sync().jobs().await?.is_empty());
         assert_eq!(core.client().system_status().await?.device_id, identity);
-        let exit = core.shutdown(Duration::from_secs(15)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(15),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
         peer.stop()?;
         std::fs::remove_dir_all(root)?;

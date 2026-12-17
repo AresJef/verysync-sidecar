@@ -9,7 +9,7 @@ use std::{
     sync::mpsc,
     time::Duration,
 };
-use verysync_sidecar::GuiCredentials;
+use verysync_sidecar::admin::GuiCredentials;
 type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub struct LdapService {
     child: Option<Child>,

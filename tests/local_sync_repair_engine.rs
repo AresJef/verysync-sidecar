@@ -3,11 +3,15 @@
 mod managed_fixture;
 use managed_fixture::{options, TestResult};
 use std::{path::Path, time::Duration};
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    sync::CreateLocalSyncJob, sync::LocalSyncJobId, sync::LocalSyncJobPatch, sync::LocalSyncMode,
+    sync::LocalSyncPreview, sync::LocalSyncPreviewId, sync::LocalSyncRepairAction,
+    sync::LocalSyncRepairReply, sync::LocalSyncStatus, sync::StorageEndpoint, *,
+};
 async fn terminal(core: &ManagedInstance, id: &LocalSyncJobId) -> TestResult<LocalSyncStatus> {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let s = core.client().local_sync_status(id).await?;
+            let s = core.client().local_sync().status(id).await?;
             if s.state == "idle" || s.last_error.as_deref().is_some_and(|e| !e.is_empty()) {
                 return Ok(s);
             }
@@ -17,11 +21,11 @@ async fn terminal(core: &ManagedInstance, id: &LocalSyncJobId) -> TestResult<Loc
     .await?
 }
 async fn analyze(core: &ManagedInstance, id: &LocalSyncJobId) -> TestResult<LocalSyncPreview> {
-    let op = core.client().start_local_sync_preview(id).await?;
+    let op = core.client().local_sync().start_preview(id).await?;
     let s = terminal(core, id).await?;
     assert_eq!(s.operation_id.as_ref(), Some(&op.id));
     assert!(s.last_error.as_deref().unwrap_or_default().is_empty());
-    let p = core.client().local_sync_preview(id).await?;
+    let p = core.client().local_sync().preview(id).await?;
     assert_eq!(p.operation_id, op.id);
     assert_eq!(p.scan_issue_count, 0);
     Ok(p)
@@ -33,11 +37,16 @@ async fn execute(
 ) -> TestResult {
     let run = core
         .client()
-        .run_local_sync_preview_all(id, preview)
+        .local_sync()
+        .run_preview(
+            id,
+            preview,
+            &verysync_sidecar::sync::LocalSyncSelection::all(),
+        )
         .await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let r = core.client().local_sync_run(id).await?;
+            let r = core.client().local_sync().run(id).await?;
             assert_eq!(r.id, run.id);
             if !r.finished.starts_with("0001-") {
                 assert_eq!(r.summary.failed, 0);
@@ -74,7 +83,8 @@ async fn public_marker_rebuild_and_baseline_recovery_restore_real_safety_guards_
     let identity = core.client().instance().device_id.clone();
     let job = core
         .client()
-        .create_local_sync_job(
+        .local_sync()
+        .create_job(
             &CreateLocalSyncJob::new(
                 "reviewed repair",
                 StorageEndpoint::local(TargetPath::local(&a))?,
@@ -91,7 +101,10 @@ async fn public_marker_rebuild_and_baseline_recovery_restore_real_safety_guards_
     assert!(marker.is_dir());
     let saved_marker = root.join("saved-a-marker");
     std::fs::rename(&marker, &saved_marker)?;
-    core.client().start_local_sync_preview(&job.job_id).await?;
+    core.client()
+        .local_sync()
+        .start_preview(&job.job_id)
+        .await?;
     let failed = terminal(&core, &job.job_id).await?;
     assert!(failed
         .last_error
@@ -101,7 +114,8 @@ async fn public_marker_rebuild_and_baseline_recovery_restore_real_safety_guards_
     let bounded = || OperationOptions::new(Duration::from_secs(12));
     let receipt = core
         .client()
-        .repair_local_sync_and_verify(&job, LocalSyncRepairAction::RebuildMarkers, bounded())
+        .local_sync()
+        .repair(&job, LocalSyncRepairAction::RebuildMarkers, bounded())
         .await?;
     assert_eq!(
         receipt.completion(),
@@ -137,13 +151,17 @@ async fn public_marker_rebuild_and_baseline_recovery_restore_real_safety_guards_
     std::fs::write(root.join("original-baseline.bin"), &prior_baseline)?;
     let changed = core
         .client()
-        .update_local_sync_job(
+        .local_sync()
+        .update_job(
             &job.job_id,
             &LocalSyncJobPatch::default().ignore_permissions(false),
         )
         .await?;
     assert!(changed.requested_fields_match);
-    core.client().start_local_sync_preview(&job.job_id).await?;
+    core.client()
+        .local_sync()
+        .start_preview(&job.job_id)
+        .await?;
     let failed = terminal(&core, &job.job_id).await?;
     assert!(failed
         .last_error
@@ -152,22 +170,24 @@ async fn public_marker_rebuild_and_baseline_recovery_restore_real_safety_guards_
     assert_eq!(std::fs::read(&baseline)?, prior_baseline);
     original_files(&a, &b)?;
     assert!(matches!(
-        core.client().recover_local_sync_baseline(&job).await,
+        core.client().local_sync().recover_baseline(&job).await,
         Err(Error::InvalidConfiguration { .. })
     ));
     std::fs::write(
         a.join("after-recovery.txt"),
         b"explicit post-recovery payload",
     )?;
-    let current = core.client().local_sync_job(&job.job_id).await?;
+    let current = core.client().local_sync().job(&job.job_id).await?;
     let stale = core
         .client()
-        .repair_local_sync_and_verify(&job, LocalSyncRepairAction::RecoverBaseline, bounded())
+        .local_sync()
+        .repair(&job, LocalSyncRepairAction::RecoverBaseline, bounded())
         .await?;
     assert!(!stale.write.dispatched && stale.original.is_err());
     let recovery = core
         .client()
-        .repair_local_sync_and_verify(&current, LocalSyncRepairAction::RecoverBaseline, bounded())
+        .local_sync()
+        .repair(&current, LocalSyncRepairAction::RecoverBaseline, bounded())
         .await?;
     assert!(recovery.write.dispatched && recovery.write.response_complete);
     assert_eq!(
@@ -210,11 +230,22 @@ async fn public_marker_rebuild_and_baseline_recovery_restore_real_safety_guards_
     original_files(&a, &b)?;
     let clean = analyze(&core, &job.job_id).await?;
     assert_eq!(clean.count, 0);
-    core.restart(Duration::from_secs(30)).await?;
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+    )
+    .await?
+    .transition
+    .expect("restart must reach authenticated readiness");
     assert_eq!(analyze(&core, &job.job_id).await?.count, 0);
     original_files(&a, &b)?;
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     println!(
         "public Local Sync recovery evidence: {}",

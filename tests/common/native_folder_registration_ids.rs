@@ -2,7 +2,8 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use verysync_sidecar::{
-    Client, CreateFolderOptions, FolderId, FolderPatch, RawMethod, RawRequest, RequestEffect,
+    folders::CreateFolderOptions, folders::FolderPatch, raw::RawMethod, raw::RawRequest,
+    raw::RequestEffect, Client, FolderId,
 };
 
 #[tokio::test]
@@ -13,7 +14,12 @@ async fn existing_dot_registration_is_readable_and_ordinary_lifecycles_keep_owne
     let path = root.path().to_path_buf();
     let client = core.client().clone();
     let result = tokio::spawn(async move { verify_registrations(&client, &path).await }).await;
-    let exit = core.shutdown(Duration::from_secs(15)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(15),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     root.close()?;
     println!("native registration cleanup: normal_exit=true state_removed=true");
@@ -37,10 +43,10 @@ async fn verify_registrations(client: &Client, root: &Path) -> TestResult {
         let create =
             CreateFolderOptions::new(FolderId::parse(id)?, TargetPath::local(&legacy)).paused(true);
         assert!(matches!(
-            client.create_folder(&create).await,
+            client.folders().create(&create).await,
             Err(Error::InvalidConfiguration { .. })
         ));
-        assert!(client.folders().await?.is_empty());
+        assert!(client.folders().list().await?.is_empty());
     }
 
     // Seed an existing native registration through the explicit raw collection
@@ -73,33 +79,37 @@ async fn verify_registrations(client: &Client, root: &Path) -> TestResult {
     assert_eq!(
         client
             .folders()
+            .list()
             .await?
             .iter()
             .filter(|folder| folder.id == dot)
             .count(),
         1
     );
-    assert_eq!(client.folder(&dot).await?.label, "historic");
+    assert_eq!(client.folders().get(&dot).await?.label, "historic");
     let patch = FolderPatch::default().label("updated");
     assert!(matches!(
-        client.update_folder(&dot, &patch).await,
+        client.folders().update(&dot, &patch).await,
         Err(Error::InvalidConfiguration { .. })
     ));
     assert!(matches!(
-        client.remove_folder_keep_files(&dot).await,
+        client.folders().remove_keep_files(&dot).await,
         Err(Error::InvalidConfiguration { .. })
     ));
 
     let ordinary = FolderId::parse("ordinary-created")?;
     let create =
         CreateFolderOptions::new(ordinary.clone(), TargetPath::local(&created)).paused(true);
-    assert_eq!(client.create_folder(&create).await?.id, ordinary);
-    let keys = client.generate_share().await?;
-    let share = client.validate_share_key(&keys.read_write_key).await?;
+    assert_eq!(client.folders().create(&create).await?.id, ordinary);
+    let keys = client.folders().generate_share().await?;
+    let share = client
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
     let share_id = share.registration_id().clone();
     assert_ne!(share_id, ordinary);
     let join = JoinFolderOptions::new(share, TargetPath::local(&joined)).paused(true);
-    let actual = client.join_folder(&join).await?;
+    let actual = client.folders().join(&join).await?;
     assert_eq!(actual.configuration.id, share_id);
     assert!(
         actual.submitted_key_matches
@@ -107,24 +117,25 @@ async fn verify_registrations(client: &Client, root: &Path) -> TestResult {
             && actual.read_write_key_matches
     );
     for (target, other) in [(&ordinary, &share_id), (&share_id, &dot)] {
-        let updated = client.update_folder(target, &patch).await?;
+        let updated = client.folders().update(target, &patch).await?;
         assert!(updated.requested_fields_match);
         assert_eq!(&updated.configuration.id, target);
-        assert_eq!(client.folder(target).await?.label, "updated");
+        assert_eq!(client.folders().get(target).await?.label, "updated");
         assert!(
             client
-                .remove_folder_keep_files(target)
+                .folders()
+                .remove_keep_files(target)
                 .await?
                 .configuration_absent
         );
         assert!(matches!(
-            client.folder(target).await,
+            client.folders().get(target).await,
             Err(Error::FolderNotFound { .. })
         ));
-        assert_eq!(&client.folder(other).await?.id, other);
+        assert_eq!(&client.folders().get(other).await?.id, other);
     }
-    assert_eq!(client.folders().await?.len(), 1);
-    assert_eq!(client.folder(&dot).await?.label, "historic");
+    assert_eq!(client.folders().list().await?.len(), 1);
+    assert_eq!(client.folders().get(&dot).await?.label, "historic");
     for (path, data) in samples {
         let actual = std::fs::read(path.join("sentinel.bin"))?;
         assert_eq!(actual, data);

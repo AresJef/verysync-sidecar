@@ -28,12 +28,13 @@ async fn native_core_log_text_preserves_exact_utf8_empty_snapshots_and_timestamp
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let all: verysync_sidecar::CoreLogText = client.core_log_text(None).await?;
+    let all: verysync_sidecar::admin::CoreLogText = client.admin().core_log_text(None).await?;
     assert_eq!(all.text, text);
     assert!(!format!("{all:?}").contains(KEY));
     let since = "2026-11-11T12:34:56.123456789+08:00";
-    assert_eq!(client.core_log_text(Some(since)).await?.text, text);
+    assert_eq!(client.admin().core_log_text(Some(since)).await?.text, text);
     assert!(client
+        .admin()
         .core_log_text(Some("2100-01-01T00:00:00Z"))
         .await?
         .text
@@ -53,11 +54,11 @@ async fn native_core_log_text_and_json_share_input_guards_before_any_native_requ
     let client = Client::connect(server.options()?).await?;
     for value in [String::new(), "\nprivate".to_owned(), "x".repeat(129)] {
         assert!(matches!(
-            client.core_log_text(Some(&value)).await,
+            client.admin().core_log_text(Some(&value)).await,
             Err(Error::InvalidConfiguration { .. })
         ));
         assert!(matches!(
-            client.core_log(Some(&value)).await,
+            client.admin().core_log(Some(&value)).await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
@@ -82,6 +83,7 @@ async fn native_core_log_text_keeps_read_errors_and_invalid_utf8_without_retry()
         let server = ScriptedServer::start(vec![version(), identity(), identity(), reply]).await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
+            .admin()
             .core_log_text(None)
             .await
             .expect_err("failed read is not successful text");
@@ -114,8 +116,8 @@ async fn native_random_strings_keep_lengths_private_values_and_explicit_queries(
     let server = ScriptedServer::start(replies).await?;
     let client = Client::connect(server.options()?).await?;
     for (requested, expected) in cases {
-        let result: verysync_sidecar::NativeRandomString =
-            client.native_random_string(requested).await?;
+        let result: verysync_sidecar::admin::NativeRandomString =
+            client.admin().native_random_string(requested).await?;
         assert_eq!(result.value, "R".repeat(expected));
         assert_eq!(result.extra["future"], KEY);
         assert!(!format!("{result:?}").contains(KEY));
@@ -150,6 +152,7 @@ async fn native_random_strings_reject_malformed_or_mismatched_receipts_without_r
                 .await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
+            .admin()
             .native_random_string(Some(16))
             .await
             .expect_err("invalid native receipt must remain uncertain");
@@ -174,6 +177,7 @@ async fn native_random_strings_preserve_native_body_errors_without_accepting_par
                 .await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
+            .admin()
             .native_random_string(Some(16))
             .await
             .expect_err("native error is not a successful string");
@@ -204,15 +208,15 @@ async fn native_migration_progress_preserves_global_snapshots_and_task_errors() 
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let running: verysync_sidecar::NativeMigrationProgress =
-        client.native_migration_progress().await?;
+    let running: verysync_sidecar::admin::NativeMigrationProgress =
+        client.admin().native_migration_progress().await?;
     assert_eq!(running.name, KEY);
     assert_eq!((running.total, running.completed), (200, 50));
     assert_eq!(running.percent, 28.125);
     assert!(!running.finished);
     assert!(running.error_message.is_empty());
     assert_eq!(running.extra["future"], KEY);
-    let failed = client.native_migration_progress().await?;
+    let failed = client.admin().native_migration_progress().await?;
     assert_eq!((failed.total, failed.completed), (-1, -2));
     assert_eq!(failed.percent, 125.5);
     assert!(failed.finished);
@@ -265,7 +269,11 @@ async fn native_migration_progress_rejects_incomplete_or_wrongly_typed_snapshots
             ScriptedServer::start(vec![version(), identity(), identity(), Reply::json(body)])
                 .await?;
         let client = Client::connect(server.options()?).await?;
-        let error = client.native_migration_progress().await.unwrap_err();
+        let error = client
+            .admin()
+            .native_migration_progress()
+            .await
+            .unwrap_err();
         assert!(matches!(error, Error::InvalidResponse { .. }));
         assert!(!format!("{error:?}").contains(KEY));
         assert_eq!(server.finish().await?.len(), 4);
@@ -281,7 +289,11 @@ async fn native_migration_progress_keeps_request_failures_and_identity_changes_s
         reply.status = status;
         let server = ScriptedServer::start(vec![version(), identity(), identity(), reply]).await?;
         let client = Client::connect(server.options()?).await?;
-        let error = client.native_migration_progress().await.unwrap_err();
+        let error = client
+            .admin()
+            .native_migration_progress()
+            .await
+            .unwrap_err();
         assert!(match status {
             200 => matches!(error, Error::Api { .. }),
             _ => matches!(error, Error::Http { .. }),
@@ -298,7 +310,7 @@ async fn native_migration_progress_keeps_request_failures_and_identity_changes_s
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
-        client.native_migration_progress().await,
+        client.admin().native_migration_progress().await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert_eq!(server.finish().await?.len(), 3);
@@ -317,16 +329,16 @@ async fn native_health_preserves_status_and_unknown_fields_without_logging_value
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let healthy = client.native_health().await?;
+    let healthy = client.admin().native_health().await?;
     assert!(matches!(
         healthy.status,
-        verysync_sidecar::NativeHealthStatus::Ok
+        verysync_sidecar::admin::NativeHealthStatus::Ok
     ));
     assert_eq!(healthy.status.native_value(), "OK");
     assert_eq!(healthy.extra["future"], KEY);
-    let other = client.native_health().await?;
+    let other = client.admin().native_health().await?;
     assert!(
-        matches!(&other.status, verysync_sidecar::NativeHealthStatus::Other(value) if value == KEY)
+        matches!(&other.status, verysync_sidecar::admin::NativeHealthStatus::Other(value) if value == KEY)
     );
     assert_eq!(other.status.native_value(), KEY);
     assert!(!format!("{other:?} {:?}", other.status).contains(KEY));
@@ -356,7 +368,7 @@ async fn native_health_rejects_missing_empty_or_invalid_native_status() -> TestR
             ScriptedServer::start(vec![version(), identity(), identity(), Reply::json(body)])
                 .await?;
         let client = Client::connect(server.options()?).await?;
-        let error = client.native_health().await.unwrap_err();
+        let error = client.admin().native_health().await.unwrap_err();
         assert!(matches!(error, Error::InvalidResponse { .. }));
         assert!(!format!("{error:?}").contains(KEY));
         assert_eq!(server.finish().await?.len(), 4);
@@ -374,7 +386,7 @@ async fn native_health_keeps_native_body_errors_and_changed_identity_separate() 
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let error = client.native_health().await.unwrap_err();
+    let error = client.admin().native_health().await.unwrap_err();
     assert!(matches!(error, Error::Api { .. }));
     assert!(!format!("{error:?}").contains(KEY));
     assert_eq!(server.finish().await?.len(), 4);
@@ -388,7 +400,7 @@ async fn native_health_keeps_native_body_errors_and_changed_identity_separate() 
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
-        client.native_health().await,
+        client.admin().native_health().await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert_eq!(server.finish().await?.len(), 3);
@@ -407,19 +419,22 @@ async fn native_helper_contracts_preserve_values_without_logging_or_automatic_li
     ]).await?;
     let client = Client::connect(server.options()?).await?;
     let input = "lower + ? % id";
-    assert_eq!(client.normalize_device_id(input).await?.as_str(), ID);
-    assert_eq!(client.native_random_number().await?, u64::MAX);
+    assert_eq!(
+        client.devices().normalize_device_id(input).await?.as_str(),
+        ID
+    );
+    assert_eq!(client.admin().native_random_number().await?, u64::MAX);
     let ip: IpAddr = "::1".parse()?;
-    let lookup = client.lookup_target_ip(ip).await?;
+    let lookup = client.admin().lookup_target_ip(ip).await?;
     assert_eq!(lookup.ip, ip);
     assert_eq!(lookup.province, KEY);
     assert_eq!(lookup.extra["future"], KEY);
     assert!(!format!("{lookup:?}").contains(KEY));
-    let report = client.collect_native_usage_report().await?;
+    let report = client.admin().collect_native_usage_report().await?;
     assert_eq!(report.unique_id.as_deref(), Some(KEY));
     assert_eq!(report.extra["future"], KEY);
     assert!(!format!("{report:?}").contains(KEY));
-    let link = client.pending_native_link().await?;
+    let link = client.admin().pending_native_link().await?;
     assert_eq!(
         link.link(),
         Some(format!("custom-private://{KEY}").as_str())
@@ -477,7 +492,7 @@ async fn native_random_invalid_receipts_keep_unknown_outcome_and_never_retry() -
         ])
         .await?;
         let client = Client::connect(server.options()?).await?;
-        let e = client.native_random_number().await.unwrap_err();
+        let e = client.admin().native_random_number().await.unwrap_err();
         assert!(matches!(e, Error::MutationOutcomeUnknown { .. }));
         assert!(!format!("{e:?}").contains(KEY));
         assert_eq!(server.finish().await?.len(), 4);
@@ -514,13 +529,22 @@ async fn native_helpers_refuse_malformed_mismatched_or_missing_results_and_chang
                 .await?;
         let client = Client::connect(server.options()?).await?;
         let e = match kind {
-            "id" => client.normalize_device_id("input").await.unwrap_err(),
+            "id" => client
+                .devices()
+                .normalize_device_id("input")
+                .await
+                .unwrap_err(),
             "ip" => client
+                .admin()
                 .lookup_target_ip("127.0.0.1".parse()?)
                 .await
                 .unwrap_err(),
-            "report" => client.collect_native_usage_report().await.unwrap_err(),
-            _ => client.pending_native_link().await.unwrap_err(),
+            "report" => client
+                .admin()
+                .collect_native_usage_report()
+                .await
+                .unwrap_err(),
+            _ => client.admin().pending_native_link().await.unwrap_err(),
         };
         assert!(if matches!(kind, "report" | "link") {
             matches!(e, Error::MutationOutcomeUnknown { .. })
@@ -539,10 +563,10 @@ async fn native_helpers_refuse_malformed_mismatched_or_missing_results_and_chang
     .await?;
     let client = Client::connect(server.options()?).await?;
     for input in ["", "a\n", &"x".repeat(1025)] {
-        assert!(client.normalize_device_id(input).await.is_err());
+        assert!(client.devices().normalize_device_id(input).await.is_err());
     }
     assert!(matches!(
-        client.native_random_number().await,
+        client.admin().native_random_number().await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert_eq!(server.finish().await?.len(), 3);
@@ -560,8 +584,8 @@ async fn whole_folder_versions_keep_exact_private_records_without_prefix_or_trav
     };
     let server=ScriptedServer::start(vec![version(),identity(),identity(),config(),Reply::json(serde_json::json!({KEY:[{"versionTime":"2026-11-11T12:34:56.123456789+08:00","modTime":KEY,"size":37,"future":KEY}]})),identity(),config(),Reply::json(serde_json::json!({}))]).await?;
     let client = Client::connect(server.options()?).await?;
-    let history: verysync_sidecar::FolderVersionHistory =
-        client.folder_version_inventory(&folder).await?;
+    let history: verysync_sidecar::files::FolderVersionHistory =
+        client.files().folder_version_inventory(&folder).await?;
     assert_eq!(history.0.len(), 1);
     let version = &history.0[KEY][0];
     assert_eq!(version.version_time, "2026-11-11T12:34:56.123456789+08:00");
@@ -569,7 +593,12 @@ async fn whole_folder_versions_keep_exact_private_records_without_prefix_or_trav
     assert_eq!(version.size, 37);
     assert_eq!(version.extra["future"], KEY);
     assert!(!format!("{history:?} {version:?}").contains(KEY));
-    assert!(client.folder_version_inventory(&folder).await?.0.is_empty());
+    assert!(client
+        .files()
+        .folder_version_inventory(&folder)
+        .await?
+        .0
+        .is_empty());
     let requests = server.finish().await?;
     assert_eq!(requests.len(), 8);
     for i in [4, 7] {
@@ -614,6 +643,7 @@ async fn whole_folder_versions_refuse_missing_scope_malformed_and_native_failure
             ScriptedServer::start(vec![version(), identity(), identity(), config(), reply]).await?;
         let client = Client::connect(server.options()?).await?;
         let error = client
+            .files()
             .folder_version_inventory(&folder)
             .await
             .expect_err("whole inventory errors are not empty archives");
@@ -633,7 +663,7 @@ async fn whole_folder_versions_refuse_missing_scope_malformed_and_native_failure
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
-        client.folder_version_inventory(&folder).await,
+        client.files().folder_version_inventory(&folder).await,
         Err(Error::FolderNotFound { .. })
     ));
     assert_eq!(server.finish().await?.len(), 4);
@@ -657,7 +687,8 @@ async fn native_support_bundle_preserves_private_bytes_and_uses_one_explicit_col
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let bundle: verysync_sidecar::CoreSupportBundle = client.collect_core_support_bundle().await?;
+    let bundle: verysync_sidecar::admin::CoreSupportBundle =
+        client.admin().collect_core_support_bundle().await?;
     assert_eq!(bundle.body_bytes(), bytes);
     assert!(!format!("{bundle:?}").contains(KEY));
     assert_eq!(bundle.into_body_bytes(), bytes);
@@ -701,6 +732,7 @@ async fn native_support_bundle_failures_keep_bounds_uncertainty_and_never_retry(
         let server = ScriptedServer::start(vec![version(), identity(), identity(), reply]).await?;
         let client = Client::connect(server.options()?.response_limit(256)?).await?;
         let error = client
+            .admin()
             .collect_core_support_bundle()
             .await
             .expect_err("failed collection is not a support bundle");
@@ -741,7 +773,8 @@ async fn native_path_writeability_preserves_native_false_error_and_explicit_ance
             ScriptedServer::start(vec![version(), identity(), identity(), Reply::json(value)])
                 .await?;
         let client = Client::connect(server.options()?).await?;
-        let result: verysync_sidecar::NativePathWriteability = client
+        let result: verysync_sidecar::admin::NativePathWriteability = client
+            .admin()
             .probe_target_path_writeability(&path, ancestors)
             .await?;
         assert_eq!(result.writeable, writeable);
@@ -785,6 +818,7 @@ async fn native_path_writeability_rejects_bad_paths_and_keeps_failure_uncertaint
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
         client
+            .admin()
             .probe_target_path_writeability(
                 &TargetPath::remote(PathStyle::Windows, r"C:\fixture")?,
                 false
@@ -830,6 +864,7 @@ async fn native_path_writeability_rejects_bad_paths_and_keeps_failure_uncertaint
         let server = ScriptedServer::start(vec![version(), identity(), identity(), reply]).await?;
         let client = Client::connect(server.options()?.response_limit(256)?).await?;
         let error = client
+            .admin()
             .probe_target_path_writeability(&path, false)
             .await
             .expect_err("bad native probe is not a usable result");
@@ -856,7 +891,7 @@ async fn native_path_writeability_rejects_bad_paths_and_keeps_failure_uncertaint
 #[tokio::test]
 async fn native_folder_open_requests_keep_exact_categories_and_private_acknowledgements(
 ) -> TestResult {
-    use verysync_sidecar::{FolderId, NativeFolderOpenLocation};
+    use verysync_sidecar::{admin::NativeFolderOpenLocation, FolderId};
     let folder = FolderId::parse("open ?%")?;
     let folders = || {
         Reply::json(
@@ -883,8 +918,10 @@ async fn native_folder_open_requests_keep_exact_categories_and_private_acknowled
         NativeFolderOpenLocation::Folder,
         NativeFolderOpenLocation::Trash,
     ] {
-        let receipt: verysync_sidecar::NativeFolderOpenReceipt =
-            client.request_native_folder_open(&folder, location).await?;
+        let receipt: verysync_sidecar::admin::NativeFolderOpenReceipt = client
+            .admin()
+            .request_native_folder_open(&folder, location)
+            .await?;
         assert_eq!(receipt.folder, folder);
         assert_eq!(receipt.location, location);
         assert!(!format!("{receipt:?}").contains(folder.as_str()));
@@ -911,7 +948,7 @@ async fn native_folder_open_requests_keep_exact_categories_and_private_acknowled
 #[tokio::test]
 async fn native_folder_open_failures_preserve_uncertainty_and_do_not_retry_or_invent_opened_windows(
 ) -> TestResult {
-    use verysync_sidecar::{FolderId, NativeFolderOpenLocation};
+    use verysync_sidecar::{admin::NativeFolderOpenLocation, FolderId};
     let folders = || {
         Reply::json(
             serde_json::json!({"folders":[{"id":"owned","label":"fixture","path":"/owned","paused":false}]}),
@@ -955,6 +992,7 @@ async fn native_folder_open_failures_preserve_uncertainty_and_do_not_retry_or_in
                 .await?;
         let client = Client::connect(server.options()?.response_limit(256)?).await?;
         let error = client
+            .admin()
             .request_native_folder_open(
                 &FolderId::parse("owned")?,
                 NativeFolderOpenLocation::Folder,
@@ -984,6 +1022,7 @@ async fn native_folder_open_failures_preserve_uncertainty_and_do_not_retry_or_in
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
         client
+            .admin()
             .request_native_folder_open(
                 &FolderId::parse("absent")?,
                 NativeFolderOpenLocation::Folder
@@ -998,7 +1037,7 @@ async fn native_folder_open_failures_preserve_uncertainty_and_do_not_retry_or_in
 #[tokio::test]
 async fn native_wallpaper_preserves_image_headers_conditional_304_and_private_values() -> TestResult
 {
-    use verysync_sidecar::NativeWallpaperStatus;
+    use verysync_sidecar::admin::NativeWallpaperStatus;
     let bytes = format!("opaque image bytes {KEY}").into_bytes();
     let first=Reply{headers:format!("Content-Type: image/jpeg\r\nETag: \"{KEY}\"\r\nCache-Control: public, max-age=86400\r\nX-Future: {KEY}\r\n"),body:bytes.clone(),..Reply::json(serde_json::Value::Null)};
     let second = Reply {
@@ -1017,7 +1056,8 @@ async fn native_wallpaper_preserves_image_headers_conditional_304_and_private_va
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let image: verysync_sidecar::NativeWallpaperResponse = client.native_wallpaper(None).await?;
+    let image: verysync_sidecar::admin::NativeWallpaperResponse =
+        client.admin().native_wallpaper(None).await?;
     assert_eq!(image.status(), NativeWallpaperStatus::Image);
     assert_eq!(image.body_bytes(), bytes);
     assert!(image
@@ -1025,7 +1065,7 @@ async fn native_wallpaper_preserves_image_headers_conditional_304_and_private_va
         .any(|(k, v)| k == "x-future" && v == KEY.as_bytes()));
     assert!(!format!("{image:?}").contains(KEY));
     let tag = format!("\"{KEY}\"");
-    let unchanged = client.native_wallpaper(Some(&tag)).await?;
+    let unchanged = client.admin().native_wallpaper(Some(&tag)).await?;
     assert_eq!(unchanged.status(), NativeWallpaperStatus::NotModified);
     assert!(unchanged.body_bytes().is_empty());
     assert!(!format!("{unchanged:?}").contains(KEY));
@@ -1043,7 +1083,7 @@ async fn native_wallpaper_input_guards_and_native_failures_do_not_become_image_s
     let client = Client::connect(server.options()?).await?;
     for tag in ["".to_owned(), "\r\nprivate".to_owned(), "x".repeat(1025)] {
         assert!(matches!(
-            client.native_wallpaper(Some(&tag)).await,
+            client.admin().native_wallpaper(Some(&tag)).await,
             Err(Error::InvalidConfiguration { .. })
         ));
     }
@@ -1099,6 +1139,7 @@ async fn native_wallpaper_input_guards_and_native_failures_do_not_become_image_s
         let server = ScriptedServer::start(vec![version(), identity(), identity(), reply]).await?;
         let client = Client::connect(server.options()?.response_limit(256)?).await?;
         let error = client
+            .admin()
             .native_wallpaper(None)
             .await
             .expect_err("failed native wallpaper is not an image");

@@ -7,14 +7,14 @@ device identity. Have a way to manage the selected process if the old
 connection stops answering. Check the documented v2.33.2 live-disable limit
 before depending on an address or listener setting to take effect.
 
-`Client::gui_listener()` reads the stored server enable flag, native bind address,
+`client.admin().gui_listener()` reads the stored server enable flag, native bind address,
 TLS selection and Unix socket mode after checking the current device identity.
 Known management username, password and API key fields are excluded from this
 DTO. Other native preferences remain explicitly inspectable through `extra()`;
 ordinary Debug omits their values and the address. Unknown address or permission
 selectors are retained on reads and refused by typed writes.
 
-`update_gui_listener()` issues one explicit PATCH and returns the previous
+`admin().execute_gui_listener_change()` issues one explicit PATCH and returns the previous
 listener snapshot and private native acknowledgement. Address/protocol changes
 can interrupt the current endpoint while synchronization continues. Prepare a
 new explicit connection and trust policy before writing.
@@ -25,7 +25,7 @@ further action.
 
 ```no_run
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, GuiListenAddress, GuiListenerPatch,
+    ApiKey, Client, ConnectOptions, admin::GuiListenAddress, admin::GuiListenerPatch,
     ManagementEndpoint, ManagementTransport,
 };
 
@@ -36,11 +36,9 @@ use verysync_sidecar::{
 let reconnect = ConnectOptions::new(endpoint, key)
     .expected_device_id(old.instance().device_id.clone())
     .transport(trust);
-let receipt = old.update_gui_listener(
-    &GuiListenerPatch::default().address(bind).use_tls(true),
-).await?;
+let receipt = old.admin().execute_gui_listener_change(old.admin().prepare_gui_listener_change(&GuiListenerPatch::default().address(bind).use_tls(true))?, None).await.result?;
 let connected = Client::connect(reconnect).await?;
-let actual = connected.gui_listener().await?;
+let actual = connected.admin().gui_listener().await?;
 assert!(receipt.requested_fields_match(&actual));
 # Ok(connected)
 # }
@@ -124,8 +122,8 @@ process will reach the device. The native bind authority is the setting to
 change. The connection URL is a separate choice supplied by the host each time,
 with its own HTTPS trust policy.
 
-Start with `Client::prepare_gui_listener_change()`. Pass that single-use
-operation to `execute_gui_listener_change_persisted()` with your application's
+Start with `client.admin().prepare_gui_listener_change()`. Pass that single-use
+operation to `admin().execute_gui_listener_change()` with your application's
 save callback. The callback saves the intent and then the last checkpoint before
 the write. If either save fails, the library does not send the change. Save the
 returned receipt as well. If the application exits during the write or the last

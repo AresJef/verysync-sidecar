@@ -6,13 +6,18 @@ use std::{
     path::Path,
     time::{Duration, SystemTime},
 };
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    sync::CreateLocalSyncJob, sync::LocalSyncActionRange, sync::LocalSyncConflictPolicy,
+    sync::LocalSyncConflictResolution, sync::LocalSyncConflictSide, sync::LocalSyncJobId,
+    sync::LocalSyncMode, sync::LocalSyncPreview, sync::LocalSyncRun, sync::LocalSyncRunId,
+    sync::LocalSyncSelection, sync::StorageEndpoint, *,
+};
 
 async fn analyze(core: &ManagedInstance, id: &LocalSyncJobId) -> TestResult<LocalSyncPreview> {
-    let op = core.client().start_local_sync_preview(id).await?;
+    let op = core.client().local_sync().start_preview(id).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let status = core.client().local_sync_status(id).await?;
+            let status = core.client().local_sync().status(id).await?;
             assert_eq!(status.operation_id.as_ref(), Some(&op.id));
             assert!(status.last_error.as_deref().unwrap_or_default().is_empty());
             if status.state == "idle" {
@@ -22,7 +27,7 @@ async fn analyze(core: &ManagedInstance, id: &LocalSyncJobId) -> TestResult<Loca
         }
     })
     .await??;
-    let preview = core.client().local_sync_preview(id).await?;
+    let preview = core.client().local_sync().preview(id).await?;
     assert_eq!(preview.operation_id, op.id);
     assert_eq!(preview.scan_issue_count, 0);
     Ok(preview)
@@ -34,7 +39,7 @@ async fn finish(
 ) -> TestResult<LocalSyncRun> {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let result = core.client().local_sync_run(id).await?;
+            let result = core.client().local_sync().run(id).await?;
             assert_eq!(&result.id, run);
             if !result.finished.starts_with("0001-") {
                 assert_eq!(result.summary.failed, 0);
@@ -53,7 +58,12 @@ fn endpoints(a: &Path, b: &Path) -> Result<(StorageEndpoint, StorageEndpoint)> {
 }
 async fn shut(mut core: ManagedInstance, identity: &DeviceId) -> TestResult {
     assert_eq!(&core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     Ok(())
 }
@@ -74,7 +84,8 @@ async fn public_selected_and_excluded_actions_leave_unselected_actual_files_unto
     let (ea, eb) = endpoints(&a, &b)?;
     let job = core
         .client()
-        .create_local_sync_job(
+        .local_sync()
+        .create_job(
             &CreateLocalSyncJob::new("selected actions", ea, eb, LocalSyncMode::MirrorAToB)?
                 .ignore_permissions(true),
         )
@@ -83,7 +94,8 @@ async fn public_selected_and_excluded_actions_leave_unselected_actual_files_unto
     assert_eq!(initial.count, 3);
     let actions = core
         .client()
-        .local_sync_preview_actions(&job.job_id, &initial.id, 0, 100)
+        .local_sync()
+        .preview_actions(&job.job_id, &initial.id, 0, 100)
         .await?;
     let chosen = actions
         .iter()
@@ -93,7 +105,8 @@ async fn public_selected_and_excluded_actions_leave_unselected_actual_files_unto
     let selection = LocalSyncSelection::including(vec![LocalSyncActionRange::single(chosen)])?;
     let totals = core
         .client()
-        .local_sync_selection_summary(&job.job_id, &initial.id, &selection)
+        .local_sync()
+        .selection_summary(&job.job_id, &initial.id, &selection)
         .await?;
     assert_eq!(totals.copy_files, 1);
     assert_eq!(totals.copy_bytes, 5);
@@ -101,28 +114,32 @@ async fn public_selected_and_excluded_actions_leave_unselected_actual_files_unto
     let empty = LocalSyncSelection::including(Vec::new())?;
     assert_eq!(
         core.client()
-            .local_sync_selection_summary(&job.job_id, &initial.id, &empty)
+            .local_sync()
+            .selection_summary(&job.job_id, &initial.id, &empty)
             .await?
             .copy_files,
         0
     );
     assert!(matches!(
         core.client()
-            .run_local_sync_preview(&job.job_id, &initial.id, &empty)
+            .local_sync()
+            .run_preview(&job.job_id, &initial.id, &empty)
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
     let outside = LocalSyncSelection::including(vec![LocalSyncActionRange::single(initial.count)])?;
     assert!(matches!(
         core.client()
-            .run_local_sync_preview(&job.job_id, &initial.id, &outside)
+            .local_sync()
+            .run_preview(&job.job_id, &initial.id, &outside)
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
     assert!(!b.join("a.txt").exists());
     let receipt = core
         .client()
-        .run_local_sync_preview(&job.job_id, &initial.id, &selection)
+        .local_sync()
+        .run_preview(&job.job_id, &initial.id, &selection)
         .await?;
     assert_eq!(
         finish(&core, &job.job_id, &receipt.id)
@@ -137,13 +154,15 @@ async fn public_selected_and_excluded_actions_leave_unselected_actual_files_unto
     assert_ne!(next.id, initial.id);
     assert!(matches!(
         core.client()
-            .local_sync_selection_summary(&job.job_id, &initial.id, &selection)
+            .local_sync()
+            .selection_summary(&job.job_id, &initial.id, &selection)
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
     let actions = core
         .client()
-        .local_sync_preview_actions(&job.job_id, &next.id, 0, 100)
+        .local_sync()
+        .preview_actions(&job.job_id, &next.id, 0, 100)
         .await?;
     let excluded = actions
         .iter()
@@ -153,14 +172,16 @@ async fn public_selected_and_excluded_actions_leave_unselected_actual_files_unto
     let selection = LocalSyncSelection::all_except(vec![LocalSyncActionRange::single(excluded)])?;
     assert_eq!(
         core.client()
-            .local_sync_selection_summary(&job.job_id, &next.id, &selection)
+            .local_sync()
+            .selection_summary(&job.job_id, &next.id, &selection)
             .await?
             .copy_files,
         1
     );
     let receipt = core
         .client()
-        .run_local_sync_preview(&job.job_id, &next.id, &selection)
+        .local_sync()
+        .run_preview(&job.job_id, &next.id, &selection)
         .await?;
     assert_eq!(
         finish(&core, &job.job_id, &receipt.id)
@@ -177,7 +198,8 @@ async fn public_selected_and_excluded_actions_leave_unselected_actual_files_unto
     }
     let results = core
         .client()
-        .local_sync_run_results(&job.job_id, &receipt.id, 0, 100)
+        .local_sync()
+        .run_results(&job.job_id, &receipt.id, 0, 100)
         .await?;
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].path, "b.txt");
@@ -203,7 +225,8 @@ async fn public_reverse_mirror_copies_b_to_a_and_preserves_extraneous_data() -> 
     let (ea, eb) = endpoints(&a, &b)?;
     let job = core
         .client()
-        .create_local_sync_job(
+        .local_sync()
+        .create_job(
             &CreateLocalSyncJob::new("reverse", ea, eb, LocalSyncMode::MirrorBToA)?
                 .ignore_permissions(true),
         )
@@ -211,14 +234,20 @@ async fn public_reverse_mirror_copies_b_to_a_and_preserves_extraneous_data() -> 
     let preview = analyze(&core, &job.job_id).await?;
     let actions = core
         .client()
-        .local_sync_preview_actions(&job.job_id, &preview.id, 0, 100)
+        .local_sync()
+        .preview_actions(&job.job_id, &preview.id, 0, 100)
         .await?;
     assert!(actions.iter().any(|x| x.path == "source.bin"
         && x.from.as_deref() == Some("b")
         && x.to.as_deref() == Some("a")));
     let receipt = core
         .client()
-        .run_local_sync_preview_all(&job.job_id, &preview.id)
+        .local_sync()
+        .run_preview(
+            &job.job_id,
+            &preview.id,
+            &verysync_sidecar::sync::LocalSyncSelection::all(),
+        )
         .await?;
     finish(&core, &job.job_id, &receipt.id).await?;
     assert_eq!(std::fs::read(a.join("source.bin"))?, b"reverse source");
@@ -265,7 +294,8 @@ async fn conflict(policy: LocalSyncConflictPolicy) -> TestResult {
     let (ea, eb) = endpoints(&a, &b)?;
     let job = core
         .client()
-        .create_local_sync_job(
+        .local_sync()
+        .create_job(
             &CreateLocalSyncJob::new(
                 "two-way actual conflict",
                 ea,
@@ -279,7 +309,12 @@ async fn conflict(policy: LocalSyncConflictPolicy) -> TestResult {
     let initial = analyze(&core, &job.job_id).await?;
     let receipt = core
         .client()
-        .run_local_sync_preview_all(&job.job_id, &initial.id)
+        .local_sync()
+        .run_preview(
+            &job.job_id,
+            &initial.id,
+            &verysync_sidecar::sync::LocalSyncSelection::all(),
+        )
         .await?;
     finish(&core, &job.job_id, &receipt.id).await?;
     assert_eq!(std::fs::read(a.join("from-b.bin"))?, b"b-only");
@@ -299,12 +334,13 @@ async fn conflict(policy: LocalSyncConflictPolicy) -> TestResult {
     let preview = analyze(&core, &job.job_id).await?;
     let totals = core
         .client()
-        .local_sync_selection_summary(&job.job_id, &preview.id, &LocalSyncSelection::all())
+        .local_sync()
+        .selection_summary(&job.job_id, &preview.id, &LocalSyncSelection::all())
         .await?;
     let (preview, expected) = match policy {
         LocalSyncConflictPolicy::Manual => {
             use verysync_sidecar::{
-                LocalSyncWorkflowOptions, OperationCompletion, OperationOptions,
+                sync::LocalSyncWorkflowOptions, OperationCompletion, OperationOptions,
             };
             assert_eq!(totals.conflicts, 2);
             assert_eq!(std::fs::read(a.join("shared.txt"))?, older_larger);
@@ -315,7 +351,8 @@ async fn conflict(policy: LocalSyncConflictPolicy) -> TestResult {
             };
             let missing = core
                 .client()
-                .resolve_local_sync_conflict_and_verify(
+                .local_sync()
+                .resolve_conflict_and_verify(
                     &job.job_id,
                     &preview.id,
                     &LocalSyncConflictResolution::at_path("absent.txt", LocalSyncConflictSide::A)?,
@@ -326,7 +363,8 @@ async fn conflict(policy: LocalSyncConflictPolicy) -> TestResult {
             assert_eq!(missing.completion(), OperationCompletion::Completed);
             let scoped = core
                 .client()
-                .resolve_local_sync_conflict_and_verify(
+                .local_sync()
+                .resolve_conflict_and_verify(
                     &job.job_id,
                     &preview.id,
                     &LocalSyncConflictResolution::at_path("shared.txt", LocalSyncConflictSide::A)?,
@@ -354,7 +392,8 @@ async fn conflict(policy: LocalSyncConflictPolicy) -> TestResult {
             );
             let second = core
                 .client()
-                .resolve_local_sync_conflict_and_verify(
+                .local_sync()
+                .resolve_conflict_and_verify(
                     &job.job_id,
                     &first.id,
                     &LocalSyncConflictResolution::at_path(
@@ -373,11 +412,8 @@ async fn conflict(policy: LocalSyncConflictPolicy) -> TestResult {
             assert_eq!(std::fs::read(b.join("shared.txt"))?, newer_smaller);
             assert_eq!(
                 core.client()
-                    .local_sync_selection_summary(
-                        &job.job_id,
-                        &resolved.id,
-                        &LocalSyncSelection::all()
-                    )
+                    .local_sync()
+                    .selection_summary(&job.job_id, &resolved.id, &LocalSyncSelection::all())
                     .await?
                     .conflicts,
                 0
@@ -396,7 +432,12 @@ async fn conflict(policy: LocalSyncConflictPolicy) -> TestResult {
     };
     let receipt = core
         .client()
-        .run_local_sync_preview_all(&job.job_id, &preview.id)
+        .local_sync()
+        .run_preview(
+            &job.job_id,
+            &preview.id,
+            &verysync_sidecar::sync::LocalSyncSelection::all(),
+        )
         .await?;
     finish(&core, &job.job_id, &receipt.id).await?;
     assert_eq!(std::fs::read(a.join("shared.txt"))?, expected);

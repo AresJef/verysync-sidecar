@@ -11,22 +11,22 @@ Read the device identity and status before making any changes. When you later
 submit a change, an accepted reply confirms that VerySync received it. Read back
 the settings to check what changed. A file or scan result needs its own observation.
 
-Install the stable 0.1.1 release from crates.io.
+Select the 0.2 series once published, or use the local path instructions below.
 
 ```toml
 [dependencies]
-verysync-sidecar = "0.1.1"
+verysync-sidecar = "0.2.0"
 ```
 
 During local development a path dependency or reviewed pinned Git revision can
-be used. Rust 1.85
+be used. Rust 1.89
 or later and a caller-owned Tokio runtime with I/O and timers
 are required. The validated engine baseline is exactly **v2.33.2**; changing it
 requires an explicit `VersionPolicy::AllowUnverified` choice.
 
 ## Choose a dedicated instance
 
-If you are using the unreleased 0.1.2 package, follow [the first-use tasks](first-success.md)
+If you are using the unreleased 0.2.0 package, follow [the first-use tasks](first-success.md)
 to connect, manage a process, or deliver one file from an empty Rust project.
 
 For learning and integration tests, prepare an independent official v2.33.2
@@ -89,7 +89,7 @@ conversion. Folder IDs remain opaque values.
 
 ```rust
 use std::path::PathBuf;
-use verysync_sidecar::{Client, CreateFolderOptions, FolderConfig, FolderId, TargetPath};
+use verysync_sidecar::{Client, folders::CreateFolderOptions, folders::FolderConfig, FolderId, TargetPath};
 
 async fn register_paused(
     client: &Client,
@@ -99,7 +99,7 @@ async fn register_paused(
     let options = CreateFolderOptions::new(
         FolderId::parse(id)?, TargetPath::local(local_path),
     ).paused(true);
-    client.create_folder(&options).await
+    client.folders().create(&options).await
 }
 ```
 
@@ -109,14 +109,14 @@ an intentional identical string. Symlinks, case aliases and independent writers
 are not part of that check. The upstream POST is an upsert, so coordinate other
 writers; the precheck is not an external atomic transaction.
 
-`folders()` and `folder(&id)` read exact current folder configuration.
-`update_folder` with `FolderPatch` sends only explicit label/pause fields.
-`create_folder_and_verify` and `join_folder_and_verify` return the original
+`folders().list()` and `folders().get(&id)` read exact current folder configuration.
+`folders().update` with `FolderPatch` sends only explicit label/pause fields.
+`folders().create_and_verify` and `folders().join_and_verify` return the original
 reply alongside a check of the specified registration. They keep an existing
 ID out of the creation path. Check actual folder activity and peer delivery
 with the corresponding observation APIs.
-`pause_folder` and `resume_folder` change only folder-level pause configuration.
-Use `set_folder_pause_and_verify` to check the same folder and skip a write if
+`folders().set_paused` and `folders().set_paused` change only folder-level pause configuration.
+Use `folders().set_paused_and_verify` to check the same folder and skip a write if
 its pause setting already matches. You can also select a runtime state to wait
 for. Read `completion()` to see whether the configured flag and the requested
 activity were both observed. The fixed native release can return an empty
@@ -125,11 +125,11 @@ leaves a requested activity check unconfirmed.
 Check each `FolderUpdate::requested_fields_match` and its actual configuration;
 false can mean pending application or another writer's change.
 
-`remove_folder_keep_files` sends only the configuration DELETE, with no file
+`folders().remove_keep_files` sends only the configuration DELETE, with no file
 deletion switch or body. Check `FolderRemoval::configuration_absent` after the
 write. A missing ID is an error. The library does not inspect or delete local
 files; fixed-engine tests separately verify retained directories and hashes.
-Use `unregister_folder_and_verify` for a bounded operation that skips the
+Use `folders().unregister_and_verify` for a bounded operation that skips the
 DELETE when the folder is already absent. Its report gives the original reply
 and the readback separately. Check the selected device's files independently
 when you need evidence of retention.
@@ -138,7 +138,7 @@ when you need evidence of retention.
 
 Configuration acknowledgment/readback, directory preparation, runtime activity,
 indexed counts and actual peer/batch completion are different observations.
-`folder_status` preserves optional metrics and unknown activity strings. In the
+`folders().status` preserves optional metrics and unknown activity strings. In the
 fixed baseline, a paused folder can report an empty state and zero counters;
 `Unknown("")` is retained and must not be interpreted as completed work.
 
@@ -164,7 +164,7 @@ does not make an unimplemented typed feature supported.
 ## Run the examples
 
 Build them explicitly with `cargo build --examples --locked`. For a chosen
-dedicated instance, run the compiled `connect_existing`, `create_folder` or
+dedicated instance, run the compiled `connect_existing`, `folders().create` or
 `manage_existing` executable. Pass arguments as separate native arguments;
 replace the placeholders below with your chosen values.
 

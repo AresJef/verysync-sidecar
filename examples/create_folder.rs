@@ -1,8 +1,8 @@
 //! Register a paused folder only on an explicitly chosen dedicated instance.
 use std::path::PathBuf;
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, CreateFolderOptions, DeviceId, FolderId, ManagementEndpoint,
-    TargetPath,
+    folders::CreateFolderOptions, ApiKey, Client, ConnectOptions, DeviceId, FolderId,
+    ManagementEndpoint, TargetPath,
 };
 
 #[tokio::main]
@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
     let options = CreateFolderOptions::new(id, TargetPath::local(path)).paused(true);
-    let configured = client.create_folder(&options).await?;
+    let configured = client.folders().create(&options).await?;
     if configured.paused {
         println!("Registered paused folder: {}", configured.id.as_str());
         println!("VerySync reports the folder is paused. Read folder status before checking for synchronization activity.");

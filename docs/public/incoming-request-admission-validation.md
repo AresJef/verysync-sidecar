@@ -25,7 +25,7 @@ independently confirms the new file size, block count and local/global counts on
 all three receivers. Only then does it select the 1 KiB/s LAN send limit used to
 hold back response completion during the snapshots.
 
-Two calls to `Client::collect_core_support_bundle()` per phase obtain the
+Two calls to `client.admin().collect_core_support_bundle()` per phase obtain the
 official core's goroutine snapshots. Collecting this bundle has native profiling
 effects, including a four-second CPU profile; it is an explicit test operation.
 The test requires the native configuration inside each bundle to match the

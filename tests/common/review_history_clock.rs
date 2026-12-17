@@ -1,6 +1,7 @@
 use super::*;
 use verysync_sidecar::{
-    DirectoryVersionOrder, FileVersionRestore, FolderId, PathStyle, TargetPath, VersionedDirectory,
+    files::DirectoryVersionOrder, files::FileVersionRestore, files::VersionedDirectory, FolderId,
+    PathStyle, TargetPath,
 };
 
 #[tokio::test]
@@ -67,6 +68,7 @@ async fn both_archive_restores_use_the_last_target_clock_before_the_only_write()
             let id = FolderId::parse("review-archive")?;
             let result = if directory {
                 client
+                    .files()
                     .restore_directory_versions(
                         &id,
                         &VersionedDirectory::FolderRoot,
@@ -79,7 +81,11 @@ async fn both_archive_restores_use_the_last_target_clock_before_the_only_write()
                     TargetPath::remote(PathStyle::Unix, "file.txt")?,
                     ARCHIVE,
                 )?;
-                client.restore_file_versions(&id, &[item]).await.map(|_| ())
+                client
+                    .files()
+                    .restore_file_versions(&id, &[item])
+                    .await
+                    .map(|_| ())
             };
             if allowed {
                 result?;

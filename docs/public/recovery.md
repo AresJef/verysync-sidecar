@@ -7,7 +7,7 @@ can replace tracked files on connected devices with the sending folder's
 version. Review both sides and save any files you need before making either
 request. Check the affected files after a reply or interruption.
 
-`request_revert_local_changes` and `request_override_remote_changes` send one
+`folders().request_revert_local_changes` and `folders().request_override_remote_changes` send one
 potentially destructive recovery request for an exact configured, unpaused
 folder. They require the actual `receiveonly` or `sendonly` mode respectively.
 The fixed engine constrains modes using its sharing permissions: the tested
@@ -19,21 +19,21 @@ Reversion can replace a receiving folder's tracked local edits with the shared
 version. Override can replace other peers' versions with the send-only folder's
 current authoritative version. An empty successful response acknowledges the
 request; it does not mean scanning, remote transfer or data recovery completed.
-Observe actual `local_changes`, need/status and the relevant complete files.
+Observe actual `sync().local_changes`, need/status and the relevant complete files.
 The fixed RO-key engine leaves an unindexed local addition intact while
 reverting the tracked edit. This API does not promise a filesystem reset.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
 // Choose this only for an actual receive-only folder whose edits should revert.
-client.request_revert_local_changes(folder).await?;
-let changes = client.local_changes(folder,
-    verysync_sidecar::ListPage::new(1, 100)?).await?;
+client.folders().request_revert_local_changes(folder).await?;
+let changes = client.sync().local_changes(folder,
+    verysync_sidecar::sync::ListPage::new(1, 100)?).await?;
 # let _ = changes;
 # Ok(()) }
 ```
 
-`request_marker_repair` asks the engine to repair the selected folder's marker.
+`folders().request_marker_repair` asks the engine to repair the selected folder's marker.
 `MarkerRepairResult` preserves the actual success/error fields and unknown
 metadata. The typed method rejects a false success flag or a nonempty error,
 even when HTTP succeeds. Debug omits error text and unknown metadata because
@@ -43,7 +43,7 @@ The caller must establish that the intended storage is present before requesting
 marker repair. The SDK itself does not create, remove or inspect local paths,
 replace keys, reset configuration or restart the engine automatically.
 
-`repair_folder_marker_and_verify` takes the expected configured folder path.
+`folders().repair_marker_and_verify` takes the expected configured folder path.
 It resolves the path through an unambiguous native local mount and reads the
 marker directory through VerySync. A matching directory already in place
 requires no request. After a repair, review the observed marker and folder
@@ -68,7 +68,7 @@ the original marker as a backup and verify the same folder/key identity, intact
 sample bytes and successful scanning after an explicit caller restart.
 
 
-Use `recover_folder_and_verify` to request one native recovery and check
+Use `folders().recover_and_verify` to request one native recovery and check
 the files you name. Revert reads the receiving folder directly. Override
 checks a reviewed sending folder and can verify files through explicitly
 authorized receiving connections. Require receiver reads to prevent a write

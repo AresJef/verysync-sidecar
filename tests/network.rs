@@ -17,8 +17,8 @@ use managed_fixture::{options, TestResult};
 use serde_json::json;
 use std::time::Duration;
 use verysync_sidecar::{
-    Client, CreateDeviceOptions, DeviceId, DevicePatch, DeviceTransport, Error, ManagedInstance,
-    NetworkPatch, PeerConnectionType,
+    devices::CreateDeviceOptions, devices::DevicePatch, network::DeviceTransport,
+    network::NetworkPatch, network::PeerConnectionType, Client, DeviceId, Error, ManagedInstance,
 };
 
 async fn pair_node(
@@ -26,7 +26,7 @@ async fn pair_node(
     private_receipt: &std::path::Path,
 ) -> TestResult<(serde_json::Value, std::path::PathBuf)> {
     let program = core.program_info();
-    let configuration = core.client().configuration().await?;
+    let configuration = core.client().admin().configuration().await?;
     let key = configuration
         .native_document()
         .pointer("/gui/apiKey")
@@ -47,7 +47,7 @@ async fn pair_node(
         options.mode(0o600);
     }
     serde_json::to_writer(options.open(private_receipt)?, &data)?;
-    let volumes = core.client().resource_volumes().await?;
+    let volumes = core.client().files().resource_volumes().await?;
     let (profile, base, relative) = resource_fixture::owned_base(core, &volumes)?;
     let folder = profile.join("pair-data");
     std::fs::create_dir(&folder)?;
@@ -88,7 +88,7 @@ async fn wait_for_pair_file(path: &std::path::Path, expected: &[u8]) -> TestResu
 #[tokio::test]
 async fn acceptance_pair_observes_real_files_and_disconnect_recovery() -> TestResult {
     use sha2::{Digest, Sha256};
-    use verysync_sidecar::{JoinFolderOptions, TargetPath};
+    use verysync_sidecar::{folders::JoinFolderOptions, TargetPath};
 
     let root = tempfile::Builder::new().prefix("vsp-").tempdir()?.keep();
     let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
@@ -105,20 +105,20 @@ async fn acceptance_pair_observes_real_files_and_disconnect_recovery() -> TestRe
         std::fs::write(&source_file, &original)?;
         for (client, other, peer) in [(a.client(), b.client(), &b_id), (b.client(), a.client(), &a_id)] {
             let address = listener(other, None).await?;
-            assert!(client.create_device(
+            assert!(client.devices().create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default().addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp]).paused(false),
                 ),
             ).await?.requested_fields_match);
         }
-        let keys = a.client().generate_share().await?;
-        let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-        let ro = b.client().validate_share_key(&keys.read_only_key).await?;
-        let af = a.client().join_folder(&JoinFolderOptions::new(rw, TargetPath::local(source))).await?;
-        let bf = b.client().join_folder(&JoinFolderOptions::new(ro, TargetPath::local(target))).await?;
-        a.client().share_folder_with(&af.configuration.id, &b_id).await?;
-        b.client().share_folder_with(&bf.configuration.id, &a_id).await?;
+        let keys = a.client().folders().generate_share().await?;
+        let rw = a.client().folders().validate_share_key(&keys.read_write_key).await?;
+        let ro = b.client().folders().validate_share_key(&keys.read_only_key).await?;
+        let af = a.client().folders().join(&JoinFolderOptions::new(rw, TargetPath::local(source))).await?;
+        let bf = b.client().folders().join(&JoinFolderOptions::new(ro, TargetPath::local(target))).await?;
+        a.client().folders().share_with(&af.configuration.id, &b_id).await?;
+        b.client().folders().share_with(&bf.configuration.id, &a_id).await?;
         connection(a.client(), &b_id, true).await?;
         connection(b.client(), &a_id, true).await?;
         wait_for_pair_file(&target_file, &original).await?;
@@ -150,18 +150,18 @@ async fn acceptance_pair_observes_real_files_and_disconnect_recovery() -> TestRe
         );
         plan["expected_sha256"] = json!(first.file_sha256);
         write_plan(&plan)?;
-        a.client().pause_device(&b_id).await?;
-        b.client().pause_device(&a_id).await?;
+        a.client().devices().set_paused(&b_id, true).await?;
+        b.client().devices().set_paused(&a_id, true).await?;
         connection(a.client(), &b_id, false).await?;
         connection(b.client(), &a_id, false).await?;
         assert!(acceptance_pair::run(&plan_path).await.is_err());
 
         let next: Vec<_> = original.iter().map(|v| v ^ 0x5a).collect();
         std::fs::write(&source_file, &next)?;
-        a.client().request_scan(&af.configuration.id).await?;
+        a.client().folders().request_scan(&af.configuration.id).await?;
         assert_eq!(std::fs::read(&target_file)?, original);
-        a.client().resume_device(&b_id).await?;
-        b.client().resume_device(&a_id).await?;
+        a.client().devices().set_paused(&b_id, false).await?;
+        b.client().devices().set_paused(&a_id, false).await?;
         connection(a.client(), &b_id, true).await?;
         connection(b.client(), &a_id, true).await?;
         wait_for_pair_file(&target_file, &next).await?;
@@ -173,8 +173,18 @@ async fn acceptance_pair_observes_real_files_and_disconnect_recovery() -> TestRe
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     }
     .await;
-    let a_exit = a.shutdown(Duration::from_secs(15)).await;
-    let b_exit = b.shutdown(Duration::from_secs(15)).await;
+    let a_exit = a
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(15),
+        ))
+        .await
+        .and_then(|report| report.original);
+    let b_exit = b
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(15),
+        ))
+        .await
+        .and_then(|report| report.original);
     for exit in [a_exit?, b_exit?] {
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
@@ -187,7 +197,7 @@ async fn acceptance_pair_observes_real_files_and_disconnect_recovery() -> TestRe
 async fn listener(client: &Client, expected: Option<&str>) -> TestResult<String> {
     Ok(tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            for status in client.listener_status().await?.into_values() {
+            for status in client.network().listener_status().await?.into_values() {
                 if status.error.is_some() {
                     continue;
                 }
@@ -214,10 +224,10 @@ async fn connection(
     client: &Client,
     id: &DeviceId,
     connected: bool,
-) -> TestResult<verysync_sidecar::ConnectionSnapshot> {
+) -> TestResult<verysync_sidecar::network::ConnectionSnapshot> {
     Ok(tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let snapshot = client.connections().await?;
+            let snapshot = client.network().connections().await?;
             if snapshot.connections.get(id).is_some_and(|v| v.connected) == connected {
                 return Ok::<_, Error>(snapshot);
             }
@@ -235,9 +245,9 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
     let mut b = ManagedInstance::start(options(&root.join("b"))?).await?;
     let a_id = a.client().instance().device_id.clone();
     let b_id = b.client().instance().device_id.clone();
-    let original = a.client().network_configuration().await?;
+    let original = a.client().network().network_configuration().await?;
     assert!(!original.global_announce_enabled && !original.local_announce_enabled);
-    assert!(a.client().discovery_cache().await?.is_empty());
+    assert!(a.client().network().discovery_cache().await?.is_empty());
     let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     let selected = port.local_addr()?;
     assert_ne!(selected.port(), 18886);
@@ -245,16 +255,29 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
     let selected = format!("tcp://{selected}");
     let updated = a
         .client()
-        .update_network_configuration(
-            &NetworkPatch::default()
-                .listen_addresses(vec![selected.clone()])
-                .global_discovery(false)
-                .local_discovery(false)
-                .reconnection_interval_seconds(5),
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(
+                &NetworkPatch::default()
+                    .listen_addresses(vec![selected.clone()])
+                    .global_discovery(false)
+                    .local_discovery(false)
+                    .reconnection_interval_seconds(5),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(updated.requested_fields_match);
-    assert_eq!(updated.configuration.extra, original.extra);
+    assert!(updated
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    assert_eq!(
+        (match &updated.current {
+            Some(verysync_sidecar::admin::PreferenceReadback::Network(value)) => value,
+            _ => panic!("missing Network readback"),
+        })
+        .extra,
+        original.extra
+    );
     assert_eq!(listener(a.client(), Some(&selected)).await?, selected);
     let b_address = listener(b.client(), None).await?;
     for (client, id, address) in [
@@ -262,7 +285,8 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
         (b.client(), &a_id, selected.clone()),
     ] {
         let created = client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(id.clone()).settings(
                     DevicePatch::default()
                         .addresses(vec![address])
@@ -289,21 +313,30 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
     }
     assert!(matches!(
         a.client()
-            .update_network_configuration(&NetworkPatch::default())
-            .await,
-        Err(Error::InvalidConfiguration { .. })
-    ));
-    assert!(matches!(
-        a.client()
-            .update_network_configuration(
-                &NetworkPatch::default().listen_addresses(vec!["bad\naddress".into()])
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(&NetworkPatch::default()),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
             )
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
     assert!(matches!(
         a.client()
-            .update_device(
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
+                    &NetworkPatch::default().listen_addresses(vec!["bad\naddress".into()])
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await,
+        Err(Error::InvalidConfiguration { .. })
+    ));
+    assert!(matches!(
+        a.client()
+            .devices()
+            .update(
                 &b_id,
                 &DevicePatch::default()
                     .allowed_transports(vec![DeviceTransport::Unknown("private-unknown".into())])
@@ -311,8 +344,8 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
-    a.client().pause_device(&b_id).await?;
-    b.client().pause_device(&a_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
+    b.client().devices().set_paused(&a_id, true).await?;
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
     let wrong = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
@@ -320,7 +353,8 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
     assert_ne!(address.port(), 18886);
     assert!(
         a.client()
-            .update_device(
+            .devices()
+            .update(
                 &b_id,
                 &DevicePatch::default().addresses(vec![format!("tcp://{address}")])
             )
@@ -332,30 +366,40 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
         drop(socket);
         Ok::<_, std::io::Error>(())
     });
-    a.client().resume_device(&b_id).await?;
+    a.client().devices().set_paused(&b_id, false).await?;
     tokio::time::timeout(Duration::from_secs(15), rejected).await???;
     connection(a.client(), &b_id, false).await?;
     assert!(
         a.client()
-            .update_device(&b_id, &DevicePatch::default().addresses(vec![b_address]))
+            .devices()
+            .update(&b_id, &DevicePatch::default().addresses(vec![b_address]))
             .await?
             .requested_fields_match
     );
-    b.client().resume_device(&a_id).await?;
+    b.client().devices().set_paused(&a_id, false).await?;
     connection(a.client(), &b_id, true).await?;
     connection(b.client(), &a_id, true).await?;
     assert_eq!(
-        a.client().network_configuration().await?.listen_addresses,
+        a.client()
+            .network()
+            .network_configuration()
+            .await?
+            .listen_addresses,
         [selected]
     );
     // Explicitly quiesce this test's peer traffic before lifecycle teardown.
     // The networking assertions above retain the actual live/recovery checks.
-    a.client().pause_device(&b_id).await?;
-    b.client().pause_device(&a_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
+    b.client().devices().set_paused(&a_id, true).await?;
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
     for instance in [&mut b, &mut a] {
-        let exit = instance.shutdown(Duration::from_secs(10)).await?;
+        let exit = instance
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -386,17 +430,24 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
     server.enable_private_routing()?;
     let updated = a
         .client()
-        .update_network_configuration(
-            &NetworkPatch::default()
-                .global_discovery(true)
-                .local_discovery(false)
-                .reconnection_interval_seconds(5),
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(
+                &NetworkPatch::default()
+                    .global_discovery(true)
+                    .local_discovery(false)
+                    .reconnection_interval_seconds(5),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(updated.requested_fields_match);
+    assert!(updated
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     // The receiver has no fixed dialing address; the sender must use discovery.
     b.client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(a_id.clone()).settings(
                 DevicePatch::default()
                     .addresses(Vec::new())
@@ -406,7 +457,8 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
         )
         .await?;
     a.client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(b_id.clone()).settings(
                 DevicePatch::default()
                     .addresses(vec!["dynamic".into()])
@@ -422,18 +474,24 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
         return Err(error);
     }
     connection(b.client(), &a_id, true).await?;
-    let cache = a.client().discovery_cache().await?;
+    let cache = a.client().network().discovery_cache().await?;
     assert!(cache
         .values()
         .any(|record| record.addresses.contains(&b_address)));
-    assert!(
-        a.client()
-            .update_network_configuration(&NetworkPatch::default().global_discovery(false))
-            .await?
-            .requested_fields_match
-    );
-    a.client().pause_device(&b_id).await?;
-    b.client().pause_device(&a_id).await?;
+    assert!(a
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(
+                &NetworkPatch::default().global_discovery(false)
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    a.client().devices().set_paused(&b_id, true).await?;
+    b.client().devices().set_paused(&a_id, true).await?;
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
     let observed = server.close().await?;
@@ -442,7 +500,12 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
     assert_eq!(observed["unexpected_requests"], 0);
     assert_eq!(observed["pin_parameter_not_transmitted"], true);
     for instance in [&mut b, &mut a] {
-        let exit = instance.shutdown(Duration::from_secs(10)).await?;
+        let exit = instance
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -456,8 +519,8 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
 #[tokio::test]
 async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -> TestResult {
     use verysync_sidecar::{
-        OperationCompletion, OperationOptions, PreferenceChange, PreferenceReadback,
-        PreferenceRuntime, TransportPatch,
+        admin::PreferenceChange, admin::PreferenceReadback, admin::PreferenceRuntime,
+        network::TransportPatch, OperationCompletion, OperationOptions,
     };
     let root = tempfile::Builder::new().prefix("vsnu-").tempdir()?.keep();
     let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
@@ -466,34 +529,45 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
     let b_id = b.client().instance().device_id.clone();
     let mut addresses = Vec::new();
     for instance in [&mut a, &mut b] {
-        let original = instance.client().transport_configuration().await?;
+        let original = instance
+            .client()
+            .network()
+            .transport_configuration()
+            .await?;
         assert!(
             !original.tracker_enabled
                 && !original.udp_enabled
                 && !original.nat_enabled
                 && !original.relays_enabled
         );
-        let status = instance.client().transport_status().await?;
+        let status = instance.client().network().transport_status().await?;
         assert_eq!(status.tracker.connection_state, "disabled");
         assert_eq!(status.nat_type, "unknown");
         let reservation = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let port = reservation.local_addr()?.port();
         assert_ne!(port, 18886);
         drop(reservation);
-        assert!(
-            instance
-                .client()
-                .update_network_configuration(
+        assert!(instance
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
                     &NetworkPatch::default()
                         .listen_addresses(Vec::new())
                         .global_discovery(false)
                         .local_discovery(false)
                         .reconnection_interval_seconds(5)
-                )
-                .await?
-                .requested_fields_match
-        );
-        let before = instance.client().transport_configuration().await?;
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        let before = instance
+            .client()
+            .network()
+            .transport_configuration()
+            .await?;
         let patch = TransportPatch::default()
             .tracker(false)
             .udp(true)
@@ -508,7 +582,8 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
             .nat_timeout_seconds(7);
         let updated = instance
             .client()
-            .change_preferences_and_verify(
+            .admin()
+            .change_preferences(
                 PreferenceChange::Transport(&patch),
                 OperationOptions::new(Duration::from_secs(15)),
             )
@@ -530,8 +605,19 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
             return Err("transport policy readback absent".into());
         };
         assert_eq!(configuration.extra, before.extra);
-        instance.restart(Duration::from_secs(30)).await?;
-        let persisted = instance.client().transport_configuration().await?;
+        instance
+            .restart(
+                None,
+                verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            )
+            .await?
+            .transition
+            .expect("restart must reach authenticated readiness");
+        let persisted = instance
+            .client()
+            .network()
+            .transport_configuration()
+            .await?;
         assert!(
             persisted.udp_enabled
                 && !persisted.tracker_enabled
@@ -542,6 +628,7 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
         assert_eq!(persisted.udp_port, port);
         assert!(instance
             .client()
+            .network()
             .network_configuration()
             .await?
             .listen_addresses
@@ -549,7 +636,8 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
         addresses.push(format!("udp://127.0.0.1:{port}"));
     }
     b.client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(a_id.clone()).settings(
                 DevicePatch::default()
                     .addresses(vec![addresses[0].clone()])
@@ -559,7 +647,8 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
         )
         .await?;
     a.client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(b_id.clone()).settings(
                 DevicePatch::default()
                     .addresses(vec![addresses[1].clone()])
@@ -578,8 +667,8 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
             ));
         }
     }
-    a.client().pause_device(&b_id).await?;
-    b.client().pause_device(&a_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
+    b.client().devices().set_paused(&a_id, true).await?;
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
     let rejector = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
@@ -587,20 +676,22 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
     assert_ne!(rejected.port(), 18886);
     assert!(
         a.client()
-            .update_device(
+            .devices()
+            .update(
                 &b_id,
                 &DevicePatch::default().addresses(vec![format!("udp://{rejected}")])
             )
             .await?
             .requested_fields_match
     );
-    a.client().resume_device(&b_id).await?;
+    a.client().devices().set_paused(&b_id, false).await?;
     let mut packet = [0u8; 4096];
     let (received, sender) =
         tokio::time::timeout(Duration::from_secs(20), rejector.recv_from(&mut packet)).await??;
     assert!(received > 0 && sender.ip().is_loopback());
     assert!(!a
         .client()
+        .network()
         .connections()
         .await?
         .connections
@@ -608,23 +699,29 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
         .is_some_and(|v| v.connected));
     assert!(
         a.client()
-            .update_device(
+            .devices()
+            .update(
                 &b_id,
                 &DevicePatch::default().addresses(vec![addresses[1].clone()])
             )
             .await?
             .requested_fields_match
     );
-    b.client().resume_device(&a_id).await?;
+    b.client().devices().set_paused(&a_id, false).await?;
     connection(a.client(), &b_id, true).await?;
     connection(b.client(), &a_id, true).await?;
-    a.client().pause_device(&b_id).await?;
-    b.client().pause_device(&a_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
+    b.client().devices().set_paused(&a_id, true).await?;
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
     drop(rejector);
     for instance in [&mut b, &mut a] {
-        let exit = instance.shutdown(Duration::from_secs(10)).await?;
+        let exit = instance
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -638,11 +735,11 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
 async fn relay_ready(
     client: &Client,
     expected: std::net::SocketAddr,
-) -> TestResult<verysync_sidecar::RelayServerStatus> {
+) -> TestResult<verysync_sidecar::network::RelayServerStatus> {
     let mut last = None;
     let result=tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let status = client.relay_server_status().await?;
+            let status = client.network().relay_server_status().await?;
             let parsed=status.relay_url.as_deref().and_then(|value|url::Url::parse(value).ok());
             let selected=parsed.as_ref().is_some_and(|url|url.scheme()=="relay"
                 &&url.host_str().and_then(|host|host.parse::<std::net::IpAddr>().ok())==Some(expected.ip())
@@ -666,7 +763,7 @@ async fn relay_ready(
 async fn wait_for_relay_traffic(client: &Client, previous_bytes: u64) -> TestResult<u64> {
     let bytes = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let status = client.relay_server_status().await?;
+            let status = client.network().relay_server_status().await?;
             if let (Some(sessions), Some(bytes)) =
                 (status.num_active_sessions, status.bytes_proxied)
             {
@@ -685,8 +782,9 @@ async fn wait_for_relay_traffic(client: &Client, previous_bytes: u64) -> TestRes
 async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestResult {
     use sha2::{Digest, Sha256};
     use verysync_sidecar::{
-        JoinFolderOptions, OperationCompletion, OperationOptions, PreferenceChange,
-        PreferenceRuntime, RelayProbeResult, RelayServerPatch, TargetPath, TransportPatch,
+        admin::PreferenceChange, admin::PreferenceRuntime, folders::JoinFolderOptions,
+        network::RelayProbeResult, network::RelayServerPatch, network::TransportPatch,
+        OperationCompletion, OperationOptions, TargetPath,
     };
     let root = tempfile::Builder::new().prefix("vsnr-").tempdir()?.keep();
     let mut relay = ManagedInstance::start(options(&root.join("relay"))?).await?;
@@ -694,10 +792,22 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     let mut b = ManagedInstance::start(options(&root.join("b"))?).await?;
     let a_id = a.client().instance().device_id.clone();
     let b_id = b.client().instance().device_id.clone();
-    assert!(!relay.client().relay_server_configuration().await?.enabled);
-    let initial = relay.client().relay_server_status().await?;
+    assert!(
+        !relay
+            .client()
+            .network()
+            .relay_server_configuration()
+            .await?
+            .enabled
+    );
+    let initial = relay.client().network().relay_server_status().await?;
     assert!(!initial.enabled && initial.bytes_proxied.is_none() && initial.relay_url.is_none());
-    assert!(relay.client().relay_rate_samples().await?.is_empty());
+    assert!(relay
+        .client()
+        .network()
+        .relay_rate_samples()
+        .await?
+        .is_empty());
     let first = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     let second = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     let listen = first.local_addr()?;
@@ -721,7 +831,8 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
         .message_timeout_seconds(7);
     let enabled = relay
         .client()
-        .change_preferences_and_verify(
+        .admin()
+        .change_preferences(
             PreferenceChange::RelayServer(&patch),
             OperationOptions::new(Duration::from_secs(12)),
         )
@@ -745,32 +856,41 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     assert_eq!(effective.ping_interval_seconds, Some(3));
     assert_eq!(effective.message_timeout_seconds, Some(7));
     let relay_url = runtime.relay_url.ok_or("actual relay URL missing")?;
-    let probe = relay.client().probe_relay(&relay_url).await?;
+    let probe = relay.client().network().probe_relay(&relay_url).await?;
     assert_eq!(probe.result, RelayProbeResult::Success);
     assert!(probe.error.as_ref().is_none_or(String::is_empty));
     let relay_probe_url = relay_url.clone();
     let parsed = url::Url::parse(&relay_url)?;
     assert_eq!(parsed.host_str(), Some("127.0.0.1"));
     assert_eq!(parsed.port(), Some(listen.port()));
-    assert!(!relay.client().relay_rate_samples().await?.is_empty());
+    assert!(!relay
+        .client()
+        .network()
+        .relay_rate_samples()
+        .await?
+        .is_empty());
     for instance in [&mut a, &mut b] {
-        assert!(
-            instance
-                .client()
-                .update_network_configuration(
+        assert!(instance
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
                     &NetworkPatch::default()
                         .listen_addresses(Vec::new())
                         .global_discovery(false)
                         .local_discovery(false)
                         .reconnection_interval_seconds(5)
-                )
-                .await?
-                .requested_fields_match
-        );
-        assert!(
-            instance
-                .client()
-                .update_transport_configuration(
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        assert!(instance
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Transport(
                     &TransportPatch::default()
                         .tracker(false)
                         .udp(false)
@@ -779,14 +899,24 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
                         .stun_servers(Vec::new())
                         .relay_client(true)
                         .relay_addresses(vec![relay_url.clone()])
-                )
-                .await?
-                .requested_fields_match
-        );
-        instance.restart(Duration::from_secs(30)).await?;
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        instance
+            .restart(
+                None,
+                verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            )
+            .await?
+            .transition
+            .expect("restart must reach authenticated readiness");
     }
     b.client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(a_id.clone()).settings(
                 DevicePatch::default()
                     .addresses(vec![relay_url.clone()])
@@ -796,7 +926,8 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
         )
         .await?;
     a.client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(b_id.clone()).settings(
                 DevicePatch::default()
                     .addresses(vec![relay_url])
@@ -838,22 +969,34 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
 
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(source)))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(source)))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(target)))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(target)))
         .await?;
     a.client()
-        .share_folder_with(&af.configuration.id, &b_id)
+        .folders()
+        .share_with(&af.configuration.id, &b_id)
         .await?;
     b.client()
-        .share_folder_with(&bf.configuration.id, &a_id)
+        .folders()
+        .share_with(&bf.configuration.id, &a_id)
         .await?;
     wait_for_pair_file(&target_file, &original)
         .await
@@ -867,8 +1010,8 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     assert_eq!(first.bytes, original.len() as u64);
     let first_traffic = wait_for_relay_traffic(relay.client(), baseline).await?;
 
-    a.client().pause_device(&b_id).await?;
-    b.client().pause_device(&a_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
+    b.client().devices().set_paused(&a_id, true).await?;
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
     assert!(acceptance_pair::run(&plan_path).await.is_err());
@@ -892,10 +1035,13 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
             "updated_sha256": format!("{:x}", Sha256::digest(std::fs::read(&source_file)?)),
         })
     );
-    a.client().request_scan(&af.configuration.id).await?;
+    a.client()
+        .folders()
+        .request_scan(&af.configuration.id)
+        .await?;
     assert_eq!(std::fs::read(&target_file)?, original);
-    a.client().resume_device(&b_id).await?;
-    b.client().resume_device(&a_id).await?;
+    a.client().devices().set_paused(&b_id, false).await?;
+    b.client().devices().set_paused(&a_id, false).await?;
     wait_for_pair_file(&target_file, &next)
         .await
         .map_err(|error| format!("the updated private relay file did not arrive: {error}"))?;
@@ -907,24 +1053,40 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     assert_eq!(first.bytes, recovered.bytes);
     let recovery_traffic = wait_for_relay_traffic(relay.client(), first_traffic).await?;
 
-    a.client().pause_device(&b_id).await?;
-    b.client().pause_device(&a_id).await?;
+    a.client().devices().set_paused(&b_id, true).await?;
+    b.client().devices().set_paused(&a_id, true).await?;
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
     for instance in [&mut b, &mut a] {
-        let exit = instance.shutdown(Duration::from_secs(10)).await?;
+        let exit = instance
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
-    assert!(
-        relay
-            .client()
-            .update_relay_server_configuration(&RelayServerPatch::default().enabled(false))
-            .await?
-            .requested_fields_match
-    );
+    assert!(relay
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::RelayServer(
+                &RelayServerPatch::default().enabled(false)
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if !relay.client().relay_server_status().await?.enabled {
+            if !relay
+                .client()
+                .network()
+                .relay_server_status()
+                .await?
+                .enabled
+            {
                 break Ok::<_, Error>(());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -932,10 +1094,19 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     })
     .await??;
     assert!(tokio::net::TcpStream::connect(listen).await.is_err());
-    let failed = relay.client().probe_relay(&relay_probe_url).await?;
+    let failed = relay
+        .client()
+        .network()
+        .probe_relay(&relay_probe_url)
+        .await?;
     assert_eq!(failed.result, RelayProbeResult::Failed);
     assert!(failed.error.as_ref().is_some_and(|s| !s.is_empty()));
-    let exit = relay.shutdown(Duration::from_secs(10)).await?;
+    let exit = relay
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(

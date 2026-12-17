@@ -1,8 +1,8 @@
 //! Explicit official transfer followed by real isolated public managed operations.
 use std::time::Duration;
 use verysync_sidecar::{
-    official_programs, BuildVariant, DownloadOptions, ManagedInstance, ManagedOptions,
-    ManagementEndpoint, ProgramArchitecture, ProgramOs,
+    releases::official_programs, releases::BuildVariant, releases::ProgramArchitecture,
+    releases::ProgramOs, DownloadOptions, ManagedInstance, ManagedOptions, ManagementEndpoint,
 };
 
 #[tokio::test]
@@ -74,7 +74,12 @@ async fn official_fixed_archive_prepares_and_runs_the_exact_native_program(
     let _authenticated = instance.client().system_status().await?;
     let sample = root.join("retained sample");
     std::fs::write(&sample, b"synthetic retained bytes")?;
-    let exit = instance.shutdown(Duration::from_secs(10)).await?;
+    let exit = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     // A completed stop releases SDK-owned state handles before returning.
     // Windows rejects this immediate rename while the capture remains open.

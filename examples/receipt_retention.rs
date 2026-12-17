@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use verysync_sidecar::ControlOperationReceipt;
+use verysync_sidecar::operation::ControlOperationReceipt;
 
 type ExampleResult<T> = Result<T, Box<dyn std::error::Error>>;
 const LOCK: &str = "receipts.lock";

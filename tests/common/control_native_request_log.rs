@@ -7,7 +7,7 @@ use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use verysync_sidecar::{Client, CoreLogLevel};
+use verysync_sidecar::{admin::CoreLogLevel, Client};
 
 const CAPTURE_LIMIT: u64 = 65_536;
 const MARKER_ROUTE: &str = "/rest/system/ping";
@@ -17,6 +17,7 @@ const MARKER_WAIT: Duration = Duration::from_secs(3);
 
 pub async fn enable(client: &Client) -> TestResult {
     let update = client
+        .admin()
         .set_core_log_levels(&BTreeMap::from([("api".to_owned(), CoreLogLevel::Debug)]))
         .await?;
     if !update.requested_levels_match

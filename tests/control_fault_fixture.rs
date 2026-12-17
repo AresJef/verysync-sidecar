@@ -10,7 +10,8 @@ use std::sync::{
     Arc,
 };
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, Error, GuiListenAddress, GuiListenerPatch, ManagementEndpoint,
+    admin::GuiListenAddress, admin::GuiListenerPatch, ApiKey, Client, ConnectOptions, Error,
+    ManagementEndpoint,
 };
 
 const KEY: &str = "synthetic-no-share-api-key";
@@ -67,10 +68,15 @@ async fn independent_witness_separates_single_drop_and_readback_results() -> Tes
         };
         let client = Client::connect(options()?).await?;
         let result = client
-            .update_gui_listener(
-                &GuiListenerPatch::default().address(GuiListenAddress::tcp(AFTER)?),
+            .admin()
+            .execute_gui_listener_change(
+                client.admin().prepare_gui_listener_change(
+                    &GuiListenerPatch::default().address(GuiListenAddress::tcp(AFTER)?),
+                )?,
+                None,
             )
-            .await;
+            .await
+            .result;
         if acknowledge {
             assert_eq!(result?.acknowledgement.status(), 200);
         } else {
@@ -80,7 +86,12 @@ async fn independent_witness_separates_single_drop_and_readback_results() -> Tes
         witness.recovery()?;
         let recovery = Client::connect(options()?).await?;
         assert_eq!(
-            recovery.gui_listener().await?.address.tcp_authority(),
+            recovery
+                .admin()
+                .gui_listener()
+                .await?
+                .address
+                .tcp_authority(),
             Some(if apply { AFTER } else { BEFORE })
         );
         let rows = witness.rows()?;

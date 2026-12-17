@@ -1,8 +1,8 @@
 //! Scoped advanced settings and creation-template boundaries.
 use super::*;
 use verysync_sidecar::{
-    DiskFreeRequirement, DiskSpaceUnit, FolderAdvancedPatch, FolderDefaultsPatch, FolderId,
-    FolderPullOrder, FolderScanPatch,
+    admin::DiskFreeRequirement, admin::DiskSpaceUnit, admin::FolderDefaultsPatch,
+    folders::FolderAdvancedPatch, folders::FolderPullOrder, folders::FolderScanPatch, FolderId,
 };
 
 fn template() -> serde_json::Value {
@@ -31,17 +31,24 @@ async fn folder_template_settings_share_scan_validation_and_keep_absence_and_pri
     ] {
         actual[key] = value;
     }
-    let server = ScriptedServer::start(vec![
-        version(),
-        identity(),
-        Reply::json(template()),
-        identity(),
-        Reply::json(serde_json::json!({})),
-        Reply::json(actual.clone()),
-    ])
+    let server = ScriptedServer::start({
+        let mut replies = vec![
+            version(),
+            identity(),
+            Reply::json(template()),
+            version(),
+            identity(),
+            generation_status(),
+            Reply::json(template()),
+            generation_status(),
+            Reply::json(serde_json::json!({})),
+        ];
+        replies.extend(preference_observation(Reply::json(actual.clone()), 0, true));
+        replies
+    })
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let before = client.folder_defaults().await?;
+    let before = client.admin().folder_defaults().await?;
     assert_eq!(before.advanced_configuration()?.copiers, None);
     assert!(!format!("{:?}", before.advanced_configuration()?).contains(KEY));
     let patch = FolderDefaultsPatch::default()
@@ -53,24 +60,31 @@ async fn folder_template_settings_share_scan_validation_and_keep_absence_and_pri
                 .ignore_delete(true)
                 .minimum_disk_free(DiskFreeRequirement::new(1.0, DiskSpaceUnit::Megabytes)?),
         )?;
-    let update = client.update_folder_defaults(&patch).await?;
-    assert!(update.requested_fields_match);
+    let update = client
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::FolderDefaults(&patch),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?;
+    let Some(verysync_sidecar::admin::PreferenceReadback::FolderDefaults(update_settings)) =
+        &update.current
+    else {
+        panic!("missing FolderDefaults readback");
+    };
+    assert!(update
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     assert_eq!(
-        update
-            .configuration
-            .scan_configuration()?
-            .watcher_delay_seconds,
+        update_settings.scan_configuration()?.watcher_delay_seconds,
         0.5
     );
     assert_eq!(
-        update.configuration.scheduling_configuration()?.pull_order,
+        update_settings.scheduling_configuration()?.pull_order,
         FolderPullOrder::Alphabetic
     );
-    assert_eq!(
-        update.configuration.advanced_configuration()?.copiers,
-        Some(3)
-    );
-    assert_eq!(update.configuration.extra["secretKey"], KEY);
+    assert_eq!(update_settings.advanced_configuration()?.copiers, Some(3));
+    assert_eq!(update_settings.extra["secretKey"], KEY);
     assert!(!format!("{patch:?} {update:?}").contains(KEY));
     let requests = server.finish().await?;
     let writes: Vec<_> = requests
@@ -109,7 +123,8 @@ async fn advanced_folder_write_requires_fresh_identity_and_never_retries_unknown
         .await?;
         let client = Client::connect(server.options()?).await?;
         let result = client
-            .update_folder_advanced_configuration(
+            .folders()
+            .update_advanced_configuration(
                 &FolderId::parse("synthetic")?,
                 &FolderAdvancedPatch::default().hashers(2),
             )
@@ -145,7 +160,8 @@ async fn invalid_advanced_or_template_selection_is_rejected_without_requests() -
     ] {
         assert!(matches!(
             client
-                .update_folder_advanced_configuration(&FolderId::parse("synthetic")?, &patch)
+                .folders()
+                .update_advanced_configuration(&FolderId::parse("synthetic")?, &patch)
                 .await,
             Err(Error::InvalidConfiguration { .. })
         ));
@@ -161,8 +177,12 @@ async fn invalid_advanced_or_template_selection_is_rejected_without_requests() -
         .is_err());
     assert!(matches!(
         client
-            .update_folder_defaults(
-                &FolderDefaultsPatch::default().rescan_interval_seconds(u32::MAX)
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::FolderDefaults(
+                    &FolderDefaultsPatch::default().rescan_interval_seconds(u32::MAX)
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
             )
             .await,
         Err(Error::InvalidConfiguration { .. })
@@ -181,7 +201,8 @@ async fn advanced_folder_identity_change_prevents_any_write() -> TestResult {
     .await?;
     let client = Client::connect(server.options()?).await?;
     let result = client
-        .update_folder_advanced_configuration(
+        .folders()
+        .update_advanced_configuration(
             &FolderId::parse("synthetic")?,
             &FolderAdvancedPatch::default().hashers(2),
         )
@@ -208,7 +229,8 @@ async fn advanced_partial_readback_mismatch_is_reported_without_replay() -> Test
     .await?;
     let client = Client::connect(server.options()?).await?;
     let receipt = client
-        .update_folder_advanced_configuration(
+        .folders()
+        .update_advanced_configuration(
             &FolderId::parse("synthetic")?,
             &FolderAdvancedPatch::default().hashers(2).copiers(4),
         )
@@ -238,7 +260,7 @@ async fn invalid_template_snapshot_edit_preserves_the_original_document() -> Tes
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let mut snapshot = client.configuration().await?;
+    let mut snapshot = client.admin().configuration().await?;
     let before = snapshot.native_document().clone();
     assert!(snapshot
         .set_folder_defaults(&FolderDefaultsPatch::default().rescan_interval_seconds(u32::MAX))

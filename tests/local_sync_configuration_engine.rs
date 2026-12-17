@@ -5,17 +5,20 @@ mod managed_fixture;
 mod storage_service;
 use managed_fixture::{options, TestResult};
 use std::time::Duration;
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    sync::CreateLocalSyncJob, sync::LocalSyncConflictPolicy, sync::LocalSyncJobId,
+    sync::LocalSyncJobPatch, sync::LocalSyncMode, sync::StorageEndpoint, sync::StorageProtocol, *,
+};
 async fn execute(
     core: &ManagedInstance,
     id: &LocalSyncJobId,
     peer: &storage_service::Service,
     root: &std::path::Path,
 ) -> TestResult {
-    let op = core.client().start_local_sync_preview(id).await?;
+    let op = core.client().local_sync().start_preview(id).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let s = core.client().local_sync_status(id).await?;
+            let s = core.client().local_sync().status(id).await?;
             assert_eq!(s.operation_id.as_ref(), Some(&op.id));
             if let Some(message) = s.last_error.as_deref().filter(|e| !e.is_empty()) {
                 let mut message =
@@ -49,13 +52,21 @@ async fn execute(
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     })
     .await??;
-    let p = core.client().local_sync_preview(id).await?;
+    let p = core.client().local_sync().preview(id).await?;
     assert_eq!(p.operation_id, op.id);
     assert_eq!(p.scan_issue_count, 0);
-    let run = core.client().run_local_sync_preview_all(id, &p.id).await?;
+    let run = core
+        .client()
+        .local_sync()
+        .run_preview(
+            id,
+            &p.id,
+            &verysync_sidecar::sync::LocalSyncSelection::all(),
+        )
+        .await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let r = core.client().local_sync_run(id).await?;
+            let r = core.client().local_sync().run(id).await?;
             assert_eq!(r.id, run.id);
             if !r.finished.starts_with("0001-") {
                 assert_eq!(r.summary.failed, 0);
@@ -94,7 +105,8 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
     let identity = core.client().instance().device_id.clone();
     let job = core
         .client()
-        .create_local_sync_job(
+        .local_sync()
+        .create_job(
             &CreateLocalSyncJob::new(
                 "scoped complete settings",
                 StorageEndpoint::local(TargetPath::local(&source))?,
@@ -123,7 +135,8 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
         .sftp_compression(true)?;
     let changed = core
         .client()
-        .update_local_sync_job(
+        .local_sync()
+        .update_job(
             &job.job_id,
             &LocalSyncJobPatch::default()
                 .side_b(remote)
@@ -161,10 +174,14 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
     );
     assert_eq!(changed.configuration.label, "scoped complete settings");
     assert!(!peer.share.join("included.txt").exists());
-    let unsupported_op = core.client().start_local_sync_preview(&job.job_id).await?;
+    let unsupported_op = core
+        .client()
+        .local_sync()
+        .start_preview(&job.job_id)
+        .await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let status = core.client().local_sync_status(&job.job_id).await?;
+            let status = core.client().local_sync().status(&job.job_id).await?;
             assert_eq!(status.operation_id.as_ref(), Some(&unsupported_op.id));
             if let Some(error) = status.last_error.as_deref().filter(|s| !s.is_empty()) {
                 assert!(error.contains("SSH compression: endpoint operation unsupported"));
@@ -187,7 +204,8 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
         .sftp_compression(false)?;
     let off = core
         .client()
-        .update_local_sync_job(
+        .local_sync()
+        .update_job(
             &job.job_id,
             &LocalSyncJobPatch::default().side_b(compression_off),
         )
@@ -228,10 +246,11 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
         peer.share.join("ignored.txt"),
         b"new remote file after clear",
     )?;
-    let before = core.client().local_sync_job(&job.job_id).await?;
+    let before = core.client().local_sync().job(&job.job_id).await?;
     assert!(matches!(
         core.client()
-            .update_local_sync_job(
+            .local_sync()
+            .update_job(
                 &job.job_id,
                 &LocalSyncJobPatch::default().mode(LocalSyncMode::Bidirectional)
             )
@@ -240,7 +259,8 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
     ));
     assert!(matches!(
         core.client()
-            .update_local_sync_job(
+            .local_sync()
+            .update_job(
                 &job.job_id,
                 &LocalSyncJobPatch::default().conflict_policy(LocalSyncConflictPolicy::Manual)
             )
@@ -248,12 +268,13 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
         Err(Error::InvalidConfiguration { .. })
     ));
     assert_eq!(
-        serde_json::to_value(core.client().local_sync_job(&job.job_id).await?)?,
+        serde_json::to_value(core.client().local_sync().job(&job.job_id).await?)?,
         serde_json::to_value(&before)?
     );
     let reverse = core
         .client()
-        .update_local_sync_job(
+        .local_sync()
+        .update_job(
             &job.job_id,
             &LocalSyncJobPatch::default()
                 .side_a(StorageEndpoint::local(TargetPath::local(&reverse_target))?)
@@ -299,7 +320,12 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
         b"old endpoint must remain"
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     peer.stop()?;
     println!(

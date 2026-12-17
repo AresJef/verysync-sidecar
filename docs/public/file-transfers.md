@@ -1,6 +1,6 @@
 # Explicit file transfers
 
-Use `download_resource()` for one regular file. Supply a range to download
+Use `files().download_resource()` for one regular file. Supply a range to download
 only the requested bytes. To export a directory or selected entries, use an
 explicit archive method. A regular ZIP is a file and downloads as-is. An empty
 file can produce a successful, zero-byte download.
@@ -14,7 +14,7 @@ syntax, as described in [file resources](https://github.com/AresJef/verysync-sid
 transfer bytes through the authenticated management connection. They do not
 register synchronization folders or promise delivery to other peers.
 
-`download_resource` streams a complete file or one finite inclusive
+`files().download_resource` streams a complete file or one finite inclusive
 `ResourceByteRange` to an absolute local `Path`. It uses `create_new`: an existing
 file or symbolic link is refused. The caller selects the destination; upstream
 Content-Disposition filenames are never used. Existing parent directories must
@@ -49,11 +49,11 @@ not establish support beyond the target filesystem's own limits.
 
 ```rust,no_run
 # async fn transfer(client: &verysync_sidecar::Client,
-#     remote: &verysync_sidecar::ResourcePath,
+#     remote: &verysync_sidecar::files::ResourcePath,
 #     output: &std::path::Path) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{ResourceByteRange, ResourceTransferOptions};
+use verysync_sidecar::{files::ResourceByteRange, files::ResourceTransferOptions};
 let limits = ResourceTransferOptions::default();
-let receipt = client.download_resource(
+let receipt = client.files().download_resource(
     remote, output, Some(ResourceByteRange::new(0, 1023)?), &limits,
 ).await?;
 assert_eq!(receipt.bytes, 1024);
@@ -68,7 +68,7 @@ error. Open-ended and suffix ranges are not inferred. A JSON file containing an
 `error` field remains ordinary downloaded data. Authentication/HTTP errors are
 separate and retain bounded private diagnostics where available.
 
-Use `download_file_and_verify` if you want the SDK to publish a whole file only
+Use `files().download_file_and_verify` if you want the SDK to publish a whole file only
 after it checks the bytes against the authenticated v2.33.2 source checksum.
 Supply `expected_sha256` when you already know the digest you want. Select
 `resume_once` to permit one suffix request after an interrupted body. The SDK
@@ -79,16 +79,16 @@ verification and publication within one operation deadline.
 
 ```rust,no_run
 # async fn checked_download(client: &verysync_sidecar::Client,
-#     remote: &verysync_sidecar::ResourcePath,
+#     remote: &verysync_sidecar::files::ResourcePath,
 #     output: &std::path::Path) -> verysync_sidecar::Result<()> {
 use std::time::Duration;
-use verysync_sidecar::{OperationOptions, VerifiedDownloadOptions};
+use verysync_sidecar::{OperationOptions, files::VerifiedDownloadOptions};
 
 let options = VerifiedDownloadOptions::new(
     64 * 1024 * 1024,
     OperationOptions::new(Duration::from_secs(60)),
 ).resume_once();
-let report = client.download_file_and_verify(remote, output, options).await?;
+let report = client.files().download_file_and_verify(remote, output, options).await?;
 if let Some(file) = &report.completed {
     println!("Saved and verified {} bytes.", file.bytes);
 } else {
@@ -130,7 +130,7 @@ contains the payload and its registration, so removing only the partial file
 can leave disk space in use. The SDK will not reclaim staging it has handed
 to your application.
 
-`upload_file_and_verify` hashes the complete local file before making one
+`files().upload_file_and_verify` hashes the complete local file before making one
 upload request, then reads the destination's size and SHA-256. Choose
 the overwrite policy explicitly. A matching destination with `Replace`
 needs no new upload. If the original reply is lost, the report can still
@@ -140,8 +140,8 @@ When VerySync reports that an upload or its verification requires a license,
 the report keeps the license error and advises checking the license on
 the original device before you send another request.
 
-`download_resource_archive` asks the engine to archive a directory.
-`download_selected_resources` accepts explicit relative target paths within one
+`files().download_resource_archive` asks the engine to archive a directory.
+`files().download_selected_resources` accepts explicit relative target paths within one
 base resource directory. Both stream the native archive to a new local file.
 The native formats are ZIP, TAR, TAR with gzip, bzip2, XZ, LZ4 frames or Snappy
 frames, selected through `ResourceArchiveFormat`. The SDK does not extract or
@@ -184,10 +184,10 @@ it does not establish that another writer left the remote file unchanged.
 
 ```rust,no_run
 # async fn upload(client: &verysync_sidecar::Client,
-#     remote: &verysync_sidecar::ResourcePath,
+#     remote: &verysync_sidecar::files::ResourcePath,
 #     input: &std::path::Path) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{ResourceTransferOptions, ResourceUploadConflict};
-let observed = client.upload_resource(
+use verysync_sidecar::{files::ResourceTransferOptions, files::ResourceUploadConflict};
+let observed = client.files().upload_resource(
     remote, input, ResourceUploadConflict::RejectExisting,
     &ResourceTransferOptions::default(),
 ).await?;

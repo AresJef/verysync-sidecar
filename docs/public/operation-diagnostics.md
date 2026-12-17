@@ -6,7 +6,7 @@ program or write a log file.
 
 ```rust
 use std::time::Duration;
-use verysync_sidecar::{OperationDiagnostics, OperationOptions};
+use verysync_sidecar::{operation::OperationDiagnostics, OperationOptions};
 
 let trace = OperationDiagnostics::new();
 let options = OperationOptions::new(Duration::from_secs(15))
@@ -31,7 +31,7 @@ It retains at most 32 events and emits at most 16 KiB of JSON using schema 1.
 Check `omitted_events` to see how many events were dropped. Named write counts
 include dispatches whose individual events were dropped.
 
-`download_file_and_verify` records staging setup before requesting the file
+`files().download_file_and_verify` records staging setup before requesting the file
 body. Attempt numbers start at 1 and advance with each retry.
 
 - `DownloadStagingSetupFailed` records the attempt, the typed cause, the

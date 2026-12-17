@@ -158,7 +158,7 @@ impl ManagedInstance {
     /// ```rust,no_run
     /// # async fn inspect(core: &mut verysync_sidecar::ManagedInstance, folder: verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
     /// use std::time::Duration;
-    /// use verysync_sidecar::DatabaseCommand;
+    /// use verysync_sidecar::managed::DatabaseCommand;
     /// // Explicitly confirm the owned generation is stopped before this call.
     /// let result = core.run_database_command(
     ///     DatabaseCommand::Counts(folder), Duration::from_secs(10),

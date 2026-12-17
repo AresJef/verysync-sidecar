@@ -19,7 +19,7 @@ class CompilationInputIdentity(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         documents = re.findall(r'^#!\[doc = include_str!\("\.\./([^"\n]+)"\)\]',
                                (root / 'src/lib.rs').read_text(), re.MULTILINE)
-        self.assertEqual(len(documents), 42)
+        self.assertEqual(len(documents), 0)
         self.assertEqual(len(documents), len(set(documents)))
         native_reader = ['scripts/darwin-owned-sample.c', 'scripts/darwin_owned_reader.py']
         tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=root)

@@ -40,7 +40,7 @@ results and missing-record rejection retain their evidence. Pending-folder
 validation has its own checks. [Invitations](invitations.md)
 
 Verify actual disconnection and retained file bytes for
-`disconnect_and_remove_device()`. For `remove_device()`, verify the single
+`devices().remove()`. For `devices().remove()`, verify the single
 DELETE's configuration snapshot and file retention, then verify native
 readmission and a new transfer with the existing shared keys.
 See [device configuration](devices.md).
@@ -171,7 +171,7 @@ applicable required outcome remains open.
   silently changing dependency compatibility or suppressing warnings.
 - Run `cargo publish --dry-run --locked --registry crates-io` from a clean source.
   Keep the unpacked-package build and VCS identity associated with that candidate.
-- Consume the unpacked artifact from a new Rust 1.85 project and separate target
+- Consume the unpacked artifact from a new Rust 1.89 project and separate target
   directory. Verify ordinary dependency construction has no implicit VerySync
   download, process startup, global logger, signal handler or exit policy.
 - Exercise the compiled consumer examples on an explicit isolated engine before

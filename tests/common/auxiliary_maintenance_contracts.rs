@@ -29,7 +29,7 @@ async fn native_paths_keep_target_locations_templates_and_output_markers_private
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let value = client.native_system_paths().await?;
+    let value = client.admin().native_system_paths().await?;
     assert_eq!(
         value.configuration_directory.to_protocol()?,
         "/private/config"
@@ -75,7 +75,7 @@ async fn native_paths_refuse_missing_malformed_or_non_path_primary_locations() -
                 .await?;
         let client = Client::connect(server.options()?).await?;
         assert!(matches!(
-            client.native_system_paths().await,
+            client.admin().native_system_paths().await,
             Err(Error::InvalidResponse { .. })
         ));
         assert_eq!(server.finish().await?.len(), 4);
@@ -101,7 +101,7 @@ async fn temporary_cleanup_is_one_explicit_get_with_native_errors_kept_unknown()
         ])
         .await?;
         let client = Client::connect(server.options()?).await?;
-        let result = client.request_folder_temporary_cleanup(&id).await;
+        let result = client.admin().request_folder_temporary_cleanup(&id).await;
         if accepted {
             let receipt = result?;
             assert_eq!(receipt.folder, id);
@@ -134,7 +134,7 @@ async fn temporary_cleanup_is_one_explicit_get_with_native_errors_kept_unknown()
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
-        client.request_folder_temporary_cleanup(&id).await,
+        client.admin().request_folder_temporary_cleanup(&id).await,
         Err(Error::FolderNotFound { .. })
     ));
     assert_eq!(server.finish().await?.len(), 4);
@@ -155,13 +155,14 @@ async fn changed_identity_stops_paths_and_temporary_cleanup_before_their_routes(
         if cleanup {
             assert!(matches!(
                 client
+                    .admin()
                     .request_folder_temporary_cleanup(&FolderId::parse("selected")?)
                     .await,
                 Err(Error::IdentityMismatch { .. })
             ));
         } else {
             assert!(matches!(
-                client.native_system_paths().await,
+                client.admin().native_system_paths().await,
                 Err(Error::IdentityMismatch { .. })
             ));
         }

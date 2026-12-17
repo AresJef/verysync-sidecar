@@ -36,22 +36,22 @@ async fn hardware_reads_preserve_nulls_negative_unknowns_native_categories_and_p
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let cpu = client.native_cpu_hardware().await?;
+    let cpu = client.admin().native_cpu_hardware().await?;
     assert_eq!(cpu.total_threads, 2);
     let package = cpu.processors.as_ref().unwrap()[0].as_ref().unwrap();
     assert!(package.cores.as_ref().unwrap()[0].is_none());
     assert_eq!(package.cores.as_ref().unwrap()[1].as_ref().unwrap().id, 8);
-    let memory = client.native_memory_hardware().await?;
+    let memory = client.admin().native_memory_hardware().await?;
     assert_eq!(memory.total_physical_bytes, -1);
     assert!(memory.modules.as_ref().unwrap()[0].is_none());
-    let blocks = client.native_block_hardware().await?;
+    let blocks = client.admin().native_block_hardware().await?;
     let disk = blocks.disks.as_ref().unwrap()[0].as_ref().unwrap();
     assert_eq!(disk.drive_type, "future-drive");
     let partition = disk.partitions.as_ref().unwrap()[1].as_ref().unwrap();
     let mount = partition.mount_point()?.unwrap();
     assert_eq!(mount.to_protocol()?, "/private/target");
     assert!(mount.local_path().is_none());
-    let network = client.native_network_hardware().await?;
+    let network = client.admin().native_network_hardware().await?;
     assert!(network.nics.as_ref().unwrap()[0].is_none());
     for debug in [
         format!("{cpu:?}"),
@@ -95,10 +95,10 @@ async fn hardware_native_errors_and_missing_schemas_are_not_empty_successes() ->
             .await?;
             let client = Client::connect(server.options()?).await?;
             let error = match kind {
-                0 => client.native_cpu_hardware().await.unwrap_err(),
-                1 => client.native_memory_hardware().await.unwrap_err(),
-                2 => client.native_block_hardware().await.unwrap_err(),
-                _ => client.native_network_hardware().await.unwrap_err(),
+                0 => client.admin().native_cpu_hardware().await.unwrap_err(),
+                1 => client.admin().native_memory_hardware().await.unwrap_err(),
+                2 => client.admin().native_block_hardware().await.unwrap_err(),
+                _ => client.admin().native_network_hardware().await.unwrap_err(),
             };
             if body.get("error").is_some_and(|v| v.is_string()) {
                 let expected = [
@@ -128,7 +128,7 @@ async fn hardware_null_inventory_is_unknown_and_changed_identity_stops_the_read(
     ])
     .await?;
     let client = Client::connect(empty.options()?).await?;
-    let observed = client.native_block_hardware().await?;
+    let observed = client.admin().native_block_hardware().await?;
     assert_eq!(observed.total_size_bytes, 0);
     assert!(observed.disks.as_ref().is_some_and(Vec::is_empty));
     assert_eq!(empty.finish().await?.len(), 4);
@@ -140,7 +140,12 @@ async fn hardware_null_inventory_is_unknown_and_changed_identity_stops_the_read(
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    assert!(client.native_network_hardware().await?.nics.is_none());
+    assert!(client
+        .admin()
+        .native_network_hardware()
+        .await?
+        .nics
+        .is_none());
     assert_eq!(server.finish().await?.len(), 4);
     let other = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB";
     let server = ScriptedServer::start(vec![
@@ -151,7 +156,7 @@ async fn hardware_null_inventory_is_unknown_and_changed_identity_stops_the_read(
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
-        client.native_cpu_hardware().await,
+        client.admin().native_cpu_hardware().await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert_eq!(server.finish().await?.len(), 3);

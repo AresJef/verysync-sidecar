@@ -672,8 +672,8 @@ impl CreateLocalSyncJob {
     /// follows the native default; no deletion of extraneous data is enabled.
     ///
     /// ```no_run
-    /// use verysync_sidecar::{Client, CreateLocalSyncJob, LocalSyncMode,
-    ///     LocalSyncOperation, Result, StorageEndpoint, TargetPath};
+    /// use verysync_sidecar::{Client, sync::CreateLocalSyncJob, sync::LocalSyncMode,
+    ///     sync::LocalSyncOperation, Result, sync::StorageEndpoint, TargetPath};
     /// # async fn analyze(client: &Client, source: TargetPath, target: TargetPath)
     /// # -> Result<LocalSyncOperation> {
     /// let options = CreateLocalSyncJob::new(

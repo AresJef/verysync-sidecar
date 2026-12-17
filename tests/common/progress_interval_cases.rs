@@ -1,10 +1,16 @@
 //! Native progress reporting is observed during real incomplete transfers.
 use super::managed_fixture::{options, TestResult};
 use std::{collections::BTreeMap, time::Duration};
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    admin::GeneralOptionsPatch, devices::CreateDeviceOptions, devices::DeviceCompression,
+    devices::DevicePatch, folders::BandwidthPatch, folders::FolderState,
+    folders::JoinFolderOptions, network::DeviceTransport, network::NetworkPatch, sync::EventKind,
+    sync::EventOptions, sync::EventStreamItem, sync::FileDownloadProgress, *,
+};
 
 async fn received_bytes(client: &Client, peer: &DeviceId) -> TestResult<u64> {
     client
+        .network()
         .connections()
         .await?
         .connections
@@ -31,26 +37,37 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
     let aid = a.client().instance().device_id.clone();
     let bid = b.client().instance().device_id.clone();
     for core in [&a, &b] {
-        let transport = core.client().transport_configuration().await?;
+        let transport = core.client().network().transport_configuration().await?;
         assert!(
             !transport.tracker_enabled
                 && !transport.nat_enabled
                 && !transport.udp_enabled
                 && !transport.relays_enabled
         );
-        assert!(
-            core.client()
-                .update_general_options(
+        assert!(core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
                     &GeneralOptionsPatch::default()
                         .overwrite_remote_device_names_on_connect(false)
                         .disable_system_sleep_on_sync(false)
-                )
-                .await?
-                .requested_fields_match
-        );
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
         core.client()
-            .update_network_configuration(&NetworkPatch::default().reconnection_interval_seconds(5))
-            .await?;
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
+                    &NetworkPatch::default().reconnection_interval_seconds(5),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?
+            .original?;
     }
     let address = super::configuration_policy_listener(&b).await?;
     for (client, peer, addresses) in [
@@ -58,7 +75,8 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
         (b.client(), &aid, vec!["dynamic".to_owned()]),
     ] {
         client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
                         .name("controlled progress peer")
@@ -69,32 +87,48 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
             )
             .await?;
     }
-    assert!(
-        b.client()
-            .update_bandwidth_configuration(
+    assert!(b
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Bandwidth(
                 &BandwidthPatch::default()
                     .max_receive_kib_per_second(256)
                     .limit_in_lan(true)
-            )
-            .await?
-            .requested_fields_match
-    );
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
         .await?;
     a.client()
-        .share_folder_with(&af.configuration.id, &bid)
+        .folders()
+        .share_with(&af.configuration.id, &bid)
         .await?;
     b.client()
-        .share_folder_with(&bf.configuration.id, &aid)
+        .folders()
+        .share_with(&bf.configuration.id, &aid)
         .await?;
     let protected = ["key.pem", "cert.pem"];
     let a_keys = protected
@@ -105,29 +139,41 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
         .iter()
         .map(|p| std::fs::read(b.state_directory().join(p)))
         .collect::<std::io::Result<Vec<_>>>()?;
-    let before_a = a.client().configuration().await?;
-    let before_b = b.client().configuration().await?;
+    let before_a = a.client().admin().configuration().await?;
+    let before_b = b.client().admin().configuration().await?;
     let mut payloads = Vec::new();
     let mut receipts = Vec::new();
     for (phase, selected) in [1_i64, -1, 1].into_iter().enumerate() {
         assert!(
             b.client()
-                .pause_folder(&bf.configuration.id)
+                .folders()
+                .set_paused(&bf.configuration.id, true)
                 .await?
                 .requested_fields_match
         );
-        assert!(
-            b.client()
-                .update_general_options(
+        assert!(b
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
                     &GeneralOptionsPatch::default().progress_update_interval_seconds(selected)
-                )
-                .await?
-                .requested_fields_match
-        );
-        b.restart(Duration::from_secs(30)).await?;
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        b.restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
         assert_eq!(b.client().instance().device_id, bid);
         assert_eq!(
             b.client()
+                .admin()
                 .general_options()
                 .await?
                 .progress_update_interval_seconds,
@@ -135,7 +181,8 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
         );
         let address = super::configuration_policy_listener(&b).await?;
         a.client()
-            .update_device(
+            .devices()
+            .update(
                 &bid,
                 &DevicePatch::default().addresses(vec![format!("tcp://{address}")]),
             )
@@ -153,10 +200,13 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
             })
             .collect();
         std::fs::write(source.join(&name), &bytes)?;
-        a.client().request_scan(&af.configuration.id).await?;
+        a.client()
+            .folders()
+            .request_scan(&af.configuration.id)
+            .await?;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let status = a.client().folder_status(&af.configuration.id).await?;
+                let status = a.client().folders().status(&af.configuration.id).await?;
                 if status.local_files == Some(phase as u64 + 1)
                     && status.state == Some(FolderState::Idle)
                 {
@@ -177,7 +227,10 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
             .await?;
         let mut last_id = events.cursor().last_id;
         assert!(!received.join(&name).try_exists()?);
-        b.client().resume_folder(&bf.configuration.id).await?;
+        b.client()
+            .folders()
+            .set_paused(&bf.configuration.id, false)
+            .await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
         let mut active = None;
         let mut initial_bytes = 0;
@@ -213,7 +266,7 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                    let status = b.client().folder_status(&bf.configuration.id).await?;
+                    let status = b.client().folders().status(&bf.configuration.id).await?;
                     let incomplete = status.state == Some(FolderState::Syncing) && status.need_bytes.is_some_and(|n| n > 0);
                     if active.is_none() {
                         if incomplete {
@@ -264,10 +317,13 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
         );
         payloads.push((name, bytes));
     }
-    b.client().pause_folder(&bf.configuration.id).await?;
+    b.client()
+        .folders()
+        .set_paused(&bf.configuration.id, true)
+        .await?;
     assert_eq!(a.client().system_status().await?.device_id, aid);
     assert_eq!(b.client().system_status().await?.device_id, bid);
-    let after_b = b.client().configuration().await?;
+    let after_b = b.client().admin().configuration().await?;
     for key in ["gui", "folders", "devices", "defaults", "ldap"] {
         assert!(before_b.native_document()[key] == after_b.native_document()[key]);
     }
@@ -283,7 +339,7 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
         original_options == final_options,
         "unrelated receiver options changed"
     );
-    let after_a = a.client().configuration().await?;
+    let after_a = a.client().admin().configuration().await?;
     for key in ["gui", "folders", "defaults", "ldap", "options"] {
         assert!(before_a.native_document()[key] == after_a.native_document()[key]);
     }
@@ -317,7 +373,12 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
         b"progress setting preserves caller bytes"
     );
     for core in [&mut b, &mut a] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     println!(

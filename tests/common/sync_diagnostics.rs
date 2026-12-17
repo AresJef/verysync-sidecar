@@ -15,14 +15,14 @@ pub async fn report(
     use sha2::{Digest, Sha256};
     use std::io::{Read, Seek, SeekFrom};
     for (role, (core, folder, peer)) in cores.iter().enumerate() {
-        let status = core.client().folder_status(folder).await;
-        let connections = core.client().connections().await;
+        let status = core.client().folders().status(folder).await;
+        let connections = core.client().network().connections().await;
         let live = connections
             .as_ref()
             .ok()
             .and_then(|c| c.connections.get(peer));
-        let config = core.client().folder(folder).await;
-        let configured_peer = core.client().device(peer).await;
+        let config = core.client().folders().get(folder).await;
+        let configured_peer = core.client().devices().get(peer).await;
         let peer_core = cores
             .iter()
             .find(|(candidate, _, _)| &candidate.client().instance().device_id == *peer)
@@ -30,6 +30,7 @@ pub async fn report(
         let peer_listeners = if let Some(peer_core) = peer_core {
             peer_core
                 .client()
+                .network()
                 .listener_status()
                 .await
                 .ok()

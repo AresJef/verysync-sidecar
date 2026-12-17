@@ -10,7 +10,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use verysync_sidecar::{
-    Error, OperationDiagnosticCause, OperationDiagnostics, VerifiedDownloadReport,
+    files::VerifiedDownloadReport, operation::OperationDiagnosticCause,
+    operation::OperationDiagnostics, Error,
 };
 
 const MAX_ROW_BYTES: usize = 24 * 1024;

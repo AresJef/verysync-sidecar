@@ -7,7 +7,7 @@ mod resource_faults;
 mod resource_fixture;
 use managed_fixture::{options, TestResult};
 use std::{path::PathBuf, time::Duration};
-use verysync_sidecar::{Error, ManagedInstance, ResourceTransferOptions};
+use verysync_sidecar::{files::ResourceTransferOptions, Error, ManagedInstance};
 
 fn disk_usage(volume: &std::path::Path) -> TestResult<(u64, u64)> {
     use std::io::Read;
@@ -65,7 +65,7 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
     let state = root.join("core");
     let mut core = ManagedInstance::start(options(&state)?).await?;
     let identity = core.client().instance().device_id.clone();
-    let volumes = core.client().resource_volumes().await?;
+    let volumes = core.client().files().resource_volumes().await?;
     let (profile, remote, _) = resource_fixture::owned_base(&core, &volumes)?;
     let source = profile.join("bounded-disk-source.bin");
     let total = 64 * 1024 * 1024;
@@ -81,6 +81,7 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
     };
     let result = core
         .client()
+        .files()
         .download_resource(
             &remote.clone().child("bounded-disk-source.bin")?,
             &destination,
@@ -122,6 +123,7 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
     let recovered = volume.join("explicit-recovery.bin");
     let receipt = core
         .client()
+        .files()
         .download_resource(
             &remote.child("bounded-disk-recovery.bin")?,
             &recovered,
@@ -142,7 +144,12 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
         nonce
     );
     assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
-    let normal = core.shutdown(Duration::from_secs(10)).await?;
+    let normal = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(
         normal.tree_stopped && normal.state_released && !normal.forced && normal.code == Some(0)
     );

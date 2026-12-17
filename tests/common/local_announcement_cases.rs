@@ -4,33 +4,44 @@ use std::{
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     path::Path,
 };
-use verysync_sidecar::{JoinFolderOptions, TargetPath};
+use verysync_sidecar::{folders::JoinFolderOptions, TargetPath};
 
 async fn restart_normal(core: &mut ManagedInstance, state: &Path, peer: &DeviceId) -> TestResult {
-    core.client().pause_device(peer).await?;
+    core.client().devices().set_paused(peer, true).await?;
     connection(core.client(), peer, false).await?;
     let identity = core.client().instance().device_id.clone();
-    let exit = core.shutdown(Duration::from_secs(30)).await?;
+    let exit = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(30),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     *core = ManagedInstance::start(options(state)?).await?;
     assert_eq!(core.client().instance().device_id, identity);
-    core.client().resume_device(peer).await?;
+    core.client().devices().set_paused(peer, false).await?;
     Ok(())
 }
 
 async fn setup(client: &Client, port: u16, multicast: &str, enabled: bool) -> TestResult {
     let changed = client
-        .update_network_configuration(
-            &NetworkPatch::default()
-                .listen_addresses(vec!["tcp://0.0.0.0:0".into()])
-                .global_discovery(false)
-                .local_discovery(enabled)
-                .local_discovery_port(port)
-                .local_discovery_multicast(multicast)
-                .reconnection_interval_seconds(5),
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(
+                &NetworkPatch::default()
+                    .listen_addresses(vec!["tcp://0.0.0.0:0".into()])
+                    .global_discovery(false)
+                    .local_discovery(enabled)
+                    .local_discovery_port(port)
+                    .local_discovery_multicast(multicast)
+                    .reconnection_interval_seconds(5),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(changed.requested_fields_match);
+    assert!(changed
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
     Ok(())
 }
 
@@ -38,6 +49,7 @@ async fn tcp_ports(client: &Client) -> TestResult<Vec<u16>> {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let ports: Vec<_> = client
+                .network()
                 .listener_status()
                 .await?
                 .into_values()
@@ -64,6 +76,7 @@ async fn no_peer_for(client: &Client, peer: &DeviceId, seconds: u64) -> TestResu
     let until = tokio::time::Instant::now() + Duration::from_secs(seconds);
     while tokio::time::Instant::now() < until {
         assert!(!client
+            .network()
             .connections()
             .await?
             .connections
@@ -98,13 +111,20 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
     let announcing_id = announcing.client().instance().device_id.clone();
     assert!(!receiving
         .client()
+        .devices()
         .pending_devices()
         .await?
         .contains_key(&announcing_id));
     for core in [&mut receiving, &mut announcing] {
         setup(core.client(), port, &multicast, true).await?;
-        core.restart(Duration::from_secs(30)).await?;
-        let applied = core.client().network_configuration().await?;
+        core.restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
+        let applied = core.client().network().network_configuration().await?;
         assert!(applied.local_announce_enabled && !applied.global_announce_enabled);
     }
     let expected_ports = tcp_ports(announcing.client()).await?;
@@ -114,7 +134,7 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
     let mut saw_pending_record = false;
     let mut observations = 0_u32;
     while tokio::time::Instant::now() < until {
-        let cache = receiving.client().discovery_cache().await?;
+        let cache = receiving.client().network().discovery_cache().await?;
         saw_owned_announcement |= cache
             .get(announcing_id.as_str())
             .into_iter()
@@ -122,7 +142,7 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
             .filter_map(|address| address.strip_prefix("tcp://"))
             .filter_map(|address| address.parse::<SocketAddr>().ok())
             .any(|address| expected_ports.contains(&address.port()));
-        let pending = receiving.client().pending_devices().await?;
+        let pending = receiving.client().devices().pending_devices().await?;
         observations += 1;
         if pending.contains_key(&announcing_id) {
             saw_pending_record = true;
@@ -141,11 +161,16 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
         announcing_id
     );
     assert!(matches!(
-        receiving.client().device(&announcing_id).await,
+        receiving.client().devices().get(&announcing_id).await,
         Err(Error::DeviceNotFound { .. })
     ));
     let announcing_stop = tokio::time::Instant::now();
-    let announcing_exit = announcing.shutdown(Duration::from_secs(30)).await?;
+    let announcing_exit = announcing
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(30),
+        ))
+        .await?
+        .original?;
     assert!(
         announcing_exit.tree_stopped
             && announcing_exit.state_released
@@ -157,17 +182,24 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
     if saw_pending_record {
         receiving
             .client()
-            .dismiss_pending_device(&announcing_id)
+            .devices()
+            .dismiss_pending(&announcing_id)
             .await?;
         assert!(!receiving
             .client()
+            .devices()
             .pending_devices()
             .await?
             .contains_key(&announcing_id));
         dismissed_owned_record = true;
     }
     let receiving_stop = tokio::time::Instant::now();
-    let exit = receiving.shutdown(Duration::from_secs(30)).await?;
+    let exit = receiving
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(30),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     let receiving_ms = receiving_stop.elapsed().as_millis();
     assert_eq!(std::fs::read(sentinel)?, b"retained private probe");
@@ -225,7 +257,8 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
         (b.client(), &a_id, Vec::new()),
     ] {
         client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
                         .addresses(addresses)
@@ -236,10 +269,18 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
             .await?;
     }
     no_peer_for(a.client(), &b_id, 6).await?;
-    assert!(a.client().discovery_cache().await?.is_empty());
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    assert!(a.client().network().discovery_cache().await?.is_empty());
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let source = root.join("source");
     let receiver = root.join("receiver");
     std::fs::create_dir(&source)?;
@@ -249,17 +290,21 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
     std::fs::write(source.join("native-local.bin"), &content)?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&receiver)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(&receiver)).paused(true))
         .await?;
     a.client()
-        .share_folder_with(&af.configuration.id, &b_id)
+        .folders()
+        .share_with(&af.configuration.id, &b_id)
         .await?;
     b.client()
-        .share_folder_with(&bf.configuration.id, &a_id)
+        .folders()
+        .share_with(&bf.configuration.id, &a_id)
         .await?;
     for core in [&a, &b] {
         setup(core.client(), port, &multicast, true).await?;
@@ -272,7 +317,7 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
     let discovery = tokio::time::Instant::now();
     let found = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
-            let snapshot = a.client().connections().await?;
+            let snapshot = a.client().network().connections().await?;
             if snapshot.connections.get(&b_id).is_some_and(|p| {
                 p.connected
                     && p.started_at
@@ -289,13 +334,13 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
     if !matches!(&found, Ok(Ok(_))) {
         for (role, core, peer) in [("sender", &a, &b_id), ("receiver", &b, &a_id)] {
             let diagnostics: TestResult = async {
-            let cfg = core.client().network_configuration().await?;
-            let configured = core.client().device(peer).await?;
-            let cache = core.client().discovery_cache().await?;
-            let snapshot = core.client().connections().await?;
+            let cfg = core.client().network().network_configuration().await?;
+            let configured = core.client().devices().get(peer).await?;
+            let cache = core.client().network().discovery_cache().await?;
+            let snapshot = core.client().network().connections().await?;
             let listeners: Vec<_> = core
                 .client()
-                .listener_status()
+                .network().listener_status()
                 .await?
                 .into_values()
                 .map(|s| {
@@ -331,7 +376,7 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
         Some(PeerConnectionType::TcpClient | PeerConnectionType::TcpServer)
     ));
     connection(b.client(), &a_id, true).await?;
-    let cache = a.client().discovery_cache().await?;
+    let cache = a.client().network().discovery_cache().await?;
     assert!(cache
         .values()
         .flat_map(|r| &r.addresses)
@@ -343,13 +388,16 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
         (a.client(), &af.configuration.id),
         (b.client(), &bf.configuration.id),
     ] {
-        client.resume_folder(folder).await?;
+        client.folders().set_paused(folder, false).await?;
     }
-    a.client().request_scan(&af.configuration.id).await?;
+    a.client()
+        .folders()
+        .request_scan(&af.configuration.id)
+        .await?;
     let transfer = tokio::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let status = b.client().folder_status(&bf.configuration.id).await?;
+            let status = b.client().folders().status(&bf.configuration.id).await?;
             if status.local_files == Some(1)
                 && status.need_bytes == Some(0)
                 && std::fs::read(receiver.join("native-local.bin"))
@@ -374,7 +422,8 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
     let mut c = ManagedInstance::start(options(&c_state)?).await?;
     let c_id = c.client().instance().device_id.clone();
     a.client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(c_id.clone()).settings(
                 DevicePatch::default()
                     .addresses(Vec::new())
@@ -383,7 +432,8 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
         )
         .await?;
     c.client()
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(a_id.clone()).settings(
                 DevicePatch::default()
                     .addresses(vec!["dynamic".into()])
@@ -394,9 +444,9 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
     setup(c.client(), port, &multicast, true).await?;
     restart_normal(&mut c, &c_state, &a_id).await?;
     no_peer_for(c.client(), &a_id, 12).await?;
-    assert!(c.client().discovery_cache().await?.is_empty());
+    assert!(c.client().network().discovery_cache().await?.is_empty());
     for core in [&a, &b] {
-        let cfg = core.client().network_configuration().await?;
+        let cfg = core.client().network().network_configuration().await?;
         assert!(!cfg.global_announce_enabled && !cfg.local_announce_enabled);
     }
     for (client, peer) in [
@@ -405,18 +455,18 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
         (a.client(), &c_id),
         (c.client(), &a_id),
     ] {
-        client.pause_device(peer).await?;
+        client.devices().set_paused(peer, true).await?;
     }
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
     let shutdown = tokio::time::Instant::now();
     let timeout = Duration::from_secs(30);
     let (c_exit, b_exit, a_exit) = tokio::try_join!(
-        c.shutdown(timeout),
-        b.shutdown(timeout),
-        a.shutdown(timeout)
+        c.shutdown(verysync_sidecar::OperationOptions::new(timeout)),
+        b.shutdown(verysync_sidecar::OperationOptions::new(timeout)),
+        a.shutdown(verysync_sidecar::OperationOptions::new(timeout))
     )?;
-    for exit in [c_exit, b_exit, a_exit] {
+    for exit in [c_exit.original?, b_exit.original?, a_exit.original?] {
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     let shutdown_ms = shutdown.elapsed().as_millis();

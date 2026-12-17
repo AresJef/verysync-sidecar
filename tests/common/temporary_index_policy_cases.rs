@@ -3,7 +3,14 @@ use super::managed_fixture::{options, TestResult};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    admin::GeneralOptionsPatch, devices::CreateDeviceOptions, devices::DeviceAdvancedPatch,
+    devices::DeviceCompression, devices::DevicePatch, folders::BandwidthPatch,
+    folders::BlockPullOrder, folders::FolderAdvancedPatch, folders::FolderState,
+    folders::JoinFolderOptions, network::DeviceTransport, network::NetworkPatch, raw::RawMethod,
+    raw::RawRequest, raw::RequestEffect, sync::EventKind, sync::EventOptions,
+    sync::EventStreamItem, sync::IndexFileInfo, *,
+};
 
 fn advertised_block_count(
     data: &serde_json::Value,
@@ -188,20 +195,31 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
     let aid = a.client().instance().device_id.clone();
     let bid = b.client().instance().device_id.clone();
     for core in [&a, &b] {
-        assert!(
-            core.client()
-                .update_general_options(
+        assert!(core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
                     &GeneralOptionsPatch::default()
                         .overwrite_remote_device_names_on_connect(false)
                         .disable_system_sleep_on_sync(false)
                         .progress_update_interval_seconds(1)
-                )
-                .await?
-                .requested_fields_match
-        );
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
         core.client()
-            .update_network_configuration(&NetworkPatch::default().reconnection_interval_seconds(5))
-            .await?;
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
+                    &NetworkPatch::default().reconnection_interval_seconds(5),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?
+            .original?;
     }
     let address = super::configuration_policy_listener(&b).await?;
     for (client, peer, addresses) in [
@@ -209,7 +227,8 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
         (b.client(), &aid, vec!["dynamic".into()]),
     ] {
         client
-            .create_device(
+            .devices()
+            .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
                         .name("temporary-index controlled peer")
@@ -223,20 +242,31 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
             )
             .await?;
     }
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&received)))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)))
         .await?;
     assert!(
         b.client()
-            .update_folder_advanced_configuration(
+            .folders()
+            .update_advanced_configuration(
                 &bf.configuration.id,
                 &FolderAdvancedPatch::default().block_pull_order(BlockPullOrder::InOrder),
             )
@@ -244,17 +274,22 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
             .requested_fields_match
     );
     a.client()
-        .share_folder_with(&af.configuration.id, &bid)
+        .folders()
+        .share_with(&af.configuration.id, &bid)
         .await?;
     b.client()
-        .share_folder_with(&bf.configuration.id, &aid)
+        .folders()
+        .share_with(&bf.configuration.id, &aid)
         .await?;
     // Establish actual authentication and data readiness at ordinary speed.
     std::fs::write(
         source.join("readiness.bin"),
         b"real temporary-index readiness",
     )?;
-    a.client().request_scan(&af.configuration.id).await?;
+    a.client()
+        .folders()
+        .request_scan(&af.configuration.id)
+        .await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         while !std::fs::read(received.join("readiness.bin"))
             .is_ok_and(|v| v == b"real temporary-index readiness")
@@ -264,18 +299,22 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
     })
     .await?;
     super::name_policy_connection_pair(&a, &b, true).await?;
-    assert!(
-        a.client()
-            .update_bandwidth_configuration(
+    assert!(a
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Bandwidth(
                 &BandwidthPatch::default()
                     .max_send_kib_per_second(256)
                     .limit_in_lan(true)
-            )
-            .await?
-            .requested_fields_match
-    );
-    let before_a = a.client().configuration().await?;
-    let before_b = b.client().configuration().await?;
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+        )
+        .await?
+        .completion()
+        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    let before_a = a.client().admin().configuration().await?;
+    let before_b = b.client().admin().configuration().await?;
     let protected = ["key.pem", "cert.pem"];
     let credentials_a = protected
         .iter()
@@ -298,26 +337,42 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
     for (phase, selected) in [1_i64, 512, 1].into_iter().enumerate() {
         assert!(
             b.client()
-                .pause_folder(&bf.configuration.id)
+                .folders()
+                .set_paused(&bf.configuration.id, true)
                 .await?
                 .requested_fields_match
         );
-        assert!(
-            b.client()
-                .update_general_options(
+        assert!(b
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
                     &GeneralOptionsPatch::default().temp_index_min_blocks(selected)
-                )
-                .await?
-                .requested_fields_match
-        );
-        b.restart(Duration::from_secs(30)).await?;
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        b.restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
         assert_eq!(
-            b.client().general_options().await?.temp_index_min_blocks,
+            b.client()
+                .admin()
+                .general_options()
+                .await?
+                .temp_index_min_blocks,
             Some(selected)
         );
         let address = super::configuration_policy_listener(&b).await?;
         a.client()
-            .update_device(
+            .devices()
+            .update(
                 &bid,
                 &DevicePatch::default().addresses(vec![format!("tcp://{address}")]),
             )
@@ -334,13 +389,17 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
             })
             .collect();
         std::fs::write(source.join(&name), &bytes)?;
-        a.client().request_scan(&af.configuration.id).await?;
+        a.client()
+            .folders()
+            .request_scan(&af.configuration.id)
+            .await?;
         let indexed = a
             .client()
+            .sync()
             .index_file_info(&af.configuration.id, &TargetPath::local(&name))
             .await?;
         assert!(indexed.global.num_blocks > 1 && indexed.global.num_blocks < 512);
-        let receiver_folder = b.client().folder(&bf.configuration.id).await?;
+        let receiver_folder = b.client().folders().get(&bf.configuration.id).await?;
         println!(
             "native temporary index phase configuration: {}",
             serde_json::json!({"phase":phase,"selected":selected,
@@ -351,7 +410,10 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
                 "block_pull_order":receiver_folder.extra.get("blockPullOrder")})
         );
         assert!(!received.join(&name).try_exists()?);
-        b.client().resume_folder(&bf.configuration.id).await?;
+        b.client()
+            .folders()
+            .set_paused(&bf.configuration.id, false)
+            .await?;
         let mut partial_observations = 0;
         let mut partial_started = None;
         let mut partial_span = Duration::ZERO;
@@ -373,7 +435,7 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
         let mut remote_positive_span = Duration::ZERO;
         let observed = tokio::time::timeout(Duration::from_secs(45), async {
             loop {
-                let state = b.client().folder_status(&bf.configuration.id).await?.state;
+                let state = b.client().folders().status(&bf.configuration.id).await?.state;
                 syncing_observations += usize::from(state == Some(FolderState::Syncing));
                 incomplete_observations += usize::from(!received.join(&name).try_exists()?);
                 if state == Some(FolderState::Syncing)
@@ -457,7 +519,7 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
                             // received advertisement or inferring missing zero.
                             let comparison = match b
                                 .client()
-                                .folder_download_progress(&bf.configuration.id)
+                                .sync().folder_download_progress(&bf.configuration.id)
                                 .await
                             {
                                 Ok(progress) => serde_json::json!({
@@ -560,7 +622,7 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
         (&b, &before_b, &bid, &credentials_b),
     ] {
         assert_eq!(&core.client().system_status().await?.device_id, identity);
-        let after = core.client().configuration().await?;
+        let after = core.client().admin().configuration().await?;
         for section in ["gui", "folders", "defaults", "ldap"] {
             assert!(before.native_document()[section] == after.native_document()[section]);
         }
@@ -573,7 +635,12 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
     }
     assert_eq!(std::fs::read(sentinel)?, b"temporary index caller bytes");
     for core in [&mut a, &mut b] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;

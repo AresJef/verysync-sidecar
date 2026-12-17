@@ -934,7 +934,7 @@ impl crate::files::FilesClient<'_> {
     ///
     /// ```rust,no_run
     /// # async fn select(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-    /// use verysync_sidecar::VersionArchiveLocation;
+    /// use verysync_sidecar::files::VersionArchiveLocation;
     /// let update = client.files().set_version_archive_location(
     ///     folder, &VersionArchiveLocation::FolderDefault,
     /// ).await?;

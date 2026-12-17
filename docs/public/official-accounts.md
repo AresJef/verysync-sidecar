@@ -6,21 +6,21 @@ Read the cloud-account state to see whether the selected instance reports an
 account. If the result of a login is uncertain, read that state before trying
 again. Verify trial and licensed features through their own license results.
 
-`official_account_status()` reads the selected core's official-account object
-with a fresh device identity check. `login_official_account()` submits explicit
-username/password credentials once; `logout_official_account()` explicitly
+`admin().official_account_status()` reads the selected core's official-account object
+with a fresh device identity check. `admin().login_official_account()` submits explicit
+username/password credentials once; `admin().logout_official_account()` explicitly
 changes the official-account session through the native GET endpoint. Login can
 contact VerySync's account service and persist a native session. These operations
 use the existing authenticated management connection.
 
 ```rust,no_run
-use verysync_sidecar::{Client, OfficialAccountCredentials, OfficialAccountState};
+use verysync_sidecar::{Client, admin::OfficialAccountCredentials, admin::OfficialAccountState};
 
 async fn log_in(client: &Client, username: String, password: String)
     -> verysync_sidecar::Result<()>
 {
     let credentials = OfficialAccountCredentials::new(username, password)?;
-    let change = client.login_official_account(&credentials).await?;
+    let change = client.admin().login_official_account(&credentials).await?;
     if change.expected_state_matches {
         assert_eq!(change.status.state(), OfficialAccountState::LoggedIn);
     }
@@ -46,7 +46,7 @@ management API key. Malformed acknowledgements and failed post-request reads
 remain unknown mutation outcomes. No changing request is retried, reversed or
 silently followed by license refresh, trial activation or restart.
 
-Use `login_official_account_and_verify` and `logout_official_account_and_verify`
+Use `admin().login_official_account_and_verify` and `admin().logout_official_account_and_verify`
 to keep the original reply and current account state in one report under a
 single deadline. Supply a positive UID when you know the account expected on
 the device. The SDK can then recognize an account that already matches, and

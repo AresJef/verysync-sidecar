@@ -15,14 +15,15 @@ use std::{
     time::Duration,
 };
 use verysync_sidecar::{
-    Client, CreateDeviceOptions, DeviceId, DevicePatch, DeviceTransport, Error, FolderId,
-    JoinFolderOptions, ManagedInstance, NetworkPatch, PeerConnection, PeerConnectionType,
-    SharePermission, TargetPath,
+    devices::CreateDeviceOptions, devices::DevicePatch, folders::JoinFolderOptions,
+    folders::SharePermission, network::DeviceTransport, network::NetworkPatch,
+    network::PeerConnection, network::PeerConnectionType, Client, DeviceId, Error, FolderId,
+    ManagedInstance, TargetPath,
 };
 
 async fn private_tcp(client: &Client) -> TestResult<String> {
-    let network = client.network_configuration().await?;
-    let transport = client.transport_configuration().await?;
+    let network = client.network().network_configuration().await?;
+    let transport = client.network().transport_configuration().await?;
     assert!(!network.global_announce_enabled && !network.local_announce_enabled);
     assert!(
         !transport.tracker_enabled
@@ -33,7 +34,7 @@ async fn private_tcp(client: &Client) -> TestResult<String> {
     );
     Ok(tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            for status in client.listener_status().await?.into_values() {
+            for status in client.network().listener_status().await?.into_values() {
                 for address in status.lan_addresses {
                     if address
                         .strip_prefix("tcp://")
@@ -58,7 +59,8 @@ async fn associate(
     paused: bool,
 ) -> TestResult {
     let update = client
-        .create_device(
+        .devices()
+        .create(
             &CreateDeviceOptions::new(peer.clone()).settings(
                 DevicePatch::default()
                     .addresses(vec![address.to_owned()])
@@ -68,14 +70,20 @@ async fn associate(
         )
         .await?;
     assert!(update.requested_fields_match);
-    client.share_folder_with(folder, peer).await?;
+    client.folders().share_with(folder, peer).await?;
     Ok(())
 }
 
 async fn connected(client: &Client, peer: &DeviceId) -> TestResult<PeerConnection> {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if let Some(connection) = client.connections().await?.connections.remove(peer) {
+            if let Some(connection) = client
+                .network()
+                .connections()
+                .await?
+                .connections
+                .remove(peer)
+            {
                 if connection.connected {
                     assert!(matches!(
                         connection.connection_type,
@@ -122,7 +130,7 @@ async fn received(
                 matches
             });
             if bytes_match {
-                let status = client.folder_status(folder).await?;
+                let status = client.folders().status(folder).await?;
                 last_status = Some((status.need_bytes, status.local_files));
                 if status.need_bytes == Some(0) && status.local_files == Some(samples.len() as u64)
                 {
@@ -143,9 +151,10 @@ async fn received(
 async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() -> TestResult {
     use std::time::SystemTime;
     use verysync_sidecar::{
-        DeliveryBatch, DeliveryEvidenceSource, DeliveryFile, DeliveryFileOutcome, DeliveryReceipt,
-        DeliveryVerification, OperationCompletion, OperationOptions, OperationPhase,
-        ResourceFileState,
+        files::ResourceFileState, folders::DeliveryBatch, folders::DeliveryEvidenceSource,
+        folders::DeliveryFile, folders::DeliveryFileOutcome, folders::DeliveryReceipt,
+        folders::DeliveryVerification, operation::OperationPhase, OperationCompletion,
+        OperationOptions,
     };
     let root = tempfile::Builder::new().prefix("vbd-").tempdir()?;
     let mut a = ManagedInstance::start(options(&root.path().join("a"))?).await?;
@@ -169,12 +178,16 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
     for (name, contents) in &samples {
         std::fs::write(source.join(name), contents)?;
     }
-    let keys = a.client().generate_share().await?;
+    let keys = a.client().folders().generate_share().await?;
     let af = a
         .client()
-        .join_folder(
+        .folders()
+        .join(
             &JoinFolderOptions::new(
-                a.client().validate_share_key(&keys.read_write_key).await?,
+                a.client()
+                    .folders()
+                    .validate_share_key(&keys.read_write_key)
+                    .await?,
                 TargetPath::local(&source),
             )
             .paused(true),
@@ -184,9 +197,13 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
         .id;
     let bf = b
         .client()
-        .join_folder(
+        .folders()
+        .join(
             &JoinFolderOptions::new(
-                b.client().validate_share_key(&keys.read_only_key).await?,
+                b.client()
+                    .folders()
+                    .validate_share_key(&keys.read_only_key)
+                    .await?,
                 TargetPath::local(&first),
             )
             .paused(true),
@@ -196,9 +213,13 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
         .id;
     let cf = c
         .client()
-        .join_folder(
+        .folders()
+        .join(
             &JoinFolderOptions::new(
-                c.client().validate_share_key(&keys.read_only_key).await?,
+                c.client()
+                    .folders()
+                    .validate_share_key(&keys.read_only_key)
+                    .await?,
                 TargetPath::local(&late),
             )
             .paused(true),
@@ -225,9 +246,9 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
     .await?;
     associate(b.client(), &bf, &a_id, &a_address, false).await?;
     associate(c.client(), &cf, &a_id, &a_address, false).await?;
-    a.client().resume_folder(&af).await?;
-    b.client().resume_folder(&bf).await?;
-    a.client().request_scan(&af).await?;
+    a.client().folders().set_paused(&af, false).await?;
+    b.client().folders().set_paused(&bf, false).await?;
+    a.client().folders().request_scan(&af).await?;
     received(
         "first selected recipient",
         b.client(),
@@ -256,6 +277,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
     let limit = || OperationOptions::new(Duration::from_secs(15));
     let first_only = a
         .client()
+        .sync()
         .observe_delivery_batch(&batch, &[b.client(), c.client()], &[], since, limit())
         .await?;
     assert_eq!(
@@ -264,7 +286,10 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
         "{first_only:#?}"
     );
     {
-        use verysync_sidecar::{OperationDispatch, OperationNextStep, OperationObservation};
+        use verysync_sidecar::{
+            operation::OperationDispatch, operation::OperationNextStep,
+            operation::OperationObservation,
+        };
         let summary = first_only.operation_summary();
         assert_eq!(summary.dispatch, OperationDispatch::NotApplicable);
         assert_eq!(summary.observation, OperationObservation::CurrentState);
@@ -282,6 +307,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
 
     let without_receivers = a
         .client()
+        .sync()
         .observe_delivery_batch(&batch, &[], &[], since, limit())
         .await?;
     assert_eq!(
@@ -296,6 +322,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
 
     let strict_refusal = a
         .client()
+        .sync()
         .scan_delivery_batch_and_verify(
             &batch,
             &[b.client()],
@@ -308,6 +335,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
     assert!(!strict_refusal.write.dispatched && strict_refusal.original.is_err());
     let best_effort = a
         .client()
+        .sync()
         .scan_delivery_batch_and_verify(
             &batch,
             &[],
@@ -328,7 +356,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
     let resume = async {
         while let Some(phase) = progress.recv().await {
             if phase == OperationPhase::Submitting {
-                c.client().resume_folder(&cf).await?;
+                c.client().folders().set_paused(&cf, false).await?;
                 return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
             }
         }
@@ -336,7 +364,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
     };
     let recipients = [b.client(), c.client()];
     let (strict, resumed) = tokio::join!(
-        a.client().scan_delivery_batch_and_verify(
+        a.client().sync().scan_delivery_batch_and_verify(
             &batch,
             &recipients,
             &[],
@@ -360,6 +388,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
     received("late selected recipient", c.client(), &cf, &late, &samples).await?;
     let complete = a
         .client()
+        .sync()
         .observe_delivery_batch(&batch, &[b.client(), c.client()], &[], since, limit())
         .await?;
     assert_eq!(
@@ -369,6 +398,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
     );
     let matched = a
         .client()
+        .sync()
         .scan_delivery_batch_and_verify(
             &batch,
             &[b.client(), c.client()],
@@ -382,7 +412,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
     assert_eq!(matched.completion(), OperationCompletion::Completed);
     assert_eq!(
         matched.operation_summary().next_step,
-        verysync_sidecar::OperationNextStep::Done
+        verysync_sidecar::operation::OperationNextStep::Done
     );
     println!(
         "sdk31 66 all named receivers: {}",
@@ -416,6 +446,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
     )?;
     let conflicts = a
         .client()
+        .sync()
         .observe_delivery_batch(&batch, &[], &[actual, disputed], since, limit())
         .await?;
     let conflict = &conflicts.recipients[&b_id].files[0];
@@ -426,7 +457,12 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
         .iter()
         .all(|item| item.source == DeliveryEvidenceSource::CallerWitness));
     for core in [&mut c, &mut b, &mut a] {
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     println!(
@@ -459,9 +495,17 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     phase.set("first-readonly-listener");
     let b_address = private_tcp(b.client()).await?;
     phase.set("prepare-keys-and-source-samples");
-    let keys = a.client().generate_share().await?;
-    let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-    let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let rw = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let ro = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     assert_eq!(rw.permission(), &SharePermission::ReadWrite);
     assert_eq!(ro.permission(), &SharePermission::ReadOnly);
     assert!(ro.read_write_key().is_none());
@@ -494,11 +538,13 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     }
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
         .await?;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&retained)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(&retained)).paused(true))
         .await?;
     assert_ne!(af.configuration.id, bf.configuration.id);
     assert!(bf.submitted_key_matches && bf.read_only_key_matches && bf.read_write_key_matches);
@@ -511,9 +557,18 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     phase.set("first-readonly-to-source-connection");
     let b_to_a_before = out(&connected(b.client(), &a_id).await?)?;
     phase.set("receive-first-readonly");
-    a.client().resume_folder(&af.configuration.id).await?;
-    b.client().resume_folder(&bf.configuration.id).await?;
-    a.client().request_scan(&af.configuration.id).await?;
+    a.client()
+        .folders()
+        .set_paused(&af.configuration.id, false)
+        .await?;
+    b.client()
+        .folders()
+        .set_paused(&bf.configuration.id, false)
+        .await?;
+    a.client()
+        .folders()
+        .request_scan(&af.configuration.id)
+        .await?;
     received(
         "source-to-first-readonly",
         b.client(),
@@ -527,7 +582,12 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     let b_to_a_after = out(&connected(b.client(), &a_id).await?)?;
     assert!(a_after > a_before && b_to_a_after >= b_to_a_before);
     phase.set("source-normal-exit");
-    let a_exit = a.shutdown(Duration::from_secs(10)).await?;
+    let a_exit = a
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(a_exit.tree_stopped && !a_exit.forced && a_exit.code == Some(0));
 
     // C has no state, files, identity or peer relationship while A is alive.
@@ -539,12 +599,17 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     let c_address = private_tcp(c.client()).await?;
     let blank = root.join("blank-c");
     assert!(!blank.exists());
-    let c_ro = c.client().validate_share_key(&keys.read_only_key).await?;
+    let c_ro = c
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     assert_eq!(c_ro.permission(), &SharePermission::ReadOnly);
     assert!(c_ro.read_write_key().is_none());
     let cf = c
         .client()
-        .join_folder(&JoinFolderOptions::new(c_ro, TargetPath::local(&blank)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(c_ro, TargetPath::local(&blank)).paused(true))
         .await?;
     assert!(cf.submitted_key_matches && cf.read_only_key_matches && cf.read_write_key_matches);
     assert_eq!(cf.configuration.extra["type"], "receiveonly");
@@ -564,9 +629,19 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     )
     .await?;
     c.client()
-        .update_network_configuration(&NetworkPatch::default().reconnection_interval_seconds(1))
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(
+                &NetworkPatch::default().reconnection_interval_seconds(1),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?
+        .original?;
+    c.client()
+        .folders()
+        .set_paused(&cf.configuration.id, false)
         .await?;
-    c.client().resume_folder(&cf.configuration.id).await?;
     phase.set("observe-wrong-address-on-owned-rejector");
     let (rejected_stream, rejected_peer) =
         tokio::time::timeout(Duration::from_secs(15), rejector.accept()).await??;
@@ -575,6 +650,7 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     drop(rejector);
     assert!(!c
         .client()
+        .network()
         .connections()
         .await?
         .connections
@@ -584,20 +660,28 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     assert!(c
         .client()
         .devices()
+        .list()
         .await?
         .iter()
         .all(|d| d.device_id != a_id));
-    c.client().pause_folder(&cf.configuration.id).await?;
     c.client()
-        .update_device(&b_id, &DevicePatch::default().addresses(vec![b_address]))
+        .folders()
+        .set_paused(&cf.configuration.id, true)
         .await?;
-    b.client().resume_device(&c_id).await?;
+    c.client()
+        .devices()
+        .update(&b_id, &DevicePatch::default().addresses(vec![b_address]))
+        .await?;
+    b.client().devices().set_paused(&c_id, false).await?;
     phase.set("retained-to-blank-readonly-connection");
     let b_before = out(&connected(b.client(), &c_id).await?)?;
     phase.set("blank-to-retained-readonly-connection");
     let c_before = out(&connected(c.client(), &b_id).await?)?;
     phase.set("receive-blank-readonly-with-source-stopped");
-    c.client().resume_folder(&cf.configuration.id).await?;
+    c.client()
+        .folders()
+        .set_paused(&cf.configuration.id, false)
+        .await?;
     received(
         "retained-to-blank-readonly",
         c.client(),
@@ -622,16 +706,21 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
         }
         hashes.push(format!("{hash:x}"));
     }
-    assert!(b.client().folder(&bf.configuration.id).await?.extra["readWriteSecret"] == "");
-    assert!(c.client().folder(&cf.configuration.id).await?.extra["readWriteSecret"] == "");
-    b.client().pause_device(&c_id).await?;
-    c.client().pause_device(&b_id).await?;
+    assert!(b.client().folders().get(&bf.configuration.id).await?.extra["readWriteSecret"] == "");
+    assert!(c.client().folders().get(&cf.configuration.id).await?.extra["readWriteSecret"] == "");
+    b.client().devices().set_paused(&c_id, true).await?;
+    c.client().devices().set_paused(&b_id, true).await?;
     for (stage, core) in [
         ("blank-readonly-normal-exit", &mut c),
         ("retained-readonly-normal-exit", &mut b),
     ] {
         phase.set(stage);
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     println!(

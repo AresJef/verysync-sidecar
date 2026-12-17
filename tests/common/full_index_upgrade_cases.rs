@@ -1,12 +1,23 @@
 //! Full-index policy is observed across a real program version change.
 use super::managed_fixture::{options, TestResult};
 use std::time::{Duration, Instant};
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    admin::GeneralOptionsPatch, devices::CreateDeviceOptions, devices::DeviceAdvancedPatch,
+    devices::DeviceCompression, devices::DevicePatch, folders::FolderScanPatch,
+    folders::JoinFolderOptions, network::DeviceTransport, network::NetworkPatch, sync::EngineEvent,
+    sync::EventKind, sync::EventOptions, sync::EventStreamItem, *,
+};
 
 async fn listener(core: &ManagedInstance) -> TestResult<std::net::SocketAddr> {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            for status in core.client().listener_status().await?.into_values() {
+            for status in core
+                .client()
+                .network()
+                .listener_status()
+                .await?
+                .into_values()
+            {
                 for text in status.lan_addresses {
                     if let Some(address) = text
                         .strip_prefix("tcp://")
@@ -29,8 +40,8 @@ async fn listener(core: &ManagedInstance) -> TestResult<std::net::SocketAddr> {
 async fn connected(a: &ManagedInstance, b: &ManagedInstance) -> TestResult {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let aa = a.client().connections().await?;
-            let bb = b.client().connections().await?;
+            let aa = a.client().network().connections().await?;
+            let bb = b.client().network().connections().await?;
             if aa
                 .connections
                 .get(&b.client().instance().device_id)
@@ -93,33 +104,48 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
         let receiver_pid = b.process_id();
         for core in [&a, &b] {
             core.client()
-                .update_general_options(
-                    &GeneralOptionsPatch::default()
-                        .overwrite_remote_device_names_on_connect(false)
-                        .disable_system_sleep_on_sync(false),
-                )
-                .await?;
-            core.client()
-                .update_network_configuration(
-                    &NetworkPatch::default().reconnection_interval_seconds(5),
-                )
-                .await?;
-        }
-        assert!(
-            a.client()
-                .update_general_options(
-                    &GeneralOptionsPatch::default().send_full_index_on_upgrade(selected)
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
+                        &GeneralOptionsPatch::default()
+                            .overwrite_remote_device_names_on_connect(false)
+                            .disable_system_sleep_on_sync(false),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
                 )
                 .await?
-                .requested_fields_match
-        );
+                .original?;
+            core.client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Network(
+                        &NetworkPatch::default().reconnection_interval_seconds(5),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?
+                .original?;
+        }
+        assert!(a
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
+                    &GeneralOptionsPatch::default().send_full_index_on_upgrade(selected)
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
         let address = listener(&b).await?;
         for (client, peer, addresses) in [
             (a.client(), &bid, vec![format!("tcp://{address}")]),
             (b.client(), &aid, vec!["dynamic".into()]),
         ] {
             client
-                .create_device(
+                .devices()
+                .create(
                     &CreateDeviceOptions::new(peer.clone()).settings(
                         DevicePatch::default()
                             .name("full-index controlled peer")
@@ -136,23 +162,34 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
         let source = root.join("source");
         let received = root.join("received");
         std::fs::create_dir(&source)?;
-        let keys = a.client().generate_share().await?;
-        let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-        let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+        let keys = a.client().folders().generate_share().await?;
+        let rw = a
+            .client()
+            .folders()
+            .validate_share_key(&keys.read_write_key)
+            .await?;
+        let ro = b
+            .client()
+            .folders()
+            .validate_share_key(&keys.read_only_key)
+            .await?;
         let af = a
             .client()
-            .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)))
+            .folders()
+            .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)))
             .await?;
         let bf = b
             .client()
-            .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&received)))
+            .folders()
+            .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)))
             .await?;
         for (client, folder) in [
             (a.client(), &af.configuration.id),
             (b.client(), &bf.configuration.id),
         ] {
             client
-                .update_folder_scan_configuration(
+                .sync()
+                .update_scan_configuration(
                     folder,
                     &FolderScanPatch::default()
                         .watcher(false)
@@ -168,10 +205,12 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
         let mut events = b.client().subscribe_events(event_options.clone()).await?;
         let mut last_id = events.cursor().last_id;
         a.client()
-            .share_folder_with(&af.configuration.id, &bid)
+            .folders()
+            .share_with(&af.configuration.id, &bid)
             .await?;
         b.client()
-            .share_folder_with(&bf.configuration.id, &aid)
+            .folders()
+            .share_with(&bf.configuration.id, &aid)
             .await?;
         let samples: Vec<_> = (0..4)
             .map(|i| {
@@ -186,7 +225,10 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
         for (name, bytes) in &samples {
             std::fs::write(source.join(name), bytes)?;
         }
-        a.client().request_scan(&af.configuration.id).await?;
+        a.client()
+            .folders()
+            .request_scan(&af.configuration.id)
+            .await?;
         let mut initial_items = 0;
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -199,15 +241,15 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
                     _ = tokio::time::sleep(Duration::from_millis(25)) => {}
                 }
                 if initial_items >= 4 && samples.iter().all(|(name, bytes)| std::fs::read(received.join(name)).is_ok_and(|v| &v == bytes))
-                    && b.client().folder_status(&bf.configuration.id).await?.local_files == Some(4) { break; }
+                    && b.client().folders().status(&bf.configuration.id).await?.local_files == Some(4) { break; }
             }
             TestResult::Ok(())
         }).await??;
         events.close().await?;
         connected(&a, &b).await?;
-        let before_a = a.client().configuration().await?;
-        let before_b = b.client().configuration().await?;
-        let before_index = a.client().folder_status(&af.configuration.id).await?;
+        let before_a = a.client().admin().configuration().await?;
+        let before_b = b.client().admin().configuration().await?;
+        let before_index = a.client().folders().status(&af.configuration.id).await?;
         assert_eq!(before_index.local_files, Some(4));
         let credentials = ["key.pem", "cert.pem"]
             .iter()
@@ -221,13 +263,19 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
         let mut events = b.client().subscribe_events(event_options).await?;
         let receiver_generation = events.cursor().engine_started_at.clone();
         let mut last_id = events.cursor().last_id;
-        a.restart_with_program(base.program().clone(), Duration::from_secs(35))
-            .await?;
+        a.restart(
+            Some(base.program().clone()),
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(35)),
+        )
+        .await?
+        .transition
+        .expect("authenticated restart");
         assert_eq!(a.program_info().version, "v2.33.2");
         assert_eq!(a.client().instance().device_id, aid);
         assert_eq!(b.process_id(), receiver_pid);
         assert_eq!(
             a.client()
+                .admin()
                 .general_options()
                 .await?
                 .send_full_index_on_upgrade,
@@ -261,21 +309,26 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
         }
         assert_eq!(
             a.client()
-                .folder_status(&af.configuration.id)
+                .folders()
+                .status(&af.configuration.id)
                 .await?
                 .local_files,
             Some(4)
         );
         assert_eq!(
             b.client()
-                .folder_status(&bf.configuration.id)
+                .folders()
+                .status(&bf.configuration.id)
                 .await?
                 .local_files,
             Some(4)
         );
         let new_name = "after-upgrade.bin";
         std::fs::write(source.join(new_name), b"actual post-upgrade data transfer")?;
-        a.client().request_scan(&af.configuration.id).await?;
+        a.client()
+            .folders()
+            .request_scan(&af.configuration.id)
+            .await?;
         tokio::time::timeout(Duration::from_secs(20), async {
             while !std::fs::read(received.join(new_name))
                 .is_ok_and(|v| v == b"actual post-upgrade data transfer")
@@ -290,7 +343,7 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
         }
         for (core, before, identity) in [(&a, &before_a, &aid), (&b, &before_b, &bid)] {
             assert_eq!(&core.client().system_status().await?.device_id, identity);
-            let after = core.client().configuration().await?;
+            let after = core.client().admin().configuration().await?;
             for section in ["gui", "folders", "devices", "defaults", "ldap"] {
                 assert!(before.native_document()[section] == after.native_document()[section]);
             }
@@ -305,7 +358,12 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
         }
         assert_eq!(std::fs::read(sentinel)?, b"full-index upgrade caller bytes");
         for core in [&mut a, &mut b] {
-            let exit = core.shutdown(Duration::from_secs(10)).await?;
+            let exit = core
+                .shutdown(verysync_sidecar::OperationOptions::new(
+                    Duration::from_secs(10),
+                ))
+                .await?
+                .original?;
             assert!(
                 exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0)
             );

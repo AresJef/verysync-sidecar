@@ -12,8 +12,9 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
 use verysync_sidecar::{
-    Client, CreateFolderOptions, DeviceId, EventGapReason, EventOptions, EventStreamItem, FolderId,
-    FolderObservationPosition, FolderObservationRefresh, ManagedExitObservationOutcome,
+    folders::CreateFolderOptions, managed::ManagedExitObservationOutcome,
+    operation::FolderObservationPosition, operation::FolderObservationRefresh,
+    sync::EventGapReason, sync::EventOptions, sync::EventStreamItem, Client, DeviceId, FolderId,
     ManagedInstance, TargetPath,
 };
 
@@ -43,7 +44,7 @@ fn events() -> verysync_sidecar::Result<EventOptions> {
 async fn collected_files(client: &Client, folder: &FolderId) -> TestResult {
     tokio::time::timeout(WAIT, async {
         loop {
-            if client.folder_status(folder).await?.local_files == Some(1) {
+            if client.folders().status(folder).await?.local_files == Some(1) {
                 return Ok::<_, verysync_sidecar::Error>(());
             }
             tokio::time::sleep(SHORT).await;
@@ -76,13 +77,14 @@ async fn native_observation_resumes_a_folder_and_confirms_the_exact_later_exit()
     let digest = Sha256::digest(SAMPLE);
 
     client
-        .create_folder(&CreateFolderOptions::new(
+        .folders()
+        .create(&CreateFolderOptions::new(
             watched.clone(),
             TargetPath::local(folder.clone()),
         ))
         .await?;
     collected_files(&client, &watched).await?;
-    let observer = client.observe_folder(&watched, None, events()?).await?;
+    let observer = client.folders().observe(&watched, None, events()?).await?;
     assert_eq!(observer.snapshot().status.local_files, Some(1));
     assert_eq!(observer.snapshot().task_id(), None);
     let saved = serde_json::to_vec(observer.position())?;
@@ -92,7 +94,10 @@ async fn native_observation_resumes_a_folder_and_confirms_the_exact_later_exit()
 
     let restore: FolderObservationPosition = serde_json::from_slice(&saved)?;
     assert_eq!(restore.folder_id(), &watched);
-    let mut continued = client.resume_folder_observation(restore, events()?).await?;
+    let mut continued = client
+        .folders()
+        .resume_observation(restore, events()?)
+        .await?;
     let resumed = continued
         .next_within(WAIT)
         .await?
@@ -106,7 +111,7 @@ async fn native_observation_resumes_a_folder_and_confirms_the_exact_later_exit()
     // The test explicitly changes a synthetic file and requests this scan.
     // The independent observer receives the resulting native state.
     std::fs::write(folder.join("counted.bin"), b"new synthetic native input\n")?;
-    client.request_scan(&watched).await?;
+    client.folders().request_scan(&watched).await?;
     tokio::time::timeout(WAIT, async {
         loop {
             let Some(update) = continued.next().await else {
@@ -140,7 +145,7 @@ async fn native_observation_resumes_a_folder_and_confirms_the_exact_later_exit()
     assert_eq!(instance.control_generation(), generation);
 
     // An explicit separate command is the only shutdown request in this case.
-    client.request_shutdown().await?;
+    client.admin().request_shutdown().await?;
     let later = instance.observe_control_exit(&generation, WAIT).await?;
     assert_eq!(later.generation, early.generation);
     let ManagedExitObservationOutcome::Exited(exit) = later.outcome else {
@@ -247,7 +252,7 @@ async fn packed_observer_stops_and_resumes_in_an_independent_process() -> TestRe
     let client = instance.client();
     let identity = client.instance().device_id.clone();
     let generation = instance.control_generation();
-    let configuration = client.configuration().await?;
+    let configuration = client.admin().configuration().await?;
     let key = configuration.native_document()["gui"]["apiKey"]
         .as_str()
         .ok_or("isolated native credential was absent")?;
@@ -257,7 +262,8 @@ async fn packed_observer_stops_and_resumes_in_an_independent_process() -> TestRe
     std::fs::write(&sample, SAMPLE)?;
     let watched = FolderId::parse("packed-observer-test-folder")?;
     client
-        .create_folder(&CreateFolderOptions::new(
+        .folders()
+        .create(&CreateFolderOptions::new(
             watched.clone(),
             TargetPath::local(folder),
         ))
@@ -312,7 +318,10 @@ async fn packed_observer_stops_and_resumes_in_an_independent_process() -> TestRe
     same_identity(client, &identity).await?;
     assert_eq!(instance.control_generation(), generation);
     assert_eq!(std::fs::read(sample)?, SAMPLE);
-    let exit = instance.shutdown(WAIT).await?;
+    let exit = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
+        .await?
+        .original?;
     assert!(exit.code == Some(0) && exit.tree_stopped && exit.state_released && !exit.forced);
     drop(instance);
     root.close()?;
@@ -347,7 +356,8 @@ async fn native_folder_observation_reopens_saved_cursor_after_owned_generation_c
     std::fs::write(&sample, SAMPLE)?;
     instance
         .client()
-        .create_folder(&CreateFolderOptions::new(
+        .folders()
+        .create(&CreateFolderOptions::new(
             watched.clone(),
             TargetPath::local(folder),
         ))
@@ -356,7 +366,8 @@ async fn native_folder_observation_reopens_saved_cursor_after_owned_generation_c
 
     let old = instance
         .client()
-        .observe_folder(&watched, None, events()?)
+        .folders()
+        .observe(&watched, None, events()?)
         .await?;
     let old_started_at = old
         .snapshot()
@@ -367,7 +378,11 @@ async fn native_folder_observation_reopens_saved_cursor_after_owned_generation_c
     old.close().await?;
     // Separate native wall-clock seconds even on a fast fixture.
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    instance.restart(WAIT).await?;
+    instance
+        .restart(None, verysync_sidecar::OperationOptions::new(WAIT))
+        .await?
+        .transition
+        .expect("authenticated restart");
     assert_ne!(instance.control_generation(), generation);
     assert_eq!(instance.client().instance().device_id, identity);
     let new_started_at = instance
@@ -381,7 +396,8 @@ async fn native_folder_observation_reopens_saved_cursor_after_owned_generation_c
     let position: FolderObservationPosition = serde_json::from_slice(&saved)?;
     let mut reopened = instance
         .client()
-        .resume_folder_observation(position, events()?)
+        .folders()
+        .resume_observation(position, events()?)
         .await?;
     assert_eq!(
         reopened.position().cursor().engine_started_at.as_deref(),
@@ -427,7 +443,10 @@ async fn native_folder_observation_reopens_saved_cursor_after_owned_generation_c
     assert_eq!(reopened.snapshot().status.local_files, Some(1));
     reopened.close().await?;
 
-    let exit = instance.shutdown(WAIT).await?;
+    let exit = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
+        .await?
+        .original?;
     assert!(exit.code == Some(0) && exit.tree_stopped && exit.state_released && !exit.forced);
     assert_eq!(std::fs::read(sample)?, SAMPLE);
     drop(instance);

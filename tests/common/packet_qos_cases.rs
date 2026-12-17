@@ -5,7 +5,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    admin::GeneralOptionsPatch, devices::CreateDeviceOptions, devices::DeviceAdvancedPatch,
+    devices::DeviceCompression, devices::DevicePatch, folders::FolderState,
+    folders::JoinFolderOptions, network::DeviceTransport, network::NetworkPatch, *,
+};
 
 struct Capture {
     child: Child,
@@ -76,7 +80,13 @@ impl Drop for Capture {
 async fn listener(core: &ManagedInstance, loopback: IpAddr) -> TestResult<SocketAddr> {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            for status in core.client().listener_status().await?.into_values() {
+            for status in core
+                .client()
+                .network()
+                .listener_status()
+                .await?
+                .into_values()
+            {
                 for value in status.lan_addresses {
                     if let Some(address) = value
                         .strip_prefix("tcp://")
@@ -138,19 +148,37 @@ async fn packet_class(ip_version: u8) -> TestResult {
             if ip_version == 6 {
                 network = network.listen_addresses(vec!["tcp://[::1]:0".into()]);
             }
-            client.update_network_configuration(&network).await?;
             client
-                .update_general_options(
-                    &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Network(&network),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
                 )
-                .await?;
+                .await?
+                .original?;
+            client
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
+                        &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?
+                .original?;
         }
         if ip_version == 6 {
-            b.restart(Duration::from_secs(30)).await?;
+            b.restart(
+                None,
+                verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            )
+            .await?
+            .transition
+            .expect("restart must reach authenticated readiness");
             assert_eq!(b.client().instance().device_id, bid);
         }
-        let before = a.client().configuration().await?;
-        let before_b = b.client().configuration().await?;
+        let before = a.client().admin().configuration().await?;
+        let before_b = b.client().admin().configuration().await?;
         let credentials: Vec<_> = ["key.pem", "cert.pem"]
             .iter()
             .map(|n| std::fs::read(a.state_directory().join(n)))
@@ -159,15 +187,27 @@ async fn packet_class(ip_version: u8) -> TestResult {
             .iter()
             .map(|n| std::fs::read(b.state_directory().join(n)))
             .collect::<std::io::Result<_>>()?;
-        assert!(
-            a.client()
-                .update_general_options(&GeneralOptionsPatch::default().traffic_class(selected))
-                .await?
-                .requested_fields_match
-        );
-        a.restart(Duration::from_secs(30)).await?;
+        assert!(a
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
+                    &GeneralOptionsPatch::default().traffic_class(selected)
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        a.restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
         assert_eq!(
-            a.client().general_options().await?.traffic_class,
+            a.client().admin().general_options().await?.traffic_class,
             Some(selected)
         );
         assert_eq!(a.client().instance().device_id, aid);
@@ -178,7 +218,8 @@ async fn packet_class(ip_version: u8) -> TestResult {
             (b.client(), &aid, vec!["dynamic".into()]),
         ] {
             client
-                .create_device(
+                .devices()
+                .create(
                     &CreateDeviceOptions::new(peer.clone()).settings(
                         DevicePatch::default()
                             .addresses(addresses)
@@ -191,30 +232,52 @@ async fn packet_class(ip_version: u8) -> TestResult {
                 )
                 .await?;
         }
-        let keys = a.client().generate_share().await?;
-        let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-        let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+        let keys = a.client().folders().generate_share().await?;
+        let rw = a
+            .client()
+            .folders()
+            .validate_share_key(&keys.read_write_key)
+            .await?;
+        let ro = b
+            .client()
+            .folders()
+            .validate_share_key(&keys.read_only_key)
+            .await?;
         let af = a
             .client()
-            .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+            .folders()
+            .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
             .await?;
         let bf = b
             .client()
-            .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+            .folders()
+            .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
             .await?;
         a.client()
-            .share_folder_with(&af.configuration.id, &bid)
+            .folders()
+            .share_with(&af.configuration.id, &bid)
             .await?;
         b.client()
-            .share_folder_with(&bf.configuration.id, &aid)
+            .folders()
+            .share_with(&bf.configuration.id, &aid)
             .await?;
-        a.client().resume_folder(&af.configuration.id).await?;
-        b.client().resume_folder(&bf.configuration.id).await?;
+        a.client()
+            .folders()
+            .set_paused(&af.configuration.id, false)
+            .await?;
+        b.client()
+            .folders()
+            .set_paused(&bf.configuration.id, false)
+            .await?;
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 if received.join(name).is_file()
                     && std::fs::read(received.join(name))? == bytes
-                    && b.client().folder_status(&bf.configuration.id).await?.state
+                    && b.client()
+                        .folders()
+                        .status(&bf.configuration.id)
+                        .await?
+                        .state
                         == Some(FolderState::Idle)
                 {
                     return TestResult::Ok(());
@@ -223,7 +286,7 @@ async fn packet_class(ip_version: u8) -> TestResult {
             }
         })
         .await??;
-        let connections = b.client().connections().await?;
+        let connections = b.client().network().connections().await?;
         let peer = connections
             .connections
             .get(&aid)
@@ -261,8 +324,8 @@ async fn packet_class(ip_version: u8) -> TestResult {
         }
         assert_eq!(std::fs::read(source.join(name))?, bytes);
         assert_eq!(std::fs::read(received.join(name))?, bytes);
-        let after = a.client().configuration().await?;
-        let after_b = b.client().configuration().await?;
+        let after = a.client().admin().configuration().await?;
+        let after_b = b.client().admin().configuration().await?;
         for section in ["gui", "defaults", "ldap", "relayServer"] {
             assert_eq!(
                 before.native_document()[section],
@@ -282,7 +345,12 @@ async fn packet_class(ip_version: u8) -> TestResult {
         assert_eq!(a.client().system_status().await?.device_id, aid);
         assert_eq!(b.client().system_status().await?.device_id, bid);
         for core in [&mut a, &mut b] {
-            let exit = core.shutdown(Duration::from_secs(10)).await?;
+            let exit = core
+                .shutdown(verysync_sidecar::OperationOptions::new(
+                    Duration::from_secs(10),
+                ))
+                .await?
+                .original?;
             assert!(
                 exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0)
             );

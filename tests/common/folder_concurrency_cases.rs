@@ -2,7 +2,13 @@
 use super::managed_fixture::{options, TestResult};
 use std::path::PathBuf;
 use std::time::Duration;
-use verysync_sidecar::*;
+use verysync_sidecar::{
+    admin::ConfigurationSnapshot, admin::GeneralOptionsPatch, devices::CreateDeviceOptions,
+    devices::DeviceAdvancedPatch, devices::DeviceCompression, devices::DevicePatch,
+    folders::BandwidthPatch, folders::FolderScanPatch, folders::FolderState,
+    folders::JoinFolderOptions, network::DeviceTransport, network::NetworkPatch, sync::EventKind,
+    sync::EventOptions, sync::EventStreamItem, *,
+};
 
 struct Pair {
     source: PathBuf,
@@ -22,7 +28,13 @@ async fn resume_after_observing_startup_scan(client: &Client, folder: &FolderId)
                 .reconnect_attempts(0)?,
         )
         .await?;
-    assert!(client.resume_folder(folder).await?.requested_fields_match);
+    assert!(
+        client
+            .folders()
+            .set_paused(folder, false)
+            .await?
+            .requested_fields_match
+    );
     let ready = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let item = events.next().await.ok_or("startup scan stream ended")??;
@@ -42,7 +54,7 @@ async fn resume_after_observing_startup_scan(client: &Client, folder: &FolderId)
     events.close().await?;
     ready??;
     assert_eq!(
-        client.folder_status(folder).await?.state,
+        client.folders().status(folder).await?.state,
         Some(FolderState::Idle)
     );
     Ok(())
@@ -66,11 +78,25 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
     record_phase("receiver-ready", None);
     let bid = b.client().instance().device_id.clone();
     b.client()
-        .update_network_configuration(&NetworkPatch::default().reconnection_interval_seconds(5))
-        .await?;
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(
+                &NetworkPatch::default().reconnection_interval_seconds(5),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?
+        .original?;
     b.client()
-        .update_general_options(&GeneralOptionsPatch::default().disable_system_sleep_on_sync(false))
-        .await?;
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::General(
+                &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?
+        .original?;
     let address = super::configuration_policy_listener(&b).await?;
     let mut pairs = Vec::new();
     for index in 0..2 {
@@ -82,19 +108,32 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
         let aid = a.client().instance().device_id.clone();
         assert_ne!(aid, bid);
         a.client()
-            .update_network_configuration(&NetworkPatch::default().reconnection_interval_seconds(5))
-            .await?;
-        a.client()
-            .update_general_options(
-                &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
+                    &NetworkPatch::default().reconnection_interval_seconds(5),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
-            .await?;
+            .await?
+            .original?;
+        a.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
+                    &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?
+            .original?;
         for (client, peer, addresses) in [
             (a.client(), &bid, vec![format!("tcp://{address}")]),
             (b.client(), &aid, vec!["dynamic".into()]),
         ] {
             client
-                .create_device(
+                .devices()
+                .create(
                     &CreateDeviceOptions::new(peer.clone()).settings(
                         DevicePatch::default()
                             .addresses(addresses)
@@ -107,29 +146,43 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                 )
                 .await?;
         }
-        assert!(
-            a.client()
-                .update_bandwidth_configuration(
+        assert!(a
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Bandwidth(
                     &BandwidthPatch::default()
                         .max_send_kib_per_second(1024)
-                        .limit_in_lan(true),
-                )
-                .await?
-                .requested_fields_match
-        );
+                        .limit_in_lan(true)
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
         let source = root.join(format!("source-{index}"));
         let received = root.join(format!("received-{index}"));
         std::fs::create_dir(&source)?;
-        let keys = a.client().generate_share().await?;
-        let rw = a.client().validate_share_key(&keys.read_write_key).await?;
-        let ro = b.client().validate_share_key(&keys.read_only_key).await?;
+        let keys = a.client().folders().generate_share().await?;
+        let rw = a
+            .client()
+            .folders()
+            .validate_share_key(&keys.read_write_key)
+            .await?;
+        let ro = b
+            .client()
+            .folders()
+            .validate_share_key(&keys.read_only_key)
+            .await?;
         let af = a
             .client()
-            .join_folder(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+            .folders()
+            .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
             .await?;
         let bf = b
             .client()
-            .join_folder(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+            .folders()
+            .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
             .await?;
         for (client, folder) in [
             (a.client(), &af.configuration.id),
@@ -137,7 +190,8 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
         ] {
             assert!(
                 client
-                    .update_folder_scan_configuration(
+                    .sync()
+                    .update_scan_configuration(
                         folder,
                         &FolderScanPatch::default()
                             .watcher(false)
@@ -149,13 +203,18 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
             );
         }
         a.client()
-            .share_folder_with(&af.configuration.id, &bid)
+            .folders()
+            .share_with(&af.configuration.id, &bid)
             .await?;
         b.client()
-            .share_folder_with(&bf.configuration.id, &aid)
+            .folders()
+            .share_with(&bf.configuration.id, &aid)
             .await?;
-        a.client().resume_folder(&af.configuration.id).await?;
-        let before_sender = a.client().configuration().await?;
+        a.client()
+            .folders()
+            .set_paused(&af.configuration.id, false)
+            .await?;
+        let before_sender = a.client().admin().configuration().await?;
         pairs.push(Pair {
             source,
             received,
@@ -167,43 +226,62 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
         });
     }
     assert_ne!(pairs[0].sender_identity, pairs[1].sender_identity);
-    let before_b = b.client().configuration().await?;
+    let before_b = b.client().admin().configuration().await?;
     let mut all_samples = Vec::new();
     for (phase, limit) in [1, 2].into_iter().enumerate() {
         record_phase("phase-configure", Some(phase));
         for pair in &pairs {
             assert!(
                 b.client()
-                    .pause_folder(&pair.b)
+                    .folders()
+                    .set_paused(&pair.b, true)
                     .await?
                     .requested_fields_match
             );
         }
-        assert!(
-            b.client()
-                .update_general_options(
+        assert!(b
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
                     &GeneralOptionsPatch::default().max_folder_concurrency(limit)
-                )
-                .await?
-                .requested_fields_match
-        );
-        b.restart(Duration::from_secs(30)).await?;
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+            )
+            .await?
+            .completion()
+            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        b.restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?
+        .transition
+        .expect("restart must reach authenticated readiness");
         record_phase("phase-receiver-restarted", Some(phase));
         let address = super::configuration_policy_listener(&b).await?;
         for (index, pair) in pairs.iter_mut().enumerate() {
             pair.sender
                 .client()
-                .update_device(
+                .devices()
+                .update(
                     &bid,
                     &DevicePatch::default().addresses(vec![format!("tcp://{address}")]),
                 )
                 .await?;
-            pair.sender.restart(Duration::from_secs(30)).await?;
+            pair.sender
+                .restart(
+                    None,
+                    verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+                )
+                .await?
+                .transition
+                .expect("restart must reach authenticated readiness");
             record_phase("phase-sender-restarted", Some(index));
             super::name_policy_connection_pair(&pair.sender, &b, true).await?;
             record_phase("phase-sender-connected", Some(index));
         }
-        let connected = b.client().connections().await?;
+        let connected = b.client().network().connections().await?;
         for pair in &pairs {
             assert!(connected
                 .connections
@@ -211,15 +289,19 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                 .is_some_and(|p| p.connected));
         }
         assert_eq!(
-            b.client().general_options().await?.max_folder_concurrency,
+            b.client()
+                .admin()
+                .general_options()
+                .await?
+                .max_folder_concurrency,
             limit
         );
         // Finish both initial scans with the previous data before publishing
         // any new work. Otherwise the second folder can be in the scan queue
         // during the first transfer and never overlap the native sync queue.
         for pair in &pairs {
-            assert!(b.client().folder(&pair.b).await?.paused);
-            let baseline = b.client().folder_status(&pair.b).await?.state;
+            assert!(b.client().folders().get(&pair.b).await?.paused);
+            let baseline = b.client().folders().status(&pair.b).await?.state;
             assert!(
                 matches!(&baseline, Some(FolderState::Paused))
                     || matches!(&baseline, Some(FolderState::Unknown(value)) if value.is_empty()),
@@ -230,7 +312,7 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
         let mut pending = Vec::new();
         for (index, pair) in pairs.iter().enumerate() {
             assert!(
-                b.client().folder_status(&pair.b).await?.state == Some(FolderState::Idle),
+                b.client().folders().status(&pair.b).await?.state == Some(FolderState::Idle),
                 "both receiver startup scans must finish before publishing new source work"
             );
             let name = format!("concurrency-二-{phase}-{index}.bin");
@@ -269,12 +351,12 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
             );
         }
         tokio::try_join!(
-            first.sender.client().request_scan(&first.a),
-            second.sender.client().request_scan(&second.a),
+            first.sender.client().folders().request_scan(&first.a),
+            second.sender.client().folders().request_scan(&second.a),
         )?;
         let mut source_index_observations = Vec::new();
         for (index, pair) in pairs.iter().enumerate() {
-            let indexed = pair.sender.client().folder_status(&pair.a).await?;
+            let indexed = pair.sender.client().folders().status(&pair.a).await?;
             assert_eq!(indexed.local_files, Some(u64::try_from(phase + 1)?));
             source_index_observations.push(serde_json::json!({
                 "folder_index":index,"expected_local_files":phase+1,
@@ -371,7 +453,7 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
         );
     }
     for pair in &pairs {
-        b.client().pause_folder(&pair.b).await?;
+        b.client().folders().set_paused(&pair.b, true).await?;
     }
     for (index, (core, before, identity)) in pairs
         .iter()
@@ -382,7 +464,7 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
         record_phase("final-identity-read", Some(index));
         assert_eq!(&core.client().system_status().await?.device_id, identity);
         record_phase("final-configuration-read", Some(index));
-        let after = core.client().configuration().await?;
+        let after = core.client().admin().configuration().await?;
         for key in ["gui", "folders", "defaults", "ldap"] {
             assert!(before.native_document()[key] == after.native_document()[key]);
         }
@@ -393,11 +475,21 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
     }
     assert_eq!(std::fs::read(sentinel)?, b"folder-concurrency caller bytes");
     record_phase("receiver-normal-shutdown", None);
-    let exit = b.shutdown(Duration::from_secs(10)).await?;
+    let exit = b
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            Duration::from_secs(10),
+        ))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     for (index, core) in pairs.iter_mut().map(|pair| &mut pair.sender).enumerate() {
         record_phase("sender-normal-shutdown", Some(index));
-        let exit = core.shutdown(Duration::from_secs(10)).await?;
+        let exit = core
+            .shutdown(verysync_sidecar::OperationOptions::new(
+                Duration::from_secs(10),
+            ))
+            .await?
+            .original?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;

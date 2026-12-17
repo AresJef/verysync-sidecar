@@ -3,7 +3,7 @@
 The first stable series, 0.1.x, began with 0.1.0. Within each stable minor
 series, compatible updates keep existing public Rust APIs usable. Intentional
 breaking changes require a SemVer-incompatible version and a complete migration
-guide. The planned 0.2.0 release will include a 0.1 → 0.2 migration guide.
+guide. See the [0.1 to 0.2 migration guide](migration-0.1-to-0.2.md).
 Updates within 0.2.x will maintain SemVer compatibility.
 
 In application code, match public error variants and inspect typed status and
@@ -15,7 +15,7 @@ values stable.
 
 CI uses
 [`cargo-semver-checks v0.51.0`](https://github.com/obi1kenobi/cargo-semver-checks/releases/tag/v0.51.0)
-and Rust 1.99.1, separately from the SDK's Rust 1.85 minimum. Installation is an
+and Rust 1.99.1, separately from the SDK's Rust 1.89 minimum. Installation is an
 explicit CI step with an official fixed archive size and SHA-256. Cargo does not
 download or execute this tool while building or consuming the SDK.
 

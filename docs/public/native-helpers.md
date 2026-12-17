@@ -6,7 +6,7 @@ program's observation and has a fixed-version limitation documented below.
 When disposing of an owned instance or opening a folder on the target, check
 the actual state or process result that matters for that action.
 
-`native_health()` reads the program's native HTTP health snapshot through the
+`admin().native_health()` reads the program's native HTTP health snapshot through the
 selected authenticated connection, with a fresh target-identity check. The native
 route `/rest/noauth/health` itself does not require authentication; this `Client`
 method is intended for an already connected instance. `NativeHealthStatus::Ok`
@@ -16,7 +16,7 @@ responses. Unknown values are omitted from ordinary Debug output. Native body
 errors remain typed API errors even if the HTTP status is 200. The snapshot does
 not establish folder completion, task success or commercial authorization.
 
-`native_migration_progress()` reads the global native migration snapshot from
+`admin().native_migration_progress()` reads the global native migration snapshot from
 `/rest/migrate/progress`, after a fresh target-identity check. It preserves the
 native task label, signed total/completed counters, percentage, finished flag,
 task error text and unknown fields. Counter units and sentinel values are not
@@ -34,14 +34,14 @@ checks the existing completed baseline without starting migration work. Active
 and failed snapshots have synthetic transport coverage. Names, task errors,
 counters and additional values are omitted from ordinary Debug output.
 
-`normalize_device_id(text)` asks the selected engine to validate and normalize
+`devices().normalize_device_id(text)` asks the selected engine to validate and normalize
 device text. Native lowercase and ungrouped forms can return the same canonical
 `DeviceId`. This differs from `DeviceId::parse`, which checks the local canonical
 character layout. The native test separately checks a changed checksum that
 passes the local layout check and is rejected by the engine. Neither operation
 proves possession of a peer certificate or registers a device.
 
-`lookup_target_ip(ip)` asks that engine for its IP-location data. It accepts an
+`admin().lookup_target_ip(ip)` asks that engine for its IP-location data. It accepts an
 explicit `std::net::IpAddr`, checks the returned address, and preserves empty or
 localized native location strings. The target may consult its own services or
 network. The six standard native AMD64/ARM64 profiles check IPv4/IPv6 loopback
@@ -51,13 +51,13 @@ nonempty location text and the other retains an empty native snapshot. These are
 the fixed core's data, without a geographic-accuracy or complete-database claim.
 Final integrated acceptance remains required.
 
-`native_random_number()` explicitly requests the native decimal number and
+`admin().native_random_number()` explicitly requests the native decimal number and
 decodes it as `u64`. This makes no cryptographic, uniqueness or distribution
 claim. Use `ApiKey::generate()` for secure management credentials. The native GET
 uses mutation semantics and is never automatically retried, since random state
 can advance even if a response is lost or malformed.
 
-`native_random_string(length)` explicitly generates one native ASCII
+`admin().native_random_string(length)` explicitly generates one native ASCII
 alphanumeric string. `None` omits the query and `Some(0)` selects the native
 32-character default. Positive `u16` lengths request the exact byte count,
 including 65535. The result retains unknown fields and excludes the value and
@@ -69,7 +69,7 @@ There is no retry, cryptographic-strength or uniqueness guarantee; use
 the verified typed interface, not an inferred native maximum; raw requests remain
 available for separately validated inputs.
 
-`collect_native_usage_report()` explicitly collects the engine's report snapshot,
+`admin().collect_native_usage_report()` explicitly collects the engine's report snapshot,
 including its version, platform, device count and additional native fields. The
 SDK neither enables reporting nor uploads the returned report. Native background
 reporting remains a separate configuration concern; collection is not evidence
@@ -78,7 +78,7 @@ retained data, not SDK performance measurements. Collection uses mutation
 semantics because native diagnostic state can change. The native test separately
 checks that usage/crash preferences remain unchanged by collection.
 
-`pending_native_link()` retrieves one native GUI-link snapshot. An empty native
+`admin().pending_native_link()` retrieves one native GUI-link snapshot. An empty native
 string becomes `None`. Nonempty text is private, untrusted data and can contain
 sharing credentials. The SDK never opens/follows it, accepts a key, or registers
 a folder automatically. Delivery can consume native state, so the method uses
@@ -142,13 +142,13 @@ and an empty explicit follow-up read with configuration and caller data retained
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-let health = client.native_health().await?;
-let migration = client.native_migration_progress().await?;
-let generated = client.native_random_string(Some(16)).await?;
+let health = client.admin().native_health().await?;
+let migration = client.admin().native_migration_progress().await?;
+let generated = client.admin().native_random_string(Some(16)).await?;
 assert_eq!(generated.value.len(), 16);
-let canonical = client.normalize_device_id("caller-provided device text").await?;
-let report = client.collect_native_usage_report().await?;
-let pending = client.pending_native_link().await?;
+let canonical = client.devices().normalize_device_id("caller-provided device text").await?;
+let report = client.admin().collect_native_usage_report().await?;
+let pending = client.admin().pending_native_link().await?;
 // Handle untrusted pending text explicitly, without automatically opening it.
 # let _ = (health, migration, generated, canonical, report, pending);
 # Ok(()) }
@@ -180,7 +180,7 @@ silently treated as a filesystem-selector parameter.
 
 ## Native path-writeability snapshots
 
-Call `probe_target_path_writeability(&path, check_ancestors)` for the distinct
+Call `admin().probe_target_path_writeability(&path, check_ancestors)` for the distinct
 native `/rest/fs/path/writeable` endpoint. Use `TargetPath::local(PathBuf)` for
 a local target and explicit target syntax for a remote one. The SDK does no
 controller filesystem I/O, traversal or permission substitution. The native
@@ -217,7 +217,7 @@ can still have native effects.
 ```no_run
 # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
 let path = verysync_sidecar::TargetPath::local(std::path::PathBuf::from("/owned/target"));
-let snapshot = client.probe_target_path_writeability(&path, false).await?;
+let snapshot = client.admin().probe_target_path_writeability(&path, false).await?;
 // Inspect writeable AND native_error; the fixed-baseline limitation still applies.
 # let _ = snapshot;
 # Ok(()) }
@@ -229,7 +229,7 @@ Other platforms retain their own independent validation requirements.
 
 ## Explicit target-side folder open requests
 
-`request_native_folder_open(&folder, NativeFolderOpenLocation::Folder)` asks the
+`admin().request_native_folder_open(&folder, NativeFolderOpenLocation::Folder)` asks the
 connected target to open a registered folder. `Trash` selects the fixed native
 trash/archive category. The target derives the location from its registration;
 the SDK accepts no arbitrary opener path, joins no filesystem strings and
@@ -266,8 +266,8 @@ This follows [Microsoft's return-value contract](https://learn.microsoft.com/en-
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-let receipt = client.request_native_folder_open(
-    folder, verysync_sidecar::NativeFolderOpenLocation::Folder,
+let receipt = client.admin().request_native_folder_open(
+    folder, verysync_sidecar::admin::NativeFolderOpenLocation::Folder,
 ).await?;
 // An acknowledgement alone does not establish graphical UI success.
 # let _ = receipt;
@@ -280,7 +280,7 @@ Tier 1 checks native refusal with the source blocked and verifies owned exit.
 Select `probe_wallpaper` in the manual `upstream-live-probes.yml` workflow
 to check live Bing image retrieval and the conditional HTTP 304 response.
 
-`native_wallpaper(if_none_match)` retrieves `/verysync/wallpaper` from the
+`admin().native_wallpaper(if_none_match)` retrieves `/verysync/wallpaper` from the
 authenticated target after a fresh identity check. The fixed program fetches
 its Bing metadata and image upstream. The SDK contacts only the management
 endpoint; it does not fetch a provider URL, save or decode image data, persist
@@ -309,13 +309,13 @@ Images stay in memory; no third-party picture is published in test evidence.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-let resource = client.native_wallpaper(None).await?;
+let resource = client.admin().native_wallpaper(None).await?;
 match resource.status() {
-    verysync_sidecar::NativeWallpaperStatus::Image => {
+    verysync_sidecar::admin::NativeWallpaperStatus::Image => {
         let untrusted_bytes = resource.body_bytes();
         let _ = untrusted_bytes;
     }
-    verysync_sidecar::NativeWallpaperStatus::NotModified => {}
+    verysync_sidecar::admin::NativeWallpaperStatus::NotModified => {}
 }
 # Ok(()) }
 ```
@@ -325,7 +325,7 @@ match resource.status() {
 After explicitly stopping an owned instance, call
 `inspect_native_storage_paths(timeout)` to run the exact last-ready executable's
 `paths --home <owned-state>` command. This is separate from the REST
-`native_system_paths()` request. It uses the dedicated native profile, retains
+`admin().native_system_paths()` request. It uses the dedicated native profile, retains
 the state lease through contained child cleanup, verifies the executable hash,
 and bounds captured private output to 64 KiB. It never starts a serving core,
 connects to an existing instance, retries, downloads, or changes caller environment.
@@ -355,8 +355,8 @@ helper cleanup; the worker holds its state locks until cleanup ends.
 ```no_run
 # async fn example(core: &mut verysync_sidecar::ManagedInstance) -> verysync_sidecar::Result<()> {
 use std::time::Duration;
-use verysync_sidecar::NativeStoragePathsOutcome;
-core.shutdown(Duration::from_secs(10)).await?;
+use verysync_sidecar::managed::NativeStoragePathsOutcome;
+core.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?.original?;
 let exit = core.inspect_native_storage_paths(Duration::from_secs(10)).await?;
 if exit.outcome == NativeStoragePathsOutcome::Success {
     if let Some(paths) = &exit.paths {
@@ -411,8 +411,8 @@ the previous clean-generation backup eligibility.
 ```no_run
 # async fn example(core: &mut verysync_sidecar::ManagedInstance) -> verysync_sidecar::Result<()> {
 use std::time::Duration;
-use verysync_sidecar::{NativeCompletionAction, NativeCompletionOutcome};
-core.shutdown(Duration::from_secs(10)).await?;
+use verysync_sidecar::{managed::NativeCompletionAction, managed::NativeCompletionOutcome};
+core.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?.original?;
 let exit = core.native_completion_instructions(
     NativeCompletionAction::Install, Duration::from_secs(10),
 ).await?;
@@ -455,8 +455,8 @@ clean-backup eligibility is invalidated like other stopped CLI commands.
 ```no_run
 # async fn example(core: &mut verysync_sidecar::ManagedInstance) -> verysync_sidecar::Result<()> {
 use std::time::Duration;
-use verysync_sidecar::NativeWatchLimitOutcome;
-core.shutdown(Duration::from_secs(10)).await?;
+use verysync_sidecar::managed::NativeWatchLimitOutcome;
+core.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?.original?;
 let receipt = core.request_native_file_watch_limit(524_288, Duration::from_secs(10)).await?;
 if receipt.outcome == NativeWatchLimitOutcome::MinimumObserved {
     let observed = receipt.after;
@@ -547,7 +547,7 @@ The complete final-source platform matrix remains a separate gate.
 ```no_run
 # async fn example(core: &verysync_sidecar::ManagedInstance, helper: std::path::PathBuf) -> verysync_sidecar::Result<()> {
 use std::time::Duration;
-use verysync_sidecar::NativeBrowserOutcome;
+use verysync_sidecar::managed::NativeBrowserOutcome;
 let receipt = core.request_native_browser(helper, true, Duration::from_secs(30)).await?;
 if receipt.outcome == NativeBrowserOutcome::CommandSucceeded {
     assert!(receipt.helper_state_released);

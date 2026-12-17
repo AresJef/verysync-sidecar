@@ -10,22 +10,20 @@ address translation (NAT) can change the public address and port. A STUN reply
 can report that mapping. Read the current settings first and enable network
 features only for the connections you intend to make.
 
-`transport_configuration` reads the fixed engine's actual tracker, UDP, NAT,
+`network().transport_configuration` reads the fixed engine's actual tracker, UDP, NAT,
 relay-client, TCP-punching and server-address settings. `TransportPatch` changes
 only explicit fields. The write checks the target identity and shares the
-client clone mutation lock. It performs no automatic retry. Failed post-write
-readback produces `MutationOutcomeUnknown`.
+client clone mutation lock. It performs no automatic retry. A failed post-write
+readback leaves `completion()` unconfirmed. Inspect `observation_error`.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::TransportPatch;
-let changed = client.update_transport_configuration(
-    &TransportPatch::default()
+use verysync_sidecar::network::TransportPatch;
+let changed = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::Transport(&TransportPatch::default()
         .tracker(false).udp(false).nat_mapping(false)
-        .relay_client(false).tcp_punching(false)
-).await?;
-assert!(changed.requested_fields_match);
-let status = client.transport_status().await?;
+        .relay_client(false).tcp_punching(false)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+assert!(changed.completion().eq(&verysync_sidecar::OperationCompletion::Completed));
+let status = client.network().transport_status().await?;
 # let _ = status;
 # Ok(()) }
 ```
@@ -39,7 +37,7 @@ The engine may normalize or defer settings; check readback and actual runtime
 separately. Native UDP tests apply an explicit managed restart before testing
 the selected ports. The update operation does not silently restart an instance.
 
-`transport_status` checks the identity in the fresh response and preserves the
+`network().transport_status` checks the identity in the fresh response and preserves the
 reported tracker state, optional disconnect reason and NAT classification.
 `disabled` is not registration; `unknown` is not a successful NAT mapping.
 Unknown labels and fields are retained. Debug omits state/reason text and

@@ -12,9 +12,9 @@ use std::sync::{
 };
 use std::time::{Duration, UNIX_EPOCH};
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, ControlOperationEvent, ControlOperationReceipt,
-    ControlSubmission, DeviceId, Error, GuiListenAddress, GuiListenerPatch, ManagementEndpoint,
-    ManagementTransport,
+    admin::GuiListenAddress, admin::GuiListenerPatch, operation::ControlOperationEvent,
+    operation::ControlOperationReceipt, operation::ControlSubmission, ApiKey, Client,
+    ConnectOptions, DeviceId, Error, ManagementEndpoint, ManagementTransport,
 };
 
 const USAGE: &str = "Usage: gui_listener_recovery <submit|observe|remove-device|observe-device> <private-operation-directory>\n\
@@ -419,7 +419,7 @@ async fn submit(directory: PathBuf, input: Input) -> (u8, Value) {
             return (1, summary);
         }
     };
-    let operation = match client.prepare_gui_listener_change(&patch) {
+    let operation = match client.admin().prepare_gui_listener_change(&patch) {
         Ok(operation) => operation,
         Err(error) => {
             failure(
@@ -433,9 +433,11 @@ async fn submit(directory: PathBuf, input: Input) -> (u8, Value) {
     let journal = Arc::new(Journal::new(directory, input.event_log));
     let checkpoints = Arc::clone(&journal);
     let report = client
-        .execute_gui_listener_change_persisted(operation, move |receipt| {
-            Arc::clone(&checkpoints).checkpoint(receipt)
-        })
+        .admin()
+        .execute_gui_listener_change(
+            operation,
+            Some(&mut move |receipt| Box::pin(Arc::clone(&checkpoints).checkpoint(receipt))),
+        )
         .await;
     let result_saved = journal.save_result(&report.receipt).await;
     let mut summary = submission_report("submit", &report.receipt);
@@ -588,10 +590,15 @@ async fn remove_device(directory: PathBuf, input: Input) -> (u8, Value) {
         }
     };
     let operation = match input.disconnect_timeout_ms {
-        Some(timeout) => {
-            client.prepare_device_disconnect_and_remove(peer, Duration::from_millis(timeout))
-        }
-        None => client.prepare_device_removal(peer),
+        Some(timeout) => client.devices().prepare_removal(
+            peer,
+            verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
+                timeout: Duration::from_millis(timeout),
+            },
+        ),
+        None => client
+            .devices()
+            .prepare_removal(peer, verysync_sidecar::devices::DeviceRemovalMode::Direct),
     };
     let operation = match operation {
         Ok(operation) => operation,
@@ -607,9 +614,11 @@ async fn remove_device(directory: PathBuf, input: Input) -> (u8, Value) {
     let journal = Arc::new(Journal::new(directory, input.event_log));
     let checkpoints = Arc::clone(&journal);
     let report = client
-        .execute_device_removal_persisted(operation, move |receipt| {
-            Arc::clone(&checkpoints).checkpoint(receipt)
-        })
+        .devices()
+        .execute_removal(
+            operation,
+            Some(&mut move |receipt| Box::pin(Arc::clone(&checkpoints).checkpoint(receipt))),
+        )
         .await;
     let saved = journal.save_result(&report.receipt).await;
     let mut summary = submission_report("remove-device", &report.receipt);
@@ -822,7 +831,7 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use verysync_sidecar::ControlOperationKind;
+    use verysync_sidecar::operation::ControlOperationKind;
 
     fn event(submission: ControlSubmission) -> ControlOperationEvent {
         ControlOperationEvent {
