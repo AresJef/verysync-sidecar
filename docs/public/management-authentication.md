@@ -266,8 +266,9 @@ strict untrusted-chain rejection and the native StartTLS refusal. The manual
 Tier 2 workflow `upstream-live-probes.yml` selects public-CA loopback LDAP
 with `probe_ldap_public_ca`. Both tiers require `system_trust_mutations = 0`.
 
-The live cases in `ldap_trusted_ca_engine` select an explicitly prepared,
-pinned public-CA certificate for the synthetic `ldap.localhost.direct` peer.
+The live cases in `ldap_trusted_ca_engine` use one explicitly prepared and
+validated public-CA bundle for the synthetic `ldap.localhost.direct` peer.
+The preparation receipt binds that bundle for the duration of the run.
 The fixture uses the publisher's internal-development certificate bundle and
 keeps its key in private temporary files. It never adds or removes operating
 system trust entries. Preparation occurs in an explicit CI step, outside Cargo
@@ -279,9 +280,14 @@ all DNS results to be loopback, and refuses other addresses before starting the
 core. It tests encrypted correct-password login, wrong-password and wrong-hostname
 refusal, persisted verification policy after restart, logout, normal owned-core
 exit, and private peer/file cleanup. The existing self-signed cases separately
-exercise untrusted-chain refusal. A changed or expired pinned certificate fails
-preparation and requires an explicit fixture update; it is never silently
-replaced or accepted with verification disabled. Keys and certificate bundles
+exercise untrusted-chain refusal. The fixture rejects expired or invalid
+certificates. Cross-run leaf pinning is optional. Without a pin, preparation
+accepts a valid rotated bundle from the publisher. If the workflow supplies
+`expected_ldap_leaf_sha256` or the operator passes `--expected-leaf-sha256`,
+a leaf SHA-256 mismatch fails preparation. The pin never bypasses X.509 chain,
+hostname, validity or loopback checks.
+
+Keys and certificate bundles
 must not be committed, included in Cargo packages, logged, cached, or uploaded
 as workflow artifacts. The [publisher's terms](https://github.com/Upinel/localhost.direct#eula) apply to this development fixture.
 
@@ -290,7 +296,7 @@ contract is not native authentication acceptance; final source and platform
 results remain separate evidence.
 
 The additional strict StartTLS boundary case first logs in over LDAPS with the
-same pinned certificate, matching hostname and verification enabled. It then
+same prepared certificate, matching hostname and verification enabled. It then
 selects StartTLS explicitly, retains verification, and requires the server to
 observe a successful StartTLS extended operation followed by a rejected TLS
 handshake, with no completed handshake or bind request. The owned core must

@@ -40,10 +40,12 @@ the tracker test. Invoking the specialist Rust case without its explicit opt-in
 fails before creating state or starting a program; it never reports a skipped
 registration as a pass.
 
-After observing actual registration, the Rust case writes the private fixture
-nonce. The fixture then shuts down only socket connections it owns and denies
-further official CONNECTs. Within a thirty-second observation bound, the Rust
-case must observe both actual registration and the resulting native error.
+The Rust case allows up to 30 seconds to observe actual native registration
+(`state:synchronized`). It then writes the private fixture nonce. The proxy
+denies further official CONNECTs, cuts only its own live connections and
+writes the matching nonce to a private `.ack` file after a successful cut.
+The case must verify that acknowledgement and observe the resulting native
+error within 15 seconds of starting the cut, with a 45-second total cap.
 It checks full configuration before, while enabled and after restoration,
 preserves key/certificate bytes and device identity, keeps the folder list empty
 and verifies a synthetic sentinel. Finally it requires code zero, no force, a

@@ -1,6 +1,6 @@
 # CI execution and acceptance
 
-Eight of the twelve workflows bind release evidence. Check all 58 jobs at
+Eight of the thirteen workflows bind release evidence. Check all 58 jobs at
 their recorded commits and final attempts. Pull request results help review
 changes. For release acceptance, dispatch the five heavy workflows manually.
 
@@ -27,11 +27,28 @@ four shards (core lifecycle, configuration and sync, files and storage with
 P2P, and external egress), plus one catalog and four host jobs. Check the
 controlled loopback upgrade metadata witness and pinned archive in the
 external egress shard. The 16 Linux and Windows shards run in a separate matrix
-from the eight macOS shards. The macOS matrix offers longer work first and
-allows three concurrent jobs for pull requests or four for manual dispatches.
+from the eight macOS shards. macOS runs in two sequential matrices,
+`native-macos-wave1` and `native-macos-wave2`. Each allows three concurrent
+jobs for pull requests or four for manual dispatches. The second wave waits
+for the first to finish, even if it fails. It requires a successful
+`artifact-catalog` and skips cancelled runs (`!cancelled()`).
 Only newer pull request runs on the same ref cancel earlier runs.
 The shared preparation action leaves verification and cleanup visible in
 each job. All 29 display names remain required.
+
+For isolated Unix socket fixtures, including on macOS, use a private
+`TMPDIR` whose raw and resolved paths each fit in 53 bytes. The wrapper checks
+both paths and never silently rewrites `TMPDIR`. Run the fixture in a subshell
+with a fresh directory (mode 0700) and remove it after fixture cleanup.
+
+```sh
+(
+  TMPDIR="$(mktemp -d /tmp/vs-ci.XXXXXX)" || exit 1
+  export TMPDIR
+  # Run the isolated fixture and its cleanup here.
+  rmdir "$TMPDIR"
+)
+```
 
 Tier 2 live probes in `upstream-live-probes.yml` cover upgrade metadata,
 Bing wallpaper, official tracker registration and public-CA LDAP separately.

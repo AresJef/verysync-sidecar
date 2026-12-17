@@ -44,15 +44,26 @@ After observation, the caller explicitly saves the unlimited send setting,
 normally restarts the same owned sender and authenticates a fresh connection
 epoch to all three peers. The persisted identity and selected cap must remain
 unchanged, with new owned PIDs and no forced stop. Every file must complete with
-exact source and receiver bytes. Preparation and saturated observation have a
-30-second bound; recovery, fresh connections and full-file completion have a
-separate 30-second bound. The earlier single 30-second aggregate fixture bound
-is explicitly replaced, with its failures retained.
+exact source and receiver bytes. Each saturation phase has six stages.
+
+1. `resume_and_index` allows 30 seconds.
+2. `hold_and_snapshot` runs twice, each with 10 seconds for the request and
+   10 seconds for inspection.
+3. `release_limit` allows 10 seconds for the request.
+4. `restart_sender` allows 30 seconds for restart and 10 seconds for the request.
+5. `reconnect_three_peers` runs concurrently with 20 seconds per peer.
+6. `transfer_and_verify_288mib` allows 60 seconds including final byte verification.
+
 This fixture does not claim that changing a rate setting cancels already waiting
 native writes on an existing connection. Identities, keys,
 certificates, unrelated configuration and a caller sentinel must remain intact.
-All four owned processes must exit normally and release their process trees and
-state. Private support archives are inspected in place and deleted; CI logs
+The fixture issues four independent `shutdown` requests concurrently, each
+with a 30-second deadline. It awaits all four results and retains the first
+error. Every actor must exit normally with code zero, without force, with its
+process tree stopped and state released. A late exit observed through
+`wait_for_exit` cannot reconcile a timeout in this fixture.
+
+Private support archives are inspected in place and deleted; CI logs
 contain only bounded counts, archive hashes and validation flags.
 
 The initial isolated macOS ARM64 pilot passed these four saturated observation
@@ -102,7 +113,14 @@ this revised fixture remains required; the earlier transport and preparation
 failures are preserved, and no deadline, payload or admission predicate is
 relaxed.
 
-## Functional fixture timing
+## Historical timing and shutdown results for PRs #225–#229
+
+The six stages and four concurrent 30-second shutdowns above supersede the
+two 30-second stages and the 10-second shutdown plus 20-second
+`wait_for_exit` flow described below. These records retain the original
+deadlines and outcomes for each source revision.
+
+### Functional fixture timing
 
 The prepared-index and fresh-epoch producer at PR #225 (source
 `e634f8684f565836a3bfe41a64cf3c741a81a714`, run 44211326062) passed on Linux
@@ -125,7 +143,7 @@ normal exits remain necessary. The separate frozen resource/performance
 protocol and its original negative results are unchanged. Each final-source
 native profile remains independently required.
 
-## Independent owned-instance shutdown
+### Independent owned-instance shutdown
 
 The staged fixture at PR #226 (source
 `3c43ae1de7d242c9e5c140b2e26c9db20e9a46ff`, run 44213760582) passed completely
@@ -163,7 +181,7 @@ ten-second condition. The Linux-only run determines whether normal exit arrives
 late, remains unobserved or fails containment/state cleanup.
 
 
-## Normal exit after a shutdown deadline
+### Normal exit after a shutdown deadline
 
 The read-only diagnosis at PR #228 (source
 `a111352f7d68450f61e1a9f79c3ac75fb55f9256`, run 44219933965) preserved the
