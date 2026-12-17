@@ -149,13 +149,6 @@ impl PrivateStage {
         self.cleanup = false;
         Ok(())
     }
-    #[cfg(feature = "download")]
-    pub(crate) fn publish_new(mut self, destination: &Path) -> io::Result<()> {
-        self.reopen()?;
-        fs::hard_link(&self.path, destination)?;
-        self.cleanup = false;
-        self.remove_owned()
-    }
     fn remove_owned(&self) -> io::Result<()> {
         let file = native::open_private(&self.path, true)?;
         if native::observed_file_stamp(&file)?.identity != self.identity {
@@ -273,23 +266,6 @@ mod tests {
         assert!(stage.replace(&target).is_err());
         assert_eq!(fs::read(private_path)?, b"foreign");
         assert!(!target.exists());
-        Ok(())
-    }
-
-    #[cfg(feature = "download")]
-    #[test]
-    fn immutable_publication_cannot_replace_existing_data() -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root = native::private_test_directory(temp.path());
-        let path = root.join("record");
-        PrivateStage::write(&path, b"first")?.publish_new(&path)?;
-        let second = PrivateStage::write(&path, b"second")?;
-        assert_eq!(
-            second.publish_new(&path).unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        assert_eq!(fs::read(&path)?, b"first");
-        assert_eq!(fs::read_dir(root)?.count(), 1);
         Ok(())
     }
 

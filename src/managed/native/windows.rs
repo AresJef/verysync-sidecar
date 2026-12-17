@@ -977,6 +977,58 @@ mod preparation {
             // and RootDirectory null for the absolute destination.
             let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
             let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+            self.with_publication_pins(guard, identity, peers, || {
+                // SAFETY: The allocation covers the header and UTF-16 tail, including
+                // a spare NUL. Both the buffer and verified handle outlive the call.
+                let renamed = unsafe {
+                    (*info).FileNameLength = bytes as u32;
+                    ptr::copy_nonoverlapping(
+                        name.as_ptr(),
+                        ptr::addr_of_mut!((*info).FileName).cast(),
+                        name.len(),
+                    );
+                    SetFileInformationByHandle(
+                        file.as_raw_handle(),
+                        FileRenameInfo,
+                        info.cast(),
+                        size as u32,
+                    )
+                };
+                if renamed == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            })?;
+            drop(file);
+            let published = retry_sharing_violation(|| open_private(&destination, true))?;
+            if observed_file_stamp(&published)?.identity != expected {
+                return Err(io::Error::other("published file changed"));
+            }
+            Ok(())
+        }
+
+        pub(in crate::managed) fn replace_cache_index(
+            &self,
+            generation: &Directory,
+            stage: crate::internal::fs_safe::PrivateStage,
+            destination: &Path,
+        ) -> io::Result<()> {
+            // The pinned generation keeps this private parent non-empty.
+            generation.verify()?;
+            let guard = self.lock_pin()?;
+            let identity = self.private_identity(pinned(&guard)?)?;
+            self.with_publication_pins(guard, identity, &[generation], || {
+                stage.replace(destination)
+            })
+        }
+
+        fn with_publication_pins<'a>(
+            &'a self,
+            guard: std::sync::MutexGuard<'a, Option<File>>,
+            identity: FileIdentity,
+            peers: &[&'a Directory],
+            publish: impl FnOnce() -> io::Result<()>,
+        ) -> io::Result<()> {
             // Only pins on the verified, non-empty target can conflict with
             // Windows opening the rename destination. Keep every other pin strict.
             let mut pins = vec![(&self.file, guard, None)];
@@ -1016,37 +1068,14 @@ mod preparation {
                     error,
                 });
             }
-            // SAFETY: The allocation covers the header and UTF-16 tail, including
-            // a spare NUL. Both the buffer and verified handle outlive the call.
-            let renamed = unsafe {
-                (*info).FileNameLength = bytes as u32;
-                ptr::copy_nonoverlapping(
-                    name.as_ptr(),
-                    ptr::addr_of_mut!((*info).FileName).cast(),
-                    name.len(),
-                );
-                SetFileInformationByHandle(
-                    file.as_raw_handle(),
-                    FileRenameInfo,
-                    info.cast(),
-                    size as u32,
-                )
-            };
-            let rename_error = (renamed == 0).then(io::Error::last_os_error);
+            let result = publish();
             drop(restore);
             if let Some(error) = pins.iter_mut().find_map(|(_, _, error)| error.take()) {
                 return Err(error);
             }
-            if let Some(error) = rename_error {
-                return Err(error);
-            }
-            drop(file);
-            let published = retry_sharing_violation(|| open_private(&destination, true))?;
-            if observed_file_stamp(&published)?.identity != expected {
-                return Err(io::Error::other("published file changed"));
-            }
-            Ok(())
+            result
         }
+
         pub(crate) fn unlink_checked_in(
             &self,
             path: &Path,
@@ -1093,6 +1122,12 @@ mod preparation {
             let mut file = directory.create_private_file_in(name)?;
             file.write_all(bytes)?;
             Ok(observed_file_stamp(&file)?.identity)
+        }
+
+        #[tokio::test]
+        async fn cache_commit_restores_pins_and_rolls_back() {
+            crate::managed::download::verified_transfer_tests::check_cache_rollback(assert_strict)
+                .await;
         }
 
         #[tokio::test]

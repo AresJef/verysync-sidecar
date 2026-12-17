@@ -1,14 +1,18 @@
 //! Explicit bounded transfers; a short-lived native owner survives future/runtime cancellation.
 
 use super::{archive, native};
-use crate::internal::{fs_safe::DownloadStage, http::validate_source, retry::retryable_download};
+use crate::internal::{
+    fs_safe::{self, DownloadStage},
+    http::validate_source,
+    retry::retryable_download,
+};
 use crate::{Error, LocalProgram, OfficialProgram, Result};
 use sha2::{Digest, Sha256};
 #[cfg(any(unix, test))]
 use std::fs;
 use std::{
     fs::File,
-    io::{Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -277,6 +281,39 @@ impl PreparedProgram {
     pub fn executable_sha256(&self) -> [u8; 32] {
         self.executable_sha256
     }
+    pub(super) fn persist_cache_provenance(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
+        let owner = self
+            .cache_owner
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing cache owner"))?;
+        let handle = owner.handle.as_ref().expect("live preparation directory");
+        let (stage, mut file) = DownloadStage::temporary(handle)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        let identity = stage.publish_new_with_peers(Path::new(name), &[&owner.parent])?;
+        owner.provenance = Some((name.to_owned(), identity));
+        Ok(())
+    }
+
+    pub(super) fn replace_in_cache_parent(
+        &self,
+        stage: fs_safe::PrivateStage,
+        destination: &Path,
+    ) -> io::Result<()> {
+        #[cfg(unix)]
+        return stage.replace(destination);
+        #[cfg(windows)]
+        {
+            let owner = self
+                .cache_owner
+                .as_ref()
+                .ok_or_else(|| io::Error::other("missing cache owner"))?;
+            let handle = owner.handle.as_ref().expect("live preparation directory");
+            owner.parent.replace_cache_index(handle, stage, destination)
+        }
+    }
+
     pub(super) fn retain_in_cache(&mut self) {
         if let Some(owner) = &mut self.cache_owner {
             owner.retain_committed = true;
@@ -328,6 +365,7 @@ struct Staging {
     parent: native::Directory,
     handle: Option<native::Directory>,
     committed: Option<native::FileIdentity>,
+    provenance: Option<(String, native::FileIdentity)>,
     retain_committed: bool,
     executable_name: String,
     _cache_lease: Option<Arc<dyn Send + Sync>>,
@@ -342,6 +380,9 @@ impl Drop for Staging {
                 return;
             }
             let _ = handle.unlink_checked_in(Path::new(&self.executable_name), identity);
+        }
+        if let Some((name, identity)) = &self.provenance {
+            let _ = handle.unlink_checked_in(Path::new(name), *identity);
         }
         if let Some(name) = self.directory.file_name() {
             let _ = self.parent.remove_child(Path::new(name), handle);
@@ -438,6 +479,7 @@ fn worker(
         parent,
         handle: Some(handle),
         committed: None,
+        provenance: None,
         retain_committed: options.cache_lease.is_none(),
         executable_name: options.asset.executable_name().to_owned(),
         _cache_lease: options.cache_lease.clone(),
@@ -633,6 +675,7 @@ mod tests {
             parent: native::Directory::walk(root.path()).unwrap(),
             handle: Some(handle),
             committed: None,
+            provenance: None,
             retain_committed: true,
             executable_name: "verysync".into(),
             _cache_lease: None,
@@ -705,6 +748,51 @@ pub(super) mod verified_transfer_tests {
         })
         .unwrap();
         (asset, bytes, binary)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_commit_rollback() {
+        check_cache_rollback(|_| {}).await;
+    }
+
+    pub(in crate::managed) async fn check_cache_rollback(check_pin: fn(&Path)) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = native::private_test_directory(temp.path());
+        let input = root.join("input");
+        let generation = root.join("generation-test");
+        let index = root.join("index.json");
+        let (asset, _, binary) = fixture(&input);
+        fs_safe::PrivateStage::write(&index, b"old")
+            .unwrap()
+            .replace(&index)
+            .unwrap();
+        let mut prepared = DownloadOptions::from_local_archive(asset, &input, &generation)
+            .unwrap()
+            .cache_lease(Arc::new(()))
+            .prepare()
+            .await
+            .unwrap();
+        let check_pins = || {
+            check_pin(&root);
+            check_pin(&generation);
+        };
+        check_pins();
+        prepared
+            .persist_cache_provenance("provenance.json", b"new")
+            .unwrap();
+        check_pins();
+        let stage = fs_safe::PrivateStage::write(&index, b"new").unwrap();
+        prepared.replace_in_cache_parent(stage, &index).unwrap();
+        check_pins();
+        assert_eq!(fs::read(&index).unwrap(), b"new");
+        assert_eq!(
+            fs::read(generation.join("provenance.json")).unwrap(),
+            b"new"
+        );
+        assert_eq!(fs::read(prepared.program().path()).unwrap(), binary);
+        drop(prepared);
+        assert!(!generation.try_exists().unwrap());
     }
 
     #[cfg(windows)]

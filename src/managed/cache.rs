@@ -520,17 +520,16 @@ fn commit(
     };
     let data =
         serde_json::to_vec(&index).map_err(|_| corrupt("cannot serialize fixed cache index"))?;
-    let details = prepared.program().path().with_file_name(GENERATION_RECORD);
     // Keep provenance when the current index moves to a later generation.
     // The prepared generation remains disposable if either write fails.
-    fs_safe::PrivateStage::write(&details, &data)
-        .and_then(|stage| stage.publish_new(&details))
+    prepared
+        .persist_cache_provenance(GENERATION_RECORD, &data)
         .map_err(|e| io("persist immutable cache provenance", e))?;
     let index_stage = fs_safe::PrivateStage::write(&lease.index, &data)
         .map_err(|e| io("stage complete cache index", e))?;
     check(cancelled, deadline)?;
-    index_stage
-        .replace(&lease.index)
+    prepared
+        .replace_in_cache_parent(index_stage, &lease.index)
         .map_err(|e| io("commit complete cache index", e))?;
     // Retain the generation without an intervening cancellation point.
     prepared.retain_in_cache();
