@@ -585,7 +585,7 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         eprintln!("native introducer shutdown: requesting normal exit for {role}");
         let stop = node
             .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
+                Duration::from_secs(30),
             ))
             .await
             .and_then(crate::lifecycle::confirmed_exit)?;

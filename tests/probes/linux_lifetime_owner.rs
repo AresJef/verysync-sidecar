@@ -15,7 +15,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -85,6 +85,12 @@ impl Drop for Owner {
             let _ = child.wait();
         }
     }
+}
+
+fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, content)?;
+    fs::rename(temporary, path)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -341,17 +347,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if unsafe { getpgid(group) } != group {
         return Err("probe child did not enter its own process group".into());
     }
-    fs::write(
-        state.join(format!("owner-{}.meta.json", std::process::id())),
-        format!(
+    write_atomic(
+        &state.join(format!("owner-{}.meta.json", std::process::id())),
+        &format!(
             "{{\"master_cloexec\":{},\"host_hup_ignored_and_blocked\":{},\"creator_tid\":{},\"host_pid\":{},\"pdeath_signal\":{},\"monitor_environment\":\"VSMONITORED=yes\"}}",
             master_cloexec.map_or("null".to_owned(), |v| v.to_string()),
             inherited_hup, creator_tid, std::process::id(), if pdeath { death_signal } else { 0 }
         ),
     )?;
-    fs::write(
-        state.join(format!("owner-{}.pid", std::process::id())),
-        group.to_string(),
+    write_atomic(
+        &state.join(format!("owner-{}.pid", std::process::id())),
+        &group.to_string(),
     )?;
     println!("owned_pid={group} owned_group={group} pty={pty}");
     let mut instruction = String::new();
@@ -367,8 +373,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .send(())
                 .map_err(|_| "creator thread ended prematurely")?;
             thread.join().map_err(|_| "creator thread panic")??;
-            fs::write(
-                state.join(format!("owner-{}.thread-ended", std::process::id())),
+            write_atomic(
+                &state.join(format!("owner-{}.thread-ended", std::process::id())),
                 "host still alive",
             )?;
         }
@@ -379,9 +385,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         if let Some(status) = owner.child.as_mut().ok_or("lost exact child")?.try_wait()? {
             owner.child.take();
-            fs::write(
-                state.join(format!("owner-{}.exit.json", std::process::id())),
-                format!(
+            write_atomic(
+                &state.join(format!("owner-{}.exit.json", std::process::id())),
+                &format!(
                     "{{\"code\":{},\"signal\":{}}}",
                     status.code().map_or("null".to_owned(), |v| v.to_string()),
                     status.signal().map_or("null".to_owned(), |v| v.to_string())
@@ -391,8 +397,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            fs::write(
-                state.join(format!("owner-{}.timeout", std::process::id())),
+            write_atomic(
+                &state.join(format!("owner-{}.timeout", std::process::id())),
                 "child still live before probe host fallback guard",
             )?;
             return Err("probe child did not exit before deadline; fallback guard will clean only its owned group".into());

@@ -758,10 +758,43 @@ async fn full_configuration_save_preserves_sections_and_rejects_stale_snapshots(
         admin::ConfigurationScope, admin::GuiPreferencesPatch, OperationCompletion,
         OperationOptions,
     };
+    fn assert_gui_write(report: &verysync_sidecar::admin::ConfigurationSaveReport) {
+        assert!(report.write.dispatched, "{report:?}");
+        if report.write.response_complete {
+            if report.completion() != OperationCompletion::Completed {
+                assert!(report.scope_matches.is_none());
+                assert!(matches!(
+                    report.observation_error,
+                    Some(Error::Timeout { .. } | Error::Transport { .. })
+                ));
+            }
+            assert!(matches!(report.original, Ok(Some(_))), "{report:?}");
+        } else {
+            // Reloading the GUI listener can interrupt the response after dispatch.
+            assert_eq!(
+                report.completion(),
+                OperationCompletion::Unconfirmed,
+                "{report:?}"
+            );
+            assert!(report.scope_matches.is_none(), "{report:?}");
+            assert!(
+                matches!(
+                    report.original,
+                    Err(Error::MutationOutcomeUnknown { .. }
+                        | Error::Transport { .. }
+                        | Error::Timeout { .. })
+                ),
+                "{report:?}"
+            );
+        }
+    }
+
     async fn verify_current_gui(
         client: &verysync_sidecar::Client,
         desired: &verysync_sidecar::admin::ConfigurationSnapshot,
         generation: &str,
+        debugging: bool,
+        expected_hours: i64,
     ) -> TestResult {
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
@@ -785,6 +818,15 @@ async fn full_configuration_save_preserves_sections_and_rejects_stale_snapshots(
             }
         })
         .await??;
+        assert_eq!(client.admin().gui_preferences().await?.debugging, debugging);
+        assert_eq!(
+            client
+                .admin()
+                .general_options()
+                .await?
+                .keep_temporaries_hours,
+            expected_hours
+        );
         Ok(())
     }
     let root = tempfile::Builder::new()
@@ -958,28 +1000,8 @@ async fn full_configuration_save_preserves_sections_and_rejects_stale_snapshots(
         .admin()
         .save_configuration_and_verify(&gui, ConfigurationScope::Gui, operation())
         .await?;
-    assert!(saved_gui.write.dispatched && saved_gui.write.response_complete);
-    if saved_gui.completion() != OperationCompletion::Completed {
-        assert!(saved_gui.scope_matches.is_none());
-        assert!(matches!(
-            saved_gui.observation_error,
-            Some(Error::Timeout { .. } | Error::Transport { .. })
-        ));
-    }
-    assert!(matches!(saved_gui.original, Ok(Some(_))));
-    verify_current_gui(core.client(), &gui, &generation).await?;
-    assert_eq!(
-        core.client().admin().gui_preferences().await?.debugging,
-        !original_debug
-    );
-    assert_eq!(
-        core.client()
-            .admin()
-            .general_options()
-            .await?
-            .keep_temporaries_hours,
-        hours + 3
-    );
+    assert_gui_write(&saved_gui);
+    verify_current_gui(core.client(), &gui, &generation, !original_debug, hours + 3).await?;
     let restored = core
         .client()
         .admin()
@@ -998,15 +1020,15 @@ async fn full_configuration_save_preserves_sections_and_rejects_stale_snapshots(
         .admin()
         .save_configuration_and_verify(&reverted, ConfigurationScope::Gui, operation())
         .await?;
-    assert!(restored.write.dispatched && restored.write.response_complete);
-    if restored.completion() != OperationCompletion::Completed {
-        assert!(restored.scope_matches.is_none());
-        assert!(matches!(
-            restored.observation_error,
-            Some(Error::Timeout { .. } | Error::Transport { .. })
-        ));
-    }
-    verify_current_gui(core.client(), &reverted, &generation).await?;
+    assert_gui_write(&restored);
+    verify_current_gui(
+        core.client(),
+        &reverted,
+        &generation,
+        original_debug,
+        hours + 3,
+    )
+    .await?;
     println!("native configuration workflow: full document matched with zero PUT; stale snapshot denied; options and GUI verified with unrelated values retained; GUI scope read independently across native handler reload");
     assert!(
         core.client()

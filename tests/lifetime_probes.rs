@@ -74,8 +74,11 @@ mod unix {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 if let Ok(text) = fs::read_to_string(&marker) {
-                    owner.engine = Some(text.parse()?);
-                    return Ok(owner);
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        owner.engine = Some(text.parse()?);
+                        return Ok(owner);
+                    }
                 }
                 if owner.child.try_wait()?.is_some() {
                     return Err(

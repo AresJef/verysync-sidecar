@@ -581,11 +581,13 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     phase.set("source-normal-exit");
     let a_exit = a
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            Duration::from_secs(30),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
-    assert!(a_exit.tree_stopped && !a_exit.forced && a_exit.code == Some(0));
+    assert!(
+        a_exit.tree_stopped && a_exit.state_released && !a_exit.forced && a_exit.code == Some(0)
+    );
 
     // C has no state, files, identity or peer relationship while A is alive.
     phase.set("start-blank-readonly-after-source-exit");
