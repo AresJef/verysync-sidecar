@@ -195,6 +195,13 @@ impl<'a> ReadRetryExecutor<'a> {
     ) -> Result<crate::KernelUpgradeCheck> {
         self.0.read_kernel_release(context, deadline, attempt).await
     }
+    pub(crate) async fn gui_preferences(
+        self,
+        generation: &str,
+        replacement: &mut Option<Client>,
+    ) -> Result<serde_json::Value> {
+        self.0.read_reloaded_gui(generation, replacement).await
+    }
     pub(crate) async fn gui_configuration(
         self,
         generation: &str,

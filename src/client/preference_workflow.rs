@@ -1,6 +1,7 @@
 //! Scoped native preference PATCH with one original request and read-only verification.
 
 use super::{workflow_write_result, Client};
+use crate::internal::retry::{FirstRead, ReadRetryExecutor};
 use crate::{
     Error, OperationOptions, OperationPhase, PreferenceChange, PreferenceReadback,
     PreferenceReport, PreferenceRuntime, ResponseDiagnostic, Result,
@@ -8,7 +9,9 @@ use crate::{
 use reqwest::Method;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
+use std::time::Duration;
 use tokio::time::Instant;
+const READ: &str = "verify the selected preferences";
 
 #[derive(Clone, Copy)]
 enum Section {
@@ -64,6 +67,28 @@ impl Section {
 }
 
 impl Client {
+    async fn preference_value(&self, generation: &str, section: Section) -> Result<Value> {
+        self.require_configuration_generation(generation).await?;
+        let value = self.connection.get_json(READ, section.route()).await?;
+        self.require_configuration_generation(generation).await?;
+        Ok(value)
+    }
+
+    pub(crate) async fn read_reloaded_gui(
+        &self,
+        generation: &str,
+        replacement: &mut Option<Client>,
+    ) -> Result<Value> {
+        let fresh = self
+            .admin()
+            .reconnect_with_api_key(self.connection.key.clone())
+            .await?;
+        replacement
+            .insert(fresh)
+            .preference_value(generation, Section::Gui)
+            .await
+    }
+
     async fn read_preference_runtime(&self, section: Section) -> Option<Result<PreferenceRuntime>> {
         match section {
             Section::Network => {
@@ -107,7 +132,7 @@ impl crate::admin::AdminClient<'_> {
         options: OperationOptions,
     ) -> Result<PreferenceReport> {
         const WRITE: &str = "change selected native preferences";
-        const READ: &str = "verify the selected preferences";
+
         let style = self.0.folder_path_style()?;
         let (section, body) = encode_change(change, style)?;
         let fields =
@@ -181,35 +206,59 @@ impl crate::admin::AdminClient<'_> {
         if let Some(generation) = chosen.filter(|_| !refused) {
             context.phase(OperationPhase::Verifying);
             if write.dispatched {
-                let verified = context
-                    .wait(context.deadline, READ, async {
-                        if matches!(section, Section::Gui) {
-                            loop {
-                                match self
-                                    .reconnect_with_api_key(self.0.connection.key.clone())
+                let verified = if matches!(section, Section::Gui) {
+                    let enabled = context.read_retries_enabled(self.0.transient_read_retries);
+                    let first_deadline = if enabled {
+                        context
+                            .deadline
+                            .min(Instant::now() + Duration::from_secs(2))
+                    } else {
+                        context.deadline
+                    };
+                    let (headers, first) = FirstRead::observe(context.wait(
+                        first_deadline,
+                        READ,
+                        self.0.read_reloaded_gui(&generation, &mut report.client),
+                    ))
+                    .await;
+                    match first {
+                        Ok(value) => Ok(value),
+                        Err(error) => {
+                            const BACKOFF: Duration = Duration::from_millis(200);
+                            if let Ok(retry) = ReadRetryExecutor::reserve_gui_read(
+                                self.0,
+                                enabled,
+                                context.deadline,
+                                BACKOFF,
+                                headers,
+                                &error,
+                            ) {
+                                context.phase(OperationPhase::WaitingToRetry);
+                                context
+                                    .wait(context.deadline, READ, async {
+                                        tokio::time::sleep(BACKOFF).await;
+                                        context.phase(OperationPhase::Verifying);
+                                        retry.gui_preferences(&generation, &mut report.client).await
+                                    })
                                     .await
-                                {
-                                    Ok(fresh) => {
-                                        report.client = Some(fresh);
-                                        break;
-                                    }
-                                    Err(error) if super::management_auth::retry_read(&error) => {
-                                        tokio::time::sleep(std::time::Duration::from_millis(50))
-                                            .await
-                                    }
-                                    Err(error) => return Err(error),
-                                }
+                            } else {
+                                Err(error)
                             }
                         }
-                        let reader = report.client.as_ref().unwrap_or(self.0);
-                        reader.require_configuration_generation(&generation).await?;
-                        let value: Value = reader.connection.get_json(READ, route).await?;
-                        let count = matching(&value);
-                        let current = section.decode(value, style)?;
-                        reader.require_configuration_generation(&generation).await?;
-                        Ok((current, count))
-                    })
-                    .await;
+                    }
+                } else {
+                    context
+                        .wait(
+                            context.deadline,
+                            READ,
+                            self.0.preference_value(&generation, section),
+                        )
+                        .await
+                }
+                .and_then(|value| {
+                    let count = matching(&value);
+                    Ok((section.decode(value, style)?, count))
+                });
                 match verified {
                     Ok((current, count)) => {
                         report.current = Some(current);

@@ -99,7 +99,9 @@ impl ManagedInstance {
                         )?;
                     }
                     let (source, mut file) = bootstrap::open_selected_program(&source)?;
-                    if cli_digest(&mut file, &cancelled, deadline)? != expected {
+                    if cli_digest(&mut file, || bootstrap::check_active(&cancelled, deadline))?
+                        != expected
+                    {
                         return Err(Error::ProgramRejected {
                             reason: "CLI program differs from the last ready generation",
                         });
@@ -122,8 +124,13 @@ impl ManagedInstance {
                         .collect::<Vec<_>>();
                     if plan.may_modify {
                         lease.record_stop(generation, expected, false)?;
+                        *cli_program.lock().map_err(|_| Error::UnmanagedState)? = None;
                     }
                     lease.release_engine_lock_for_spawn();
+                    let mut observation = bootstrap::CliObservation {
+                        progress: progress.as_ref(),
+                        tree_stopped: false,
+                    };
                     let outcome = bootstrap::cli_capture_positional(
                         &source,
                         lease.path(),
@@ -131,8 +138,43 @@ impl ManagedInstance {
                         None,
                         &cancelled,
                         deadline,
-                        progress.as_ref(),
+                        &mut observation,
                     );
+                    if plan.may_modify && observation.tree_stopped {
+                        // The worker still owns the state lease after cancellation.
+                        // Give cleanup its own bounded window, independent of the receiver.
+                        let reconcile_deadline = Instant::now() + Duration::from_secs(2);
+                        lease.confirm_engine_released(reconcile_deadline)?;
+                        lease.require_stopped_generation(generation, expected, false)?;
+                        let (_, mut file) = bootstrap::open_selected_program(&source)?;
+                        let digest = cli_digest(&mut file, || {
+                            if Instant::now() >= reconcile_deadline {
+                                return Err(Error::Timeout {
+                                    operation: "reconcile stopped CLI program",
+                                });
+                            }
+                            Ok(())
+                        })?;
+                        if outcome.is_ok()
+                            && args.first() == Some(&"upgrade")
+                            && !send.is_closed()
+                            && Instant::now() < deadline
+                        {
+                            lease.record_stop(generation, digest, false)?;
+                        } else if digest != expected {
+                            return Err(Error::MutationOutcomeUnknown {
+                                operation: plan.operation,
+                                source: Box::new(outcome.err().unwrap_or(Error::ProgramRejected {
+                                    reason: "CLI program changed without a completed upgrade",
+                                })),
+                            });
+                        }
+                        *cli_program.lock().map_err(|_| Error::UnmanagedState)? =
+                            Some(bootstrap::CliProgram {
+                                path: selected,
+                                digest,
+                            });
+                    }
                     let (status, bytes) = outcome.map_err(|source| {
                         if !plan.may_modify {
                             source
@@ -143,18 +185,6 @@ impl ManagedInstance {
                             }
                         }
                     })?;
-                    if plan.may_modify && plan.arguments.first().is_some_and(|arg| arg == "upgrade")
-                    {
-                        lease.confirm_engine_released(deadline)?;
-                        let (_, mut file) = bootstrap::open_selected_program(&source)?;
-                        let digest = cli_digest(&mut file, &cancelled, deadline)?;
-                        lease.record_stop(generation, digest, false)?;
-                        *cli_program.lock().map_err(|_| Error::UnmanagedState)? =
-                            Some(bootstrap::CliProgram {
-                                path: selected,
-                                digest,
-                            });
-                    }
                     Ok(CliExit {
                         code: status.code(),
                         tree_stopped: true,
@@ -229,11 +259,7 @@ fn verify_stopped_state(
     Ok(())
 }
 
-fn cli_digest(
-    file: &mut std::fs::File,
-    cancelled: &mpsc::Receiver<()>,
-    deadline: Instant,
-) -> Result<[u8; 32]> {
+fn cli_digest(file: &mut std::fs::File, check: impl Fn() -> Result<()>) -> Result<[u8; 32]> {
     if file
         .metadata()
         .map_err(|e| io_error("inspect selected CLI program", e))?
@@ -247,7 +273,7 @@ fn cli_digest(
     let mut hash = Sha256::new();
     let mut buffer = [0; 65536];
     loop {
-        bootstrap::check_active(cancelled, deadline)?;
+        check()?;
         let n = file
             .read(&mut buffer)
             .map_err(|e| io_error("verify selected CLI program", e))?;

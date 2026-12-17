@@ -65,9 +65,33 @@ impl OwnedProcess {
     }
 
     pub(super) fn abort(&mut self) -> io::Result<()> {
-        self.guard.stop(&mut self.child)?;
+        let stop = self.guard.stop(&mut self.child);
+        #[cfg(unix)]
+        if let Err(error) = stop {
+            return self.confirm_racing_exit(error, Instant::now() + Duration::from_secs(5));
+        }
+        #[cfg(windows)]
+        stop?;
         let _status = self.child.wait()?;
         self.finish()
+    }
+
+    // Closing the controlling PTY can deliver SIGHUP before the explicit
+    // signal reaches the child. Neither a signal error nor a vacant process
+    // group proves the child exited. Reap it and verify containment separately.
+    #[cfg(unix)]
+    fn confirm_racing_exit(&mut self, error: io::Error, deadline: Instant) -> io::Result<()> {
+        if !matches!(error.raw_os_error(), Some(libc::EPERM | libc::ESRCH)) {
+            return Err(error);
+        }
+        while self.child.try_wait()?.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(error);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+        self.finish_before(deadline)
     }
 }
 
@@ -111,4 +135,38 @@ fn monitor_policy_replaces_ambient_values() {
         #[cfg(all(unix, not(target_os = "linux")))]
         assert_eq!(value, None);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn signal_race_requires_exact_reap_and_containment() -> io::Result<()> {
+    let spawn = |mut command: Command| {
+        command.current_dir("/");
+        OwnedProcess::spawn(
+            command,
+            true,
+            super::ManagedLifetime::CallerOwned,
+            ProcessIo {
+                stdin_pipe: false,
+                stdout: None,
+                stderr: None,
+            },
+        )
+    };
+    let mut sleep = Command::new("/bin/sleep");
+    sleep.arg("15");
+    let mut live = spawn(sleep)?;
+    let denied = || io::Error::from_raw_os_error(libc::EPERM);
+    let error = live
+        .confirm_racing_exit(denied(), Instant::now())
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+    assert!(live.try_wait()?.is_none());
+    live.abort()?;
+
+    let mut exiting = spawn(Command::new("/usr/bin/true"))?;
+    exiting.confirm_racing_exit(denied(), Instant::now() + Duration::from_secs(2))?;
+    assert!(exiting.try_wait()?.unwrap().success());
+    assert!(exiting.tree_stopped()?);
+    Ok(())
 }

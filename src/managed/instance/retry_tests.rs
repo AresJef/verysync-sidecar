@@ -14,6 +14,7 @@ use tokio::{
 const VERSION: &str = "GET /rest/system/version";
 const STATUS: &str = "GET /rest/system/status";
 const QUERY: &str = "GET /rest/system/upgrade";
+const SHUTDOWN: &str = "POST /rest/system/shutdown";
 const PATCH: &str = "PATCH /rest/config/gui";
 const GUI: &str = "GET /rest/config/gui";
 const LOGIN: &str = "POST /rest/noauth/auth/password";
@@ -119,7 +120,7 @@ impl Peer {
                             r#"{"enabled":true,"authMode":"static","user":"synthetic-user","password":"synthetic-hash","apiKey":"synthetic-key","metricsWithoutAuth":false,"theme":"old","debugging":false,"insecureAdminAccess":false,"insecureSkipHostcheck":false,"insecureAllowFrameLoading":false,"sendBasicAuthPrompt":true,"sessionCookieDurationS":30,"sessionCookiePath":"/"}"#
                         },
                     ),
-                    PATCH => ("", "{}"),
+                    PATCH | SHUTDOWN => ("", "{}"),
                     "GET /rest/system/config/insync" => ("", r#"{"configInSync":true}"#),
                     "GET /" => (
                         "Set-Cookie: CSRF-Token-AAAAAAA=synthetic-csrf; Path=/\r\n",
@@ -479,12 +480,10 @@ async fn owned_archive_receipt_binds_owner_and_target_before_archive_failure() {
 // Exercise the real owner thread and state locks with a disposable process.
 // The loopback peer supplies management responses independently of the script.
 #[cfg(unix)]
-#[tokio::test]
-async fn restart_swaps_program_recovers_failed_generation_and_reconciles_stopped_cli() {
-    use crate::managed::{native, state::StateLease, KernelUpgradeCommand};
+async fn running_owner(peer: &Peer) -> (tempfile::TempDir, ManagedInstance, LocalProgram) {
+    use crate::managed::{native, state::StateLease};
     use rmpv::Value;
     use std::{fs, io::Write, os::unix::fs::PermissionsExt};
-    let peer = Peer::start("unused", false, Fault::Drop, true).await;
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
     let lease = StateLease::acquire(&state).unwrap();
@@ -526,7 +525,9 @@ case "$1" in
 version) echo 'verysync v2.33.2' ;;
 device-id) echo '{identity}' ;;
 serve) while [ ! -f stop ]; do /bin/sleep 0.03; done ;;
-upgrade) /bin/cp "$0" "$0.next" && echo '# replaced' >> "$0.next" && /bin/mv "$0.next" "$0" ;;
+debug) exit 0 ;;
+upgrade) if [ -f pause ]; then echo ready > entered; exec /bin/sleep 15; fi
+/bin/cp "$0" "$0.next" && echo '# replaced' >> "$0.next" && /bin/mv "$0.next" "$0" ;;
 *) exit 2 ;;
 esac
 "#
@@ -537,7 +538,19 @@ esac
     };
     let options =
         ManagedOptions::new(program("first"), &state, peer.client.endpoint().clone()).unwrap();
-    let mut owner = ManagedInstance::start(options).await.unwrap();
+    let second = program("second");
+    let owner = ManagedInstance::start(options).await.unwrap();
+    (temp, owner, second)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_swaps_program_recovers_failed_generation_and_reconciles_stopped_cli() {
+    use crate::managed::KernelUpgradeCommand;
+    use std::fs;
+    let peer = Peer::start("unused", false, Fault::Drop, true).await;
+    let (_temp, mut owner, second) = running_owner(&peer).await;
+    let state = owner.state_directory().to_owned();
     let stop = state.join("stop");
     let configured = state.join(".verysync-sidecar-configured");
     fs::write(&stop, []).unwrap();
@@ -546,7 +559,7 @@ esac
     let ready = owner.generation;
     fs::write(&configured, b"0").unwrap();
     let failed = owner
-        .restart(Some(program("second")), OperationOptions::new(LONG))
+        .restart(Some(second), OperationOptions::new(LONG))
         .await
         .unwrap();
     assert!(failed.startup_error.is_some());
@@ -580,4 +593,265 @@ esac
     assert_ne!(previous, owner.program_info().sha256);
     fs::write(&stop, []).unwrap();
     assert_eq!(owner.wait_for_exit().await.unwrap().code, Some(0));
+}
+
+#[cfg(unix)]
+async fn stop_script(owner: &mut ManagedInstance) {
+    let stop = owner.state_directory().join("stop");
+    std::fs::write(&stop, []).unwrap();
+    let exit = tokio::time::timeout(LONG, owner.wait_for_exit())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(exit.tree_stopped && exit.state_released && exit.code == Some(0));
+    std::fs::remove_file(stop).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopped_database_commands_preserve_restart_and_distinguish_clean_records() {
+    use crate::managed::{state::StateLease, DatabaseCommand};
+    let peer = Peer::start("unused", false, Fault::Drop, true).await;
+    let (_temp, mut owner, _) = running_owner(&peer).await;
+    stop_script(&mut owner).await;
+    for (command, clean) in [
+        (DatabaseCommand::ResetAll, false),
+        (DatabaseCommand::Statistics, true),
+    ] {
+        let old = owner.control_generation();
+        let exit = owner.run_database_command(command, LONG).await.unwrap();
+        assert!(exit.tree_stopped && exit.code == Some(0));
+        let lease = StateLease::acquire_for_restart(owner.state_directory()).unwrap();
+        let digest = owner.program_info().sha256;
+        lease
+            .require_stopped_generation(owner.generation, digest, false)
+            .unwrap();
+        assert_eq!(
+            lease
+                .require_stopped_generation(owner.generation, digest, true)
+                .is_ok(),
+            clean
+        );
+        if !clean {
+            assert!(!owner.state_ready_for_backup);
+        }
+        drop(lease);
+        let result = owner
+            .restart(None, OperationOptions::new(LONG))
+            .await
+            .unwrap();
+        assert!(result.transition.is_some(), "{:?}", result.startup_error);
+        assert!(owner.shutdown_control_generation(&old, LONG).await.is_err());
+        assert_eq!(peer.count(SHUTDOWN), 0);
+        stop_script(&mut owner).await;
+        assert!(owner.state_ready_for_backup);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn timed_out_upgrade_reconciles_without_restoring_backup_eligibility() {
+    use crate::managed::KernelUpgradeCommand;
+    let peer = Peer::start("unused", false, Fault::Drop, true).await;
+    let (_temp, mut owner, _) = running_owner(&peer).await;
+    stop_script(&mut owner).await;
+    std::fs::write(owner.state_directory().join("pause"), []).unwrap();
+    let operation = owner
+        .run_cli_upgrade(
+            KernelUpgradeCommand::Provider,
+            None,
+            Duration::from_millis(600),
+        )
+        .await
+        .unwrap();
+    assert!(operation.result.is_err());
+    assert!(owner.state_directory().join("entered").exists());
+    assert!(!owner.state_ready_for_backup);
+    let result = owner
+        .restart(None, OperationOptions::new(LONG))
+        .await
+        .unwrap();
+    assert!(result.transition.is_some(), "{:?}", result.startup_error);
+    stop_script(&mut owner).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_upgrade_only_recovers_an_unchanged_program_after_reaping() {
+    use crate::managed::{state::StateLease, KernelUpgradeCommand};
+    use std::fs;
+    for changed in [false, true] {
+        let peer = Peer::start("unused", false, Fault::Drop, true).await;
+        let (_temp, mut owner, second) = running_owner(&peer).await;
+        stop_script(&mut owner).await;
+        let state = owner.state_directory().to_owned();
+        let selected = owner.selected_program().path().to_owned();
+        fs::write(state.join("pause"), []).unwrap();
+        let mut pending =
+            Box::pin(owner.run_cli_upgrade(KernelUpgradeCommand::Provider, None, LONG));
+        tokio::select! {
+            r = &mut pending => panic!("early completion {r:?}"),
+            _ = async { while !state.join("entered").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }} => {}
+        }
+        if changed {
+            fs::rename(second.path(), selected).unwrap();
+        }
+        drop(pending);
+        let lease = tokio::time::timeout(LONG, async {
+            loop {
+                if let Ok(lease) = StateLease::acquire_for_restart(&state) {
+                    break lease;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!owner.state_ready_for_backup);
+        assert_eq!(owner.cli_program.lock().unwrap().is_some(), !changed);
+        assert!(lease
+            .require_stopped_generation(owner.generation, owner.program_info().sha256, true)
+            .is_err());
+        drop(lease);
+        let result = owner
+            .restart(None, OperationOptions::new(LONG))
+            .await
+            .unwrap();
+        assert!(result.startup_attempted);
+        assert_eq!(
+            result.transition.is_some(),
+            !changed,
+            "{:?}",
+            result.startup_error
+        );
+        if changed {
+            assert!(result.startup_error.is_some());
+        } else {
+            stop_script(&mut owner).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guarded_shutdown_keeps_both_exit_observations_and_original_errors() {
+    for delay in [Some(100), Some(800), None] {
+        let peer = Peer::start("unused", false, Fault::Drop, true).await;
+        let (_temp, mut owner, _) = running_owner(&peer).await;
+        let generation = owner.control_generation();
+        let stop = owner.state_directory().join("stop");
+        let budget = Duration::from_millis(if delay.is_some() { 1200 } else { 400 });
+        let signal = async {
+            if let Some(ms) = delay {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                std::fs::write(stop, []).unwrap();
+            }
+        };
+        let (_, result) = tokio::join!(
+            signal,
+            owner.shutdown_control_generation(&generation, budget)
+        );
+        assert_eq!(peer.count(SHUTDOWN), 1);
+        if delay.is_some() {
+            let exit = result.unwrap();
+            assert_eq!(exit, owner.exit_snapshot().unwrap());
+            assert!(
+                exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0)
+            );
+        } else {
+            assert!(matches!(result, Err(Error::Timeout { .. })), "{result:?}");
+            stop_script(&mut owner).await;
+        }
+    }
+    let peer = Peer::start(SHUTDOWN, false, Fault::Complete(403), true).await;
+    let (_temp, mut owner, _) = running_owner(&peer).await;
+    let result = owner
+        .shutdown_control_generation(&owner.control_generation(), LONG)
+        .await;
+    assert!(
+        matches!(result, Err(Error::AccessDenied { .. })),
+        "{result:?}"
+    );
+    assert_eq!(peer.count(SHUTDOWN), 1);
+    stop_script(&mut owner).await;
+}
+
+#[tokio::test]
+async fn gui_preferences_respect_denials_deadlines_and_shared_retry_admission() {
+    for (fault, enabled, outer) in [
+        (Fault::Complete(403), false, false),
+        (Fault::Drop, false, false),
+        (Fault::Complete(403), true, false),
+        (Fault::Complete(401), true, false),
+        (Fault::Complete(500), true, false),
+        (Fault::Malformed, true, false),
+        (Fault::Stall(403), true, false),
+        (Fault::Stall(500), true, true),
+        (Fault::Stall(200), true, false),
+        (Fault::Drop, true, false),
+    ] {
+        let peer = Peer::start(VERSION, true, fault, outer).await;
+        let temp = tempfile::tempdir().unwrap();
+        let mut owner = fixture_owner(&peer, &temp);
+        let patch = crate::GuiPreferencesPatch::default().theme("new");
+        let change = crate::PreferenceChange::Gui(&patch);
+        let options = OperationOptions::new(LONG);
+        let report = if enabled {
+            owner.change_preferences(change, options).await
+        } else {
+            peer.client
+                .admin()
+                .change_preferences(change, options.without_read_retry())
+                .await
+        }
+        .unwrap();
+        let retry = enabled && matches!(fault, Fault::Drop | Fault::Stall(200));
+        assert_eq!(peer.count(PATCH), 1);
+        let requests = peer.requests.lock().unwrap().clone();
+        let after = requests.iter().skip_while(|r| *r != PATCH).skip(1);
+        assert_eq!(
+            after.filter(|r| *r == VERSION).count(),
+            1 + usize::from(retry),
+            "{fault:?} {report:?}"
+        );
+        assert_eq!(
+            peer.client.read_retry_budget.reservations(),
+            usize::from(retry)
+        );
+        if retry {
+            assert_eq!(report.matching_fields, Some(1));
+            assert!(report.observation_error.is_none());
+            assert!(report.client.is_some());
+            assert_eq!(
+                owner.client().instance().device_id,
+                peer.client.instance().device_id
+            );
+            assert_eq!(
+                owner.client().instance().version.long_version.as_deref(),
+                Some("after GUI reload")
+            );
+            assert!(Arc::ptr_eq(
+                &owner.client().read_retry_budget,
+                &peer.client.read_retry_budget
+            ));
+            let _guard = peer.client.test_hold_write_gate().await;
+            assert!(tokio::time::timeout(
+                Duration::from_millis(20),
+                owner.client().test_hold_write_gate()
+            )
+            .await
+            .is_err());
+        } else {
+            assert!(report.observation_error.is_some(), "{fault:?}");
+            if matches!(fault, Fault::Complete(403)) {
+                assert!(
+                    matches!(report.observation_error, Some(Error::AccessDenied { .. })),
+                    "{report:?}"
+                );
+            }
+            assert!(report.client.is_none());
+        }
+    }
 }

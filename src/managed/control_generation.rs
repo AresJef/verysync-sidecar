@@ -136,9 +136,12 @@ impl ManagedInstance {
         timeout: Duration,
     ) -> Result<ManagedExit> {
         self.require_control_generation(expected)?;
-        self.shutdown(crate::OperationOptions::new(timeout))
-            .await?
-            .original
+        let report = self.shutdown(crate::OperationOptions::new(timeout)).await?;
+        if let Some(exit) = report.confirmed_exit().cloned() {
+            Ok(exit)
+        } else {
+            report.original
+        }
     }
 }
 

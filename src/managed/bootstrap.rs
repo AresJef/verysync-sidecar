@@ -472,7 +472,21 @@ pub(super) fn cli_capture(
     cancel: &Receiver<()>,
     deadline: Instant,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
-    cli_capture_positional(binary, state, (args, &[]), password, cancel, deadline, None)
+    cli_capture_positional(
+        binary,
+        state,
+        (args, &[]),
+        password,
+        cancel,
+        deadline,
+        &mut CliObservation::default(),
+    )
+}
+
+#[derive(Default)]
+pub(super) struct CliObservation<'a> {
+    pub progress: Option<&'a crate::upgrade_receipt::UpgradeProgress>,
+    pub tree_stopped: bool,
 }
 
 pub(super) fn cli_capture_positional(
@@ -482,12 +496,13 @@ pub(super) fn cli_capture_positional(
     password: Option<&str>,
     cancel: &Receiver<()>,
     deadline: Instant,
-    progress: Option<&crate::upgrade_receipt::UpgradeProgress>,
+    observation: &mut CliObservation<'_>,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     use crate::UpgradeDispatch;
     let (args, positional) = arguments;
+    observation.tree_stopped = false;
     let record = |stage| {
-        if let Some(progress) = progress {
+        if let Some(progress) = observation.progress {
             progress.dispatch(stage);
         }
     };
@@ -538,36 +553,51 @@ pub(super) fn cli_capture_positional(
     let mut process = OwnedProcess::spawn(command, helper, super::ManagedLifetime::CallerOwned, io)
         .map_err(|e| io_error("spawn metadata helper", e))?;
     record(UpgradeDispatch::CliStarted);
-    if let Some(password) = password {
-        let mut input = process
-            .child_mut()
-            .stdin
-            .take()
-            .ok_or(Error::ManagedFailure {
-                reason: "private credential pipe missing",
-            })?;
-        writeln!(input, "{password}")
-            .map_err(|e| io_error("supply private generated credential", e))?;
-    }
-    let status = loop {
-        active()?;
-        if capture
-            .metadata()
-            .map_err(|e| io_error("bound CLI capture", e))?
-            .len()
-            > 65536
-        {
-            return Err(Error::ProgramRejected {
-                reason: "CLI output exceeds the metadata bound",
-            });
+    let observed = (|| {
+        if let Some(password) = password {
+            let mut input = process
+                .child_mut()
+                .stdin
+                .take()
+                .ok_or(Error::ManagedFailure {
+                    reason: "private credential pipe missing",
+                })?;
+            writeln!(input, "{password}")
+                .map_err(|e| io_error("supply private generated credential", e))?;
         }
-        if let Some(status) = process
-            .try_wait()
-            .map_err(|e| io_error("observe metadata helper", e))?
-        {
-            break status;
+        let status = loop {
+            active()?;
+            if capture
+                .metadata()
+                .map_err(|e| io_error("bound CLI capture", e))?
+                .len()
+                > 65536
+            {
+                return Err(Error::ProgramRejected {
+                    reason: "CLI output exceeds the metadata bound",
+                });
+            }
+            if let Some(status) = process
+                .try_wait()
+                .map_err(|e| io_error("observe metadata helper", e))?
+            {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        Ok(status)
+    })();
+    let status = match observed {
+        Ok(status) => status,
+        Err(error) => {
+            // Drop is a last resort. Only an explicit reap and containment
+            // check can authorize reuse after an interrupted capture.
+            process
+                .abort()
+                .map_err(|e| io_error("confirm interrupted helper tree exit", e))?;
+            observation.tree_stopped = true;
+            return Err(error);
         }
-        std::thread::sleep(Duration::from_millis(10));
     };
     record(UpgradeDispatch::CliExited {
         code: status.code(),
@@ -576,6 +606,7 @@ pub(super) fn cli_capture_positional(
     process
         .finish()
         .map_err(|e| io_error("confirm helper tree exit", e))?;
+    observation.tree_stopped = true;
     record(UpgradeDispatch::CliExited {
         code: status.code(),
         tree_stopped: true,
@@ -858,6 +889,28 @@ mod tests {
         lease.record_stop(external, [2; 32], true)?;
         assert!(origin.require_origin(&lease, &selected).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn interrupted_before_spawn_cannot_reuse_a_previous_cleanup_observation() {
+        let root = tempfile::tempdir().unwrap();
+        let (cancel, receiver) = std::sync::mpsc::channel();
+        drop(cancel);
+        let mut observation = CliObservation {
+            progress: None,
+            tree_stopped: true,
+        };
+        let result = cli_capture_positional(
+            &root.path().join("missing"),
+            root.path(),
+            (&["upgrade"], &[]),
+            None,
+            &receiver,
+            Instant::now() + Duration::from_secs(1),
+            &mut observation,
+        );
+        assert!(result.is_err());
+        assert!(!observation.tree_stopped);
     }
 
     #[test]

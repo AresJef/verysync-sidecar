@@ -129,6 +129,10 @@ impl OperationOptions {
 
     /// Require the fixed upgrade workflows to save private request checkpoints.
     ///
+    /// `ManagedInstance::upload_kernel_upgrade` saves only the pre-upload
+    /// intent. Persist its returned receipt yourself. Both `install_kernel_upgrade`
+    /// and `upgrade_kernel_and_wait_ready` also save `RequestFinished`.
+    ///
     /// Store the two stages in separate slots keyed by the operation ID. A
     /// pre-upload save failure prevents dispatch. If its future is cancelled,
     /// the application may still finish an already started storage write.
