@@ -4,6 +4,8 @@
 mod engine_fixture;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/preferences.rs"]
+pub mod preferences;
 
 #[path = "common/auxiliary_maintenance_effects.rs"]
 mod auxiliary_maintenance_effects;

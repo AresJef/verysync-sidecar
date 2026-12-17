@@ -9,6 +9,8 @@ mod local_announcement_cases;
 mod managed_fixture;
 #[path = "common/network_limit_effects.rs"]
 mod network_limit_effects;
+#[path = "common/preferences.rs"]
+pub mod preferences;
 #[path = "common/resource_fixture.rs"]
 mod resource_fixture;
 #[path = "common/tracker_observation_cases.rs"]
@@ -267,9 +269,7 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(updated
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&updated);
     assert_eq!(
         (match &updated.current {
             Some(verysync_sidecar::admin::PreferenceReadback::Network(value)) => value,
@@ -441,9 +441,7 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(updated
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&updated);
     // The receiver has no fixed dialing address; the sender must use discovery.
     b.client()
         .devices()
@@ -478,18 +476,17 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
     assert!(cache
         .values()
         .any(|record| record.addresses.contains(&b_address)));
-    assert!(a
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Network(
-                &NetworkPatch::default().global_discovery(false)
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &a.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
+                    &NetworkPatch::default().global_discovery(false),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     a.client().devices().set_paused(&b_id, true).await?;
     b.client().devices().set_paused(&a_id, true).await?;
     connection(a.client(), &b_id, false).await?;
@@ -520,7 +517,7 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
 async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -> TestResult {
     use verysync_sidecar::{
         admin::PreferenceChange, admin::PreferenceReadback, admin::PreferenceRuntime,
-        network::TransportPatch, OperationCompletion, OperationOptions,
+        network::TransportPatch, OperationOptions,
     };
     let root = tempfile::Builder::new().prefix("vsnu-").tempdir()?.keep();
     let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
@@ -547,22 +544,22 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
         let port = reservation.local_addr()?.port();
         assert_ne!(port, 18886);
         drop(reservation);
-        assert!(instance
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Network(
-                    &NetworkPatch::default()
-                        .listen_addresses(Vec::new())
-                        .global_discovery(false)
-                        .local_discovery(false)
-                        .reconnection_interval_seconds(5)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &instance
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Network(
+                        &NetworkPatch::default()
+                            .listen_addresses(Vec::new())
+                            .global_discovery(false)
+                            .local_discovery(false)
+                            .reconnection_interval_seconds(5),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         let before = instance
             .client()
             .network()
@@ -588,11 +585,8 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
                 OperationOptions::new(Duration::from_secs(15)),
             )
             .await?;
-        assert_eq!(
-            updated.completion(),
-            OperationCompletion::Completed,
-            "{updated:?}"
-        );
+        crate::preferences::assert_completed(&updated);
+        assert!(matches!(updated.original, Ok(Some(_))));
         assert!(updated.write.dispatched && updated.write.response_complete);
         assert!(matches!(
             updated.runtime,
@@ -784,7 +778,7 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     use verysync_sidecar::{
         admin::PreferenceChange, admin::PreferenceRuntime, folders::JoinFolderOptions,
         network::RelayProbeResult, network::RelayServerPatch, network::TransportPatch,
-        OperationCompletion, OperationOptions, TargetPath,
+        OperationOptions, TargetPath,
     };
     let root = tempfile::Builder::new().prefix("vsnr-").tempdir()?.keep();
     let mut relay = ManagedInstance::start(options(&root.join("relay"))?).await?;
@@ -837,11 +831,8 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
             OperationOptions::new(Duration::from_secs(12)),
         )
         .await?;
-    assert_eq!(
-        enabled.completion(),
-        OperationCompletion::Completed,
-        "{enabled:?}"
-    );
+    crate::preferences::assert_completed(&enabled);
+    assert!(matches!(enabled.original, Ok(Some(_))));
     assert!(enabled.write.dispatched && enabled.write.response_complete);
     assert!(matches!(
         enabled.runtime,
@@ -870,41 +861,41 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
         .await?
         .is_empty());
     for instance in [&mut a, &mut b] {
-        assert!(instance
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Network(
-                    &NetworkPatch::default()
-                        .listen_addresses(Vec::new())
-                        .global_discovery(false)
-                        .local_discovery(false)
-                        .reconnection_interval_seconds(5)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
-        assert!(instance
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Transport(
-                    &TransportPatch::default()
-                        .tracker(false)
-                        .udp(false)
-                        .nat_mapping(false)
-                        .tcp_punching(false)
-                        .stun_servers(Vec::new())
-                        .relay_client(true)
-                        .relay_addresses(vec![relay_url.clone()])
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &instance
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Network(
+                        &NetworkPatch::default()
+                            .listen_addresses(Vec::new())
+                            .global_discovery(false)
+                            .local_discovery(false)
+                            .reconnection_interval_seconds(5),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
+        crate::preferences::assert_completed(
+            &instance
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Transport(
+                        &TransportPatch::default()
+                            .tracker(false)
+                            .udp(false)
+                            .nat_mapping(false)
+                            .tcp_punching(false)
+                            .stun_servers(Vec::new())
+                            .relay_client(true)
+                            .relay_addresses(vec![relay_url.clone()]),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         instance
             .restart(
                 None,
@@ -1066,18 +1057,18 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
             .original?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
-    assert!(relay
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::RelayServer(
-                &RelayServerPatch::default().enabled(false)
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &relay
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::RelayServer(
+                    &RelayServerPatch::default().enabled(false),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if !relay

@@ -210,8 +210,10 @@ checks while forcing periodic upgrade checks to zero before serving. Merely
 selecting it performs no check, download or upgrade. Disabling the check flag
 does not establish that separate upload/trigger handlers are unavailable.
 
-`client.upgrades().query_provider_once` returns required `running`, `latest`, `newer` and
-`major_newer` fields with retained unknown metadata. This is the kernel's current
+`client.upgrades().query_provider_once(timeout).await?` returns an
+`UpgradeOperationResult<KernelUpgradeCheck>`. Preserve its `.receipt` before
+checking `.result`. A successful result contains `running`, `latest`, `newer`
+and `major_newer` with retained unknown metadata. This is the kernel's current
 provider feed, independent of `OfficialProgram`'s fixed SDK catalog. A successful
 check cannot atomically pin a subsequent provider-selected upgrade.
 
@@ -238,7 +240,8 @@ observed feed uses HTTP asset URLs. This method does not provide the separate
 SDK downloader's HTTPS/full-archive-SHA guarantees. Coordinate provider policy
 and network access before calling it.
 
-`upgrades().upload_archive(absolute_archive_path, &official_program)` verifies the
+`upgrades().upload_archive(absolute_archive_path, &official_program, timeout)`
+takes a `Duration` timeout. It verifies the
 complete fixed catalog size and SHA-256 before making its modifying request,
 then streams from the same open regular file with bounded buffering. No implicit
 download/extraction occurs. Keep the input immutable until the operation ends:

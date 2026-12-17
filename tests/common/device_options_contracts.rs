@@ -155,9 +155,8 @@ async fn advanced_device_defaults_preserve_absence_and_submit_only_selected_fiel
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(receipt
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    assert!(matches!(receipt.original, Ok(Some(_))));
+    crate::preferences::assert_completed(&receipt);
     let observed = (match &receipt.current {
         Some(verysync_sidecar::admin::PreferenceReadback::DeviceDefaults(value)) => value,
         _ => panic!("missing DeviceDefaults readback"),
@@ -328,7 +327,13 @@ async fn malformed_selected_device_readback_is_unknown_for_create_update_and_def
                         verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
                     )
                     .await?;
+                assert!(matches!(report.original, Ok(Some(_))));
                 if operation == "defaults" {
+                    assert!(report.observation_error.is_none());
+                    assert_eq!(
+                        report.completion(),
+                        verysync_sidecar::OperationCompletion::GoalNotMet
+                    );
                     assert_eq!(report.matching_fields, Some(0));
                     let Some(verysync_sidecar::admin::PreferenceReadback::DeviceDefaults(actual)) =
                         report.current
@@ -341,7 +346,7 @@ async fn malformed_selected_device_readback_is_unknown_for_create_update_and_def
                         report.completion(),
                         verysync_sidecar::OperationCompletion::Unconfirmed
                     );
-                    assert!(report.original.is_ok() && report.observation_error.is_some());
+                    assert!(report.current.is_none() && report.observation_error.is_some());
                 }
                 None
             }

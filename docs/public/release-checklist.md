@@ -160,9 +160,7 @@ applicable required outcome remains open.
   read-only check from the clean candidate checkout with the same Cargo toolchain
   and GitHub CLI access.
 
-  ```sh
-  python3 .github/scripts/publish-github-release.py --metadata /absolute/private/release.json --check-candidate /absolute/package.crate
-  ```
+  `python3 .github/scripts/publish-github-release.py --metadata /absolute/private/release.json --check-candidate /absolute/package.crate`
 
   A successful check reports one source, tree and archive digest together with
   the verified hosted attempts and job counts. Complete the other applicable

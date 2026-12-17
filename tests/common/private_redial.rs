@@ -15,9 +15,7 @@ pub async fn configure(client: &Client) -> Result<(), Box<dyn std::error::Error 
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(actual
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&actual);
     assert_eq!(
         (match &actual.current {
             Some(verysync_sidecar::admin::PreferenceReadback::Network(value)) => value,

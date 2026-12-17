@@ -56,6 +56,8 @@ async fn native_general_signed_integer_domains_survive_partial_full_saves_and_re
                     verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
                 )
                 .await?;
+            assert!(matches!(receipt.original, Ok(Some(_))));
+            assert!(receipt.observation_error.is_none());
             let Some(verysync_sidecar::admin::PreferenceReadback::General(receipt_settings)) =
                 &receipt.current
             else {
@@ -154,16 +156,16 @@ async fn native_general_signed_integer_domains_survive_partial_full_saves_and_re
                 .traffic_class
                 .ok_or("fixed baseline traffic-class selection absent")?,
         );
-    assert!(core
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::General(&restore),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(&restore),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     core.restart(
         None,
         verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),

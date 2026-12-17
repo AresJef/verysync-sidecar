@@ -1,8 +1,10 @@
 //! Upgrade an isolated, host-owned installation from a trusted local archive.
 //! Supply a dedicated loopback port, private state and a small host sentinel.
 //! Keep the backup outside the state tree. Never reuse a running service.
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
+    fs::{File, Metadata, OpenOptions},
     io::Read,
     path::{Path, PathBuf},
     time::Duration,
@@ -11,12 +13,12 @@ use verysync_sidecar::{
     managed::StateBackupOptions,
     releases::{official_programs, PinnedProgramSpec},
     DownloadOptions, LocalProgram, ManagedInstance, ManagedOptions, ManagementEndpoint,
-    OfficialProgram, OperationOptions, VersionPolicy,
+    OfficialProgram, OperationOptions, PinnedVersion, VersionPolicy,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const USAGE: &str = "self_hosted_upgrade [--apply] TARGET VERSION BYTES ARCHIVE_SHA256 BINARY_SHA256 ARCHIVE NEXT CURRENT STATE BACKUP SENTINEL LOOPBACK_URL
-Use absolute paths and an isolated test installation. No arguments prints a synthetic plan.
+Use absolute, link-free paths in an isolated test installation. NEXT must be new. No arguments prints a synthetic plan.
 Only --apply prepares a binary or starts a process. Versions beyond v2.33.2 are unverified.";
 
 fn text(value: &OsStr) -> Result<&str> {
@@ -25,14 +27,78 @@ fn text(value: &OsStr) -> Result<&str> {
         .ok_or_else(|| "Expected UTF-8 manifest text".into())
 }
 
-fn read_sentinel(path: &Path) -> Result<Vec<u8>> {
-    if !path.symlink_metadata()?.is_file() {
-        return Err("Use a regular sentinel in a trusted private directory.".into());
+fn reject_link(metadata: &Metadata) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("Use private paths without reparse points.".into());
+        }
     }
+    if metadata.is_symlink() {
+        return Err("Use private paths without symbolic links.".into());
+    }
+    Ok(())
+}
+
+// Keep these private directories under exclusive host control throughout the upgrade.
+// Canonicalize the existing prefix even when planning with missing output paths.
+fn checked_path(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err("Supply an absolute path without parent traversal.".into());
+    }
+    for prefix in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if !prefix.is_absolute() {
+            continue; // A Windows drive prefix alone is relative to the drive working directory.
+        }
+        match prefix.symlink_metadata() {
+            Ok(metadata) => reject_link(&metadata)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let parent = prefix.parent().ok_or("Missing filesystem root")?;
+                return Ok(parent.canonicalize()?.join(path.strip_prefix(parent)?));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(path.canonicalize()?)
+}
+
+fn open_regular(path: &Path) -> Result<File> {
+    checked_path(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        let no_follow = libc::O_NOFOLLOW_ANY;
+        #[cfg(not(target_os = "macos"))]
+        let no_follow = libc::O_NOFOLLOW;
+        options.custom_flags(no_follow | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    reject_link(&metadata)?;
+    if !metadata.is_file() {
+        return Err("Supply an ordinary regular file.".into());
+    }
+    Ok(file)
+}
+
+fn read_sentinel(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(4097)
-        .read_to_end(&mut bytes)?;
+    open_regular(path)?.take(4097).read_to_end(&mut bytes)?;
     if !(1..=4096).contains(&bytes.len()) {
         return Err("Supply a nonempty sentinel up to 4096 bytes.".into());
     }
@@ -92,10 +158,18 @@ async fn main() -> Result<()> {
         .into_iter()
         .find(|item| item.target().id() == target)
         .ok_or("Unknown catalog target")?;
+    let version = PinnedVersion::new(text(version)?)?;
+    let baseline = template.version().as_str();
+    let name = template.archive_filename();
+    if name.matches(baseline).count() != 1 {
+        return Err("Expected one catalog version in the archive filename.".into());
+    }
+    // The manifest constructor checks the filename and format-specific suffix.
+    let filename = name.replace(baseline, version.as_str());
     let asset = OfficialProgram::from_pinned_manifest(PinnedProgramSpec {
-        version: text(version)?.into(),
+        version: version.as_str().into(),
         target: template.target(),
-        url: format!("https://mirror.invalid/{}", template.archive_filename()).parse()?,
+        url: format!("https://mirror.invalid/{filename}").parse()?,
         archive_bytes: text(size)?.parse()?,
         archive_sha256: text(archive_hash)?.into(),
         binary_sha256: Some(text(binary_hash)?.into()),
@@ -106,16 +180,28 @@ async fn main() -> Result<()> {
     let download = DownloadOptions::from_local_archive(asset, archive, next)?;
     let backup = StateBackupOptions::new(backup)?;
     let sentinel = PathBuf::from(sentinel);
-    if !sentinel.is_absolute() || next == current {
+    let next = Path::new(next);
+    let current = Path::new(current);
+    let destination = checked_path(next)?;
+    let source = checked_path(current)?;
+    if current.starts_with(next)
+        || next.starts_with(current)
+        || !sentinel.is_absolute()
+        || source.starts_with(&destination)
+        || destination.starts_with(&source)
+        || next.try_exists()?
+    {
         return Err("Use an absolute sentinel path and a separate new executable.".into());
     }
-    let settings = ManagedOptions::new(
-        LocalProgram::new(current)?,
-        state,
-        ManagementEndpoint::http(text(endpoint)?)?,
-    )?
-    .version_policy(VersionPolicy::AllowUnverified);
-    println!("Plan for {target} {}. Verify local archive and executable pins, stop the owned process normally, back up state, restart and check identity and sentinel.",text(version)?);
+    let mut program = LocalProgram::new(current)?;
+    if apply {
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut open_regular(current)?, &mut hasher)?;
+        program = program.expected_sha256(hasher.finalize().into());
+    }
+    let settings = ManagedOptions::new(program, state, ManagementEndpoint::http(text(endpoint)?)?)?
+        .version_policy(VersionPolicy::AllowUnverified);
+    println!("Plan for {target} {}. Verify local archive and executable pins, stop the owned process normally, back up state, restart and check identity and sentinel.",version.as_str());
     if !apply {
         println!("Dry run complete. No files changed and no engine contacted.");
         return Ok(());
@@ -145,7 +231,7 @@ async fn main() -> Result<()> {
         .transition
         .ok_or("New generation readiness is unconfirmed")?;
     let after = read_sentinel(&sentinel);
-    let verified = transition.current_program.version == text(version)?
+    let verified = transition.current_program.version == version.as_str()
         && transition.current_program.sha256 == digest
         && owner.client().instance().device_id == device;
     stop(&mut owner).await?;

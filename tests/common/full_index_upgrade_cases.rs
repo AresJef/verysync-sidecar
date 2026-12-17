@@ -103,41 +103,44 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
         let bid = b.client().instance().device_id.clone();
         let receiver_pid = b.process_id();
         for core in [&a, &b] {
-            core.client()
+            crate::preferences::assert_completed(
+                &core
+                    .client()
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::General(
+                            &GeneralOptionsPatch::default()
+                                .overwrite_remote_device_names_on_connect(false)
+                                .disable_system_sleep_on_sync(false),
+                        ),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await?,
+            );
+            crate::preferences::assert_completed(
+                &core
+                    .client()
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::Network(
+                            &NetworkPatch::default().reconnection_interval_seconds(5),
+                        ),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await?,
+            );
+        }
+        crate::preferences::assert_completed(
+            &a.client()
                 .admin()
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::General(
-                        &GeneralOptionsPatch::default()
-                            .overwrite_remote_device_names_on_connect(false)
-                            .disable_system_sleep_on_sync(false),
+                        &GeneralOptionsPatch::default().send_full_index_on_upgrade(selected),
                     ),
                     verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
                 )
-                .await?
-                .original?;
-            core.client()
-                .admin()
-                .change_preferences(
-                    verysync_sidecar::admin::PreferenceChange::Network(
-                        &NetworkPatch::default().reconnection_interval_seconds(5),
-                    ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-                )
-                .await?
-                .original?;
-        }
-        assert!(a
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::General(
-                    &GeneralOptionsPatch::default().send_full_index_on_upgrade(selected)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+                .await?,
+        );
         let address = listener(&b).await?;
         for (client, peer, addresses) in [
             (a.client(), &bid, vec![format!("tcp://{address}")]),

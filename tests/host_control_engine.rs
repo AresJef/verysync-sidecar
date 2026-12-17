@@ -10,6 +10,8 @@ mod managed_fixture;
 ))]
 #[path = "common/packet_qos_cases.rs"]
 mod packet_qos_cases;
+#[path = "common/preferences.rs"]
+pub mod preferences;
 use managed_fixture::{options, TestResult};
 #[cfg(target_os = "linux")]
 use std::path::Path;

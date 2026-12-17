@@ -1,7 +1,10 @@
 """Negative controls for the cross-series migration gate."""
 from pathlib import Path
 import runpy
+import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 
 
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-migration-reconciliation.py")))
@@ -43,3 +46,27 @@ class MigrationTests(unittest.TestCase):
         del table["Peer::status"]
         with self.assertRaises(ValueError):
             CHECK["reconcile"]({"Peer::status"}, table, set(table.values()))
+
+    def test_history_requires_known_versions_and_sources(self):
+        for tag in ("text", "text,0.1", "text,0.1.2"):
+            with self.assertRaises(ValueError):
+                CHECK["historical_blocks"](f"```{tag}\nold()\n```")
+        with self.assertRaisesRegex(ValueError, "dev-baseline"):
+            CHECK["compile_history"]("```text,0.1.2-dev\nold()\n```", None, None, None)
+
+    def test_corrupt_before_reaches_compiler_and_failure_propagates(self):
+        broken = "client.nonexistent_m4_method().await?"
+
+        def reject(command, *, cwd, check):
+            self.assertTrue(check)
+            self.assertEqual(command[:5], ["cargo", "+1.99.1", "check", "--locked", "--offline"])
+            self.assertIn(broken, (cwd / "before.rs").read_text())
+            raise subprocess.CalledProcessError(101, command)
+
+        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run", side_effect=reject):
+            source = Path(directory) / "source"
+            source.mkdir()
+            for version in ("0.1.1", "0.1.2-dev"):
+                text = f"```text,{version}\n{broken};\n```"
+                with self.subTest(version=version), self.assertRaises(subprocess.CalledProcessError):
+                    CHECK["compile_history"](text, source, source, directory)

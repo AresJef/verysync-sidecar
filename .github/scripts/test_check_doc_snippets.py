@@ -21,10 +21,24 @@ class GuideTests(unittest.TestCase):
                 with self.subTest(guide=guide, tag=tag):
                     self.assertEqual(self.blocks(f"```{tag}\n{body}\n```", guide),
                                      [(category, tag, 1, body)])
-        history = "```text,0.1\nold()\n```"
-        self.assertEqual(self.blocks(history, CHECK["MIGRATION"])[0][1], "text,0.1")
+        history = "```text,0.1.1\nold()\n```"
+        self.assertEqual(self.blocks(history, CHECK["MIGRATION"])[0][1], "text,0.1.1")
         with self.assertRaises(ValueError):
             self.blocks(history)
+
+    def test_nested_fences_are_rejected(self):
+        for prefix in ("> ", "  ", "- ", "1. > "):
+            with self.subTest(prefix=prefix), self.assertRaisesRegex(ValueError, "nested"):
+                self.blocks(f"{prefix}```rust\n{prefix}fn main() {{ no_such_fn(); }}\n{prefix}```")
+
+    def test_external_guides_cannot_be_embedded(self):
+        for left, right in ("()", "[]", "{}"):
+            macro = f'include_str!{left}"../docs/public/getting-started.md"{right}'
+            with self.subTest(macro=macro), self.assertRaisesRegex(ValueError, "external"):
+                CHECK["check_embeds"](f'#![doc = {macro}]')
+            CHECK["check_embeds"](f'/* {macro} */ const S: &str = r#"{macro}"#;')
+        with self.assertRaisesRegex(ValueError, "external"):
+            CHECK["check_embeds"]('include_str /* nested /* comment */ */ ! [r#"../docs/public/x.md"#]')
 
     def test_invalid_or_empty_fence(self):
         for text in ("```\nx\n```", "```rust\nx", "```rust\n```", "~~~ignore\nx\n~~~"):

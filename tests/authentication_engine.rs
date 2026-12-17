@@ -8,6 +8,8 @@ mod managed_fixture;
 #[cfg(feature = "tls")]
 #[path = "common/management_transport_cases.rs"]
 mod management_transport_cases;
+#[path = "common/preferences.rs"]
+pub mod preferences;
 #[path = "common/private_redial.rs"]
 mod private_redial;
 use managed_fixture::{options, TestResult};
@@ -455,14 +457,13 @@ async fn native_tunnel_permissions_negative_probe_and_restart_preserve_owned_dat
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+
     let Some(verysync_sidecar::admin::PreferenceReadback::DeviceDefaults(template_settings)) =
         &template.current
     else {
         panic!("missing DeviceDefaults readback");
     };
-    assert!(template
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&template);
     assert_eq!(template_settings.allow_tunnel, Some(false));
     assert_eq!(template_settings.remote_gui_port, Some(b_addr.port()));
     for (client, peer, addr) in [
@@ -807,6 +808,8 @@ async fn gui_preferences_reload_preserve_credentials_and_control_actual_metrics_
             verysync_sidecar::OperationOptions::new(Duration::from_secs(10)),
         )
         .await?;
+    assert!(matches!(enabled.original, Ok(Some(_))));
+    crate::preferences::assert_completed(&enabled);
     assert!(
         enabled
             .completion()
@@ -847,9 +850,8 @@ async fn gui_preferences_reload_preserve_credentials_and_control_actual_metrics_
             verysync_sidecar::OperationOptions::new(Duration::from_secs(10)),
         )
         .await?;
-    assert!(changed
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    assert!(matches!(changed.original, Ok(Some(_))));
+    crate::preferences::assert_completed(&changed);
     assert_eq!(core.process_id(), pid);
     assert!(!http
         .get(base)
@@ -936,24 +938,24 @@ async fn native_ldap_search_filter_requires_a_matching_directory_entry() -> Test
     let login = GuiLoginOptions::new(core.client().endpoint().clone(), peer.credentials.clone())
         .expected_device_id(identity.clone())
         .request_timeout(Duration::from_secs(3))?;
-    assert!(core
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Ldap(
-                &LdapPatch::default()
-                    .address(peer.address.clone())
-                    .bind_dn("uid=%s,dc=example,dc=test")
-                    .transport(LdapTransport::Plain)
-                    .insecure_skip_verify(false)
-                    .search_base_dn("dc=example,dc=test")
-                    .search_filter("(uid=%s)")
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Ldap(
+                    &LdapPatch::default()
+                        .address(peer.address.clone())
+                        .bind_dn("uid=%s,dc=example,dc=test")
+                        .transport(LdapTransport::Plain)
+                        .insecure_skip_verify(false)
+                        .search_base_dn("dc=example,dc=test")
+                        .search_filter("(uid=%s)"),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
         .await?;
     let session = GuiSession::login(login.clone()).await?;
@@ -967,16 +969,16 @@ async fn native_ldap_search_filter_requires_a_matching_directory_entry() -> Test
     ] {
         core.set_gui_auth_mode(&GuiAuthMode::Static, Duration::from_secs(10))
             .await?;
-        assert!(core
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Ldap(&patch),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &core
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Ldap(&patch),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
             .await?;
         assert_login_denied(
@@ -1046,24 +1048,24 @@ async fn ldap_encrypted_authentication(
     let login = GuiLoginOptions::new(core.client().endpoint().clone(), peer.credentials.clone())
         .expected_device_id(identity.clone())
         .request_timeout(Duration::from_secs(3))?;
-    assert!(core
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Ldap(
-                &LdapPatch::default()
-                    .address(peer.address.clone())
-                    .bind_dn("uid=%s,dc=example,dc=test")
-                    .transport(transport)
-                    .insecure_skip_verify(false)
-                    .search_base_dn("")
-                    .search_filter("")
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Ldap(
+                    &LdapPatch::default()
+                        .address(peer.address.clone())
+                        .bind_dn("uid=%s,dc=example,dc=test")
+                        .transport(transport)
+                        .insecure_skip_verify(false)
+                        .search_base_dn("")
+                        .search_filter(""),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
         .await?;
     assert_login_denied(
@@ -1078,18 +1080,18 @@ async fn ldap_encrypted_authentication(
     assert!(!strict.iter().any(|r| r["operation"] == "bindRequest"));
     core.set_gui_auth_mode(&GuiAuthMode::Static, Duration::from_secs(10))
         .await?;
-    assert!(core
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Ldap(
-                &LdapPatch::default().insecure_skip_verify(true)
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Ldap(
+                    &LdapPatch::default().insecure_skip_verify(true),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
         .await?;
     let session = GuiSession::login(login).await?;
@@ -1167,14 +1169,13 @@ async fn native_ldap_bind_and_authentication_failure_preserve_api_management() -
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+
     let Some(verysync_sidecar::admin::PreferenceReadback::Ldap(configured_settings)) =
         &configured.current
     else {
         panic!("missing Ldap readback");
     };
-    assert!(configured
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&configured);
     assert_eq!(configured_settings.transport, LdapTransport::Plain);
     assert!(!configured_settings.insecure_skip_verify);
     let mode = core

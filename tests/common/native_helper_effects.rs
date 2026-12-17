@@ -447,20 +447,19 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
         .folders()
         .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
         .await?;
-    assert!(b
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                &BandwidthPatch::default()
-                    .max_receive_kib_per_second(1)
-                    .limit_in_lan(true)
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &b.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                    &BandwidthPatch::default()
+                        .max_receive_kib_per_second(1)
+                        .limit_in_lan(true),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     let setup = RawRequest::new(
         RawMethod::Patch,
         ["rest", "config", "folders", bf.configuration.id.as_str()],
@@ -599,18 +598,17 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
         assert!(!format!("{progress:?} {current:?}").contains("sample.bin"));
         // The caller explicitly releases the fixture throttle and independently
         // verifies the file. The progress getter neither starts nor waits for it.
-        assert!(b
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                    &BandwidthPatch::default().max_receive_kib_per_second(0)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &b.client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                        &BandwidthPatch::default().max_receive_kib_per_second(0),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 match std::fs::read(received.join("sample.bin")) {

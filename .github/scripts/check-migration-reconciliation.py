@@ -9,6 +9,8 @@ import subprocess
 import tarfile
 import tempfile
 
+from guide_fences import HISTORY, MIGRATION, discover
+
 PROFILES = {"minimal": "--only-explicit-features", "default": "--default-features",
             "all": "--all-features"}
 
@@ -101,7 +103,10 @@ def mapping(text):
             if not match or not re.fullmatch(r"[ABCD]+", match[3]):
                 raise ValueError(f"invalid migration row {line}")
             previous, target, _, detail = match.groups()
-            action, *members = detail.split()
+            fields, separator, note = detail.partition(" — ")
+            if separator and (fields != "Keep" or not note or "`" in note):
+                raise ValueError(f"invalid migration note {detail}")
+            action, *members = fields.split()
             if action not in {"Keep", "Move", "Borrow", "Rename", "Consolidate", "Members"}:
                 raise ValueError(f"unknown migration action {action}")
             suffixes = [] if action == "Members" else [""]
@@ -140,16 +145,57 @@ def rustdoc(root):
     return surface(json.loads(path.read_text()))
 
 
+def historical_blocks(text):
+    blocks = {tag: [] for tag in sorted(HISTORY)}
+    for _, tag, line, body in discover(Path(MIGRATION + ".md"), text):
+        if tag in blocks:
+            blocks[tag].append((line, body))
+    if not any(blocks.values()):
+        raise ValueError("missing historical Before snippets")
+    return blocks
+
+
+def compile_history(text, baseline, dev_baseline, evidence):
+    blocks = historical_blocks(text)
+    if blocks["text,0.1.2-dev"] and not dev_baseline:
+        raise ValueError("36160dde snippets require --dev-baseline")
+    for tag, examples in blocks.items():
+        if not examples:
+            continue
+        version = tag.removeprefix("text,")
+        source = baseline if version == "0.1.1" else dev_baseline
+        with tempfile.TemporaryDirectory(dir=evidence) as directory:
+            root = unpack(source, Path(directory) / "sdk", version)
+            # Declare an example explicitly because the published manifest disables discovery.
+            with (root / "Cargo.toml").open("a") as manifest:
+                manifest.write('\n[[example]]\nname = "migration_before"\npath = "before.rs"\n')
+            wrappers = ["//! Type-check historical guide fragments.", "fn main() {}"]
+            params = "client: &verysync_sidecar::Client"
+            if version == "0.1.2-dev":
+                wrappers.append("use verysync_sidecar::{GuiSession, ManagedInstance};")
+                params = "login: verysync_sidecar::GuiLoginOptions, settings: verysync_sidecar::ManagedOptions"
+            for line, body in examples:
+                wrappers.append(f"/// Historical example at line {line}.\npub async fn before_{line}({params}) -> Result<(), Box<dyn std::error::Error>> {{\n"
+                                f"{body}\nOk(())\n}}")
+            (root / "before.rs").write_text("\n".join(wrappers))
+            subprocess.run(["cargo", "+1.99.1", "check", "--locked", "--offline",
+                            "--example", "migration_before"], cwd=root, check=True)
+            print(f"{version} expected={len(examples)} executed={len(examples)}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     for name in ("baseline", "candidate", "checker", "guide", "evidence"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--dev-baseline", type=Path)
     args = parser.parse_args()
     checker = args.checker.resolve()
     if subprocess.check_output([checker, "--version"], text=True).strip() != "cargo-semver-checks 0.51.0":
         raise ValueError("expected cargo-semver-checks 0.51.0")
-    table = mapping(args.guide.read_text())
+    guide = args.guide.read_text()
+    table = mapping(guide)
     args.evidence.mkdir(parents=True, exist_ok=True)
+    compile_history(guide, args.baseline, args.dev_baseline, args.evidence.resolve())
     required, targets = set(), set()
     for profile, flag in PROFILES.items():
         with tempfile.TemporaryDirectory(dir=args.evidence.resolve()) as directory:

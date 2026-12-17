@@ -22,6 +22,8 @@ mod local_api_event_contracts;
 mod local_api_write_contracts;
 #[path = "common/local_sync_workflow_contracts.rs"]
 mod local_sync_workflow_contracts;
+#[path = "common/preferences.rs"]
+pub mod preferences;
 const KEY: &str = "synthetic-transport-key";
 const ID: &str = "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA";
 
@@ -1096,14 +1098,14 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
                 verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
             .await?;
+        assert!(matches!(update.original, Ok(Some(_))));
+
         let Some(verysync_sidecar::admin::PreferenceReadback::System(update_settings)) =
             &update.current
         else {
             panic!("missing System readback");
         };
-        assert!(update
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(&update);
         match &update_settings.event_audit_file {
             NativePathSelection::Default => assert!(clear),
             NativePathSelection::Path(path) => {
@@ -1167,14 +1169,14 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
                 verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
             .await?;
+        assert!(matches!(result.original, Ok(Some(_))));
+
         let Some(verysync_sidecar::admin::PreferenceReadback::System(result_settings)) =
             &result.current
         else {
             panic!("missing System readback");
         };
-        assert!(result
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(&result);
         assert_eq!(result_settings.proxy_address(), authority);
         assert_eq!(result_settings.extra["futureSecret"], KEY);
         for debug in [format!("{patch:?}"), format!("{result:?}")] {
@@ -1289,16 +1291,12 @@ identity()]; replies.extend(preference_observation(Reply::json(gui),0,true));rep
             verysync_sidecar::OperationOptions::new(Duration::from_secs(2)),
         )
         .await?;
+    assert!(matches!(update.original, Ok(Some(_))));
+    crate::preferences::assert_completed(&update);
     let Some(verysync_sidecar::admin::PreferenceReadback::Gui(update_settings)) = &update.current
     else {
         panic!("missing Gui readback");
     };
-    assert!(
-        update
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed)
-            && matches!(update.original, Ok(Some(_)))
-    );
     assert!(update_settings.theme() == "private-theme");
     assert!(
         !update_settings.extra.contains_key("apiKey")
@@ -1396,11 +1394,12 @@ Reply::json(
             verysync_sidecar::OperationOptions::new(Duration::from_secs(2)),
         )
         .await?;
+    assert!(matches!(report.original, Ok(Some(_))));
+    assert!(report.current.is_none());
     assert_eq!(
         report.completion(),
         verysync_sidecar::OperationCompletion::Unconfirmed
     );
-    assert!(report.original.is_ok());
     let error = report
         .observation_error
         .expect("invalid readback must retain the cause");
@@ -1454,14 +1453,14 @@ async fn crash_preferences_keep_private_legacy_values_and_only_write_explicit_fi
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+    assert!(matches!(updated.original, Ok(Some(_))));
+
     let Some(verysync_sidecar::admin::PreferenceReadback::CrashReporting(updated_settings)) =
         &updated.current
     else {
         panic!("missing CrashReporting readback");
     };
-    assert!(updated
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&updated);
     assert_eq!(updated_settings.usage_identifier(), KEY);
     assert_eq!(updated_settings.crash_report_url(), endpoint);
     assert_eq!(updated_settings.extra["futureSecret"], KEY);
@@ -1559,14 +1558,14 @@ async fn general_options_preserve_native_integral_and_fractional_disk_values_and
                 verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
             .await?;
+        assert!(matches!(updated.original, Ok(Some(_))));
+
         let Some(verysync_sidecar::admin::PreferenceReadback::General(updated_settings)) =
             &updated.current
         else {
             panic!("missing General readback");
         };
-        assert!(updated
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(&updated);
         assert_eq!(updated_settings.min_home_disk_free, Some(expected));
         assert_eq!(updated_settings.progress_update_interval_seconds, -1);
         assert_eq!(updated_settings.extra["futureSecret"], KEY);
@@ -1661,9 +1660,8 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(updated
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    assert!(matches!(updated.original, Ok(Some(_))));
+    crate::preferences::assert_completed(&updated);
     assert_eq!(
         (match &updated.current {
             Some(verysync_sidecar::admin::PreferenceReadback::Ldap(value)) => value,
@@ -1946,9 +1944,8 @@ generation_status(),generation_status(),Reply::json(serde_json::json!({"configIn
         ),
     )
     .await??;
-    assert!(update
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    assert!(matches!(update.original, Ok(Some(_))));
+    crate::preferences::assert_completed(&update);
     let requests = server.finish().await?;
     assert_eq!(
         requests
@@ -2400,6 +2397,8 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+    assert!(matches!(update.original, Ok(Some(_))));
+    assert!(update.observation_error.is_none());
     assert!(!update
         .completion()
         .eq(&verysync_sidecar::OperationCompletion::Completed));
@@ -2468,11 +2467,12 @@ async fn accepted_default_patch_with_invalid_readback_is_unknown_without_retry()
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+    assert!(matches!(report.original, Ok(Some(_))));
+    assert!(report.current.is_none());
     assert_eq!(
         report.completion(),
         verysync_sidecar::OperationCompletion::Unconfirmed
     );
-    assert!(report.original.is_ok());
     let error = report
         .observation_error
         .expect("invalid readback must retain the cause");
@@ -4274,6 +4274,8 @@ Reply::json(serde_json::json!({"queued":[]}))]);replies}).await?;
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+    assert!(matches!(result.original, Ok(Some(_))));
+    assert!(result.observation_error.is_none());
     assert!(
         !result
             .completion()
@@ -4768,6 +4770,8 @@ generation_status()]);replies})
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+    assert!(matches!(changed.original, Ok(Some(_))));
+    assert!(changed.observation_error.is_none());
     let Some(verysync_sidecar::admin::PreferenceReadback::Transport(changed_settings)) =
         &changed.current
     else {
@@ -4781,7 +4785,7 @@ generation_status()]);replies})
     );
     assert_eq!(changed_settings.extra["futureSecret"], KEY);
     assert!(!format!("{changed:?}").contains(KEY));
-    let error = client
+    let failed = client
         .admin()
         .change_preferences(
             verysync_sidecar::admin::PreferenceChange::RelayServer(
@@ -4789,10 +4793,13 @@ generation_status()]);replies})
             ),
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
-        .await
-        .unwrap()
-        .original
-        .unwrap_err();
+        .await?;
+    assert!(failed.current.is_none() && failed.observation_error.is_some());
+    assert_eq!(
+        failed.completion(),
+        verysync_sidecar::OperationCompletion::Unconfirmed
+    );
+    let error = failed.original.unwrap_err();
     assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
     assert!(!format!("{error:?}").contains(KEY));
     for patch in [
@@ -4854,6 +4861,8 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+    assert!(matches!(report.original, Ok(Some(_))));
+    assert!(report.current.is_none());
     assert!(report.observation_error.is_some());
     assert_eq!(
         report.completion(),
@@ -4939,6 +4948,8 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+    assert!(matches!(result.original, Ok(Some(_))));
+    assert!(result.observation_error.is_none());
     let Some(verysync_sidecar::admin::PreferenceReadback::Network(result_settings)) =
         &result.current
     else {
@@ -4999,7 +5010,14 @@ async fn network_patch_rechecks_identity_and_never_retries_unknown_outcomes() ->
                 verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
             .await?;
+
+        assert!(report.current.is_none());
         if failure == "identity" {
+            assert_eq!(
+                report.completion(),
+                verysync_sidecar::OperationCompletion::GoalNotMet
+            );
+            assert!(report.observation_error.is_none());
             assert!(matches!(
                 report.original,
                 Err(Error::IdentityMismatch { .. })
@@ -5010,12 +5028,15 @@ async fn network_patch_rechecks_identity_and_never_retries_unknown_outcomes() ->
                 verysync_sidecar::OperationCompletion::Unconfirmed
             );
             if failure == "write" {
+                assert!(report.observation_error.is_some());
                 assert!(matches!(
                     report.original,
                     Err(Error::MutationOutcomeUnknown { .. })
                 ));
             } else {
-                assert!(report.original.is_ok() && report.observation_error.is_some());
+                assert!(
+                    matches!(report.original, Ok(Some(_))) && report.observation_error.is_some()
+                );
             }
         }
         assert!(!format!("{report:?}").contains(KEY));

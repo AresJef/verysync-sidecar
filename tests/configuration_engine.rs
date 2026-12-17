@@ -25,6 +25,8 @@ mod managed_fixture;
 #[cfg(target_os = "linux")]
 #[path = "common/ownership_cases.rs"]
 mod ownership_cases;
+#[path = "common/preferences.rs"]
+pub mod preferences;
 #[path = "common/process_priority.rs"]
 mod process_priority;
 use managed_fixture::{options, TestResult};
@@ -422,9 +424,7 @@ async fn native_system_preferences_write_real_event_audit_and_preserve_target_se
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(update
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&update);
     assert!(
         matches!(&(match &update.current { Some(verysync_sidecar::admin::PreferenceReadback::System(value)) => value, _ => panic!("missing System readback") }).event_audit_file,NativePathSelection::Path(path) if path.local_path().is_none()&&path.to_protocol().ok()==audit.to_str())
     );
@@ -507,14 +507,13 @@ async fn native_system_preferences_write_real_event_audit_and_preserve_target_se
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+
     let Some(verysync_sidecar::admin::PreferenceReadback::System(disabled_settings)) =
         &disabled.current
     else {
         panic!("missing System readback");
     };
-    assert!(disabled
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&disabled);
     assert!(matches!(
         disabled_settings.event_audit_file,
         NativePathSelection::Default
@@ -596,14 +595,13 @@ async fn native_crash_preferences_preserve_fixed_usage_fields_and_survive_restar
                 verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
             .await?;
+
         let Some(verysync_sidecar::admin::PreferenceReadback::CrashReporting(changed_settings)) =
             &changed.current
         else {
             panic!("missing CrashReporting readback");
         };
-        assert!(changed
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(&changed);
         assert_eq!(changed_settings.crash_reporting_enabled, enabled);
         assert!(changed_settings.crash_report_url() == url);
         assert_eq!(
@@ -684,9 +682,7 @@ async fn native_general_preferences_preserve_sections_disable_progress_and_chang
                 verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
             .await?;
-        assert!(update
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(&update);
         assert_eq!(
             (match &update.current {
                 Some(verysync_sidecar::admin::PreferenceReadback::General(value)) => value,
@@ -718,6 +714,8 @@ async fn native_general_preferences_preserve_sections_disable_progress_and_chang
             OperationOptions::new(Duration::from_secs(10)),
         )
         .await?;
+    assert!(matches!(report.original, Ok(Some(_))));
+    crate::preferences::assert_completed(&report);
     assert!(
         report.write.dispatched && report.write.response_complete,
         "{report:?}"
@@ -738,6 +736,7 @@ async fn native_general_preferences_preserve_sections_disable_progress_and_chang
             OperationOptions::new(Duration::from_secs(10)),
         )
         .await?;
+    crate::preferences::assert_completed(&unchanged);
     assert!(!unchanged.write.dispatched && unchanged.original?.is_none());
     assert_eq!(unchanged.matching_fields, Some(11));
     let changed = core.client().admin().configuration().await?;
@@ -923,9 +922,7 @@ async fn full_configuration_save_preserves_sections_and_rejects_stale_snapshots(
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(update
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&update);
     assert!(matches!(
         core.client().admin().replace_configuration(&desired).await,
         Err(Error::ConfigurationChanged)
@@ -1157,14 +1154,13 @@ async fn defaults_are_inherited_only_by_new_objects_and_survive_normal_restart()
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+
     let Some(verysync_sidecar::admin::PreferenceReadback::FolderDefaults(changed_settings)) =
         &changed.current
     else {
         panic!("missing FolderDefaults readback");
     };
-    assert!(changed
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&changed);
     assert_eq!(changed_settings.label, "synthetic inherited label");
     assert_eq!(changed_settings.rescan_interval_seconds, 313);
     for (key, value) in &original_folder.extra {
@@ -1186,9 +1182,7 @@ async fn defaults_are_inherited_only_by_new_objects_and_survive_normal_restart()
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(changed
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&changed);
     assert!(
         (match &changed.current {
             Some(verysync_sidecar::admin::PreferenceReadback::DeviceDefaults(value)) => value,
@@ -1220,26 +1214,30 @@ async fn defaults_are_inherited_only_by_new_objects_and_survive_normal_restart()
     assert!(device.configuration.paused);
     assert_eq!(device.configuration.name, "synthetic inherited peer");
     assert_eq!(device.configuration.compression, DeviceCompression::Never);
-    core.client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::FolderDefaults(
-                &FolderDefaultsPatch::default().label("future folders only"),
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-        )
-        .await?
-        .original?;
-    core.client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::DeviceDefaults(
-                &DevicePatch::default().name("future peers only"),
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-        )
-        .await?
-        .original?;
+    crate::preferences::assert_completed(
+        &core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::FolderDefaults(
+                    &FolderDefaultsPatch::default().label("future folders only"),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
+    crate::preferences::assert_completed(
+        &core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::DeviceDefaults(
+                    &DevicePatch::default().name("future peers only"),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     assert_eq!(
         core.client().folders().get(&id).await?.label,
         "synthetic inherited label"
@@ -1406,16 +1404,17 @@ async fn native_socks5_proxy_authentication_transfer_and_explicit_disable_preser
             vec!["dynamic".into()],
         ),
     ] {
-        client
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Network(
-                    &NetworkPatch::default().reconnection_interval_seconds(5),
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-            )
-            .await?
-            .original?;
+        crate::preferences::assert_completed(
+            &client
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Network(
+                        &NetworkPatch::default().reconnection_interval_seconds(5),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         client
             .devices()
             .create(
@@ -1436,16 +1435,15 @@ async fn native_socks5_proxy_authentication_transfer_and_explicit_disable_preser
         .proxy_enabled(true)
         .proxy_address(peer.authority("wrong-private-password"));
     assert!(!format!("{wrong:?}").contains("wrong-private-password"));
-    assert!(a
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::System(&wrong),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &a.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::System(&wrong),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     a.restart(
         None,
         verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
@@ -1483,9 +1481,7 @@ async fn native_socks5_proxy_authentication_transfer_and_explicit_disable_preser
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(change
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&change);
     assert!(!format!("{change:?}").contains("private%40token"));
     a.restart(
         None,
@@ -1535,20 +1531,19 @@ async fn native_socks5_proxy_authentication_transfer_and_explicit_disable_preser
     assert_eq!(a.client().instance().device_id, aid);
     assert_eq!(b.client().instance().device_id, bid);
     let before_disable = peer.counts();
-    assert!(a
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::System(
-                &SystemPreferencesPatch::default()
-                    .proxy_enabled(false)
-                    .proxy_address("")
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &a.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::System(
+                    &SystemPreferencesPatch::default()
+                        .proxy_enabled(false)
+                        .proxy_address(""),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     let exit = a
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
@@ -1673,28 +1668,29 @@ async fn native_remote_device_name_policy_uses_global_selection_and_preserves_re
     })
     .await??;
     for client in [a.client(), b.client()] {
-        assert!(client
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::General(
-                    &GeneralOptionsPatch::default().overwrite_remote_device_names_on_connect(false)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
-        assert!(client
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Network(
-                    &NetworkPatch::default().reconnection_interval_seconds(5)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &client
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
+                        &GeneralOptionsPatch::default()
+                            .overwrite_remote_device_names_on_connect(false),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
+        crate::preferences::assert_completed(
+            &client
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Network(
+                        &NetworkPatch::default().reconnection_interval_seconds(5),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
     }
     a.client()
         .devices()
@@ -1794,19 +1790,18 @@ async fn native_remote_device_name_policy_uses_global_selection_and_preserves_re
                 .await?
                 .requested_fields_match
         );
-        assert!(a
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::General(
-                    &GeneralOptionsPatch::default()
-                        .overwrite_remote_device_names_on_connect(global)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &a.client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
+                        &GeneralOptionsPatch::default()
+                            .overwrite_remote_device_names_on_connect(global),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         a.restart(
             None,
             verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
@@ -1910,18 +1905,18 @@ async fn native_home_free_threshold_blocks_index_updates_and_explicit_reset_reco
     let id = core.client().instance().device_id.clone();
     let low = DiskFreeRequirement::new(0.0, DiskSpaceUnit::Percent)?;
     let high = DiskFreeRequirement::new(100.0, DiskSpaceUnit::Percent)?;
-    assert!(core
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::General(
-                &GeneralOptionsPatch::default().min_home_disk_free(low.clone())
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
+                    &GeneralOptionsPatch::default().min_home_disk_free(low.clone()),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     let folder = FolderId::parse("native-home-free-space")?;
     core.client()
         .folders()
@@ -1933,18 +1928,18 @@ async fn native_home_free_threshold_blocks_index_updates_and_explicit_reset_reco
     core.client().folders().request_scan(&folder).await?;
     home_policy_index_ready(core.client(), &folder, 1).await?;
     let before = core.client().admin().configuration().await?;
-    assert!(core
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::General(
-                &GeneralOptionsPatch::default().min_home_disk_free(high.clone())
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
+                    &GeneralOptionsPatch::default().min_home_disk_free(high.clone()),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     assert!(
         core.client()
             .admin()
@@ -1985,18 +1980,18 @@ async fn native_home_free_threshold_blocks_index_updates_and_explicit_reset_reco
         std::fs::read(root.join("sentinel"))?,
         b"unrelated disk-policy bytes"
     );
-    assert!(core
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::General(
-                &GeneralOptionsPatch::default().min_home_disk_free(low.clone())
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
+                    &GeneralOptionsPatch::default().min_home_disk_free(low.clone()),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     core.client().folders().request_scan(&folder).await?;
     home_policy_index_ready(core.client(), &folder, 2).await?;
     assert!(
@@ -2097,18 +2092,18 @@ async fn native_temporary_retention_scans_expire_only_aged_native_inputs_and_sur
     }
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     let identity = core.client().instance().device_id.clone();
-    assert!(core
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::General(
-                &GeneralOptionsPatch::default().keep_temporaries_hours(4)
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
+                    &GeneralOptionsPatch::default().keep_temporaries_hours(4),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     let folder = FolderId::parse("native-temporary-retention")?;
     core.client()
         .folders()
@@ -2146,18 +2141,18 @@ async fn native_temporary_retention_scans_expire_only_aged_native_inputs_and_sur
         Err(Error::Http{response}) if response.status()==404)
     );
     let before = core.client().admin().configuration().await?;
-    assert!(core
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::General(
-                &GeneralOptionsPatch::default().keep_temporaries_hours(1)
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
+                    &GeneralOptionsPatch::default().keep_temporaries_hours(1),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     core.client().folders().request_scan(&folder).await?;
     home_policy_index_ready(core.client(), &folder, 1).await?;
     assert!(

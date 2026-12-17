@@ -160,16 +160,17 @@ async fn native_dial_concurrency_limits_one_device_pending_targets_and_recovers_
         .await?
         .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
-    a.client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Network(
-                &NetworkPatch::default().reconnection_interval_seconds(5),
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-        )
-        .await?
-        .original?;
+    crate::preferences::assert_completed(
+        &a.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
+                    &NetworkPatch::default().reconnection_interval_seconds(5),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     a.client()
         .devices()
         .create(
@@ -204,18 +205,17 @@ async fn native_dial_concurrency_limits_one_device_pending_targets_and_recovers_
                 .await?
                 .requested_fields_match
         );
-        assert!(a
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::General(
-                    &GeneralOptionsPatch::default().max_dial_concurrent(limit)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &a.client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
+                        &GeneralOptionsPatch::default().max_dial_concurrent(limit),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         a.restart(
             None,
             verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),

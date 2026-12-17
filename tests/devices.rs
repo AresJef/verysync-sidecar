@@ -3,6 +3,8 @@
 mod device_removal_diagnostic;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/preferences.rs"]
+pub mod preferences;
 #[path = "common/private_redial.rs"]
 mod private_redial;
 use managed_fixture::{options, TestResult};

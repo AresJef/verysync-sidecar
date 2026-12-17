@@ -44,30 +44,32 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
                 && !transport.udp_enabled
                 && !transport.relays_enabled
         );
-        assert!(core
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::General(
-                    &GeneralOptionsPatch::default()
-                        .overwrite_remote_device_names_on_connect(false)
-                        .disable_system_sleep_on_sync(false)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
-        core.client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Network(
-                    &NetworkPatch::default().reconnection_interval_seconds(5),
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-            )
-            .await?
-            .original?;
+        crate::preferences::assert_completed(
+            &core
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
+                        &GeneralOptionsPatch::default()
+                            .overwrite_remote_device_names_on_connect(false)
+                            .disable_system_sleep_on_sync(false),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
+        crate::preferences::assert_completed(
+            &core
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Network(
+                        &NetworkPatch::default().reconnection_interval_seconds(5),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
     }
     let address = super::configuration_policy_listener(&b).await?;
     for (client, peer, addresses) in [
@@ -87,20 +89,19 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
             )
             .await?;
     }
-    assert!(b
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                &BandwidthPatch::default()
-                    .max_receive_kib_per_second(256)
-                    .limit_in_lan(true)
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &b.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                    &BandwidthPatch::default()
+                        .max_receive_kib_per_second(256)
+                        .limit_in_lan(true),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     let keys = a.client().folders().generate_share().await?;
     let rw = a
         .client()
@@ -151,18 +152,17 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
                 .await?
                 .requested_fields_match
         );
-        assert!(b
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::General(
-                    &GeneralOptionsPatch::default().progress_update_interval_seconds(selected)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &b.client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
+                        &GeneralOptionsPatch::default().progress_update_interval_seconds(selected),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         b.restart(
             None,
             verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),

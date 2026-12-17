@@ -117,26 +117,23 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(configured
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&configured);
     let folder = &bf.configuration.id;
     let mut payloads = Vec::new();
     let mut observations = Vec::new();
     for case in 0..2u64 {
         if case == 1 {
-            assert!(b
-                .client()
-                .admin()
-                .change_preferences(
-                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                        &BandwidthPatch::default().limit_in_lan(true)
-                    ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-                )
-                .await?
-                .completion()
-                .eq(&verysync_sidecar::OperationCompletion::Completed));
+            crate::preferences::assert_completed(
+                &b.client()
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                            &BandwidthPatch::default().limit_in_lan(true),
+                        ),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await?,
+            );
         }
         let config = b.client().network().bandwidth_configuration().await?;
         assert_eq!(config.max_receive_kib_per_second, 64);
@@ -206,18 +203,17 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
                 .is_some_and(|n| n > 0));
             observations.push(json!({"lan_included":true,"before":before,"after":after,"delta":delta,"elapsed_ns":elapsed.as_nanos(),"upper_bytes":upper,"same_connection_epoch":true,"nonempty_need":true}));
             // Keep the numeric limit unchanged; only exempt this local connection.
-            assert!(b
-                .client()
-                .admin()
-                .change_preferences(
-                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                        &BandwidthPatch::default().limit_in_lan(false)
-                    ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-                )
-                .await?
-                .completion()
-                .eq(&verysync_sidecar::OperationCompletion::Completed));
+            crate::preferences::assert_completed(
+                &b.client()
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                            &BandwidthPatch::default().limit_in_lan(false),
+                        ),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await?,
+            );
             assert_eq!(
                 b.client()
                     .network()

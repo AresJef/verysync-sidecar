@@ -65,9 +65,8 @@ async fn incoming_request_budgets_patch_and_snapshot_edits_preserve_signed_value
                 verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
             .await?;
-        assert!(update
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        assert!(matches!(update.original, Ok(Some(_))));
+        crate::preferences::assert_completed(&update);
         assert_eq!(
             (match &update.current {
                 Some(verysync_sidecar::admin::PreferenceReadback::General(value)) => value,

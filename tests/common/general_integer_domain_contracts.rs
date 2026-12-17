@@ -89,9 +89,8 @@ async fn general_integer_domains_keep_exact_signed_patch_and_snapshot_fields() -
                 verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
             .await?;
-        assert!(update
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        assert!(matches!(update.original, Ok(Some(_))));
+        crate::preferences::assert_completed(&update);
         let mut snapshot = client.admin().configuration().await?;
         snapshot.set_general_options(&patch)?;
         for (name, value) in &expected {

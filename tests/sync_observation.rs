@@ -3,6 +3,8 @@
 mod lan_bandwidth_cases;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/preferences.rs"]
+pub mod preferences;
 #[path = "common/private_redial.rs"]
 mod private_redial;
 #[path = "common/shutdown_diagnostic.rs"]
@@ -1153,20 +1155,19 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         assert!(changed.requested_order_match && changed.configuration.pull_order == order);
         assert_eq!(changed.configuration.extra["antsPullerEnabled"], false);
     }
-    assert!(b
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                &BandwidthPatch::default()
-                    .max_receive_kib_per_second(0)
-                    .limit_in_lan(false)
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &b.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                    &BandwidthPatch::default()
+                        .max_receive_kib_per_second(0)
+                        .limit_in_lan(false),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     for (client, folder, peer, address) in [
         (a.client(), &af.configuration.id, &b_id, b_address),
         (b.client(), &bf.configuration.id, &a_id, a_address),
@@ -1224,20 +1225,19 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         normal_rate_readiness_received = true;
         stage = "priority-throttle-and-write";
         preparation_stage(stage, async {
-            assert!(b
-                .client()
-                .admin()
-                .change_preferences(
-                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                        &BandwidthPatch::default()
-                            .max_receive_kib_per_second(1)
-                            .limit_in_lan(true)
-                    ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-                )
-                .await?
-                .completion()
-                .eq(&verysync_sidecar::OperationCompletion::Completed));
+            crate::preferences::assert_completed(
+                &b.client()
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                            &BandwidthPatch::default()
+                                .max_receive_kib_per_second(1)
+                                .limit_in_lan(true),
+                        ),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await?,
+            );
             let limit = b.client().network().network_configuration().await?;
             assert_eq!(limit.extra["maxRecvKbps"], 1);
             assert_eq!(limit.extra["limitBandwidthInLan"], true);
@@ -1401,18 +1401,17 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
             .await,
         Err(Error::InvalidPath { .. })
     ));
-    assert!(b
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                &BandwidthPatch::default().max_receive_kib_per_second(0)
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &b.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                    &BandwidthPatch::default().max_receive_kib_per_second(0),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     tokio::time::timeout(Duration::from_secs(40), async {
         loop {
             let status = b.client().folders().status(folder).await?;
@@ -1511,20 +1510,20 @@ async fn clear_bandwidth(a: &ManagedInstance, b: &ManagedInstance) -> TestResult
         (a.client(), &b.client().instance().device_id),
         (b.client(), &a.client().instance().device_id),
     ] {
-        assert!(client
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                    &BandwidthPatch::default()
-                        .max_send_kib_per_second(0)
-                        .max_receive_kib_per_second(0)
-                        .limit_in_lan(true)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &client
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                        &BandwidthPatch::default()
+                            .max_send_kib_per_second(0)
+                            .max_receive_kib_per_second(0)
+                            .limit_in_lan(true),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         assert!(
             client
                 .devices()
@@ -1656,30 +1655,28 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
     for case in 0..4u64 {
         clear_bandwidth(&a, &b).await?;
         match case {
-            0 => assert!(a
-                .client()
-                .admin()
-                .change_preferences(
-                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                        &BandwidthPatch::default().max_send_kib_per_second(64)
-                    ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-                )
-                .await?
-                .completion()
-                .eq(&verysync_sidecar::OperationCompletion::Completed)),
-            1 => assert!(b
-                .client()
-                .admin()
-                .change_preferences(
-                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                        &BandwidthPatch::default().max_receive_kib_per_second(64)
-                    ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-                )
-                .await?
-                .completion()
-                .eq(&verysync_sidecar::OperationCompletion::Completed)),
+            0 => crate::preferences::assert_completed(
+                &a.client()
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                            &BandwidthPatch::default().max_send_kib_per_second(64),
+                        ),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await?,
+            ),
+            1 => crate::preferences::assert_completed(
+                &b.client()
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                            &BandwidthPatch::default().max_receive_kib_per_second(64),
+                        ),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await?,
+            ),
             2 => assert!(
                 a.client()
                     .devices()

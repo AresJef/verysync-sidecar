@@ -77,26 +77,28 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
     let mut b = ManagedInstance::start(options(&root.join("b"))?).await?;
     record_phase("receiver-ready", None);
     let bid = b.client().instance().device_id.clone();
-    b.client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Network(
-                &NetworkPatch::default().reconnection_interval_seconds(5),
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-        )
-        .await?
-        .original?;
-    b.client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::General(
-                &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-        )
-        .await?
-        .original?;
+    crate::preferences::assert_completed(
+        &b.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
+                    &NetworkPatch::default().reconnection_interval_seconds(5),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
+    crate::preferences::assert_completed(
+        &b.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
+                    &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     let address = super::configuration_policy_listener(&b).await?;
     let mut pairs = Vec::new();
     for index in 0..2 {
@@ -107,26 +109,28 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
         record_phase("sender-ready", Some(index));
         let aid = a.client().instance().device_id.clone();
         assert_ne!(aid, bid);
-        a.client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Network(
-                    &NetworkPatch::default().reconnection_interval_seconds(5),
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-            )
-            .await?
-            .original?;
-        a.client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::General(
-                    &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-            )
-            .await?
-            .original?;
+        crate::preferences::assert_completed(
+            &a.client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Network(
+                        &NetworkPatch::default().reconnection_interval_seconds(5),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
+        crate::preferences::assert_completed(
+            &a.client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
+                        &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         for (client, peer, addresses) in [
             (a.client(), &bid, vec![format!("tcp://{address}")]),
             (b.client(), &aid, vec!["dynamic".into()]),
@@ -146,20 +150,19 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                 )
                 .await?;
         }
-        assert!(a
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                    &BandwidthPatch::default()
-                        .max_send_kib_per_second(1024)
-                        .limit_in_lan(true)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &a.client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                        &BandwidthPatch::default()
+                            .max_send_kib_per_second(1024)
+                            .limit_in_lan(true),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         let source = root.join(format!("source-{index}"));
         let received = root.join(format!("received-{index}"));
         std::fs::create_dir(&source)?;
@@ -239,18 +242,17 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                     .requested_fields_match
             );
         }
-        assert!(b
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::General(
-                    &GeneralOptionsPatch::default().max_folder_concurrency(limit)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &b.client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
+                        &GeneralOptionsPatch::default().max_folder_concurrency(limit),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         b.restart(
             None,
             verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),

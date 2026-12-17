@@ -67,14 +67,14 @@ async fn folder_template_settings_share_scan_validation_and_keep_absence_and_pri
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+    assert!(matches!(update.original, Ok(Some(_))));
+
     let Some(verysync_sidecar::admin::PreferenceReadback::FolderDefaults(update_settings)) =
         &update.current
     else {
         panic!("missing FolderDefaults readback");
     };
-    assert!(update
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&update);
     assert_eq!(
         update_settings.scan_configuration()?.watcher_delay_seconds,
         0.5

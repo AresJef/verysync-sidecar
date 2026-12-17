@@ -335,16 +335,17 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
     let aid = a.client().instance().device_id.clone();
     let bid = b.client().instance().device_id.clone();
     for client in [a.client(), b.client()] {
-        client
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Network(
-                    &NetworkPatch::default().reconnection_interval_seconds(5),
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-            )
-            .await?
-            .original?;
+        crate::preferences::assert_completed(
+            &client
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Network(
+                        &NetworkPatch::default().reconnection_interval_seconds(5),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
     }
     let address = super::configuration_policy_listener(&b).await?;
     for (client, id, addresses) in [
@@ -366,18 +367,19 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
             )
             .await?;
     }
-    a.client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                &BandwidthPatch::default()
-                    .max_send_kib_per_second(1024)
-                    .limit_in_lan(true),
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-        )
-        .await?
-        .original?;
+    crate::preferences::assert_completed(
+        &a.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                    &BandwidthPatch::default()
+                        .max_send_kib_per_second(1024)
+                        .limit_in_lan(true),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     let keys = a.client().folders().generate_share().await?;
     let rw = a
         .client()
@@ -428,17 +430,17 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
     let mut samples: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for (index, enabled) in [false, true, false].into_iter().enumerate() {
         for client in [a.client(), b.client()] {
-            assert!(client
-                .admin()
-                .change_preferences(
-                    verysync_sidecar::admin::PreferenceChange::General(
-                        &GeneralOptionsPatch::default().disable_system_sleep_on_sync(enabled)
-                    ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-                )
-                .await?
-                .completion()
-                .eq(&verysync_sidecar::OperationCompletion::Completed));
+            crate::preferences::assert_completed(
+                &client
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::General(
+                            &GeneralOptionsPatch::default().disable_system_sleep_on_sync(enabled),
+                        ),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await?,
+            );
         }
         b.restart(
             None,
@@ -620,18 +622,20 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
             let images = sleep_role_images(&a, &b)?;
             trace.phase("retained-after-original-150s-idle-window");
             for core in [&a, &b] {
-                assert!(core
-                    .client()
-                    .admin()
-                    .change_preferences(
-                        verysync_sidecar::admin::PreferenceChange::General(
-                            &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false)
-                        ),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-                    )
-                    .await?
-                    .completion()
-                    .eq(&verysync_sidecar::OperationCompletion::Completed));
+                crate::preferences::assert_completed(
+                    &core
+                        .client()
+                        .admin()
+                        .change_preferences(
+                            verysync_sidecar::admin::PreferenceChange::General(
+                                &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
+                            ),
+                            verysync_sidecar::OperationOptions::new(
+                                std::time::Duration::from_secs(30),
+                            ),
+                        )
+                        .await?,
+                );
             }
             for core in [&mut a, &mut b] {
                 let exit = core

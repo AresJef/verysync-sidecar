@@ -73,6 +73,8 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
                 .await;
             if matches!(shape, "private-type" | "negative") {
                 let report = result?;
+                assert!(matches!(report.original, Ok(Some(_))));
+                assert!(report.current.is_none());
                 assert_eq!(
                     report.completion(),
                     verysync_sidecar::OperationCompletion::Unconfirmed
@@ -81,6 +83,8 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
                 assert!(!format!("{error:?}").contains(KEY));
             } else {
                 let update = result?;
+                assert!(matches!(update.original, Ok(Some(_))));
+                assert!(update.observation_error.is_none());
                 assert_eq!(
                     update
                         .completion()
@@ -156,14 +160,14 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
                 verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
             .await?;
+        assert!(matches!(update.original, Ok(Some(_))));
+
         let Some(verysync_sidecar::admin::PreferenceReadback::Network(update_settings)) =
             &update.current
         else {
             panic!("missing Network readback");
         };
-        assert!(update
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(&update);
         assert_eq!(update_settings.connection_limit_max, Some(0));
         assert_eq!(update_settings.connection_limit_enough, Some(0));
         let requests = server.finish().await?;

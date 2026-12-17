@@ -120,6 +120,7 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+
     let Some(verysync_sidecar::admin::PreferenceReadback::FolderDefaults(updated_settings)) =
         &updated.current
     else {
@@ -144,9 +145,7 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
             );
         }
     }
-    assert!(updated
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&updated);
     assert_eq!(
         updated_settings.scan_configuration()?.watcher_delay_seconds,
         0.5

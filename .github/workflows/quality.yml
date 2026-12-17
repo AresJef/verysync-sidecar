@@ -37,7 +37,7 @@ jobs:
       - run: cargo +1.99.1 clippy --all-targets --all-features --locked -- -D warnings
       - run: cargo +1.99.1 doc --no-deps --all-features --locked
       - run: cargo +1.99.1 test --doc --features download --locked
-      - run: python3 -B .github/scripts/check-doc-snippets.py --toolchain 1.99.1
+      - run: python3 -B -S .github/scripts/check-doc-snippets.py --toolchain 1.99.1
       - name: Audit locked dependencies against current RustSec advisories
         run: python3 scripts/run-dependency-audit.py --toolchain 1.99.1
 
@@ -58,4 +58,4 @@ jobs:
       - run: cargo +1.89.0 test --no-default-features --lib --test client_contract --test transport_contract --test managed_contract --test events_contract --test devices_contract --test invitations_contract --test network_contract --test sync_observation_contract --test releases --test control_fault_fixture --test control_observation_contract --test control_preview_contract --test control_preflight_contract --test upgrade_receipt_contract --test delivery_constructor_allocations --locked
       - run: cargo +1.89.0 test --features download --lib --test download --test cache --locked
       - run: cargo +1.89.0 test --doc --features download --locked
-      - run: python3 -B .github/scripts/check-doc-snippets.py --toolchain 1.89.0
+      - run: python3 -B -S .github/scripts/check-doc-snippets.py --toolchain 1.89.0

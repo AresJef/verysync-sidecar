@@ -85,18 +85,18 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
         .block_pull_order(BlockPullOrder::InOrder)
         .copy_range_method(CopyRangeMethod::All)
         .extended_attribute_filter(filter.clone());
-    assert!(core
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::FolderDefaults(
-                &FolderDefaultsPatch::default().advanced_configuration(patch)?
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::FolderDefaults(
+                    &FolderDefaultsPatch::default().advanced_configuration(patch)?,
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     assert_eq!(
         core.client()
             .folders()

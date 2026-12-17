@@ -3,6 +3,8 @@
 mod introducer_cases;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/preferences.rs"]
+pub mod preferences;
 #[path = "common/private_redial.rs"]
 mod private_redial;
 #[path = "common/three_node_diagnostic.rs"]
@@ -628,16 +630,17 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
         false,
     )
     .await?;
-    c.client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Network(
-                &NetworkPatch::default().reconnection_interval_seconds(1),
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-        )
-        .await?
-        .original?;
+    crate::preferences::assert_completed(
+        &c.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
+                    &NetworkPatch::default().reconnection_interval_seconds(1),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     c.client()
         .folders()
         .set_paused(&cf.configuration.id, false)

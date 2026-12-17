@@ -35,18 +35,19 @@ async fn native_signed_incoming_request_budgets_survive_restart_and_real_transfe
     // Freeze names before connecting; native adoption must not mutate the
     // unrelated-device protection baseline during these budget checks.
     for core in [&a, &b] {
-        assert!(core
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::General(
-                    &GeneralOptionsPatch::default().overwrite_remote_device_names_on_connect(false)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &core
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
+                        &GeneralOptionsPatch::default()
+                            .overwrite_remote_device_names_on_connect(false),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
     }
     let aid = a.client().instance().device_id.clone();
     let bid = b.client().instance().device_id.clone();
@@ -125,16 +126,15 @@ async fn native_signed_incoming_request_budgets_survive_restart_and_real_transfe
                     .requested_fields_match
             );
         } else {
-            assert!(a
-                .client()
-                .admin()
-                .change_preferences(
-                    verysync_sidecar::admin::PreferenceChange::General(&patch),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-                )
-                .await?
-                .completion()
-                .eq(&verysync_sidecar::OperationCompletion::Completed));
+            crate::preferences::assert_completed(
+                &a.client()
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::General(&patch),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await?,
+            );
         }
         assert_eq!(
             a.client()

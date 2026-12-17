@@ -3,55 +3,29 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
+import posixpath
 import re
 import subprocess
 import tempfile
 
+from guide_fences import FORMER, HISTORY, MIGRATION, RUST, discover
+from release_domains import CLOSE, literal, tokens
+
+
 ROOT = Path(__file__).resolve().parents[2]
-FORMER = set("""
-getting-started first-success operation-results reopen-receipts operation-diagnostics
-managed-instances events long-running-operations sharing devices invitations network
-transports relay sync-observation scan-control ignore-patterns scheduling selective-sync
-recovery three-node-relay program-sources program-preparation program-cache
-program-upgrades file-resources file-transfers file-history configuration
-management-authentication official-accounts licenses remote-management
-management-transport gui-listener control-observation control-preview control-preflight
-target-directories native-helpers native-hardware native-gui-resources
-""".split())
-MIGRATION = "migration-0.1-to-0.2"
-OTHER = {"sh", "toml", "text", "console", "json"}
-RUST = {"rust", "rust,no_run", "no_run", "rust,compile_fail", "compile_fail"}
 
 
-def discover(path, text):
-    group = "other"
-    if path.stem in FORMER:
-        group = "former"
-    elif path.stem == MIGRATION:
-        group = "migration"
-    fence = None
-    for number, line in enumerate(text.splitlines(), 1):
-        match = re.fullmatch(r"\s*(`{3,}|~{3,})(.*)", line)
-        if not match:
-            if fence:
-                body.append(line)
+def check_embeds(source):
+    items = list(tokens(source))
+    for index, item in enumerate(items):
+        if item != "include_str" or items[index + 1:index + 2] != ["!"]:
             continue
-        marker, tag = match.groups()
-        tag = tag.strip()
-        if fence:
-            if marker != fence or tag:
-                raise ValueError(f"{path}:{number} mismatched fence")
-            if language in RUST or language == "text,0.1":
-                if not any(line.strip() for line in body):
-                    raise ValueError(f"{path}:{start} empty block")
-                yield group, language, start, "\n".join(body)
-            fence = None
-        else:
-            if tag not in RUST | OTHER and not (tag == "text,0.1" and group == "migration"):
-                raise ValueError(f"{path}:{number} unrecognized fence {tag!r}")
-            fence, language, start, body = marker, tag, number, []
-    if fence:
-        raise ValueError(f"{path}:{start} unclosed fence")
+        args = items[index + 2:index + 5]
+        if len(args) != 3 or CLOSE.get(args[0]) != args[2]:
+            raise ValueError("include_str! requires a single literal")
+        path = posixpath.normpath(literal(args[1]))
+        if "/docs/public/" in "/" + path:
+            raise ValueError("public guides must remain external")
 
 
 def verify(output, expected):
@@ -71,8 +45,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--toolchain", required=True)
     tool = "+" + parser.parse_args().toolchain
-    if re.search(r'include_str\s*!\s*\([^)]*docs/public/', (ROOT / "src/lib.rs").read_text()):
-        raise ValueError("public guides must remain external")
+    check_embeds((ROOT / "src/lib.rs").read_text())
     counts = {group: Counter() for group in ("former", "other", "migration")}
     blocks = []
     guides = sorted((ROOT / "docs/public").glob("*.md"))
@@ -81,7 +54,7 @@ def main():
     for path in guides:
         for group, tag, line, body in discover(path, path.read_text()):
             counts[group][tag] += 1
-            if tag == "text,0.1":
+            if tag in HISTORY:
                 continue
             if 'cfg(feature = "download")' in body:
                 counts[group]["download_subset"] += 1
@@ -91,7 +64,7 @@ def main():
             group.setdefault(tag, 0)
         group["rust_total"] = sum(group[tag] for tag in RUST)
     print(json.dumps(counts, sort_keys=True), flush=True)
-    if not counts["migration"]["text,0.1"]:
+    if not all(counts["migration"][tag] for tag in HISTORY):
         raise ValueError("missing historical examples")
     for group, minimum in (("former", 77), ("other", 4), ("migration", 2)):
         if counts[group]["rust_total"] < minimum:
@@ -113,6 +86,7 @@ def main():
         for name in ("verysync_sidecar", "tokio", "serde_json", "url", "sha2"):
             command.extend(["--extern", f"{name}={libraries[name]}"])
         run_tests(command, work, len(blocks))
+        print(f"0.2.0 expected={len(blocks)} executed={len(blocks)}")
 
 
 if __name__ == "__main__":

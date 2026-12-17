@@ -195,31 +195,33 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
     let aid = a.client().instance().device_id.clone();
     let bid = b.client().instance().device_id.clone();
     for core in [&a, &b] {
-        assert!(core
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::General(
-                    &GeneralOptionsPatch::default()
-                        .overwrite_remote_device_names_on_connect(false)
-                        .disable_system_sleep_on_sync(false)
-                        .progress_update_interval_seconds(1)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
-        core.client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Network(
-                    &NetworkPatch::default().reconnection_interval_seconds(5),
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-            )
-            .await?
-            .original?;
+        crate::preferences::assert_completed(
+            &core
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
+                        &GeneralOptionsPatch::default()
+                            .overwrite_remote_device_names_on_connect(false)
+                            .disable_system_sleep_on_sync(false)
+                            .progress_update_interval_seconds(1),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
+        crate::preferences::assert_completed(
+            &core
+                .client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Network(
+                        &NetworkPatch::default().reconnection_interval_seconds(5),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
     }
     let address = super::configuration_policy_listener(&b).await?;
     for (client, peer, addresses) in [
@@ -299,20 +301,19 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
     })
     .await?;
     super::name_policy_connection_pair(&a, &b, true).await?;
-    assert!(a
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                &BandwidthPatch::default()
-                    .max_send_kib_per_second(256)
-                    .limit_in_lan(true)
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &a.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                    &BandwidthPatch::default()
+                        .max_send_kib_per_second(256)
+                        .limit_in_lan(true),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     let before_a = a.client().admin().configuration().await?;
     let before_b = b.client().admin().configuration().await?;
     let protected = ["key.pem", "cert.pem"];
@@ -342,18 +343,17 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
                 .await?
                 .requested_fields_match
         );
-        assert!(b
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::General(
-                    &GeneralOptionsPatch::default().temp_index_min_blocks(selected)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &b.client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
+                        &GeneralOptionsPatch::default().temp_index_min_blocks(selected),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         b.restart(
             None,
             verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),

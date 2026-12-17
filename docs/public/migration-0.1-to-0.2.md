@@ -17,9 +17,9 @@ under host control. The validated engine remains v2.33.2.
 
 ## Move imports and borrow a domain
 
-Before (0.1)
+Before (published 0.1.1)
 
-```text,0.1
+```text,0.1.1
 use verysync_sidecar::{Client, FolderConfig, GuiSession};
 let folders = client.folders().await?;
 ```
@@ -65,9 +65,9 @@ alone sends no request. LocalApiClient retains its own protocol methods.
 
 ## Preserve the evidence
 
-Before (0.1 development)
+Before (0.1.2 development at 36160dde)
 
-```text,0.1
+```text,0.1.2-dev
 let session = GuiSession::login_with_outcome(login).await?;
 let owner = ManagedInstance::start_detailed(settings).await?;
 ```
@@ -791,19 +791,19 @@ the owners themselves. A members-only row maps just those members.
 | `ManagedInstance::request_native_browser` | `ManagedInstance::request_native_browser` | ABCD | Keep |
 | `ManagedInstance::request_native_file_watch_limit` | `ManagedInstance::request_native_file_watch_limit` | ABCD | Keep |
 | `ManagedInstance::require_control_generation` | `ManagedInstance::require_control_generation` | CD | Keep |
-| `ManagedInstance::restart` | `ManagedInstance::restart` | ABCD | Keep |
+| `ManagedInstance::restart` | `ManagedInstance::restart` | ABCD | Keep — Pass None to reuse the program or Some(LocalProgram) to replace it, then OperationOptions. Check shutdown, startup_error and transition. |
 | `ManagedInstance::restart_and_verify` | `ManagedInstance::restart` | D | Consolidate |
 | `ManagedInstance::restart_with_program` | `ManagedInstance::restart` | ABCD | Consolidate |
 | `ManagedInstance::restart_with_program_and_verify` | `ManagedInstance::restart` | D | Consolidate |
 | `ManagedInstance::rotate_api_key` | `ManagedInstance::rotate_api_key` | ABCD | Keep |
-| `ManagedInstance::run_cli_upgrade` | `ManagedInstance::run_cli_upgrade` | ABCD | Keep |
+| `ManagedInstance::run_cli_upgrade` | `ManagedInstance::run_cli_upgrade` | ABCD | Keep — Pass the command, None or Some(&OfficialProgram) for the target, and a Duration timeout. Preserve receipt before checking result. |
 | `ManagedInstance::run_cli_upgrade_with_receipt` | `ManagedInstance::run_cli_upgrade` | D | Consolidate |
 | `ManagedInstance::run_cli_upgrade_with_target_receipt` | `ManagedInstance::run_cli_upgrade` | D | Consolidate |
 | `ManagedInstance::run_database_command` | `ManagedInstance::run_database_command` | ABCD | Keep |
 | `ManagedInstance::selected_program` | `ManagedInstance::selected_program` | ABCD | Keep |
 | `ManagedInstance::set_gui_auth_mode` | `ManagedInstance::set_gui_auth_mode` | ABCD | Keep |
 | `ManagedInstance::set_local_gui_credentials` | `ManagedInstance::set_local_gui_credentials` | ABCD | Keep |
-| `ManagedInstance::shutdown` | `ManagedInstance::shutdown` | ABCD | Keep |
+| `ManagedInstance::shutdown` | `ManagedInstance::shutdown` | ABCD | Keep — Pass OperationOptions with the timeout. Check original and any later observation for tree exit and state release. |
 | `ManagedInstance::shutdown_and_verify` | `ManagedInstance::shutdown` | D | Consolidate |
 | `ManagedInstance::shutdown_control_generation` | `ManagedInstance::shutdown_control_generation` | CD | Keep |
 | `ManagedInstance::start` | `ManagedInstance::start` | ABCD | Keep |

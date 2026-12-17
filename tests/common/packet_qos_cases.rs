@@ -148,24 +148,26 @@ async fn packet_class(ip_version: u8) -> TestResult {
             if ip_version == 6 {
                 network = network.listen_addresses(vec!["tcp://[::1]:0".into()]);
             }
-            client
-                .admin()
-                .change_preferences(
-                    verysync_sidecar::admin::PreferenceChange::Network(&network),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-                )
-                .await?
-                .original?;
-            client
-                .admin()
-                .change_preferences(
-                    verysync_sidecar::admin::PreferenceChange::General(
-                        &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
-                    ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-                )
-                .await?
-                .original?;
+            crate::preferences::assert_completed(
+                &client
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::Network(&network),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await?,
+            );
+            crate::preferences::assert_completed(
+                &client
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::General(
+                            &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
+                        ),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await?,
+            );
         }
         if ip_version == 6 {
             b.restart(
@@ -187,18 +189,17 @@ async fn packet_class(ip_version: u8) -> TestResult {
             .iter()
             .map(|n| std::fs::read(b.state_directory().join(n)))
             .collect::<std::io::Result<_>>()?;
-        assert!(a
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::General(
-                    &GeneralOptionsPatch::default().traffic_class(selected)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &a.client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::General(
+                        &GeneralOptionsPatch::default().traffic_class(selected),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         a.restart(
             None,
             verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),

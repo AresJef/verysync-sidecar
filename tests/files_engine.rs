@@ -1,6 +1,8 @@
 //! Public file-manager effects use only one task-owned native profile volume.
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/preferences.rs"]
+pub mod preferences;
 #[path = "common/resource_fixture.rs"]
 mod resource_fixture;
 use managed_fixture::{options, TestResult};
@@ -153,9 +155,7 @@ async fn public_native_thumbnails_read_actual_image_content_and_preserve_sources
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(selected
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&selected);
     core.restart(
         None,
         verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
@@ -336,9 +336,7 @@ async fn public_native_thumbnails_read_actual_image_content_and_preserve_sources
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(disabled
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&disabled);
     core.restart(
         None,
         verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),

@@ -158,6 +158,18 @@ async fn closed(instance: &mut ManagedInstance) -> Result {
     )
 }
 
+fn verify_preferences(report: verysync_sidecar::admin::PreferenceReport) -> Result {
+    let completion = report.completion();
+    report.original?;
+    if let Some(error) = report.observation_error {
+        return Err(error.into());
+    }
+    ensure(
+        report.current.is_some() && completion == verysync_sidecar::OperationCompletion::Completed,
+        "selected preferences did not match",
+    )
+}
+
 async fn preconfigure(client: &Client, listener: Option<SocketAddr>) -> Result {
     let mut network = NetworkPatch::default()
         .global_discovery(false)
@@ -166,24 +178,26 @@ async fn preconfigure(client: &Client, listener: Option<SocketAddr>) -> Result {
     if let Some(addr) = listener {
         network = network.listen_addresses(vec![format!("tcp://{addr}")]);
     }
-    client
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Network(&network),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-        )
-        .await?
-        .original?;
-    client
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::General(
-                &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-        )
-        .await?
-        .original?;
+    verify_preferences(
+        client
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(&network),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    )?;
+    verify_preferences(
+        client
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
+                    &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    )?;
     Ok(())
 }
 
@@ -481,9 +495,10 @@ async fn inspect_sender(
         )
         .await?;
     ensure(
-        patched.completion() == verysync_sidecar::OperationCompletion::Completed,
+        matches!(&patched.current, Some(verysync_sidecar::admin::PreferenceReadback::General(settings)) if settings.traffic_class == Some(case.1)),
         "sender traffic-class patch did not match",
     )?;
+    verify_preferences(patched)?;
     sender
         .restart(
             None,

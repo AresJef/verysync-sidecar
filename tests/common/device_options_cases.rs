@@ -63,6 +63,8 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+    assert!(matches!(default_source.original, Ok(Some(_))));
+    assert!(default_source.observation_error.is_none());
     assert!(!default_source
         .completion()
         .eq(&verysync_sidecar::OperationCompletion::Completed));
@@ -105,6 +107,7 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+
     let Some(verysync_sidecar::admin::PreferenceReadback::DeviceDefaults(defaults_settings)) =
         &defaults.current
     else {
@@ -128,9 +131,7 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
             );
         }
     }
-    assert!(defaults
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&defaults);
     assert_eq!(
         defaults_settings.advanced_configuration()?.num_connections,
         Some(3)

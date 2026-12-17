@@ -39,9 +39,7 @@ async fn setup(client: &Client, port: u16, multicast: &str, enabled: bool) -> Te
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(changed
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&changed);
     Ok(())
 }
 

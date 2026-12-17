@@ -30,20 +30,20 @@ async fn prepare(core: &ManagedInstance) -> TestResult {
             && !transport.nat_enabled
             && !transport.udp_enabled
     );
-    assert!(core
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::General(
-                &GeneralOptionsPatch::default()
-                    .overwrite_remote_device_names_on_connect(false)
-                    .disable_system_sleep_on_sync(false)
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &core
+            .client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::General(
+                    &GeneralOptionsPatch::default()
+                        .overwrite_remote_device_names_on_connect(false)
+                        .disable_system_sleep_on_sync(false),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     Ok(())
 }
 async fn same_sections(core: &ManagedInstance, before: &ConfigurationSnapshot) -> TestResult {
@@ -273,16 +273,15 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                     .requested_fields_match
             );
         } else {
-            assert!(a
-                .client()
-                .admin()
-                .change_preferences(
-                    verysync_sidecar::admin::PreferenceChange::General(&patch),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-                )
-                .await?
-                .completion()
-                .eq(&verysync_sidecar::OperationCompletion::Completed));
+            crate::preferences::assert_completed(
+                &a.client()
+                    .admin()
+                    .change_preferences(
+                        verysync_sidecar::admin::PreferenceChange::General(&patch),
+                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    )
+                    .await?,
+            );
         }
         println!(
             "native incoming admission phase setup stage: {}",
@@ -322,20 +321,19 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                     .paused
             );
         }
-        assert!(a
-            .client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                    &BandwidthPatch::default()
-                        .max_send_kib_per_second(512)
-                        .limit_in_lan(true)
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-            )
-            .await?
-            .completion()
-            .eq(&verysync_sidecar::OperationCompletion::Completed));
+        crate::preferences::assert_completed(
+            &a.client()
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Bandwidth(
+                        &BandwidthPatch::default()
+                            .max_send_kib_per_second(512)
+                            .limit_in_lan(true),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         let name = format!("admission-cap-{phase}-二 %.bin");
         let mut bytes = vec![0u8; 96 * 1024 * 1024];
         let mut state =
@@ -451,7 +449,17 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
             let stage = format!("hold_and_snapshot[{index}]");
             let limits = serde_json::json!({"request":10,"inspect":10});
             admission.observe(&stage, limits, async {
-                if !a.client().admin().change_preferences(verysync_sidecar::admin::PreferenceChange::Bandwidth(&BandwidthPatch::default().max_send_kib_per_second(1).limit_in_lan(true)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?.completion().eq(&verysync_sidecar::OperationCompletion::Completed) {
+                let patch = BandwidthPatch::default().max_send_kib_per_second(1).limit_in_lan(true);
+                let report = a.client().admin().change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Bandwidth(&patch),
+                    verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+                ).await?;
+                let completion = report.completion();
+                report.original?;
+                if let Some(error) = report.observation_error {
+                    return Err(error.into());
+                }
+                if report.current.is_none() || completion != verysync_sidecar::OperationCompletion::Completed {
                     return Err("sender throttle did not match".into());
                 }
                 tokio::time::sleep(Duration::from_millis(settle_ms)).await;
@@ -475,7 +483,7 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
         }
         admission
             .observe("release_limit", serde_json::json!({"request":10}), async {
-                if !a
+                let report = a
                     .client()
                     .admin()
                     .change_preferences(
@@ -486,9 +494,14 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                         ),
                         verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
                     )
-                    .await?
-                    .completion()
-                    .eq(&verysync_sidecar::OperationCompletion::Completed)
+                    .await?;
+                let completion = report.completion();
+                report.original?;
+                if let Some(error) = report.observation_error {
+                    return Err(error.into());
+                }
+                if report.current.is_none()
+                    || completion != verysync_sidecar::OperationCompletion::Completed
                 {
                     return Err("sender limit was not released".into());
                 }

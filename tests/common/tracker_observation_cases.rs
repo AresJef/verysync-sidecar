@@ -63,6 +63,7 @@ async fn native_tracker_registers_and_exposes_controlled_disconnect() -> TestRes
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
+    crate::preferences::assert_completed(&changed);
     let Some(verysync_sidecar::admin::PreferenceReadback::Transport(changed_settings)) =
         &changed.current
     else {
@@ -192,9 +193,7 @@ async fn native_tracker_registers_and_exposes_controlled_disconnect() -> TestRes
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(changed
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&changed);
     core.restart(
         None,
         verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),

@@ -55,9 +55,7 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
-    assert!(update
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(&update);
     assert_eq!(
         selected(match &update.current {
             Some(verysync_sidecar::admin::PreferenceReadback::Network(value)) => value,
@@ -91,16 +89,17 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
         ]
     };
     for (client, id, addresses) in topology {
-        client
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Network(
-                    &NetworkPatch::default().reconnection_interval_seconds(5),
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-            )
-            .await?
-            .original?;
+        crate::preferences::assert_completed(
+            &client
+                .admin()
+                .change_preferences(
+                    verysync_sidecar::admin::PreferenceChange::Network(
+                        &NetworkPatch::default().reconnection_interval_seconds(5),
+                    ),
+                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                )
+                .await?,
+        );
         let device = client
             .devices()
             .create(
@@ -142,29 +141,27 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
         samples += 1;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(b
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Network(&patch(0)),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &b.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(&patch(0)),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     connection(b.client(), &aid, true).await?;
     connection(b.client(), &cid, true).await?;
     assert_eq!(connected_count(b.client(), &[&aid, &cid]).await?, 2);
-    assert!(b
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Network(&patch(2)),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &b.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(&patch(2)),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     for (client, id) in [
         (a.client(), &bid),
         (c.client(), &bid),
@@ -197,19 +194,18 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
         selected(&b.client().network().network_configuration().await?),
         Some(2)
     );
-    assert!(b
-        .client()
-        .admin()
-        .change_preferences(
-            verysync_sidecar::admin::PreferenceChange::Network(
-                &patch(original_limit)
-                    .reconnection_interval_seconds(original.reconnection_interval_seconds)
-            ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
-        )
-        .await?
-        .completion()
-        .eq(&verysync_sidecar::OperationCompletion::Completed));
+    crate::preferences::assert_completed(
+        &b.client()
+            .admin()
+            .change_preferences(
+                verysync_sidecar::admin::PreferenceChange::Network(
+                    &patch(original_limit)
+                        .reconnection_interval_seconds(original.reconnection_interval_seconds),
+                ),
+                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+    );
     for core in [&mut a, &mut c, &mut b] {
         let exit = core
             .shutdown(verysync_sidecar::OperationOptions::new(

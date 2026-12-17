@@ -3,6 +3,8 @@
 mod managed_fixture;
 #[path = "common/peer_proxy.rs"]
 mod peer_proxy;
+#[path = "common/preferences.rs"]
+pub mod preferences;
 #[path = "common/private_redial.rs"]
 mod private_redial;
 #[path = "common/sync_diagnostics.rs"]
