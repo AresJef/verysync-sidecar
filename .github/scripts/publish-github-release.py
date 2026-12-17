@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import html
 import io
 import json
 import os
@@ -197,47 +198,174 @@ def archive_members(content, metadata=None):
             yield archive, member
 
 
-def markdown_targets(source):
+def markdown_prose(source):
+    """Remove container prefixes and fenced examples before inline parsing."""
     fence = None
-    prose = []
     for line in source.splitlines():
+        prefix = re.match(r"^(?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+))*", line)[0]
+        line = line[len(prefix):].lstrip()
+        depth = prefix.count(">")
+        if fence and depth < quote_depth:
+            fence = None
         if fence:
-            if fence.fullmatch(line):
+            if depth == quote_depth and fence.fullmatch(line):
                 fence = None
             continue
-        opening = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
-        if opening:
+        opening = re.match(r"^(`{3,}|~{3,})", line)
+        if opening and (opening[1][0] == "~" or "`" not in line[opening.end():]):
             marker = opening[1]
-            fence = re.compile(rf" {{0,3}}{marker[0]}{{{len(marker)},}}[ \t]*")
+            quote_depth = depth
+            fence = re.compile(rf"{marker[0]}{{{len(marker)},}}[ \t]*")
+            yield ""
         else:
-            prose.append(line)
-    for match in re.finditer(r"(?:\]\(|^ {0,3}\[[^\]\n]+\]:)\s*(?:<([^>\n]*)>|([^\s)]+))",
-                             "\n".join(prose), re.MULTILINE):
-        yield match[1] if match[1] is not None else match[2]
+            yield line
+
+
+def inline_destination(text, start):
+    """Read through balanced parentheses, stopping before an optional title."""
+    while start < len(text) and text[start].isspace():
+        start += 1
+    if text.startswith("<", start):
+        end = text.find(">", start)
+        require(end >= 0 and "\n" not in text[start:end], "invalid package link destination")
+        return text[start + 1:end], end + 1
+    depth = 0
+    end = start
+    while end < len(text) and not text[end].isspace():
+        if text[end] == "(":
+            depth += 1
+        elif text[end] == ")":
+            if not depth:
+                break
+            depth -= 1
+        end += 1
+    require(not depth, "invalid package link parentheses")
+    return text[start:end], end
+
+
+HTML_TAG = re.compile(r"""<([a-z][\w:-]*)\b((?:[^<>"']|"[^"]*"|'[^']*')*)>""", re.I)
+
+
+def html_links(prose):
+    targets = []
+    anchors = set()
+    # Parse quoted attributes as units so text within another attribute cannot
+    # masquerade as a destination. Reject unsupported or incomplete link tags.
+    attribute = re.compile(r"""\s+([\w:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+)))?""")
+    for opening in re.finditer(r"<(?:a|img)(?=[\s/>]|$)", prose, re.I):
+        require(HTML_TAG.match(prose, opening.start()), "invalid package link tag")
+    for match in HTML_TAG.finditer(prose):
+        element = match[1].lower()
+        destination = {"a": "href", "img": "src"}.get(element)
+        attributes = match[2].rstrip().removesuffix("/")
+        position = 0
+        seen = set()
+        while attributes[position:].strip():
+            field = attribute.match(attributes, position)
+            if not field:
+                require(not destination, "invalid package link attributes")
+                break
+            position = field.end()
+            key = field[1].lower()
+            value = next((part for part in field.groups()[1:] if part is not None), "")
+            if key == destination:
+                require(value and key not in seen, "invalid package link attribute")
+                targets.append(html.unescape(value))
+            if key in ("id", "name") and value:
+                anchors.add(html.unescape(value))
+            seen.add(key)
+        require(element != "img" or "src" in seen, "invalid package link image")
+    return anchors, targets
+
+
+def heading_anchors(prose, code):
+    headings = set()
+    counts = {}
+    previous = ""
+    for line in prose.splitlines():
+        atx = re.fullmatch(r"#{1,6}[ \t]+(.+)", line)
+        if atx:
+            title = re.sub(r"\s+#+\s*$", "", atx[1])
+        elif previous and re.fullmatch(r"(?:=+|-+)\s*", line):
+            title = previous
+        else:
+            previous = line
+            continue
+        previous = ""
+        title = re.sub(r"</[a-zA-Z][\w:-]*\s*>", "", HTML_TAG.sub("", title))
+        title = re.sub(r"!?\[([^\]]*)\]\[[^\]]*\]", r"\1", title)
+        title = re.sub(r"(?<!\w)(_+)(.+?)\1(?!\w)", r"\2", title)
+        title = re.sub(r"\0(\d+)\0", lambda m: code[int(m[1])], title)
+        base = re.sub(r"[^\w -]", "", html.unescape(title).strip().lower()).replace(" ", "-")
+        slug = base
+        index = counts.get(base, 0)
+        while slug in headings:
+            index += 1
+            slug = f"{base}-{index}"
+        counts[base] = index
+        headings.add(slug)
+    return headings
+
+
+def markdown_document(source):
+    code = []
+
+    def hide_code(match):
+        code.append(match[2])
+        return f"\0{len(code) - 1}\0"
+
+    prose = "\n".join(markdown_prose(source))
+    span = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
+    prose = "\n\n".join(span.sub(hide_code, block) for block in prose.split("\n\n"))
+    targets = []
+    visible = []
+    cursor = 0
+
+    title = re.compile(r'''\s*(?:(?:"[^"]*"|'[^']*'|\([^)]*\))\s*)?\)''')
+    for match in re.finditer(r"\]\(|^\[[^\]\n]+\]:", prose, re.MULTILINE):
+        target, end = inline_destination(prose, match.end())
+        if match[0] == "](":
+            closing = title.match(prose, end)
+            require(closing, "invalid package link title or closing parenthesis")
+            # Keep the label for heading slugs, but omit destinations and titles.
+            visible.append(prose[cursor:match.start() + 1])
+            cursor = closing.end()
+        targets.append(html.unescape(target))
+
+    visible.append(prose[cursor:])
+    text = "".join(visible)
+    anchors, raw_links = html_links(text)
+    return anchors | heading_anchors(text, code), targets + raw_links
 
 
 def check_package_links(files):
-    documents = links = 0
-    for path, content in files.items():
-        if not path.endswith(".md"):
-            continue
-        documents += 1
-        for target in markdown_targets(content.decode("utf-8")):
-            if target.lower().startswith(("https://", "http://", "mailto:", "#")):
+    documents = {path: markdown_document(content.decode("utf-8"))
+                 for path, content in files.items() if path.endswith(".md")}
+    links = 0
+    for path, (_, targets) in documents.items():
+        for target in targets:
+            if target.lower().startswith(("https://", "http://", "mailto:")):
                 continue
             links += 1
-            name = urllib.parse.unquote(re.split(r"[?#]", target, maxsplit=1)[0], errors="strict")
-            parts = list(PurePosixPath(path).parent.parts)
             error = f"invalid package link in {path}: {target}"
+            require(not re.search(r"%(?![0-9a-fA-F]{2})", target), error)
+            location, separator, fragment = target.partition("#")
+            name = urllib.parse.unquote(location.partition("?")[0], errors="strict")
+            require(name or (not location and separator), error)
             require(not name.startswith("/") and "\\" not in name, error)
+            parts = list(PurePosixPath(path).parent.parts)
             for part in PurePosixPath(name).parts:
                 if part == "..":
                     require(parts, error)
                     parts.pop()
                 else:
                     parts.append(part)
-            require("/".join(parts) in files, error)
-    return {"checked_markdown_files": documents, "checked_relative_links": links}
+            resolved = "/".join(parts) if name else path
+            require(resolved in files, error)
+            if separator:
+                anchor = urllib.parse.unquote(fragment, errors="strict")
+                require(anchor and resolved in documents and anchor in documents[resolved][0], error)
+    return {"checked_markdown_files": len(documents), "checked_relative_links": links}
 
 
 def package_files(content, metadata=None):

@@ -47,7 +47,13 @@ impl ManagedRestartReport {
             return OperationCompletion::Completed;
         }
         match self.shutdown.confirmed_exit() {
-            Some(_) if self.startup_attempted => OperationCompletion::PartiallyCompleted,
+            Some(_)
+                if admits_restart_exit(&self.shutdown).is_some()
+                    || self.startup_attempted
+                    || self.startup_error.is_some() =>
+            {
+                OperationCompletion::PartiallyCompleted
+            }
             Some(_) => OperationCompletion::GoalNotMet,
             None if !self.shutdown.request.dispatched => OperationCompletion::GoalNotMet,
             None => OperationCompletion::Unconfirmed,
@@ -70,6 +76,10 @@ impl ManagedRestartReport {
                 } else {
                     OperationNextStep::ReadCurrentState
                 };
+        } else if self.shutdown.confirmed_exit().is_some()
+            || summary.next_step == OperationNextStep::Done
+        {
+            summary.next_step = OperationNextStep::ReviewBeforeNewOperation;
         }
         summary
     }
@@ -125,14 +135,7 @@ impl ManagedInstance {
             transition: None,
             startup_error: None,
         };
-        if let Some(exit) = report.shutdown.confirmed_exit().filter(|exit| {
-            normal_stop(exit)
-                || (!report.shutdown.request.dispatched
-                    && !exit.forced
-                    && exit.tree_stopped
-                    && exit.state_released
-                    && matches!(exit.code, Some(3 | 4)))
-        }) {
+        if let Some(exit) = admits_restart_exit(&report.shutdown) {
             let startup = context
                 .wait(context.deadline, START, async {
                     context.phase(OperationPhase::Starting);
@@ -191,6 +194,17 @@ impl ManagedInstance {
             current_program,
         })
     }
+}
+
+fn admits_restart_exit(shutdown: &ManagedShutdownReport) -> Option<&ManagedExit> {
+    shutdown.confirmed_exit().filter(|exit| {
+        normal_stop(exit)
+            || (!shutdown.request.dispatched
+                && !exit.forced
+                && exit.tree_stopped
+                && exit.state_released
+                && matches!(exit.code, Some(3 | 4)))
+    })
 }
 
 pub(super) fn normal_stop(exit: &ManagedExit) -> bool {

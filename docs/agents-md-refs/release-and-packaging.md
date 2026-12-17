@@ -32,8 +32,11 @@ current.
    and the [release verifier](../../.github/scripts/publish-github-release.py)
    constrain compressed size to `< 2 MiB` (2,097,152 bytes) and unpacked size to
    `< 8 MiB` (8,388,608 bytes). The project also requires `< 999` members (998 maximum).
-   Both archive checks reject unapproved members and broken relative Markdown
-   links. The 0.2.0 archive must contain zero entries under `scripts/` or `.github/`,
+   Both archive checks reject unapproved members and broken local links in shipped
+   Markdown, including nested reference definitions and HTML links and images.
+   Decoded paths must stay inside the archive, and same-file and cross-file
+   fragments must match a Markdown heading or explicit HTML anchor.
+   The 0.2.0 archive must contain zero entries under `scripts/` or `.github/`,
    zero `docs/*.csv` inventories and no `control_loopback_capture.py`.
 4. Preserve the verifier's exact `QUALITY_JOBS` names, `Format, build, lint and docs`
    and `Minimum Rust 1.89`. Keep [repository hygiene](../../.github/workflows/repo-hygiene.yml)

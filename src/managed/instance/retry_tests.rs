@@ -977,5 +977,86 @@ async fn restart_refuses_force_crash_and_nonzero_shutdown_responses() {
         assert_eq!(report.shutdown.confirmed_exit().unwrap().code, code);
         assert!(!report.startup_attempted && report.transition.is_none());
         assert_eq!(report.completion(), crate::OperationCompletion::GoalNotMet);
+        assert!(report.startup_error.is_none());
+        assert_eq!(
+            report.operation_summary().next_step,
+            crate::OperationNextStep::ReviewBeforeNewOperation
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_interrupted_before_first_startup_poll() {
+    use crate::{OperationCompletion, OperationNextStep, OperationPhase};
+    use std::task::{Context, Wake, Waker};
+    use tokio::sync::{mpsc, watch};
+
+    enum Interrupt {
+        Cancel(watch::Sender<bool>),
+        Expire(Duration),
+    }
+    impl Wake for Interrupt {
+        fn wake(self: std::sync::Arc<Self>) {
+            match &*self {
+                Self::Cancel(sender) => {
+                    sender.send_replace(true);
+                }
+                Self::Expire(delay) => {
+                    // Keep the current poll inside Checking until the startup deadline passes.
+                    std::thread::sleep(*delay);
+                }
+            };
+        }
+    }
+
+    for code in [0, 3, 4] {
+        let peer = Peer::start("unused", false, Fault::Drop, true).await;
+        let (_temp, mut owner, _) = running_owner(&peer).await;
+        signal_exit(&owner.state_directory().join("stop"), code);
+        assert_eq!(owner.wait_for_exit().await.unwrap().code, Some(code));
+        for expire in [false, true] {
+            let (progress, mut receiver) = mpsc::channel(4);
+            let (cancel, signal) = watch::channel(false);
+            let timeout = if expire {
+                Duration::from_millis(100)
+            } else {
+                LONG
+            };
+            let interrupt = if expire {
+                Interrupt::Expire(timeout)
+            } else {
+                Interrupt::Cancel(cancel)
+            };
+            let waker = Waker::from(std::sync::Arc::new(interrupt));
+            assert!(receiver
+                .poll_recv(&mut Context::from_waker(&waker))
+                .is_pending());
+            let options = OperationOptions::new(timeout)
+                .report_progress_to(progress)
+                .cancel_wait_on(signal);
+            let report = owner.restart(None, options).await.unwrap();
+            assert_eq!(receiver.try_recv().unwrap(), OperationPhase::Checking);
+            assert!(!report.startup_attempted && report.transition.is_none());
+            if expire {
+                assert!(
+                    matches!(report.startup_error, Some(Error::Timeout { .. })),
+                    "{report:?}"
+                );
+            } else {
+                assert!(matches!(
+                    report.startup_error,
+                    Some(Error::OperationWaitCancelled { .. })
+                ));
+            }
+            assert_eq!(report.completion(), OperationCompletion::PartiallyCompleted);
+            let summary = report.operation_summary();
+            assert_eq!(summary.next_step, OperationNextStep::ReadCurrentState);
+            assert!(summary.observation_error.is_some());
+            assert!(report.to_string().contains("stopped"));
+            assert!(!report
+                .to_string()
+                .contains("without a confirmed normal shutdown"));
+        }
     }
 }

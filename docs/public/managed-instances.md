@@ -325,6 +325,9 @@ Use `restart(None, options)` for the selected program or
 The restart report keeps the original shutdown outcome and reports startup
 separately. Startup checks the stopped generation and device under the state
 lease. A startup refusal leaves the previous shutdown evidence available.
+Cancellation or deadline expiry after an admitted exit but before startup
+reports `PartiallyCompleted`, preserves `startup_error` and recommends
+`ReadCurrentState` instead of `Done`.
 
 When a shutdown call times out, use the remaining part of your application
 deadline to observe the same owned process. Save its `control_generation()`

@@ -774,10 +774,12 @@ mod preparation {
     }
 
     fn pin(path: &Path, access: u32) -> io::Result<File> {
-        // Publishing a child needs write sharing on its parent. Keep delete
-        // sharing denied so the pinned components cannot be moved or removed.
+        pin_with_share(path, access, FILE_SHARE_READ)
+    }
+
+    fn pin_with_share(path: &Path, access: u32, sharing: u32) -> io::Result<File> {
         let file = options()
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .share_mode(sharing)
             .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | access)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)?;
@@ -792,7 +794,64 @@ mod preparation {
         Ok(file)
     }
 
+    fn pinned(file: &Option<File>) -> io::Result<&File> {
+        file.as_ref()
+            .ok_or_else(|| io::Error::other("directory pin unavailable"))
+    }
+
+    fn verify_identity(file: &File, expected: FileIdentity) -> io::Result<()> {
+        if observed_file_stamp(file)?.identity != expected {
+            return Err(io::Error::other("directory changed"));
+        }
+        Ok(())
+    }
+
+    // Overlap handles in both directions so delete sharing is never granted.
+    // A failed restoration invalidates the directory for every subsequent operation.
+    struct RestorePin<'a> {
+        slot: &'a mut Option<File>,
+        path: &'a Path,
+        identity: FileIdentity,
+        result: &'a mut io::Result<()>,
+    }
+
+    impl Drop for RestorePin<'_> {
+        fn drop(&mut self) {
+            let strict = retry_sharing_violation(|| pin(self.path, 0)).and_then(|file| {
+                verify_identity(&file, self.identity)?;
+                Ok(file)
+            });
+            match strict {
+                Ok(file) => *self.slot = Some(file),
+                Err(error) => {
+                    *self.slot = None;
+                    *self.result = Err(error);
+                }
+            }
+        }
+    }
+
     impl Directory {
+        fn lock_pin(&self) -> io::Result<std::sync::MutexGuard<'_, Option<File>>> {
+            let guard = self
+                .file
+                .lock()
+                .map_err(|_| io::Error::other("directory pin poisoned"))?;
+            pinned(&guard)?;
+            Ok(guard)
+        }
+
+        pub(in crate::managed::native) fn identity(&self) -> io::Result<FileIdentity> {
+            let guard = self.lock_pin()?;
+            Ok(observed_file_stamp(pinned(&guard)?)?.identity)
+        }
+
+        fn private_identity(&self, file: &File) -> io::Result<FileIdentity> {
+            let identity = observed_file_stamp(file)?.identity;
+            verify_identity(&retain_private_directory(&self.path)?, identity)?;
+            Ok(identity)
+        }
+
         pub(crate) fn walk(path: &Path) -> io::Result<Self> {
             let mut parts = path.components();
             let Some(Component::Prefix(prefix)) = parts.next() else {
@@ -820,20 +879,17 @@ mod preparation {
                 file = pin(&current, 0)?;
             }
             Ok(Self {
-                file,
+                file: std::sync::Mutex::new(Some(file)),
                 path: current,
                 _ancestors: ancestors,
             })
         }
         pub(crate) fn check_private(&self) -> io::Result<()> {
-            let private = retain_private_directory(&self.path)?;
-            if observed_file_stamp(&private)?.identity != observed_file_stamp(&self.file)?.identity
-            {
-                return Err(io::Error::other("directory changed"));
-            }
-            Ok(())
+            let guard = self.lock_pin()?;
+            self.private_identity(pinned(&guard)?).map(drop)
         }
         pub(crate) fn create_private_directory_in(&self, path: &Path) -> io::Result<Self> {
+            let _guard = self.lock_pin()?;
             let path = self.path.join(leaf(path)?);
             create_directory(&path)?;
             let directory = Self::walk(&path)?;
@@ -841,10 +897,12 @@ mod preparation {
             Ok(directory)
         }
         pub(crate) fn open_regular_in(&self, path: &Path) -> io::Result<File> {
+            let _guard = self.lock_pin()?;
             open_observed_resource(&self.path.join(leaf(path)?), false)
         }
         pub(crate) fn create_private_file_in(&self, path: &Path) -> io::Result<File> {
-            self.check_private()?;
+            let guard = self.lock_pin()?;
+            self.private_identity(pinned(&guard)?)?;
             create_private(&self.path.join(leaf(path)?))
         }
         // Publish by the verified handle in one no-replace operation. Creating
@@ -860,6 +918,8 @@ mod preparation {
             use windows_sys::Win32::Storage::FileSystem::{
                 FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
             };
+            let mut guard = self.lock_pin()?;
+            let identity = self.private_identity(pinned(&guard)?)?;
             let path = self.path.join(leaf(source)?);
             let destination = self.path.join(leaf(destination)?);
             let file = open_stage_for_removal(&path)?;
@@ -879,6 +939,18 @@ mod preparation {
             // and RootDirectory null for the absolute destination.
             let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
             let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+            // The verified stage prevents this private directory becoming empty
+            // while Windows opens the rename destination. Ancestors stay strict.
+            let shared = pin_with_share(&self.path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+            verify_identity(&shared, identity)?;
+            let mut restored = Ok(());
+            *guard = Some(shared);
+            let restore = RestorePin {
+                slot: &mut guard,
+                path: &self.path,
+                identity,
+                result: &mut restored,
+            };
             // SAFETY: The allocation covers the header and UTF-16 tail, including
             // a spare NUL. Both the buffer and verified handle outlive the call.
             let renamed = unsafe {
@@ -895,8 +967,11 @@ mod preparation {
                     size as u32,
                 )
             };
-            if renamed == 0 {
-                return Err(io::Error::last_os_error());
+            let rename_error = (renamed == 0).then(io::Error::last_os_error);
+            drop(restore);
+            restored?;
+            if let Some(error) = rename_error {
+                return Err(error);
             }
             drop(file);
             let published = retry_sharing_violation(|| open_private(&destination, true))?;
@@ -910,20 +985,96 @@ mod preparation {
             path: &Path,
             expected: FileIdentity,
         ) -> io::Result<()> {
+            let guard = self.lock_pin()?;
             let file = open_stage_for_removal(&self.path.join(leaf(path)?))?;
             if observed_file_stamp(&file)?.identity != expected {
                 return Err(io::Error::other("staged file changed"));
             }
-            remove_download_entry(&self.file, path, &file)
+            remove_download_entry(pinned(&guard)?, path, &file)
         }
         pub(crate) fn remove_child(&self, path: &Path, child: Self) -> io::Result<()> {
-            let expected = observed_file_stamp(&child.file)?.identity;
+            let guard = self.lock_pin()?;
+            let expected = child.identity()?;
             drop(child);
             let file = pin(&self.path.join(leaf(path)?), DELETE)?;
             if observed_file_stamp(&file)?.identity != expected {
                 return Err(io::Error::other("directory changed"));
             }
-            remove_download_entry(&self.file, path, &file)
+            remove_download_entry(pinned(&guard)?, path, &file)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{fs, io::Write};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_WRITE_DATA};
+
+        fn assert_strict(path: &Path) {
+            for access in [FILE_WRITE_DATA, DELETE] {
+                let error = options()
+                    .access_mode(access)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(path)
+                    .unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(32), "{path:?} {access}: {error}");
+            }
+        }
+
+        fn stage(directory: &Directory, name: &Path, bytes: &[u8]) -> io::Result<FileIdentity> {
+            let mut file = directory.create_private_file_in(name)?;
+            file.write_all(bytes)?;
+            Ok(observed_file_stamp(&file)?.identity)
+        }
+
+        #[test]
+        fn strict_components_survive_publication_and_reject_junctions() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let outside = root.join("outside");
+            fs::create_dir(&outside)?;
+            let canary = outside.join("keep");
+            fs::write(&canary, b"intact")?;
+            let parent_path = root.join("parent");
+            fs::create_dir(&parent_path)?;
+            let parent = Directory::walk(&parent_path)?;
+            assert_strict(root);
+            assert_strict(&parent_path);
+            let name = Path::new("child");
+            let child = parent.create_private_directory_in(name)?;
+            assert_strict(&child.path);
+            let source = Path::new("stage");
+            let destination = Path::new("published");
+            let original = stage(&child, source, b"original")?;
+            child.rename_new_in(source, destination, original)?;
+            assert_strict(&child.path);
+            let other = stage(&child, source, b"other")?;
+            assert!(child.rename_new_in(source, destination, other).is_err());
+            assert_strict(&child.path);
+            assert_eq!(fs::read(child.path.join(destination))?, b"original");
+            assert_eq!(
+                observed_file_stamp(&child.open_regular_in(destination)?)?.identity,
+                original
+            );
+            child.unlink_checked_in(source, other)?;
+            child.unlink_checked_in(destination, original)?;
+            parent.remove_child(name, child)?;
+            assert_eq!(fs::read_dir(&parent_path)?.count(), 0);
+            drop(parent);
+
+            let junction = parent_path.join("redirect");
+            assert!(Command::new("cmd.exe")
+                .current_dir(root)
+                .args(["/D", "/C", "mklink", "/J", "parent\\redirect", "outside"])
+                .status()?
+                .success());
+            assert_eq!(fs::read(junction.join("keep"))?, b"intact");
+            assert!(Directory::walk(&junction).is_err());
+            fs::remove_dir(junction)?;
+            assert_eq!(fs::read_dir(outside)?.count(), 1);
+            assert_eq!(fs::read(canary)?, b"intact");
+            Ok(())
         }
     }
 }

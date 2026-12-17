@@ -33,6 +33,7 @@ pub(crate) fn private_test_directory(root: &std::path::Path) -> std::path::PathB
 
 #[cfg(feature = "download")]
 mod preparation {
+    #[cfg(unix)]
     use super::observed_file_stamp;
     use std::{
         fs::File,
@@ -42,17 +43,23 @@ mod preparation {
 
     pub(crate) struct Directory {
         pub(super) path: PathBuf,
+        #[cfg(unix)]
         pub(super) file: File,
+        #[cfg(windows)]
+        pub(super) file: std::sync::Mutex<Option<File>>,
         #[cfg(windows)]
         pub(super) _ancestors: Vec<File>,
     }
 
     impl Directory {
+        #[cfg(unix)]
+        fn identity(&self) -> io::Result<super::FileIdentity> {
+            Ok(observed_file_stamp(&self.file)?.identity)
+        }
+
         pub(crate) fn verify(&self) -> io::Result<()> {
             let current = Self::walk(&self.path)?;
-            if observed_file_stamp(&current.file)?.identity
-                != observed_file_stamp(&self.file)?.identity
-            {
+            if current.identity()? != self.identity()? {
                 return Err(io::Error::other("preparation directory changed"));
             }
             self.check_private()

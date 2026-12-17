@@ -172,6 +172,7 @@ jobs:
         run: |
           cargo +"$TEST_TOOLCHAIN" check --all-targets --all-features --locked
           cargo +"$TEST_TOOLCHAIN" test --lib --test client_contract --test transport_contract --test managed_contract --test events_contract --test devices_contract --test invitations_contract --test network_contract --test sync_observation_contract --test releases --locked
+          cargo +"$TEST_TOOLCHAIN" test --features download --lib managed::native::windows::preparation --locked
       - name: Explicitly build every required controller example
         run: >-
           python .github/scripts/prepare-test-examples.py --toolchain "$TEST_TOOLCHAIN"

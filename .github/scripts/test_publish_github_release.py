@@ -280,15 +280,91 @@ class Archives(unittest.TestCase):
 
     def test_shipped_links(self):
         guide = "docs/public/platform-validation.md"
-        self.files[guide] = b"[home]: ../../README.md#start\n~~~sh\n[example](missing)\n~~~"
-        self.files["README.md"] = b"[guide](docs/public/platform-validation.md) [web](https://example.org)"
-        self.expected_links = 2
+        self.files[guide] = b"""# Heading
+# Heading
+# Heading
+> ## **More** _with_ `code` and [links](#heading)
+[again](#heading-1) [third](#heading-2) [formatted](#more-with-code-and-links)
+[home]: ../../README.md#start
+> - 1. [read][nested]
+>
+>      [nested]: <../../README.md?view=1#start> "title"
+> - ~~~sh
+>   [example](missing)
+>   # Fake
+>   ~~~
+`` ` [fake](missing) ` ``
+[example](a(b).md "balanced")
+![image](<a(b).md>)
+[explicit](../../README.md#custom)
+"""
+        self.files["docs/public/a(b).md"] = b""
+        self.files["README.md"] = b"""# Start
+<a href="#start">go</a>
+<span id="custom"></span><a name='named'></a>
+[guide](docs/public/platform-validation.md) [web](https://example.org)
+
+Setext
+======
+[text](#setext) [named](#named) <img src="README.md">
+"""
+        self.expected_links = 14
         self.check_limits(self.archive())
         for link in (b"[bad](../platforms.csv)", b"[bad]: <../../../README.md>",
-                     b"[bad](%2e%2e/../../README.md)", b"[bad](/README.md)"):
+                     b"[bad](/README.md)", b"[bad](?query)", b"[bad](%zz)",
+                     b"[bad](../../Cargo.toml#start)", b"[bad](..%5cREADME.md)",
+                     b'<img src="missing">', b'<a href="broken>',
+                     b"~~~\n# Fake\n~~~\n[bad](#fake)", b"`# Fake`\n[bad](#fake)"):
             with self.subTest(link=link):
                 self.files[guide] = link
                 self.check_limits(self.archive(), "invalid package link")
+
+    def test_source_matched_broken_links_in_both_commands(self):
+        guide = "docs/public/managed-instances.md"
+        self.files["README.md"] = b"# Start"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            checkout = root / "source"
+            checkout.mkdir()
+            env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
+                     "-c", "commit.gpgSign=false", *args], cwd=checkout, env=env, text=True).strip()
+
+            git("init", "-q")
+            for name, data in self.files.items():
+                if name not in (".cargo_vcs_info.json", "Cargo.toml.orig"):
+                    path = checkout / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+            self.files["Cargo.toml.orig"] = self.files["Cargo.toml"]
+            (checkout / guide).parent.mkdir(parents=True)
+            for link in (b"[jump](#never-existed)", b"[other](../../README.md#never-existed)",
+                         b"[query](../../README.md?x#absent)",
+                         b"> [Related][missing]\n>\n> [missing]: missing-in-quote.md",
+                         b"1. - [missing]: missing-in-list.md",
+                         b'<a href="missing-file.md">test</a>',
+                         b"[escape](%2e%2e/../../README.md)"):
+                self.files[guide] = link
+                (checkout / guide).write_bytes(link)
+                git("add", ".")
+                git("commit", "-qm", "Synthetic broken link")
+                self.data["source"], self.data["tree"] = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+                self.files[".cargo_vcs_info.json"] = json.dumps({"git": {"sha1": self.data["source"]}}).encode()
+                package = root / "candidate.crate"
+                package.write_bytes(self.archive())
+                binding = root / "metadata.json"
+                binding.write_text(json.dumps(self.data))
+                for mode in ("--check-archive-bounds", "--check-package"):
+                    with self.subTest(link=link, mode=mode):
+                        result = subprocess.run(
+                            [sys.executable, "-B", "-S", SCRIPT, mode, package, "--metadata", binding],
+                            cwd=checkout, env=env, capture_output=True, text=True)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("invalid package link", result.stderr)
 
     def test_member_boundary(self):
         for i in range(998 - len(self.files)):
