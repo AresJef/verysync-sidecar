@@ -98,7 +98,8 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
     let root = tempfile::Builder::new().prefix("vpf-").tempdir()?.keep();
     let state = root.join("core");
     println!("native process fault phase: before_initial_start");
-    let mut core = ManagedInstance::start(options(&state)?).await?;
+    let start_options = options(&state)?;
+    let mut core = ManagedInstance::start(start_options.clone()).await?;
     println!("native process fault phase: initial_ready");
     let identity = core.client().instance().device_id.clone();
     let original_pid = core.process_id();
@@ -176,7 +177,7 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
         verysync_sidecar::OperationCompletion::GoalNotMet
     );
     assert!(!refused.startup_attempted && refused.transition.is_none());
-    core = ManagedInstance::start(options(&state)?).await?;
+    core = ManagedInstance::start(start_options).await?;
     println!("native process fault phase: explicit_restart_returned_ready");
     assert_ne!(core.process_id(), original_pid);
     assert_eq!(core.client().system_status().await?.device_id, identity);

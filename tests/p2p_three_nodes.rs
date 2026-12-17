@@ -625,16 +625,30 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
         false,
     )
     .await?;
-    crate::preferences::assert_completed(
-        &c.client()
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Network(
-                    &NetworkPatch::default().reconnection_interval_seconds(1),
-                ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
-            )
-            .await?,
+    // The engine can normalize the requested one-second interval.
+    let report = c
+        .client()
+        .admin()
+        .change_preferences(
+            verysync_sidecar::admin::PreferenceChange::Network(
+                &NetworkPatch::default().reconnection_interval_seconds(1),
+            ),
+            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        )
+        .await?;
+    assert!(
+        report.write.dispatched && report.write.response_complete,
+        "{report:?}"
+    );
+    assert!(matches!(report.original, Ok(Some(_))), "{report:?}");
+    assert!(report.observation_error.is_none(), "{report:?}");
+    assert!(
+        matches!(
+            &report.current,
+            Some(verysync_sidecar::admin::PreferenceReadback::Network(cfg))
+                if cfg.reconnection_interval_seconds > 0
+        ),
+        "{report:?}"
     );
     c.client()
         .folders()

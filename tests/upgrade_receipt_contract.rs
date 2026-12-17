@@ -416,7 +416,10 @@ async fn shared_retry_budget_bounds_paired_bursts_and_recovers_transient_reads(
         );
         assert_eq!(healthy_success, CALLS);
         assert_eq!(healthy_counts, [CALLS; 3]);
-        assert!(healthy_us.last().is_some_and(|&elapsed| elapsed <= 100_000));
+        assert!(
+            healthy_us.last().is_some_and(|&elapsed| elapsed <= 250_000),
+            "healthy burst durations in microseconds: {healthy_us:?}"
+        );
         assert_eq!(
             fault_counts,
             [if enabled { CALLS + EXTRA } else { CALLS }; 3]

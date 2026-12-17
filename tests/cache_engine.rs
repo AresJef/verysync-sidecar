@@ -468,7 +468,7 @@ async fn cancelled_preparation_releases_lock_after_native_cleanup_and_waiter_can
     assert!(std::fs::symlink_metadata(executable)?.is_file());
     assert!(std::fs::symlink_metadata(&provenance)?.is_file());
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&provenance)?)?;
-    assert_eq!(record["schema"], 1);
+    assert_eq!(record["schema"], 2);
     assert_eq!(
         record["generation"],
         generation.file_name().unwrap().to_str().unwrap()

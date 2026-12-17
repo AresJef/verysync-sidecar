@@ -568,7 +568,8 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         peer.share.join("sentinel.bin"),
         b"disconnect destination-only",
     )?;
-    let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
+    let start_options = options(&root.join("core"))?;
+    let mut core = ManagedInstance::start(start_options.clone()).await?;
     let identity = core.client().instance().device_id.clone();
     let job = core
         .client()
@@ -763,7 +764,7 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
             verysync_sidecar::OperationCompletion::GoalNotMet
         );
         assert!(!refused.startup_attempted && refused.transition.is_none());
-        core = ManagedInstance::start(options(&root.join("core"))?).await?;
+        core = ManagedInstance::start(start_options).await?;
         assert_eq!(core.client().system_status().await?.device_id, identity);
         true
     };
