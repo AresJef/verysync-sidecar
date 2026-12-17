@@ -33,19 +33,7 @@ jobs:
         run: |
           python3 -B scripts/prepare-control-reliability-consumer.py --toolchain 1.85.0 \
             --package-only --reopen-receipt --work "$RUNNER_TEMP/package-work" --evidence "$RUNNER_TEMP/frozen"
-          python3 - "$RUNNER_TEMP/frozen/candidate.crate" <<'PY'
-          from pathlib import Path
-          import sys
-          import tarfile
-
-          archive = Path(sys.argv[1])
-          compressed = archive.stat().st_size
-          with tarfile.open(archive, "r:gz") as package:
-              unpacked = sum(member.size for member in package)
-          print(f"Compressed {compressed} bytes, unpacked {unpacked} bytes")
-          if compressed >= 2097152 or unpacked >= 8388608:
-              raise SystemExit("Candidate must be below 2 MiB compressed and 8 MiB unpacked")
-          PY
+          python3 -B .github/scripts/publish-github-release.py --check-archive-bounds "$RUNNER_TEMP/frozen/candidate.crate"
       - name: Prepare and self-test the pinned API checker
         run: |
           python3 -B scripts/prepare-api-compatibility-tool.py --parent "$RUNNER_TEMP" --github-env "$GITHUB_ENV"

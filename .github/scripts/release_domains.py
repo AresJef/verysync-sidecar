@@ -147,10 +147,10 @@ def literal(token):
     raise ValueError("Expected a single unescaped Rust string literal")
 
 
-SITES = {
+SITE_LAYOUTS = ({
     "src/client.rs": ['.', 'user_agent', '(', 'concat', '!', '(', '"verysync-sidecar/"', ','],
     "src/capabilities.rs": ['library_version', ':'],
-}
+},)
 CLOSE = {"(": ")", "[": "]", "{": "}"}
 
 
@@ -164,6 +164,7 @@ def rust_inputs(files):
     included = set()
     test_filenames = set()
     sites = set()
+    layouts = SITE_LAYOUTS
     resource_includes = set()
     # Visit resource roots first. Follow include! as Rust code even when the
     # fragment has another extension or lives outside the normal source tree.
@@ -194,9 +195,11 @@ def rust_inputs(files):
             value = literal(args[1])
             if environment:
                 if value.startswith("CARGO_PKG_"):
-                    prefix = SITES.get(path)
-                    if (not prefix or path in sites or name != "env" or value != "CARGO_PKG_VERSION"
-                            or items[i - len(prefix):i] != prefix):
+                    layouts = [
+                        layout for layout in layouts
+                        if path in layout and items[i - len(layout[path]):i] == layout[path]
+                    ]
+                    if not layouts or path in sites or name != "env" or value != "CARGO_PKG_VERSION":
                         raise ValueError(f"{path}: unaudited package environment macro")
                     sites.add(path)
                 continue
@@ -216,8 +219,8 @@ def rust_inputs(files):
                     resource_includes.add(target)
                 if name == "include":
                     pending.append((target, resource_unit))
-    if sites != SITES.keys():
-        raise ValueError("Expected both audited CARGO_PKG_VERSION sites")
+    if sum(sites == layout.keys() for layout in layouts) != 1:
+        raise ValueError("Expected one complete audited CARGO_PKG_VERSION layout")
     if docs & included:
         raise ValueError(f"Non-documentation includes reference stripped files: {sorted(docs & included)}")
     stripped = {path for path in docs if posixpath.basename(path) not in test_filenames}

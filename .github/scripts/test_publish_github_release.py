@@ -253,6 +253,46 @@ class Archives(unittest.TestCase):
             with patch.dict(self.files, {name: value}), self.assertRaisesRegex(ValueError, reason):
                 release.validate_package(self.data, self.archive())
 
+    def check_limits(self, content, error=None):
+        self.data["package_sha256"] = sha256(content).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "candidate.crate"
+            path.write_bytes(content)
+            if error:
+                with self.assertRaisesRegex(ValueError, error):
+                    release.validate_package(self.data, content)
+                with self.assertRaisesRegex(ValueError, error):
+                    release.check_archive_bounds(path)
+            else:
+                self.assertEqual(release.validate_package(self.data, content), self.files)
+                self.assertEqual(release.check_archive_bounds(path), {
+                    "compressed_bytes": len(content), "members": len(self.files),
+                    "unpacked_bytes": sum(map(len, self.files.values())),
+                })
+
+    def test_member_boundary(self):
+        for i in range(998 - len(self.files)):
+            self.files[f"src/file{i}.rs"] = b""
+        self.check_limits(self.archive())
+        self.files["src/extra.rs"] = b""
+        self.check_limits(self.archive(), "unpacked")
+
+    def test_compressed_boundary(self):
+        content = self.archive().ljust(2_097_151, bytes(1))
+        self.check_limits(content)
+        self.check_limits(content + bytes(1), "input exceeds")
+
+    def test_unpacked_boundary(self):
+        self.files["src/fill.rs"] = b"x" * (8_388_607 - sum(map(len, self.files.values())))
+        self.check_limits(self.archive())
+        self.files["src/fill.rs"] += b"x"
+        self.check_limits(self.archive(), "unpacked")
+
+    def test_unsafe_paths(self):
+        for name, reason in (("src/LIB.rs", "duplicate"), ("src/../lib.rs", "unexpected")):
+            with patch.dict(self.files, {name: b""}):
+                self.check_limits(self.archive(), reason)
+
     def test_archive_git_blob_mismatch(self):
         content = self.archive()
         with tempfile.TemporaryDirectory() as folder:

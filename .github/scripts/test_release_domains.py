@@ -6,7 +6,9 @@ import sys
 import tempfile
 import unittest
 
-from release_domains import compute_release_digest
+from unittest.mock import patch
+
+from release_domains import SITE_LAYOUTS, compute_release_digest
 
 MANIFEST = '[package]\nname = "verysync-sidecar"\nversion = "0.1.0"\n'
 ROOT = '[[package]]\nname = "verysync-sidecar"\nversion = "0.1.0"\n'
@@ -53,6 +55,21 @@ class ReleaseDomains(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-qm", "Synthetic release")
         return self.git("rev-parse", "HEAD")
+
+    def test_complete_site_layouts(self):
+        legacy = SITE_LAYOUTS[0]
+        moved = {path.replace("src/", "src/new/"): prefix for path, prefix in legacy.items()}
+        client = {"src/client.rs": None, "src/new/client.rs": (self.repo / "src/client.rs").read_text()}
+        capabilities = {"src/capabilities.rs": None, "src/new/capabilities.rs": f"library_version: {ENV},"}
+        with patch("release_domains.SITE_LAYOUTS", (legacy, moved)):
+            self.assertEqual(compute_release_digest(self.repo, self.base), self.original)
+            compute_release_digest(self.repo, self.commit(client | capabilities))
+            for changes in (client, {"src/client.rs": None}, client | {"src/capabilities.rs": None}):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    compute_release_digest(self.repo, self.commit(changes))
+        with patch("release_domains.SITE_LAYOUTS", (legacy, legacy)):
+            with self.assertRaises(ValueError):
+                compute_release_digest(self.repo, self.base)
 
     def test_docs_and_version(self):
         for changes in [

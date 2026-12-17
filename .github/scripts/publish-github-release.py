@@ -120,6 +120,8 @@ CANDIDATE_ACTION_JOBS = {
     },
 }
 PACKAGE_LIMIT = 2 * 1024 * 1024
+PACKAGE_UNPACKED_LIMIT = 8 * 1024 * 1024
+PACKAGE_MEMBER_LIMIT = 998
 PACKAGE_ROOT_FILES = frozenset((
     ".cargo_vcs_info.json", "Cargo.toml", "Cargo.toml.orig", "Cargo.lock",
     "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "LICENSE-MIT", "LICENSE-APACHE",
@@ -179,37 +181,54 @@ def public_package_member(relative):
     return root == "releases" and len(relative.parts) == 2 and relative.suffix == ".json"
 
 
-def validate_package(metadata, content):
-    require(len(content) <= PACKAGE_LIMIT, "archive input exceeds limit")
-    require(hashlib.sha256(content).hexdigest() == metadata["package_sha256"], "archive checksum differs")
-    prefix = f'{metadata["crate"]}-{metadata["version"]}/'
-    files = {}
+def archive_members(content, metadata=None):
+    require(len(content) < PACKAGE_LIMIT, "archive input exceeds limit")
+    if metadata is not None:
+        require(hashlib.sha256(content).hexdigest() == metadata["package_sha256"], "archive checksum differs")
     seen = set()
     total_size = 0
     with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
         for member in archive:
             total_size += member.size
-            require(len(files) < 999 and total_size <= 8 * 1024 * 1024,
+            require(len(seen) + 1 <= PACKAGE_MEMBER_LIMIT and total_size < PACKAGE_UNPACKED_LIMIT,
                     "unpacked archive exceeds limit")
             filename = PurePosixPath(member.name)
             require(member.type in (tarfile.REGTYPE, tarfile.AREGTYPE)
-                    and member.name.startswith(prefix) and filename.as_posix() == member.name
+                    and member.size >= 0 and filename.parts and not filename.is_absolute() and filename.as_posix() == member.name
                     and ".." not in filename.parts and "\\" not in member.name
                     and ":" not in member.name and not any(ord(ch) < 32 for ch in member.name),
                     "unexpected archive member")
-            raw = member.name.removeprefix(prefix)
-            folded = raw.casefold()
+            folded = member.name.casefold()
             require(folded not in seen, "duplicate or nonportable archive path")
-            require(public_package_member(PurePosixPath(raw)), "archive member is outside the public package")
             seen.add(folded)
-            with archive.extractfile(member) as file:
-                data = file.read()
-            require(b"\0" not in data, "archive member contains binary data")
-            try:
-                data.decode("utf-8")
-            except UnicodeDecodeError:
-                raise ValueError("archive member is not UTF-8 public source or documentation") from None
-            files[raw] = data
+            yield archive, member
+
+
+def check_archive_bounds(path: Path) -> dict:
+    with path.open("rb") as source:
+        content = source.read(PACKAGE_LIMIT)
+    count = total = 0
+    for _, member in archive_members(content):
+        count += 1
+        total += member.size
+    return {"compressed_bytes": len(content), "unpacked_bytes": total, "members": count}
+
+
+def validate_package(metadata, content):
+    prefix = f'{metadata["crate"]}-{metadata["version"]}/'
+    files = {}
+    for archive, member in archive_members(content, metadata):
+        require(member.name.startswith(prefix), "unexpected archive member")
+        raw = member.name.removeprefix(prefix)
+        require(public_package_member(PurePosixPath(raw)), "archive member is outside the public package")
+        with archive.extractfile(member) as file:
+            data = file.read()
+        require(b"\0" not in data, "archive member contains binary data")
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("archive member is not UTF-8 public source or documentation") from None
+        files[raw] = data
     require(PACKAGE_REQUIRED <= files.keys(), "required source, manifest or license is missing from the archive")
     vcs = json.loads(files[".cargo_vcs_info.json"])
     require(vcs["git"]["sha1"] == metadata["source"] and vcs["git"].get("dirty", False) is False
@@ -583,6 +602,7 @@ def main():
         return
     parser.add_argument("--metadata", type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check-archive-bounds", type=Path, metavar="LOCAL_CRATE")
     mode.add_argument("--check-metadata", action="store_true", help="check this release metadata locally")
     mode.add_argument("--check-package", type=Path, metavar="LOCAL_CRATE", help="verify the local package contents and checksum")
     mode.add_argument("--check-actions", action="store_true", help="check the acceptance jobs recorded for this source")
@@ -594,6 +614,9 @@ def main():
                       help="also verify the published stable GitHub tag and release")
     mode.add_argument("--publish", action="store_true", help="create the recorded GitHub release from the authorized main-branch workflow")
     args = parser.parse_args()
+    if args.check_archive_bounds:
+        print(json.dumps(check_archive_bounds(args.check_archive_bounds)))
+        return
     if args.metadata:
         metadata = json.loads(args.metadata.read_text(encoding="utf-8"))
     elif args.publish:
