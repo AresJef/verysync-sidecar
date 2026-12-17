@@ -100,6 +100,14 @@ fn terminate_unreaped_fixture_group(pid: i32) -> io::Result<()> {
     // No caller, unrelated group or name-based process selection is involved.
     if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
         let error = io::Error::last_os_error();
+        // The last live descendant may have exited since the ownership check.
+        if cfg!(target_os = "macos")
+            && error.raw_os_error() == Some(libc::EPERM)
+            && peek_exited_without_reaping(pid as u32)?
+            && group_state(pid)? == (true, false)
+        {
+            return Ok(());
+        }
         if error.raw_os_error() != Some(libc::ESRCH) {
             return Err(error);
         }

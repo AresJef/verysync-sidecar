@@ -278,14 +278,16 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
         update.previous_configuration.address.tcp_authority(),
         Some(initial.to_string().as_str())
     );
+    let tls_options = ConnectOptions::new(
+        ManagementEndpoint::http(&format!("https://localhost:{}/", changed.port()))?,
+        key.clone(),
+    )
+    .expected_device_id(id.clone())
+    .transport(ManagementTransport::default().trusted_certificates_pem(&ca)?);
     let tls = connect_listener(
-        ConnectOptions::new(
-            ManagementEndpoint::http(&format!("https://localhost:{}/", changed.port()))?,
-            key.clone(),
-        )
-        .expected_device_id(id.clone())
-        .transport(ManagementTransport::default().trusted_certificates_pem(&ca)?)
-        .request_timeout(Duration::from_secs(2))?,
+        tls_options
+            .clone()
+            .request_timeout(Duration::from_secs(2))?,
     )
     .await?;
     assert!(update.requested_fields_match(&tls.gui_listener().await?));
@@ -306,14 +308,17 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     } else {
         None
     };
-    let request_client = if let Some(peer) = &omit_reply {
+    let restore_options = if let Some(peer) = &omit_reply {
         let options = ConnectOptions::new(peer.endpoint(true)?, key.clone())
             .expected_device_id(id.clone())
             .transport(ManagementTransport::default().trusted_certificates_pem(&peer.pem()?)?);
-        connect_listener(options.request_timeout(Duration::from_secs(10))?).await?
+        connect_listener(options.clone().request_timeout(Duration::from_secs(2))?).await?;
+        options
     } else {
-        tls
+        tls_options
     };
+    let request_client =
+        Client::connect(restore_options.request_timeout(Duration::from_secs(10))?).await?;
     let restore_patch = GuiListenerPatch::default()
         .address(GuiListenAddress::tcp(&initial.to_string())?)
         .use_tls(false);

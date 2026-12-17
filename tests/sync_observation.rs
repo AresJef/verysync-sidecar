@@ -1062,6 +1062,7 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         );
     }
     let page = ListPage::new(1, 1000)?;
+    let target = "zz priority %.bin";
     let mut normal_rate_readiness_received = false;
     let mut backlog_created_after_throttle = false;
     let mut stage = "priority-readiness";
@@ -1109,7 +1110,8 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
             a.client().request_scan(&af.configuration.id).await?;
             loop {
                 let n = b.client().folder_need(folder, page).await?;
-                if n.queued.len() >= 2 && n.queued.iter().any(|f| f.name == "zz priority %.bin") {
+                // Leave headroom for concurrent pulls between this read and the priority reply.
+                if n.queued.len() > 16 && n.queued.iter().skip(1).any(|file| file.name == target) {
                     break Ok::<_, Box<dyn std::error::Error + Send + Sync>>(n);
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1127,12 +1129,11 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         if let Ok(observed) = b.client().folder_need(folder, page).await {
             eprintln!(
                 "private priority queue preparation diagnostic: {}",
-                json!({"queued":observed.queued.len(),"progress":observed.progress.len(),"rest":observed.rest.len(),"target_queued":observed.queued.iter().any(|f|f.name=="zz priority %.bin"),"target_progress":observed.progress.iter().any(|f|f.name=="zz priority %.bin"),"target_rest":observed.rest.iter().any(|f|f.name=="zz priority %.bin")})
+                json!({"queued":observed.queued.len(),"progress":observed.progress.len(),"rest":observed.rest.len(),"target_queued":observed.queued.iter().any(|f|f.name==target),"target_progress":observed.progress.iter().any(|f|f.name==target),"target_rest":observed.rest.iter().any(|f|f.name==target)})
             );
         }
     }
     let need = need_result?;
-    let target = "zz priority %.bin";
     assert!(need
         .queued
         .iter()
@@ -1157,6 +1158,9 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
     );
     let selected_positions = |page: &verysync_sidecar::NeedPage| {
         json!({
+            "queued_count":page.queued.len(),
+            "progress_count":page.progress.len(),
+            "rest_count":page.rest.len(),
             "queued":page.queued.iter().position(|item|item.name==target),
             "in_progress":page.progress.iter().any(|item|item.name==target),
             "outside_active_queue":page.rest.iter().any(|item|item.name==target),
@@ -1189,12 +1193,10 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         original.queued.first().is_some_and(|f| f.name == target)
             || original.progress.iter().any(|f| f.name == target)
     );
-    assert!(original
-        .queued
-        .iter()
-        .chain(&original.progress)
-        .chain(&original.rest)
-        .any(|file| file.name != target));
+    assert!(
+        original.queued.iter().any(|file| file.name != target),
+        "{report:?}"
+    );
     let current = report
         .current
         .expect("independent queue position must be checked");
