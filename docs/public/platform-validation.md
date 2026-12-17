@@ -1,6 +1,6 @@
 # Platform validation
 
-Find your system and processor in [the platform table](../platforms.csv).
+Find your system and processor in [the platform table](https://github.com/AresJef/verysync-sidecar/blob/main/docs/platforms.csv).
 Use the evidence for your exact combination. A native run used the target
 program on the corresponding architecture. Compatibility or emulation tests
 ran the selected program through a compatibility layer or emulator. A compile

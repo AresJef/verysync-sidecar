@@ -1,6 +1,6 @@
 # Contributing
 
-Use Rust 1.85 or later and the locked dependency set. Start with the
+Use Rust 1.89 or later and the locked dependency set. Start with the
 [README](README.md) for usage and examples. Run these procedures
 from a source checkout at the worktree root.
 
@@ -56,8 +56,8 @@ directory with mode 0700, and remove it with `rmdir "$TMPDIR"` after cleanup.
    matching your OS and CPU and `PRIVATE_PARENT` to an existing private directory.
 
    ```sh
-   cargo +1.85.0 fetch --locked
-   python3 -B scripts/prepare-test-engine.py prepare --package "$PACKAGE" --parent "$PRIVATE_PARENT"
+   cargo +1.89.0 fetch --locked
+   cargo +1.89.0 run --example prepare_engine --features engine-tests,download --locked -- --package "$PACKAGE" --parent "$PRIVATE_PARENT"
    ```
 
    Preparation verifies the pinned HTTPS archive size and SHA-256 and extracts
@@ -71,13 +71,13 @@ directory with mode 0700, and remove it with `rmdir "$TMPDIR"` after cleanup.
    Run the isolated wrapper with the prepared environment.
 
    ```sh
-   python3 -B scripts/run-isolated-engine-tests.py --toolchain 1.85.0 \
+   python3 -B .github/scripts/run-isolated-engine-tests.py --toolchain 1.89.0 \
      --test-target engine_control --evidence-dir "<absolute-new-private-evidence-dir>"
    ```
 
    The wrapper runs Cargo offline and starts a loopback proxy that rejects
    requests with HTTP 403 without forwarding them. A separate test in
-   `scripts/tests/test_run_isolated_engine_tests.py`, run by `engine-tests.yml`,
+   `.github/scripts/test_run_isolated_engine_tests.py`, run by `engine-tests.yml`,
    uses a loopback canary to verify that the proxy forwards neither HTTP nor
    CONNECT requests and checks that it records no credentials.
    A wrapper run alone does not run that test.
@@ -88,7 +88,7 @@ directory with mode 0700, and remove it with `rmdir "$TMPDIR"` after cleanup.
 4. Even on failure, check cleanup with the same environment.
 
    ```sh
-   python3 -B scripts/prepare-test-engine.py check-cleanup
+   python3 -B .github/scripts/verify-owned-processes.py check-cleanup
    ```
 
    This reports remaining processes at the exact executable path. Independently

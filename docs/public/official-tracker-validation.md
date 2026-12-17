@@ -56,8 +56,8 @@ With an explicitly prepared fixed private core and its verified SHA-256 in the
 usual `VERYSYNC_TEST_BINARY` and `VERYSYNC_TEST_BINARY_SHA256` environment:
 
 ```sh
-python scripts/run-official-tracker-test.py --allow-official-tracker \
-  --toolchain 1.85.0 --evidence-dir /absolute/private/new-tracker-evidence
+python .github/scripts/run-official-tracker-test.py --allow-official-tracker \
+  --toolchain 1.89.0 --evidence-dir /absolute/private/new-tracker-evidence
 ```
 
 The six native CI profiles have separate specialist commands and exact owned

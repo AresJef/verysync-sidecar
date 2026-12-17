@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import urllib.parse
 import urllib.request
 
 from release_domains import compute_release_digest
@@ -167,17 +168,9 @@ def public_package_member(relative):
     root = relative.parts[0]
     name = relative.as_posix()
     if root in ("src", "examples", "tests"):
-        return relative.suffix == ".rs" or name in (
-            "tests/fixtures/resource-protocol.json", "tests/common/control_loopback_capture.py",
-        )
-    if root == "scripts":
-        return relative.suffix == ".py" or name in (
-            "scripts/trace-native-folder-opener.ps1", "scripts/storage-test-requirements.txt",
-            "scripts/run-windows-managed-permissions.ps1",
-        )
+        return relative.suffix == ".rs" or name == "tests/fixtures/resource-protocol.json"
     if root == "docs":
-        return (relative.parts[1] == "public" and len(relative.parts) > 2 and relative.suffix == ".md"
-                or name in ("docs/capabilities.csv", "docs/platforms.csv"))
+        return relative.parts[1] == "public" and len(relative.parts) > 2 and relative.suffix == ".md"
     return root == "releases" and len(relative.parts) == 2 and relative.suffix == ".json"
 
 
@@ -204,20 +197,55 @@ def archive_members(content, metadata=None):
             yield archive, member
 
 
-def check_archive_bounds(path: Path) -> dict:
-    with path.open("rb") as source:
-        content = source.read(PACKAGE_LIMIT)
-    count = total = 0
-    for _, member in archive_members(content):
-        count += 1
-        total += member.size
-    return {"compressed_bytes": len(content), "unpacked_bytes": total, "members": count}
+def markdown_targets(source):
+    fence = None
+    prose = []
+    for line in source.splitlines():
+        if fence:
+            if fence.fullmatch(line):
+                fence = None
+            continue
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if opening:
+            marker = opening[1]
+            fence = re.compile(rf" {{0,3}}{marker[0]}{{{len(marker)},}}[ \t]*")
+        else:
+            prose.append(line)
+    for match in re.finditer(r"(?:\]\(|^ {0,3}\[[^\]\n]+\]:)\s*(?:<([^>\n]*)>|([^\s)]+))",
+                             "\n".join(prose), re.MULTILINE):
+        yield match[1] if match[1] is not None else match[2]
 
 
-def validate_package(metadata, content):
-    prefix = f'{metadata["crate"]}-{metadata["version"]}/'
+def check_package_links(files):
+    documents = links = 0
+    for path, content in files.items():
+        if not path.endswith(".md"):
+            continue
+        documents += 1
+        for target in markdown_targets(content.decode("utf-8")):
+            if target.lower().startswith(("https://", "http://", "mailto:", "#")):
+                continue
+            links += 1
+            name = urllib.parse.unquote(re.split(r"[?#]", target, maxsplit=1)[0], errors="strict")
+            parts = list(PurePosixPath(path).parent.parts)
+            error = f"invalid package link in {path}: {target}"
+            require(not name.startswith("/") and "\\" not in name, error)
+            for part in PurePosixPath(name).parts:
+                if part == "..":
+                    require(parts, error)
+                    parts.pop()
+                else:
+                    parts.append(part)
+            require("/".join(parts) in files, error)
+    return {"checked_markdown_files": documents, "checked_relative_links": links}
+
+
+def package_files(content, metadata=None):
+    prefix = f'{metadata["crate"]}-{metadata["version"]}/' if metadata else None
     files = {}
     for archive, member in archive_members(content, metadata):
+        if prefix is None:
+            prefix = member.name.partition("/")[0] + "/"
         require(member.name.startswith(prefix), "unexpected archive member")
         raw = member.name.removeprefix(prefix)
         require(public_package_member(PurePosixPath(raw)), "archive member is outside the public package")
@@ -229,6 +257,20 @@ def validate_package(metadata, content):
         except UnicodeDecodeError:
             raise ValueError("archive member is not UTF-8 public source or documentation") from None
         files[raw] = data
+    require(files, "empty archive")
+    return files, check_package_links(files)
+
+
+def check_archive_bounds(path: Path) -> dict:
+    with path.open("rb") as source:
+        content = source.read(PACKAGE_LIMIT)
+    files, counts = package_files(content)
+    return {"compressed_bytes": len(content), "unpacked_bytes": sum(map(len, files.values())),
+            "members": len(files), **counts}
+
+
+def validate_package(metadata, content):
+    files, _ = package_files(content, metadata)
     require(PACKAGE_REQUIRED <= files.keys(), "required source, manifest or license is missing from the archive")
     vcs = json.loads(files[".cargo_vcs_info.json"])
     require(vcs["git"]["sha1"] == metadata["source"] and vcs["git"].get("dirty", False) is False

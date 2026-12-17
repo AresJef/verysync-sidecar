@@ -61,7 +61,7 @@ kit test establishes the kit's lifecycle behavior only. It does not pass WAN,
 NAT traversal, relay selection, Windows packet-class observation, licensed
 features or the final same-candidate acceptance gate.
 
-The bounded local verifier is `scripts/verify-acceptance-node.py`. It requires an
+The bounded local verifier is `.github/scripts/verify-acceptance-node.py`. It requires an
 explicit compiled example, fixed core and digest; it checks stdin stop, EOF and
 TTL independently, authenticated status/configuration, retained synthetic bytes,
 identity/private-key preservation and actual owned-process exit. It matches the

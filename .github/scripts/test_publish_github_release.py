@@ -268,7 +268,27 @@ class Archives(unittest.TestCase):
                 self.assertEqual(release.check_archive_bounds(path), {
                     "compressed_bytes": len(content), "members": len(self.files),
                     "unpacked_bytes": sum(map(len, self.files.values())),
+                    "checked_markdown_files": sum(name.endswith(".md") for name in self.files),
+                    "checked_relative_links": getattr(self, "expected_links", 0),
                 })
+
+    def test_private_members(self):
+        for name in ("scripts/foo.py", "docs/capabilities.csv", "docs/platforms.csv",
+                     "tests/common/control_loopback_capture.py", ".github/scripts/check.py"):
+            with self.subTest(name=name), patch.dict(self.files, {name: b"text"}):
+                self.check_limits(self.archive(), "outside")
+
+    def test_shipped_links(self):
+        guide = "docs/public/platform-validation.md"
+        self.files[guide] = b"[home]: ../../README.md#start\n~~~sh\n[example](missing)\n~~~"
+        self.files["README.md"] = b"[guide](docs/public/platform-validation.md) [web](https://example.org)"
+        self.expected_links = 2
+        self.check_limits(self.archive())
+        for link in (b"[bad](../platforms.csv)", b"[bad]: <../../../README.md>",
+                     b"[bad](%2e%2e/../../README.md)", b"[bad](/README.md)"):
+            with self.subTest(link=link):
+                self.files[guide] = link
+                self.check_limits(self.archive(), "invalid package link")
 
     def test_member_boundary(self):
         for i in range(998 - len(self.files)):

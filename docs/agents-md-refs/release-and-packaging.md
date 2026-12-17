@@ -25,31 +25,26 @@ current.
    Ship implementation and unit tests in `src/`, contracts and fixtures in `tests/`,
    runnable examples in `examples/`, required catalog metadata in `releases/`,
    guides in `docs/public/` and root manifests, licenses and documentation.
-   Keep internal CI and test scripts (`scripts/**/*.py`) and oversized metadata
+   Keep internal CI and test scripts (`.github/scripts/**/*.py`) and oversized metadata
    unnecessary for consumers in Git only. Put repository checks in
    `.github/scripts/`. Keep agent references outside packaged guides.
 3. Together, [package compatibility](../../.github/workflows/package-compatibility.yml)
    and the [release verifier](../../.github/scripts/publish-github-release.py)
    constrain compressed size to `< 2 MiB` (2,097,152 bytes) and unpacked size to
    `< 8 MiB` (8,388,608 bytes). The project also requires `< 999` members (998 maximum).
-   Independently count final members offline. The verifier checks `len(files) < 999`
-   before insertion, allowing member 999. Enforce the strict count there in stage 3.
+   Both archive checks reject unapproved members and broken relative Markdown
+   links. The 0.2.0 archive must contain zero entries under `scripts/` or `.github/`,
+   zero `docs/*.csv` inventories and no `control_loopback_capture.py`.
 4. Preserve the verifier's exact `QUALITY_JOBS` names, `Format, build, lint and docs`
-   and `Minimum Rust 1.85`. Keep [repository hygiene](../../.github/workflows/repo-hygiene.yml)
+   and `Minimum Rust 1.89`. Keep [repository hygiene](../../.github/workflows/repo-hygiene.yml)
    separate from [Quality](../../.github/workflows/quality.yml).
 
-In stage 3, update the 0.2.0 version and include list in `Cargo.toml` together with
-`.github/scripts/publish-github-release.py` and `.github/workflows/package-compatibility.yml`
-without suppressing compatibility checks, since the workflow currently invokes
-`scripts/check-control-candidate-compatibility.py` with a `--release-type patch`
-comparison against 0.1.0 and 0.1.1 that blocks breaking changes.
-Before removing internal scripts and oversized tables from the archive, inventory
-consumers that copy scripts from the unpacked crate (such as
-`scripts/prepare-upgrade-receipt-consumer.py`) and verify that all relative links
-in shipped guides still resolve inside it, including links to `docs/capabilities.csv`
-and `docs/platforms.csv`.
+Run `.github/scripts/check-control-candidate-compatibility.py` in patch self-check
+mode for minimal, default and all features. Run `.github/scripts/check-migration-reconciliation.py`
+against the published 0.1.1 archive and the development baseline. Supply checkout
+scripts explicitly to the unpacked upgrade receipt consumer.
 
-Inspect the manifest with `RUSTUP_TOOLCHAIN=1.85.0 cargo package --no-verify --locked --offline --list`.
+Inspect the manifest with `RUSTUP_TOOLCHAIN=1.89.0 cargo package --no-verify --locked --offline --list`.
 This Cargo option skips compilation for inventory only. Never bypass Git hooks.
 Exclude root agent files, Orca configuration and agent references. A list alone
 cannot validate a release archive.

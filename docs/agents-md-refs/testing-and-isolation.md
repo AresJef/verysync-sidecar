@@ -24,21 +24,28 @@ for each test instance. Verify ownership before any process operation. Never kil
 
 ## Engine tests
 
+The `prepare_engine` example lives in `tests/fixtures/prepare_engine.rs`.
+Set `VERYSYNC_TEST_SCRIPTS_DIR` to the absolute checkout path of `.github/scripts/`
+when testing an unpacked crate. H8 keeps standard-library discovery independent
+of installed packages. Run `python3 -B -S -m unittest discover -s .github/scripts -p 'test_*.py'`.
+Run discovery separately under `.github/scripts/venv_tests/` with its fixture
+dependencies installed in a dedicated virtual environment.
+
 1. Follow the [fixture instructions](../../CONTRIBUTING.md). Select the exact v2.33.2
-   catalog package. Run `python3 -B scripts/prepare-test-engine.py prepare --package "$PACKAGE" --parent "$PRIVATE_PARENT"`
+   catalog package. Run `cargo +1.89.0 run --example prepare_engine --features engine-tests,download --locked -- --package "$PACKAGE" --parent "$PRIVATE_PARENT"`
    with a private parent. The helper verifies the pinned HTTPS archive size and SHA-256
    and extracts only the executable. A verified local archive may be supplied with
    `--archive`. Preparation alone launches nothing.
 2. Explicitly set `VERYSYNC_TEST_BINARY` and `VERYSYNC_TEST_BINARY_SHA256` from the
    same preparation receipt. Verify path, digest and architecture before launch.
    Choose a new private absolute evidence directory and fetch locked dependencies.
-3. Run `python3 -B scripts/run-isolated-engine-tests.py --toolchain 1.85.0 --test-target engine_control --evidence-dir "$EVIDENCE_DIR"`.
+3. Run `python3 -B .github/scripts/run-isolated-engine-tests.py --toolchain 1.89.0 --test-target engine_control --evidence-dir "$EVIDENCE_DIR"`.
    Select the actual target and mechanism for other cases. Keep the wrapper's
    non-forwarding HTTP 403 loopback proxy. Preserve the separate unit test in
-   `scripts/tests/test_run_isolated_engine_tests.py` that checks HTTP and CONNECT
+   `.github/scripts/test_run_isolated_engine_tests.py` that checks HTTP and CONNECT
    against a loopback canary and verifies that proxy records omit credentials.
    Verify expected test names, counts and effects.
-4. Even after failure, run `python3 -B scripts/prepare-test-engine.py check-cleanup` with
+4. Even after failure, run `python3 -B .github/scripts/verify-owned-processes.py check-cleanup` with
    the same fixture variables. Check any separate upgrade source with `--upgrade-source`.
    This reports remaining processes at the exact path. Independently verify tree exit,
    released state, identity and data retention. Keep failures and retries separate.

@@ -65,7 +65,7 @@ functions needs no second parser. Keep the check that detects the real change.
 
    Propose an exception only if no safe equivalent exists. Document the missing
    guarantee, alternatives tried and affected targets. Supply written evidence for
-   MSRV 1.85, license compatibility with `MIT OR Apache-2.0`, current RustSec
+   MSRV 1.89, license compatibility with `MIT OR Apache-2.0`, current RustSec
    findings and measured size impact. Keep the default until the exception is approved.
 
 ## Dependency Pinning, Cut-Legacy & No-Patch Rules
@@ -122,3 +122,20 @@ Record the following evidence for each review decision.
 2. Name the responsible boundary, risk tier and affected consumers or platforms.
 3. Explain what to keep or remove and which guarantee survives.
 4. Give comparable positive and negative results, unverified cases and a rollback path.
+
+## Shared Internal Foundations Index
+
+Check these five foundations before adding a helper.
+
+| Responsibility | Implementation |
+| --- | --- |
+| Digest encoding and parsing | `src/internal/hex_digest.rs` |
+| File locks, private files and atomic publication | `src/internal/fs_safe.rs` |
+| HTTP clients, download sources and transport errors | `src/internal/http.rs` |
+| Retry policy and write outcomes | `src/internal/retry.rs` and `src/internal/workflow.rs` |
+| Timestamp conversion | `src/internal/timestamps.rs` |
+
+Keep strict `appconf.yaml` subset parsing in `src/managed/appconf.rs`.
+Reuse `tests/common/mock_server.rs` for mock endpoints, `tests/common/http_wire.rs`
+for HTTP framing, `tests/common/preferences.rs` for preference fixtures and
+`tests/common/test_scripts.rs` for interpreter and script directory selection.

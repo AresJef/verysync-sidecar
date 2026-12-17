@@ -2,6 +2,27 @@
 
 Use [engineering-craft.md](engineering-craft.md) for design decisions and review criteria.
 
+## Source layout and ownership
+
+The 14 entries under `src/` are `lib.rs`, `error.rs`, `core`, `internal`, `client`,
+`admin`, `devices`, `files`, `folders`, `local_api`, `managed`, `network`, `releases` and `sync`.
+The 12 public modules expose those last nine domains plus `capabilities`, `raw` and
+`operation`. Borrow `folders()`, `devices()`, `files()`, `sync()`, `local_sync()`,
+`network()`, `admin()` and `upgrades()` from one `Client` to share connection state.
+
+- H1 keeps the ready generation separate from an incomplete start. Under both
+  locks verify the attempt, tree exit, device and selected program before recovery.
+  A stopped CLI change needs reconciliation in the same generation.
+- H2 binds a single managed upload to the owner, generation, location and target
+  digest. Keep its receipt available before observing installation.
+- H3 bounds the local archive copy and checks length and SHA-256. Extract only
+  from the same private handle and retain only that verified copy.
+- Reauthenticate after GUI credential changes. Share the lock and budget with
+  the replacement connection and let the managed owner adopt it without reentry.
+- Keep monitor policy in `src/managed/process.rs`. Clear inherited values and set
+  `VSMONITORED=yes` on Linux and for non-helper Windows launches. Requalify this
+  policy before changing the assertion `BASELINE_ENGINE_VERSION == "v2.33.2"`.
+
 ## Library scope
 
 - Ship one framework-independent Rust crate on crates.io, source and development history on GitHub, English API docs and

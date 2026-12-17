@@ -56,7 +56,7 @@ actual filesystem effects and exact cleanup. Verify complete positive effects
 for ordinary file operations and the other applicable native profiles.
 
 The six required native functional profiles cover macOS, Windows and Linux
-on AMD64 and ARM64. Use the [platform index](../platforms.csv) to identify
+on AMD64 and ARM64. Use the [platform index](https://github.com/AresJef/verysync-sidecar/blob/main/docs/platforms.csv) to identify
 additional targets and their actual execution mode.
 
 ### Minimum verified systems
@@ -101,7 +101,7 @@ from the corresponding frozen inputs.
 [Intel release result](https://github.com/AresJef/verysync-sidecar/actions/runs/44906299987/job/136852498144) ·
 [RC2 input checks](https://github.com/AresJef/verysync-sidecar/actions/runs/44998190563)
 
-The final [capability index](../capabilities.csv), platform index and release
+The final [capability index](https://github.com/AresJef/verysync-sidecar/blob/main/docs/capabilities.csv), platform index and release
 notes record the precise support, conditions and evidence. A deferral contributes
 no passing evidence. Keep a prerelease candidate with accurate gaps whenever an
 applicable required outcome remains open.

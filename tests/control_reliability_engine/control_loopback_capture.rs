@@ -30,10 +30,7 @@ impl DirectCapture {
             .args(["-n", "--preserve-env=GITHUB_ACTIONS", "--"])
             .arg(python)
             .arg("-B")
-            .arg(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("tests/common/control_loopback_capture.py"),
-            )
+            .arg(crate::test_scripts::directory().join("control_loopback_capture.py"))
             .arg("--port")
             .arg(port.to_string())
             .stdin(Stdio::piped())

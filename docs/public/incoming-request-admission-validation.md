@@ -78,7 +78,7 @@ Run the focused case through the existing isolated native wrapper after
 explicitly preparing the fixed private executable and its SHA-256:
 
 ```sh
-python scripts/run-isolated-engine-tests.py --toolchain 1.85.0 \
+python .github/scripts/run-isolated-engine-tests.py --toolchain 1.89.0 \
   --test-target configuration_engine \
   --test-filter incoming_admission_cases::native_incoming_request_cap_bounds_saturated_admission_and_preserves_files \
   --evidence-dir /absolute/private/evidence-directory

@@ -19,7 +19,7 @@ and Rust 1.99.1, separately from the SDK's Rust 1.89 minimum. Installation is an
 explicit CI step with an official fixed archive size and SHA-256. Cargo does not
 download or execute this tool while building or consuming the SDK.
 
-From a source checkout, `scripts/check-api-compatibility-tool.py` verifies the checker against
+From a source checkout, `.github/scripts/check-api-compatibility-tool.py` verifies the checker against
 independent toy crates. Identical APIs must pass. Removing a public function must produce
 exit 100 and the specific `function_missing` diagnostic. A removed optional API
 is invisible in the default feature set but must fail with `--all-features`.

@@ -172,7 +172,7 @@ or 256 separate 8 KiB files. Source generation uses a fixed 64 KiB buffer. Every
 transfer checks its receipt and actual bytes; source data, configuration, identity,
 and normal owned-process-tree shutdown are checked separately.
 
-`scripts/measure-native-resources.py` observes only the controller PID supplied
+`.github/scripts/measure-native-resources.py` observes only the controller PID supplied
 by that fixture and its verified engine descendant. It verifies loaded executable
 paths and hashes, uses explicit start/end handshakes, and retains raw monotonic
 timestamps, RSS in bytes, and cumulative process CPU seconds. Build, startup,
@@ -191,7 +191,7 @@ separate owned engine root. No system-wide process search is used.
 Install the fixed optional measurement dependency only in your test environment:
 
 ```console
-python -m pip install -r scripts/resource-test-requirements.txt
+python -m pip install -r .github/scripts/resource-test-requirements.txt
 ```
 
 Preparation supports explicit `--stage calibration` and `--stage pilot` runs with
@@ -205,7 +205,7 @@ engine or building the workload. To check a local checkout, run the preflight
 with `--check-source`.
 
 ```console
-python scripts/preflight-native-resources.py --check-source \
+python .github/scripts/preflight-native-resources.py --check-source \
   --protocol tests/fixtures/resource-protocol.json \
   --cargo /absolute/path/to/cargo --toolchain 1.89.0
 ```
@@ -213,7 +213,7 @@ python scripts/preflight-native-resources.py --check-source \
 After explicit fixed-core preparation and release compilation, run the collector.
 
 ```console
-python scripts/collect-native-resources.py --stage all \
+python .github/scripts/collect-native-resources.py --stage all \
   --protocol tests/fixtures/resource-protocol.json \
   --cargo /absolute/path/to/cargo --toolchain 1.89.0 \
   --evidence-dir /absolute/fresh/evidence
@@ -266,7 +266,7 @@ independent cycles. Earlier v1/v2 rows cannot supply v3 coverage.
 Revalidate downloaded evidence offline using the exact frozen validation helpers:
 
 ```console
-python scripts/report-native-resources.py \
+python .github/scripts/report-native-resources.py \
   --protocol tests/fixtures/resource-protocol.json \
   --profile macos-arm64-standard=/absolute/extracted-artifact \
   --output /absolute/fresh/report-directory
