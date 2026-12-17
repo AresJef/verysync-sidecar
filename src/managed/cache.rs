@@ -199,13 +199,81 @@ enum Lookup {
 #[serde(deny_unknown_fields)]
 struct Index {
     schema: u32,
-    version: String,
-    target: String,
-    archive_sha256: [u8; 32],
+    #[serde(flatten)]
+    selection: Selection,
     generation: String,
     executable_bytes: u64,
     executable_sha256: [u8; 32],
 }
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Selection {
+    version: String,
+    target: String,
+    archive_sha256: [u8; 32],
+    archive_bytes: Option<u64>,
+    archive_filename: Option<String>,
+    archive_format: Option<String>,
+    executable_name: Option<String>,
+}
+impl Selection {
+    fn new(asset: &OfficialProgram) -> Self {
+        Self {
+            version: asset.version().as_str().into(),
+            target: asset.target().id(),
+            archive_sha256: asset.archive_sha256(),
+            archive_bytes: Some(asset.archive_bytes()),
+            archive_filename: Some(asset.archive_filename().into()),
+            archive_format: Some(
+                match asset.archive_format() {
+                    crate::ArchiveFormat::Zip => "zip",
+                    crate::ArchiveFormat::TarGz => "tar.gz",
+                }
+                .into(),
+            ),
+            executable_name: Some(asset.executable_name().into()),
+        }
+    }
+
+    fn legacy(asset: &OfficialProgram) -> Self {
+        Self {
+            archive_bytes: None,
+            archive_filename: None,
+            archive_format: None,
+            executable_name: None,
+            ..Self::new(asset)
+        }
+    }
+
+    fn key(&self, schema: u32) -> Option<String> {
+        if schema == 1
+            && self.archive_bytes.is_none()
+            && self.archive_filename.is_none()
+            && self.archive_format.is_none()
+            && self.executable_name.is_none()
+        {
+            return Some(hex(&self.archive_sha256));
+        }
+        if schema != 2 {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"verysync-sidecar-cache-v2\0");
+        for field in [
+            self.version.as_bytes(),
+            self.target.as_bytes(),
+            &self.archive_sha256,
+            &self.archive_bytes?.to_be_bytes(),
+            self.archive_filename.as_ref()?.as_bytes(),
+            self.archive_format.as_ref()?.as_bytes(),
+            self.executable_name.as_ref()?.as_bytes(),
+        ] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field);
+        }
+        Some(hex(&hash.finalize()))
+    }
+}
+
 fn lookup(
     root: &Path,
     asset: &OfficialProgram,
@@ -259,24 +327,21 @@ fn lookup(
     }
     let directory_handle = native::retain_private_directory(&marker)
         .map_err(|_| rejected("cache marker must be a private regular directory"))?;
-    let key = hex(&asset.archive_sha256());
+    let key = Selection::new(asset).key(2).expect("complete selection");
     let index = marker.join(format!("{key}.json"));
     let lock = marker.join(format!("{key}.lock"));
-    let file = native::open_private(&lock, policy == CachePolicy::Offline).map_err(|e| {
-        if policy == CachePolicy::Offline && e.kind() == std::io::ErrorKind::NotFound {
-            Error::CacheMiss
-        } else {
-            io("open cache preparation lock", e)
+    let file = match lock_slot(&lock, policy, &cancelled, deadline) {
+        Ok(file) => file,
+        Err(Error::CacheMiss) => {
+            match fs::symlink_metadata(&index) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(io("inspect cache slot", e)),
+                Ok(_) => return Err(corrupt("cache slot has no lock")),
+            }
+            return legacy_hit(&marker, asset, &cancelled, deadline);
         }
-    })?;
-    loop {
-        check(&cancelled, deadline)?;
-        match fs_safe::try_lock_exclusive(&file) {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(io("lock cache preparation", e.into())),
-        }
-    }
+        Err(error) => return Err(error),
+    };
     let lease = Arc::new(CacheLease {
         file,
         directory: marker,
@@ -284,23 +349,92 @@ fn lookup(
         _root_handle: root_handle,
         _directory_handle: directory_handle,
     });
-    match read_index(&lease, asset, &cancelled, deadline) {
-        Ok(program) => Ok(Lookup::Hit(Box::new(program))),
+    let result = match read_index(
+        &lease.directory,
+        &lease.index,
+        asset,
+        2,
+        &cancelled,
+        deadline,
+    ) {
+        Ok(program) => return Ok(Lookup::Hit(Box::new(program))),
+        Err(Error::CacheMiss) => legacy_hit(&lease.directory, asset, &cancelled, deadline),
+        Err(error) => Err(error),
+    };
+    match result {
         Err(Error::CacheMiss | Error::CacheCorrupt { .. })
             if policy == CachePolicy::DownloadMissing =>
         {
             Ok(Lookup::Prepare(lease))
         }
-        Err(error) => Err(error),
+        other => other,
     }
 }
-fn read_index(
-    lease: &CacheLease,
+fn lock_slot(
+    lock: &Path,
+    policy: CachePolicy,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<File> {
+    let file = native::open_private(lock, policy == CachePolicy::Offline).map_err(|e| {
+        if policy == CachePolicy::Offline && e.kind() == std::io::ErrorKind::NotFound {
+            Error::CacheMiss
+        } else {
+            io("open cache preparation lock", e)
+        }
+    })?;
+    loop {
+        check(cancelled, deadline)?;
+        match fs_safe::try_lock_exclusive(&file) {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(io("lock cache preparation", e.into())),
+        }
+    }
+    Ok(file)
+}
+
+fn legacy_hit(
+    directory: &Path,
     asset: &OfficialProgram,
     cancelled: &AtomicBool,
     deadline: Instant,
+) -> Result<Lookup> {
+    if !asset.bundled
+        || crate::official_programs()?
+            .iter()
+            .filter(|entry| entry.archive_sha256() == asset.archive_sha256())
+            .count()
+            != 1
+    {
+        return Err(Error::CacheMiss);
+    }
+    let key = hex(&asset.archive_sha256());
+    let _lock = lock_slot(
+        &directory.join(format!("{key}.lock")),
+        CachePolicy::Offline,
+        cancelled,
+        deadline,
+    )?;
+    let program = read_index(
+        directory,
+        &directory.join(format!("{key}.json")),
+        asset,
+        1,
+        cancelled,
+        deadline,
+    )?;
+    Ok(Lookup::Hit(Box::new(program)))
+}
+fn read_index(
+    directory: &Path,
+    path: &Path,
+    asset: &OfficialProgram,
+    schema: u32,
+    cancelled: &AtomicBool,
+    deadline: Instant,
 ) -> Result<CachedProgram> {
-    let file = match native::open_private(&lease.index, true) {
+    let file = match native::open_private(path, true) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::CacheMiss),
         Err(_) => return Err(corrupt("index is not a private regular file")),
@@ -314,10 +448,13 @@ fn read_index(
     }
     let index: Index =
         serde_json::from_slice(&bytes).map_err(|_| corrupt("invalid index schema"))?;
-    if index.schema != 1
-        || index.version != asset.version().as_str()
-        || index.target != asset.target().id()
-        || index.archive_sha256 != asset.archive_sha256()
+    let expected = if schema == 1 {
+        Selection::legacy(asset)
+    } else {
+        Selection::new(asset)
+    };
+    if index.schema != schema
+        || index.selection != expected
         || asset
             .binary_sha256()
             .is_some_and(|pin| pin != index.executable_sha256)
@@ -327,7 +464,7 @@ fn read_index(
     {
         return Err(corrupt("index does not match the exact fixed asset"));
     }
-    let directory = lease.directory.join(&index.generation);
+    let directory = directory.join(&index.generation);
     let _directory = native::retain_private_directory(&directory)
         .map_err(|_| corrupt("generation directory is not private and regular"))?;
     let path = directory.join(asset.executable_name());
@@ -380,10 +517,8 @@ fn commit(
         .map_err(|e| io("inspect complete cache program", e))?
         .len();
     let index = Index {
-        schema: 1,
-        version: asset.version().as_str().to_owned(),
-        target: asset.target().id(),
-        archive_sha256: asset.archive_sha256(),
+        schema: 2,
+        selection: Selection::new(&asset),
         generation,
         executable_bytes: bytes,
         executable_sha256: prepared.executable_sha256(),
@@ -484,9 +619,207 @@ fn windows_system_creates_and_reopens_the_real_cache_lease() -> Result<()> {
         };
         assert!(lease
             .directory
-            .join(format!("{}.lock", hex(&asset.archive_sha256())))
+            .join(format!("{}.lock", Selection::new(&asset).key(2).unwrap()))
             .is_file());
     }
     println!("Windows cache evidence: the real cache prepared and reopened its native private root and lock.");
     Ok(())
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use crate::{
+        ArchiveFormat, BuildVariant, PinnedProgramSpec, ProgramArchitecture, ProgramOs,
+        ProgramTarget,
+    };
+    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn same_container_different_members_have_independent_verified_slots() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        let mut writer = rawzip::ZipArchiveWriter::new(File::create(&input).unwrap());
+        for marker in ['A', 'B'] {
+            let mut binary = [0; 64];
+            binary[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            binary[16] = 2;
+            binary[18] = 62;
+            binary[63] = marker as u8;
+            let name = format!("{marker}/verysync");
+            let (mut entry, config) = writer
+                .new_file(&name)
+                .unix_permissions(0o100700)
+                .start()
+                .unwrap();
+            let mut content = config.wrap(&mut entry);
+            content.write_all(&binary).unwrap();
+            let (_, descriptor) = content.finish().unwrap();
+            entry.finish(descriptor).unwrap();
+        }
+        writer.finish().unwrap();
+        let bytes = fs::read(&input).unwrap();
+        let mut spec = PinnedProgramSpec {
+            version: "v2.33.2".into(),
+            target: ProgramTarget::new(
+                ProgramOs::Linux,
+                ProgramArchitecture::Amd64,
+                BuildVariant::Standard,
+            ),
+            url: "https://example.invalid/A.zip".parse().unwrap(),
+            archive_bytes: bytes.len() as u64,
+            archive_sha256: hex(&Sha256::digest(&bytes)),
+            format: ArchiveFormat::Zip,
+            executable_name: "verysync".into(),
+            binary_sha256: None,
+        };
+        let a = OfficialProgram::from_pinned_manifest(spec.clone()).unwrap();
+        spec.url = "https://example.invalid/B.zip".parse().unwrap();
+        let b = OfficialProgram::from_pinned_manifest(spec.clone()).unwrap();
+        let direct =
+            DownloadOptions::from_local_archive(b.clone(), input, temp.path().join("direct"))
+                .unwrap()
+                .prepare()
+                .await
+                .unwrap();
+        assert_eq!(fs::read(direct.program().path()).unwrap()[63], b'B');
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cache = ProgramCache::new(temp.path().join("cache"))
+            .unwrap()
+            .source_url(
+                format!("http://{}/archive", listener.local_addr().unwrap())
+                    .parse()
+                    .unwrap(),
+            )
+            .unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                stream.read_exact(&mut request[..4]).await.unwrap();
+                assert_eq!(&request[..4], b"GET ");
+                let _ = stream.read(&mut request).await.unwrap();
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                stream.write_all(&bytes).await.unwrap();
+            }
+        });
+        for (asset, marker) in [(&a, b'A'), (&b, b'B')] {
+            assert!(matches!(
+                cache.resolve(asset.clone(), CachePolicy::Offline).await,
+                Err(Error::CacheMiss)
+            ));
+            let hit = cache
+                .resolve(asset.clone(), CachePolicy::DownloadMissing)
+                .await
+                .unwrap();
+            assert_eq!(hit.status(), CacheStatus::Downloaded);
+            assert_eq!(fs::read(hit.program().path()).unwrap()[63], marker);
+        }
+        server.await.unwrap();
+        spec.url = "https://mirror-2.invalid/other/prefix/A.zip"
+            .parse()
+            .unwrap();
+        let mirror = OfficialProgram::from_pinned_manifest(spec.clone()).unwrap();
+        for (asset, marker) in [(a, b'A'), (b, b'B'), (mirror, b'A')] {
+            let hit = cache.resolve(asset, CachePolicy::Offline).await.unwrap();
+            assert_eq!(hit.status(), CacheStatus::VerifiedHit);
+            assert_eq!(fs::read(hit.program().path()).unwrap()[63], marker);
+        }
+        let inventory = cache.inventory(Vec::new(), 32).await.unwrap();
+        assert_eq!(inventory.generations.len(), 2);
+        assert!(inventory
+            .generations
+            .iter()
+            .all(|generation| generation.role == CacheGenerationRole::Current));
+        let mut short = spec.clone();
+        short.archive_bytes = 1;
+        assert!(matches!(
+            cache
+                .resolve(
+                    OfficialProgram::from_pinned_manifest(short).unwrap(),
+                    CachePolicy::Offline
+                )
+                .await,
+            Err(Error::CacheMiss)
+        ));
+        spec.binary_sha256 = Some("00".repeat(32));
+        assert!(matches!(
+            cache
+                .resolve(
+                    OfficialProgram::from_pinned_manifest(spec).unwrap(),
+                    CachePolicy::Offline
+                )
+                .await,
+            Err(Error::CacheCorrupt { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn legacy_hit_requires_catalog_provenance_and_absent_v2_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = native::private_test_directory(temp.path());
+        let marker = root.join(PROGRAM_CACHE_MARKER);
+        native::create_directory(&marker).unwrap();
+        let asset = crate::official_programs().unwrap().remove(0);
+        let generation = format!("generation-{}", random_id().unwrap());
+        let directory = marker.join(&generation);
+        native::create_directory(&directory).unwrap();
+        let mut file = native::create_private(&directory.join(asset.executable_name())).unwrap();
+        file.write_all(b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        drop(file);
+        let key = hex(&asset.archive_sha256());
+        let index = serde_json::json!({"schema":1,"version":asset.version().as_str(),"target":asset.target().id(),"archive_sha256":asset.archive_sha256(),"generation":generation,"executable_bytes":7,"executable_sha256":<[u8;32]>::from(Sha256::digest(b"fixture"))});
+        native::create_private(&marker.join(format!("{key}.lock"))).unwrap();
+        native::create_private(&marker.join(format!("{key}.json")))
+            .unwrap()
+            .write_all(index.to_string().as_bytes())
+            .unwrap();
+        let cache = ProgramCache::new(root).unwrap();
+        assert_eq!(
+            cache
+                .resolve(asset.clone(), CachePolicy::Offline)
+                .await
+                .unwrap()
+                .status(),
+            CacheStatus::VerifiedHit
+        );
+        let custom = OfficialProgram::from_pinned_manifest(PinnedProgramSpec {
+            version: asset.version().as_str().into(),
+            target: asset.target(),
+            url: asset.download_url().clone(),
+            archive_bytes: asset.archive_bytes(),
+            archive_sha256: key,
+            format: asset.archive_format(),
+            executable_name: asset.executable_name().into(),
+            binary_sha256: None,
+        })
+        .unwrap();
+        assert!(matches!(
+            cache.resolve(custom, CachePolicy::Offline).await,
+            Err(Error::CacheMiss)
+        ));
+        let slot = Selection::new(&asset).key(2).unwrap();
+        native::create_private(&marker.join(format!("{slot}.lock"))).unwrap();
+        native::create_private(&marker.join(format!("{slot}.json"))).unwrap();
+        assert!(matches!(
+            cache.resolve(asset, CachePolicy::Offline).await,
+            Err(Error::CacheCorrupt { .. })
+        ));
+    }
 }

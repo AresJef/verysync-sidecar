@@ -187,6 +187,8 @@ pub struct ProgramAbi {
 /// Construction performs no filesystem access, HTTP request or execution.
 #[derive(Clone, Debug)]
 pub struct OfficialProgram {
+    #[cfg(feature = "download")]
+    pub(crate) bundled: bool,
     version: PinnedVersion,
     target: ProgramTarget,
     url: Url,
@@ -229,7 +231,7 @@ fn pin(text: &str) -> Result<[u8; 32]> {
         })
 }
 
-fn clean_name(name: &str) -> bool {
+pub(crate) fn clean_name(name: &str) -> bool {
     !name.is_empty()
         && !name.ends_with(['.', ' '])
         && !name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
@@ -273,6 +275,8 @@ impl OfficialProgram {
         }
         Ok(Self {
             version,
+            #[cfg(feature = "download")]
+            bundled: false,
             target: spec.target,
             filename: filename.to_owned(),
             url: spec.url,
@@ -455,6 +459,8 @@ pub fn official_programs() -> Result<Vec<OfficialProgram>> {
                 _ => return Err(invalid()),
             };
             Ok(OfficialProgram {
+                #[cfg(feature = "download")]
+                bundled: true,
                 version: version.clone(),
                 target,
                 url,

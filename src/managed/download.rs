@@ -1,11 +1,13 @@
 //! Explicit bounded transfers; a short-lived native owner survives future/runtime cancellation.
 
 use super::{archive, native};
-use crate::internal::{fs_safe::PrivateStage, http::validate_source, retry::retryable_download};
+use crate::internal::{fs_safe::DownloadStage, http::validate_source, retry::retryable_download};
 use crate::{Error, LocalProgram, OfficialProgram, Result};
 use sha2::{Digest, Sha256};
+#[cfg(any(unix, test))]
+use std::fs;
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{
@@ -112,11 +114,28 @@ impl DownloadOptions {
         Err(first.expect("the primary source was attempted"))
     }
     async fn get(&self, source: Url, sender: &mpsc::SyncSender<Message>) -> Result<()> {
-        let mut response = crate::internal::http::download_client(source.clone())?
-            .get(source)
-            .send()
-            .await
-            .map_err(transport)?;
+        let client = crate::internal::http::download_client()?;
+        let mut url = source.clone();
+        let mut redirects = 0;
+        let mut response = loop {
+            let response = client.get(url.clone()).send().await.map_err(transport)?;
+            if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) || redirects == 3
+            {
+                break response;
+            }
+            let next = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .filter(|raw| !raw.contains('#'))
+                .and_then(|raw| url.join(raw).ok())
+                .filter(|next| next.origin() == source.origin() && validate_source(next).is_ok());
+            let Some(next) = next else {
+                break response;
+            };
+            redirects += 1;
+            url = next;
+        };
         if response.status() != reqwest::StatusCode::OK {
             return Err(Error::DownloadHttp {
                 status: response.status().as_u16(),
@@ -306,57 +325,44 @@ fn transport(source: reqwest::Error) -> Error {
 }
 struct Staging {
     directory: PathBuf,
-    handle: Option<File>,
-    #[cfg(unix)]
-    identity: fs::Metadata,
-    committed: bool,
+    parent: native::Directory,
+    handle: Option<native::Directory>,
+    committed: Option<native::FileIdentity>,
     retain_committed: bool,
     executable_name: String,
     _cache_lease: Option<Arc<dyn Send + Sync>>,
 }
 impl Drop for Staging {
     fn drop(&mut self) {
-        // Unix permits renaming an open directory. Never clean a substituted path.
-        let Ok(metadata) = fs::symlink_metadata(&self.directory) else {
+        let Some(handle) = self.handle.take() else {
             return;
         };
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return;
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if metadata.file_attributes()
-                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-                != 0
-            {
+        if let Some(identity) = self.committed {
+            if self.retain_committed {
                 return;
             }
+            let _ = handle.unlink_checked_in(Path::new(&self.executable_name), identity);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.dev() != self.identity.dev() || metadata.ino() != self.identity.ino() {
-                return;
-            }
-        }
-        // The retained Windows directory handle denies rename/replacement until cleanup.
-        let _ = fs::remove_file(self.directory.join("archive.part"));
-
-        if self.committed && !self.retain_committed {
-            let _ = fs::remove_file(self.directory.join(&self.executable_name));
-        }
-        drop(self.handle.take());
-        if !self.committed || !self.retain_committed {
-            let _ = fs::remove_dir(&self.directory);
+        if let Some(name) = self.directory.file_name() {
+            let _ = self.parent.remove_child(Path::new(name), handle);
         }
     }
+}
+
+fn open_archive(path: &Path) -> std::io::Result<File> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing archive parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("missing archive name"))?;
+    native::Directory::walk(parent)?.open_regular_in(Path::new(name))
 }
 fn open_input(path: &Path, cancelled: &AtomicBool, deadline: Instant) -> Result<File> {
     let mut retries = 0;
     loop {
         check(cancelled, deadline)?;
-        let error = match native::open_observed_resource(path, false) {
+        let error = match open_archive(path) {
             Ok(file) => return Ok(file),
             Err(e) => io("open regular archive input", e),
         };
@@ -411,15 +417,13 @@ fn worker(
         .destination
         .parent()
         .ok_or_else(|| rejected("missing destination parent"))?;
-    let parent_metadata =
-        fs::symlink_metadata(parent).map_err(|e| io("inspect preparation parent", e))?;
-    if !parent_metadata.is_dir() || parent_metadata.file_type().is_symlink() {
-        return Err(rejected(
-            "preparation parent must be an existing regular directory",
-        ));
-    }
-    match native::create_directory(&options.destination) {
-        Ok(()) => (),
+    let parent = native::Directory::walk(parent).map_err(|e| io("open preparation parent", e))?;
+    let leaf = options
+        .destination
+        .file_name()
+        .ok_or_else(|| rejected("missing destination name"))?;
+    let handle = match parent.create_private_directory_in(Path::new(leaf)) {
+        Ok(handle) => handle,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = ready.send(Err(rejected("destination already exists")));
             return Err(rejected("destination already exists"));
@@ -428,24 +432,19 @@ fn worker(
             let _ = ready.send(Err(io("create private preparation directory", e)));
             return Err(rejected("private destination creation failed"));
         }
-    }
-    let handle = native::retain_private_directory(&options.destination)
-        .map_err(|e| io("retain private preparation directory", e))?;
+    };
     let mut staging = Staging {
         directory: options.destination.clone(),
-        #[cfg(unix)]
-        identity: handle
-            .metadata()
-            .map_err(|e| io("record preparation directory identity", e))?,
+        parent,
         handle: Some(handle),
-        committed: false,
+        committed: None,
         retain_committed: options.cache_lease.is_none(),
         executable_name: options.asset.executable_name().to_owned(),
         _cache_lease: options.cache_lease.clone(),
     };
-    let archive_path = staging.directory.join("archive.part");
-    let mut archive =
-        native::create_private(&archive_path).map_err(|e| io("create partial archive", e))?;
+    let directory = staging.handle.as_ref().expect("live preparation directory");
+    let (archive_stage, mut archive) = DownloadStage::create(directory, "archive.part".into())
+        .map_err(|e| io("create partial archive", e))?;
     ready
         .send(Ok(()))
         .map_err(|_| rejected("preparation was cancelled before transfer"))?;
@@ -510,7 +509,7 @@ fn worker(
         .rewind()
         .map_err(|e| io("rewind verified archive", e))?;
     let (program_stage, mut program) =
-        PrivateStage::create(&staging.directory).map_err(|e| io("create partial executable", e))?;
+        DownloadStage::temporary(directory).map_err(|e| io("create partial executable", e))?;
     let executable_sha256 = archive::extract(
         archive
             .try_clone()
@@ -532,13 +531,16 @@ fn worker(
     make_executable(&program)?;
     drop(program);
     if let Some(directory) = &options.retention {
-        let _directory = native::open_observed_resource(directory, true)
-            .map_err(|e| io("open retention directory", e))?;
+        let retention =
+            native::Directory::walk(directory).map_err(|e| io("open retention directory", e))?;
+        retention
+            .check_private()
+            .map_err(|e| io("validate private retention directory", e))?;
         archive
             .rewind()
             .map_err(|e| io("rewind archive for retention", e))?;
         let (stage, mut retained) =
-            PrivateStage::create(directory).map_err(|e| io("stage retained archive", e))?;
+            DownloadStage::temporary(&retention).map_err(|e| io("stage retained archive", e))?;
         let (bytes, digest) = copy_bounded(archive, &mut retained, size, &cancelled, deadline)?;
         if bytes != size || <[u8; 32]>::from(digest.finalize()) != options.asset.archive_sha256() {
             return Err(rejected("verified archive changed before retention"));
@@ -549,23 +551,22 @@ fn worker(
         drop(retained);
         check(&cancelled, deadline)?;
         stage
-            .publish_new(&directory.join(options.asset.archive_filename()))
+            .publish_new(Path::new(options.asset.archive_filename()))
             .map_err(|e| io("publish retained archive without replacement", e))?;
     } else {
         drop(archive);
     }
     check(&cancelled, deadline)?;
     let final_path = staging.directory.join(options.asset.executable_name());
-    program_stage
-        .publish_new(&final_path)
-        .map_err(|e| io("commit verified executable without replacement", e))?;
-    staging.committed = true;
-    // A cache transaction retains this exact directory owner until its index
-    // commits. Dropping an unconsumed result still cleans its private generation.
+    archive_stage
+        .remove()
+        .map_err(|e| io("remove verified archive staging file", e))?;
+    staging.committed = Some(
+        program_stage
+            .publish_new(Path::new(options.asset.executable_name()))
+            .map_err(|e| io("commit verified executable without replacement", e))?,
+    );
     let cache_owner = if options.cache_lease.is_some() {
-        fs::remove_file(&archive_path)
-            .map_err(|e| io("remove verified cache archive staging file", e))?;
-
         Some(staging)
     } else {
         None
@@ -613,12 +614,12 @@ mod tests {
         let moved = root.path().join("moved");
         let unrelated = root.path().join("unrelated");
         native::create_directory(&directory).unwrap();
-        let handle = native::retain_private_directory(&directory).unwrap();
+        let handle = native::Directory::walk(&directory).unwrap();
         let guard = Staging {
             directory: directory.clone(),
-            identity: handle.metadata().unwrap(),
+            parent: native::Directory::walk(root.path()).unwrap(),
             handle: Some(handle),
-            committed: false,
+            committed: None,
             retain_committed: true,
             executable_name: "verysync".into(),
             _cache_lease: None,
@@ -815,5 +816,162 @@ mod verified_transfer_tests {
                 .is_err()
         );
         assert!(!root.join("bad").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn archive_paths_reject_linked_leaves_and_ancestors() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let actual = native::private_test_directory(root);
+        let input = actual.join("input");
+        let (asset, _, _) = fixture(&input);
+        let retention = actual.join("ret");
+        native::create_directory(&retention).unwrap();
+        let alias = root.join("alias");
+        symlink(&actual, &alias).unwrap();
+        symlink(&input, root.join("leaf")).unwrap();
+        symlink(&retention, root.join("linked-ret")).unwrap();
+        let out = root.join("out");
+        for (source, destination, retain) in [
+            (alias.join("input"), out.clone(), retention.clone()),
+            (root.join("leaf"), out.clone(), retention.clone()),
+            (input.clone(), alias.join("ret/out"), retention.clone()),
+            (input.clone(), alias.clone(), retention.clone()),
+            (input.clone(), out.clone(), alias.join("ret")),
+            (input.clone(), out.clone(), root.join("linked-ret")),
+        ] {
+            assert!(
+                DownloadOptions::from_local_archive(asset.clone(), source, destination)
+                    .unwrap()
+                    .retain_archive_in(retain)
+                    .unwrap()
+                    .prepare()
+                    .await
+                    .is_err()
+            );
+            assert!(!out.exists());
+            assert_eq!(fs::read_dir(&retention).unwrap().count(), 0);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(std::process::Command::new("/bin/chmod")
+                .args([
+                    "+a",
+                    "everyone allow list,read,directory_inherit,file_inherit"
+                ])
+                .arg(&retention)
+                .status()
+                .unwrap()
+                .success());
+            assert!(DownloadOptions::from_local_archive(asset, &input, &out)
+                .unwrap()
+                .retain_archive_in(&retention)
+                .unwrap()
+                .prepare()
+                .await
+                .is_err());
+            assert_eq!(fs::read_dir(&retention).unwrap().count(), 0);
+            assert!(!out.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replacing_an_ancestor_cannot_redirect_reads_publication_or_cleanup() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let actual = native::private_test_directory(root);
+        let redirected = root.join("redirected");
+        native::create_directory(&redirected).unwrap();
+        let input = actual.join("input");
+        let (asset, bytes, _) = fixture(&input);
+        fs::write(redirected.join("input"), b"other").unwrap();
+        let pinned = native::Directory::walk(&actual).unwrap();
+        let (stage, file) = DownloadStage::temporary(&pinned).unwrap();
+        drop(file);
+        let mut options =
+            DownloadOptions::from_local_archive(asset, input, actual.join("out")).unwrap();
+        options.after_verify = Some(|path| {
+            let parent = path.parent().unwrap();
+            let root = parent.parent().unwrap();
+            fs::rename(parent, root.join("moved")).unwrap();
+            symlink(root.join("redirected"), parent).unwrap();
+        });
+        assert!(options.prepare().await.is_err());
+        let mut observed = Vec::new();
+        pinned
+            .open_regular_in(Path::new("input"))
+            .unwrap()
+            .read_to_end(&mut observed)
+            .unwrap();
+        assert_eq!(observed, bytes);
+        assert!(stage.publish_new(Path::new("retained")).is_err());
+        assert_eq!(fs::read_dir(&redirected).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(root.join("moved")).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn redirect_policy_checks_raw_location_before_the_next_get() {
+        let temp = tempfile::tempdir().unwrap();
+        let (asset, bytes, _) = fixture(&temp.path().join("input"));
+        for (i, (location, count)) in [
+            ("/next#x", 1),
+            ("#anchor", 1),
+            ("/next#", 1),
+            ("/next?q=1", 1),
+            ("http://127.0.0.1:1/next", 1),
+            ("http://user@HOST/next", 1),
+            ("/loop", 4),
+            ("/next%23anchor", 2),
+            ("/next", 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (server, url) = listener().await;
+            let target = location.replace("HOST", &server.local_addr().unwrap().to_string());
+            let body = bytes.clone();
+            let responder = tokio::spawn(async move {
+                let mut paths = Vec::new();
+                loop {
+                    let (mut stream, _) = server.accept().await.unwrap();
+                    let mut request = [0; 4096];
+                    let n = stream.read(&mut request).await.unwrap();
+                    let request = std::str::from_utf8(&request[..n]).unwrap();
+                    paths.push(request.split_whitespace().nth(1).unwrap().to_owned());
+                    if paths.len() == 1 || location == "/loop" {
+                        stream.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+                    } else {
+                        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).as_bytes()).await.unwrap();
+                        stream.write_all(&body).await.unwrap();
+                    }
+                    if paths.len() == count {
+                        return paths;
+                    }
+                }
+            });
+            let result = DownloadOptions::new(asset.clone(), temp.path().join(i.to_string()))
+                .unwrap()
+                .source_url(url)
+                .unwrap()
+                .prepare()
+                .await;
+            if count == 2 {
+                assert!(result.is_ok());
+            } else {
+                assert!(
+                    matches!(result, Err(Error::DownloadHttp { status: 302 })),
+                    "{location} {result:?}"
+                );
+            }
+            let paths = responder.await.unwrap();
+            assert_eq!(paths[0], "/root.zip");
+            if count > 1 {
+                assert_eq!(paths[1], location);
+            }
+        }
     }
 }

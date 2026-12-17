@@ -121,6 +121,64 @@ impl Drop for PrivateStage {
     }
 }
 
+#[cfg(feature = "download")]
+pub(crate) struct DownloadStage<'a> {
+    directory: &'a native::Directory,
+    name: PathBuf,
+    identity: native::FileIdentity,
+    cleanup: bool,
+}
+#[cfg(feature = "download")]
+impl<'a> DownloadStage<'a> {
+    pub(crate) fn create(
+        directory: &'a native::Directory,
+        name: PathBuf,
+    ) -> io::Result<(Self, File)> {
+        let file = directory.create_private_file_in(&name)?;
+        let identity = native::observed_file_stamp(&file)?.identity;
+        Ok((
+            Self {
+                directory,
+                name,
+                identity,
+                cleanup: true,
+            },
+            file,
+        ))
+    }
+    pub(crate) fn temporary(directory: &'a native::Directory) -> io::Result<(Self, File)> {
+        Self::create(
+            directory,
+            format!(".verysync-sidecar-{}.tmp", nonce()?).into(),
+        )
+    }
+    pub(crate) fn remove(mut self) -> io::Result<()> {
+        self.cleanup = false;
+        self.directory.unlink_checked_in(&self.name, self.identity)
+    }
+    pub(crate) fn publish_new(self, destination: &Path) -> io::Result<native::FileIdentity> {
+        self.directory.verify()?;
+        let source = self.directory.checked_file(&self.name, self.identity)?;
+        if native::observed_file_stamp(&source)?.links != 1 {
+            return Err(io::Error::other("staged file has multiple links"));
+        }
+        drop(source);
+        self.directory.link_new_in(&self.name, destination)?;
+        self.directory.checked_file(destination, self.identity)?;
+        let identity = self.identity;
+        self.remove()?;
+        Ok(identity)
+    }
+}
+#[cfg(feature = "download")]
+impl Drop for DownloadStage<'_> {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = self.directory.unlink_checked_in(&self.name, self.identity);
+        }
+    }
+}
+
 #[cfg(test)]
 fn lock_exclusive(file: &File) -> io::Result<()> {
     file.lock()

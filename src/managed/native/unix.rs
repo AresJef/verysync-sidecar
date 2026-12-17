@@ -607,3 +607,162 @@ mod acl_tests {
         Ok(())
     }
 }
+
+#[cfg(feature = "download")]
+mod preparation {
+    use super::*;
+    use crate::managed::native::{preparation::leaf, Directory, FileIdentity};
+    use std::{
+        ffi::CString,
+        os::{fd::AsRawFd, unix::ffi::OsStrExt},
+        path::Component,
+    };
+
+    fn name(path: &Path) -> io::Result<CString> {
+        Ok(CString::new(leaf(path)?.as_bytes())?)
+    }
+
+    #[allow(unsafe_code)]
+    fn open_at(parent: &File, path: &Path, flags: i32) -> io::Result<File> {
+        let name = name(path)?;
+        // SAFETY: The descriptor and terminated component are live. The variadic
+        // creation mode is promoted to int on Darwin and fits mode_t on Unix.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_int,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: Successful openat transfers one new descriptor to File.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    const DIRECTORY: i32 = libc::O_RDONLY | libc::O_DIRECTORY;
+
+    impl Directory {
+        pub(crate) fn walk(path: &Path) -> io::Result<Self> {
+            let mut parts = path.components();
+            if parts.next() != Some(Component::RootDir) {
+                return Err(io::Error::other("expected absolute directory"));
+            }
+            let mut file = open_directory(Path::new("/"))?;
+            #[cfg(target_os = "macos")]
+            if let Some(Component::Normal(first)) = parts.clone().next() {
+                let component = Path::new(first);
+                if matches!(component.to_str(), Some("var" | "tmp")) {
+                    let alias = Path::new("/").join(component);
+                    let metadata = fs::symlink_metadata(&alias)?;
+                    if metadata.is_symlink()
+                        && metadata.uid() == 0
+                        && fs::read_link(alias)?.as_os_str()
+                            == Path::new("private").join(component).as_os_str()
+                    {
+                        file = open_at(&file, Path::new("private"), DIRECTORY)?;
+                    }
+                }
+            }
+            for part in parts {
+                let Component::Normal(component) = part else {
+                    return Err(io::Error::other("invalid directory component"));
+                };
+                let component = Path::new(component);
+                file = open_at(&file, component, DIRECTORY)?;
+            }
+            Ok(Self {
+                file,
+                path: path.to_owned(),
+            })
+        }
+
+        pub(crate) fn check_private(&self) -> io::Result<()> {
+            let metadata = self.file.metadata()?;
+            check_directory_metadata(&metadata)?;
+            check_file_acl(&self.file, &metadata)
+        }
+
+        #[allow(unsafe_code)]
+        pub(crate) fn create_private_directory_in(&self, path: &Path) -> io::Result<Self> {
+            let child = name(path)?;
+            // SAFETY: Live parent descriptor and a single terminated component.
+            if unsafe { libc::mkdirat(self.file.as_raw_fd(), child.as_ptr(), 0o700) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let directory = Self {
+                path: self.path.join(path),
+                file: open_at(&self.file, path, DIRECTORY)?,
+            };
+            directory.verify()?;
+            Ok(directory)
+        }
+
+        pub(crate) fn open_regular_in(&self, path: &Path) -> io::Result<File> {
+            let file = open_at(&self.file, path, libc::O_RDONLY | libc::O_NONBLOCK)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("expected regular archive"));
+            }
+            Ok(file)
+        }
+
+        pub(crate) fn create_private_file_in(&self, path: &Path) -> io::Result<File> {
+            let file = open_at(
+                &self.file,
+                path,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NONBLOCK,
+            )?;
+            check_private_control(&file)?;
+            Ok(file)
+        }
+
+        pub(crate) fn checked_file(&self, path: &Path, expected: FileIdentity) -> io::Result<File> {
+            let file = self.open_regular_in(path)?;
+            check_private_control(&file)?;
+            if observed_file_stamp(&file)?.identity != expected {
+                return Err(io::Error::other("staged file changed"));
+            }
+            Ok(file)
+        }
+
+        #[allow(unsafe_code)]
+        pub(crate) fn link_new_in(&self, source: &Path, destination: &Path) -> io::Result<()> {
+            let source = name(source)?;
+            let destination = name(destination)?;
+            let fd = self.file.as_raw_fd();
+            // SAFETY: Both names are live single components of the same pinned directory.
+            if unsafe { libc::linkat(fd, source.as_ptr(), fd, destination.as_ptr(), 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn unlink_checked_in(
+            &self,
+            path: &Path,
+            expected: FileIdentity,
+        ) -> io::Result<()> {
+            let file = self.checked_file(path, expected)?;
+            remove_download_entry(&self.file, path, file)
+        }
+
+        #[allow(unsafe_code)]
+        pub(crate) fn remove_child(&self, path: &Path, child: Self) -> io::Result<()> {
+            let current = open_at(&self.file, path, DIRECTORY)?;
+            if observed_file_stamp(&current)?.identity != observed_file_stamp(&child.file)?.identity
+            {
+                return Err(io::Error::other("directory changed"));
+            }
+            let name = name(path)?;
+            // SAFETY: Live pinned parent, checked child name and nonrecursive directory removal.
+            if unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }
+                != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+}

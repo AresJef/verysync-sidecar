@@ -175,25 +175,13 @@ pub(crate) fn validate_source(source: &Url) -> Result<()> {
 }
 
 #[cfg(feature = "download")]
-pub(crate) fn download_client(original: Url) -> Result<reqwest::Client> {
+pub(crate) fn download_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(5))
         .read_timeout(Duration::from_secs(30))
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            let url = attempt.url();
-            if attempt.previous().len() < 4
-                && url.scheme() == original.scheme()
-                && url.host_str() == original.host_str()
-                && url.port_or_known_default() == original.port_or_known_default()
-                && validate_source(url).is_ok()
-            {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| transport_error("build download client", e))
 }

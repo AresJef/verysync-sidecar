@@ -30,3 +30,47 @@ pub(crate) fn private_test_directory(root: &std::path::Path) -> std::path::PathB
     create_directory(&path).unwrap();
     path
 }
+
+#[cfg(feature = "download")]
+mod preparation {
+    use super::observed_file_stamp;
+    use std::{
+        fs::File,
+        io,
+        path::{Path, PathBuf},
+    };
+
+    pub(crate) struct Directory {
+        pub(super) path: PathBuf,
+        pub(super) file: File,
+        #[cfg(windows)]
+        pub(super) _ancestors: Vec<File>,
+    }
+
+    impl Directory {
+        pub(crate) fn verify(&self) -> io::Result<()> {
+            let current = Self::walk(&self.path)?;
+            if observed_file_stamp(&current.file)?.identity
+                != observed_file_stamp(&self.file)?.identity
+            {
+                return Err(io::Error::other("preparation directory changed"));
+            }
+            self.check_private()
+        }
+    }
+
+    pub(super) fn leaf(name: &Path) -> io::Result<&std::ffi::OsStr> {
+        #[cfg(windows)]
+        {
+            let bytes = name.as_os_str().as_encoded_bytes();
+            if bytes.contains(&b':') || matches!(bytes.last(), Some(b'.' | b' ')) {
+                return Err(io::Error::other("ambiguous Windows component"));
+            }
+        }
+        name.file_name()
+            .filter(|part| *part == name.as_os_str())
+            .ok_or_else(|| io::Error::other("expected a single file name"))
+    }
+}
+#[cfg(feature = "download")]
+pub(crate) use preparation::Directory;

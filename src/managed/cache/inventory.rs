@@ -1,7 +1,7 @@
 //! Read-only census of immutable executable cache generations.
 
 use super::{
-    check, hex, io, native, owner, rejected, valid_generation, CachedProgram, Cancel, Index,
+    check, io, native, owner, rejected, valid_generation, CachedProgram, Cancel, Index,
     ProgramCache, GENERATION_RECORD, MAX_PROGRAM, PROGRAM_CACHE_MARKER,
 };
 use crate::{ManagedInstance, Result};
@@ -166,7 +166,10 @@ fn observe(
             directories.push(entry.path());
         } else if kind.is_file() && entry.path().extension().is_some_and(|x| x == "json") {
             if let Some(index) = read_record(&entry.path()) {
-                let filename = format!("{}.json", hex(&index.archive_sha256));
+                let filename = format!(
+                    "{}.json",
+                    index.selection.key(index.schema).expect("validated record")
+                );
                 if entry.file_name() == std::ffi::OsStr::new(&filename) {
                     indexes.insert(index.generation.clone(), index);
                 }
@@ -204,13 +207,14 @@ fn read_record(path: &Path) -> Option<Index> {
         return None;
     }
     let index: Index = serde_json::from_slice(&bytes).ok()?;
-    (index.schema == 1
+    (index.selection.key(index.schema).is_some()
         && valid_generation(&index.generation)
         && index.executable_bytes > 0
         && index.executable_bytes <= MAX_PROGRAM
-        && index.version.len() <= 40
-        && index.version.starts_with('v')
+        && index.selection.version.len() <= 40
+        && index.selection.version.starts_with('v')
         && index
+            .selection
             .version
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte)))
@@ -236,11 +240,20 @@ fn generation(
     let Ok(_directory) = native::retain_private_directory(&result.directory) else {
         return Ok(result);
     };
-    let executable = result.directory.join(if cfg!(windows) {
-        "verysync.exe"
-    } else {
-        "verysync"
-    });
+    let provenance_path = result.directory.join(GENERATION_RECORD);
+    let retained = read_record(&provenance_path);
+    let name = current
+        .or(retained.as_ref())
+        .and_then(|index| index.selection.executable_name.as_deref())
+        .unwrap_or(if cfg!(windows) {
+            "verysync.exe"
+        } else {
+            "verysync"
+        });
+    if !crate::releases::clean_name(name) {
+        return Ok(result);
+    }
+    let executable = result.directory.join(name);
     let Ok(mut file) = native::open_private(&executable, true) else {
         return Ok(result);
     };
@@ -267,8 +280,6 @@ fn generation(
     }
     let digest: [u8; 32] = digest.finalize().into();
     result.executable_sha256 = Some(digest);
-    let provenance_path = result.directory.join(GENERATION_RECORD);
-    let retained = read_record(&provenance_path);
     let provenance_size = native::open_private(&provenance_path, true)
         .ok()
         .and_then(|file| file.metadata().ok())
@@ -284,7 +295,12 @@ fn generation(
         result.logical_bytes = Some(stamp.bytes + provenance_size);
     }
     let matches = |index: &&Index| {
-        index.executable_bytes == stamp.bytes
+        index
+            .selection
+            .executable_name
+            .as_deref()
+            .is_none_or(|expected| expected == name)
+            && index.executable_bytes == stamp.bytes
             && index.executable_sha256 == digest
             && result
                 .directory
@@ -293,10 +309,10 @@ fn generation(
     };
     if let Some(index) = current.filter(matches) {
         result.role = CacheGenerationRole::Current;
-        result.version = Some(index.version.clone());
+        result.version = Some(index.selection.version.clone());
     } else if let Some(index) = retained.as_ref().filter(matches) {
         result.role = CacheGenerationRole::Retained;
-        result.version = Some(index.version.clone());
+        result.version = Some(index.selection.version.clone());
     }
     let actual_path = fs::canonicalize(executable).ok();
     for reference in references.iter().filter(|entry| entry.sha256 == digest) {

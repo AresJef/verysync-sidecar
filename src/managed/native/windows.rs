@@ -712,3 +712,122 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(feature = "download")]
+mod preparation {
+    use super::*;
+    use crate::managed::native::{preparation::leaf, Directory, FileIdentity};
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_TRAVERSE,
+    };
+
+    fn pin(path: &Path, access: u32) -> io::Result<File> {
+        // Deny delete and write sharing for the lifetime of every component.
+        // A rename or conversion to a junction must fail while the chain is held.
+        let file = options()
+            .share_mode(FILE_SHARE_READ)
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | access)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let attributes = file.metadata()?.file_attributes();
+        if attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            != FILE_ATTRIBUTE_DIRECTORY
+        {
+            return Err(io::Error::other(
+                "expected directory without reparse points",
+            ));
+        }
+        Ok(file)
+    }
+
+    impl Directory {
+        pub(crate) fn walk(path: &Path) -> io::Result<Self> {
+            let mut parts = path.components();
+            let Some(Component::Prefix(prefix)) = parts.next() else {
+                return Err(io::Error::other("missing volume"));
+            };
+            if !matches!(
+                prefix.kind(),
+                Prefix::Disk(_)
+                    | Prefix::VerbatimDisk(_)
+                    | Prefix::UNC(..)
+                    | Prefix::VerbatimUNC(..)
+            ) || parts.next() != Some(Component::RootDir)
+            {
+                return Err(io::Error::other("expected absolute volume path"));
+            }
+            let mut current = Path::new(prefix.as_os_str()).join(r"\");
+            let mut file = pin(&current, 0)?;
+            let mut ancestors = Vec::new();
+            for component in parts {
+                let Component::Normal(name) = component else {
+                    return Err(io::Error::other("invalid directory component"));
+                };
+                ancestors.push(file);
+                current.push(leaf(Path::new(name))?);
+                file = pin(&current, 0)?;
+            }
+            Ok(Self {
+                file,
+                path: current,
+                _ancestors: ancestors,
+            })
+        }
+        pub(crate) fn check_private(&self) -> io::Result<()> {
+            let private = retain_private_directory(&self.path)?;
+            if observed_file_stamp(&private)?.identity != observed_file_stamp(&self.file)?.identity
+            {
+                return Err(io::Error::other("directory changed"));
+            }
+            Ok(())
+        }
+        pub(crate) fn create_private_directory_in(&self, path: &Path) -> io::Result<Self> {
+            let path = self.path.join(leaf(path)?);
+            create_directory(&path)?;
+            let directory = Self::walk(&path)?;
+            directory.check_private()?;
+            Ok(directory)
+        }
+        pub(crate) fn open_regular_in(&self, path: &Path) -> io::Result<File> {
+            open_observed_resource(&self.path.join(leaf(path)?), false)
+        }
+        pub(crate) fn create_private_file_in(&self, path: &Path) -> io::Result<File> {
+            self.check_private()?;
+            create_private(&self.path.join(leaf(path)?))
+        }
+        pub(crate) fn checked_file(&self, path: &Path, expected: FileIdentity) -> io::Result<File> {
+            let file = open_private(&self.path.join(leaf(path)?), true)?;
+            if observed_file_stamp(&file)?.identity != expected {
+                return Err(io::Error::other("staged file changed"));
+            }
+            Ok(file)
+        }
+        pub(crate) fn link_new_in(&self, source: &Path, destination: &Path) -> io::Result<()> {
+            std::fs::hard_link(
+                self.path.join(leaf(source)?),
+                self.path.join(leaf(destination)?),
+            )
+        }
+        pub(crate) fn unlink_checked_in(
+            &self,
+            path: &Path,
+            expected: FileIdentity,
+        ) -> io::Result<()> {
+            let file = open_download_removal(&self.path.join(leaf(path)?))?;
+            if observed_file_stamp(&file)?.identity != expected {
+                return Err(io::Error::other("staged file changed"));
+            }
+            remove_download_entry(&self.file, path, file)
+        }
+        pub(crate) fn remove_child(&self, path: &Path, child: Self) -> io::Result<()> {
+            let expected = observed_file_stamp(&child.file)?.identity;
+            drop(child);
+            let file = pin(&self.path.join(leaf(path)?), DELETE)?;
+            if observed_file_stamp(&file)?.identity != expected {
+                return Err(io::Error::other("directory changed"));
+            }
+            remove_download_entry(&self.file, path, file)
+        }
+    }
+}
