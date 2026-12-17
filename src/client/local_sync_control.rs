@@ -73,7 +73,7 @@ impl Client {
         &self,
         options: &CreateLocalSyncJob,
     ) -> Result<LocalSyncJob> {
-        let body = self.preflight_local_sync_job(options)?;
+        let body = self.local_sync_creation_body(options)?;
         let _guard = self.connection.mutation_lock.lock().await;
         let operation = "create Local Sync job";
         let job: LocalSyncJob = self
@@ -99,7 +99,7 @@ impl Client {
         Ok(observed)
     }
 
-    pub(super) fn preflight_local_sync_job(
+    pub(super) fn local_sync_creation_body(
         &self,
         options: &CreateLocalSyncJob,
     ) -> Result<serde_json::Value> {

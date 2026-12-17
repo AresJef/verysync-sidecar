@@ -1,5 +1,6 @@
 """Exercise release identities with real Git trees and an unrelated worktree state."""
 import json
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -57,16 +58,21 @@ class ReleaseDomains(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def test_complete_site_layouts(self):
-        legacy = SITE_LAYOUTS[0]
-        moved = {path.replace("src/", "src/new/"): prefix for path, prefix in legacy.items()}
-        client = {"src/client.rs": None, "src/new/client.rs": (self.repo / "src/client.rs").read_text()}
-        capabilities = {"src/capabilities.rs": None, "src/new/capabilities.rs": f"library_version: {ENV},"}
-        with patch("release_domains.SITE_LAYOUTS", (legacy, moved)):
-            self.assertEqual(compute_release_digest(self.repo, self.base), self.original)
-            compute_release_digest(self.repo, self.commit(client | capabilities))
-            for changes in (client, {"src/client.rs": None}, client | {"src/capabilities.rs": None}):
-                with self.subTest(changes=changes), self.assertRaises(ValueError):
-                    compute_release_digest(self.repo, self.commit(changes))
+        legacy, moved = SITE_LAYOUTS
+        client = {"src/client.rs": None, "src/client/mod.rs": (self.repo / "src/client.rs").read_text()}
+        capabilities = {"src/capabilities.rs": None, "src/core/capabilities.rs": f"library_version: {ENV},"}
+        self.assertEqual(set(moved), {"src/client/mod.rs", "src/core/capabilities.rs"})
+        self.assertEqual(compute_release_digest(self.repo, self.base), self.original)
+        candidate = self.commit(client | capabilities)
+        plan = runpy.run_path(str(Path(__file__).with_name("publish-github-release.py")))["plan"]
+        proof = plan(self.repo, self.base, candidate)
+        self.assertEqual(proof["candidate"]["source"], candidate)
+        self.assertEqual(proof["baseline"]["source"], self.base)
+        self.assertIn("input_digest_changed", proof["reasons"])
+        for changes in (client, capabilities, {"src/client.rs": None}, client | {"src/capabilities.rs": None},
+                        client | capabilities | {"src/other.rs": ENV}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                compute_release_digest(self.repo, self.commit(changes))
         with patch("release_domains.SITE_LAYOUTS", (legacy, legacy)):
             with self.assertRaises(ValueError):
                 compute_release_digest(self.repo, self.base)

@@ -1,5 +1,16 @@
 //! Folder configuration inputs and readback, preserving upstream defaults.
 
+pub(crate) mod delivery;
+pub(crate) mod folder_options;
+pub(crate) mod folder_policies;
+pub(crate) mod ignores;
+pub(crate) mod invitations;
+pub(crate) mod recovery;
+pub(crate) mod scans;
+pub(crate) mod scheduling;
+pub(crate) mod selective;
+pub(crate) mod sharing;
+
 use crate::{
     Error, FolderId, FolderState, FolderStatus, ManagementWriteEvidence, OperationCompletion,
     PathStyle, Result, TargetPath,

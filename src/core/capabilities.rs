@@ -746,9 +746,93 @@ impl PreflightObservation {
     }
 }
 
+/// Evidence for one advisory, independent of permission to change the engine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AdvisoryStatus {
+    /// A documented limitation of the connected baseline.
+    StaticRisk,
+    /// The selected read directly established this fact.
+    Observed,
+    /// Applicability or current behavior was not established.
+    Unverified,
+}
+
+/// A recorded engine limitation or relevant read-only fact.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct KnownUpstreamLimit {
+    /// Stable machine-readable identifier.
+    pub code: &'static str,
+    /// Affected subsystem.
+    pub domain: &'static str,
+    /// Scope and consequence of the limitation.
+    pub summary: &'static str,
+    /// Evidence available to this preflight.
+    pub status: AdvisoryStatus,
+}
+
+fn upstream_limits(instance: &InstanceInfo) -> Vec<KnownUpstreamLimit> {
+    use AdvisoryStatus::{StaticRisk, Unverified};
+    let baseline = instance.version.version == BASELINE_ENGINE_VERSION;
+    let windows = instance.version.os == "windows";
+    [
+        (
+            "provider",
+            "upgrade",
+            "The v2.33.2 plaintext feed omitted Windows ARM64 packages.",
+            true,
+        ),
+        (
+            "R26",
+            "directory",
+            "A Windows directory creation returning HTTP 500 can leave residue.",
+            windows,
+        ),
+        (
+            "R17",
+            "sftp",
+            "The SFTP client does not verify the server host key.",
+            true,
+        ),
+        (
+            "R18-U04",
+            "ldap",
+            "Strict LDAP StartTLS fails on v2.33.2.",
+            true,
+        ),
+        (
+            "R12/R13",
+            "configuration",
+            "HTTP 200 does not prove configuration changes took effect.",
+            true,
+        ),
+        (
+            "cdn",
+            "network",
+            "Background CDN connections may require host firewall restrictions.",
+            true,
+        ),
+    ]
+    .into_iter()
+    .map(|(code, domain, summary, applies)| KnownUpstreamLimit {
+        code,
+        domain,
+        summary,
+        status: if baseline && applies {
+            StaticRisk
+        } else {
+            Unverified
+        },
+    })
+    .collect()
+}
+
 /// Operation-specific evidence, kept separate from permission to submit a change.
 #[non_exhaustive]
 pub struct OperationPreflightReport {
+    /// Recorded risks and any facts explicitly checked by this preflight.
+    pub advisories: Vec<KnownUpstreamLimit>,
     /// Relevant family in the static implementation catalog.
     pub capability: Capability,
     /// Connection-time version policy classification.
@@ -767,6 +851,7 @@ impl fmt::Debug for OperationPreflightReport {
         f.debug_struct("OperationPreflightReport")
             .field("capability", &self.capability)
             .field("version", &self.version)
+            .field("advisories", &self.advisories)
             .field("static_evidence", &self.static_evidence)
             .field("observation", &self.observation)
             .field("upgrade_source", &self.upgrade_source)
@@ -792,6 +877,7 @@ impl OperationPreflightReport {
         Self {
             capability,
             version: instance.compatibility,
+            advisories: upstream_limits(instance),
             static_evidence: CapabilityReport::build(instance, transport, https),
             observation: None,
             upgrade_source: None,

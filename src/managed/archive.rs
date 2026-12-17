@@ -7,7 +7,6 @@ use std::{
     collections::HashSet,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    path::Path,
 };
 
 const MAX_MEMBERS: usize = 8192;
@@ -15,7 +14,7 @@ const MAX_PROGRAM: u64 = 256 * 1024 * 1024;
 const MAX_EXPANDED: u64 = 1024 * 1024 * 1024;
 
 pub(super) fn extract(
-    path: &Path,
+    file: File,
     asset: &OfficialProgram,
     output: &mut File,
     mut check: impl FnMut() -> Result<()>,
@@ -29,7 +28,7 @@ pub(super) fn extract(
         .strip_suffix(suffix)
         .ok_or_else(|| rejected("fixed archive name has an invalid suffix"))?;
     let expected = format!("{root}/{}", asset.executable_name());
-    let file = File::open(path).map_err(|e| io("open verified archive", e))?;
+
     let digest = extract_archive(file, asset.archive_format(), &expected, output, &mut check)?;
     output
         .seek(SeekFrom::Start(0))

@@ -1,5 +1,4 @@
 //! Unix private resources. Unsafe calls are limited to this native boundary.
-#![allow(unsafe_code)]
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
@@ -15,12 +14,14 @@ use std::ptr;
 mod macos_acl;
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 unsafe extern "C" {
     // Darwin exports this reentrant function, but libc 0.2.191 does not declare it.
     fn ptsname_r(fd: libc::c_int, buffer: *mut libc::c_char, length: libc::size_t) -> libc::c_int;
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(unsafe_code)]
 fn private_pty() -> io::Result<(File, File)> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
@@ -34,7 +35,7 @@ fn private_pty() -> io::Result<(File, File)> {
     // SAFETY: The successful native open returned one uniquely owned descriptor.
     let master = unsafe { File::from_raw_fd(fd) };
     // SAFETY: Both functions operate only on this live private master.
-    if unsafe { libc::grantpt(fd) } != 0 || unsafe { libc::unlockpt(fd) } != 0 {
+    if unsafe { libc::grantpt(fd) != 0 || libc::unlockpt(fd) != 0 } {
         return Err(io::Error::last_os_error());
     }
     let mut name = [0 as libc::c_char; 1024];
@@ -43,6 +44,7 @@ fn private_pty() -> io::Result<(File, File)> {
     #[cfg(target_os = "macos")]
     let result = unsafe { ptsname_r(fd, name.as_mut_ptr(), name.len()) };
     #[cfg(target_os = "linux")]
+    // SAFETY: Live master and writable buffer with its exact capacity.
     let result = unsafe { libc::ptsname_r(fd, name.as_mut_ptr(), name.len()) };
     if result != 0 {
         #[cfg(target_os = "macos")]
@@ -61,16 +63,21 @@ fn private_pty() -> io::Result<(File, File)> {
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[allow(unsafe_code)]
+fn descriptor_flags(file: &File) -> libc::c_int {
+    use std::os::fd::AsRawFd;
+    // SAFETY: Only read flags on the retained live descriptor.
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) }
+}
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod pty_tests {
     use super::*;
-    use std::os::fd::AsRawFd;
 
     #[test]
     fn private_pty_descriptors_are_close_on_exec() -> io::Result<()> {
         let (master, slave) = private_pty()?;
         for file in [&master, &slave] {
-            // SAFETY: Read flags only on each retained live private descriptor.
-            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+            let flags = descriptor_flags(file);
             if flags < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -144,8 +151,14 @@ pub(in crate::managed) fn spawn(
     } else {
         (None, None)
     };
-    #[cfg(target_os = "linux")]
-    command.env("VSMONITORED", "yes");
+    configure_session(&mut command, terminal);
+    let child = command.spawn()?;
+    let group = child.id() as libc::pid_t;
+    Ok((child, ProcessGuard { master, group }))
+}
+
+#[allow(unsafe_code)]
+fn configure_session(command: &mut Command, terminal: Option<libc::c_int>) {
     // SAFETY: The closure executes only in the newly forked child. It calls
     // async-signal-safe native functions, allocates no memory, takes no locks,
     // resets child-only HUP/mask and never alters the parent's global signals.
@@ -171,12 +184,10 @@ pub(in crate::managed) fn spawn(
             Ok(())
         });
     }
-    let child = command.spawn()?;
-    let group = child.id() as libc::pid_t;
-    Ok((child, ProcessGuard { master, group }))
 }
 
 impl ProcessGuard {
+    #[allow(unsafe_code)]
     pub(in crate::managed) fn stop(&mut self, child: &mut Child) -> io::Result<()> {
         self.master.take();
         // Only an exact unreaped child reserves this PID/group identity. After
@@ -185,6 +196,7 @@ impl ProcessGuard {
             // SAFETY: The exact child is still unreaped. Signal only its own
             // separately created session/group after checking native membership.
             if unsafe { libc::getpgid(self.group) } == self.group
+                // SAFETY: The unreaped leader identifies our private group.
                 && unsafe { libc::kill(-self.group, libc::SIGKILL) } < 0
                 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
             {
@@ -195,6 +207,7 @@ impl ProcessGuard {
         Ok(())
     }
 
+    #[allow(unsafe_code)]
     pub(in crate::managed) fn tree_stopped(&self) -> io::Result<bool> {
         #[cfg(target_os = "macos")]
         return macos_group_stopped(self.group);
@@ -217,6 +230,7 @@ impl ProcessGuard {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 fn macos_group_stopped(group: libc::pid_t) -> io::Result<bool> {
     // Signal zero does not distinguish live members from exited kernel entries.
     // Query only this private group; zombies cannot execute or hold state files.
@@ -259,6 +273,7 @@ fn macos_group_stopped(group: libc::pid_t) -> io::Result<bool> {
         // flavor match the native SDK. Inspect fields only on a complete result.
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of_val(&info) as i32;
+        // SAFETY: The live output struct has exactly the supplied byte size.
         let read = unsafe {
             *libc::__error() = 0;
             libc::proc_pidinfo(
@@ -287,12 +302,14 @@ fn macos_group_stopped(group: libc::pid_t) -> io::Result<bool> {
     Ok(true)
 }
 
+#[allow(unsafe_code)]
+fn effective_uid() -> libc::uid_t {
+    // SAFETY: No arguments or writable memory. Reads the effective user ID.
+    unsafe { libc::geteuid() }
+}
+
 fn check_directory_metadata(metadata: &Metadata) -> io::Result<()> {
-    // SAFETY: geteuid has no pointer arguments and only reads the caller's ID.
-    if !metadata.is_dir()
-        || metadata.mode() & 0o077 != 0
-        || metadata.uid() != unsafe { libc::geteuid() }
-    {
+    if !metadata.is_dir() || metadata.mode() & 0o077 != 0 || metadata.uid() != effective_uid() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "state must belong exclusively to the current user",
@@ -364,10 +381,9 @@ fn options() -> OpenOptions {
 
 fn check_private_control(file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
-    // SAFETY: geteuid only reads the caller's effective identity.
     if !metadata.is_file()
         || metadata.permissions().mode() & 0o077 != 0
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != effective_uid()
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -402,6 +418,7 @@ pub(in crate::managed) fn open_download_removal(path: &Path) -> io::Result<File>
     open_existing_private_writable(path)
 }
 
+#[allow(unsafe_code)]
 pub(in crate::managed) fn remove_download_entry(
     directory: &File,
     path: &Path,
@@ -461,8 +478,7 @@ pub(in crate::managed) fn protect_generated(path: &Path) -> io::Result<()> {
 pub(in crate::managed) fn open_owned_lock(path: &Path) -> io::Result<File> {
     let file = options().read(true).write(true).open(path)?;
     let metadata = file.metadata()?;
-    // SAFETY: geteuid only reads the caller's current effective identity.
-    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+    if !metadata.is_file() || metadata.uid() != effective_uid() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "upstream lock is not an owned regular file",
@@ -475,8 +491,7 @@ pub(in crate::managed) fn open_owned_lock(path: &Path) -> io::Result<File> {
 pub(in crate::managed) fn open_snapshot_input(path: &Path) -> io::Result<File> {
     let file = options().read(true).open(path)?;
     let metadata = file.metadata()?;
-    // SAFETY: geteuid only reads the current effective user identity.
-    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+    if !metadata.is_file() || metadata.uid() != effective_uid() {
         return Err(io::Error::other(
             "snapshot input must be an owned regular file",
         ));

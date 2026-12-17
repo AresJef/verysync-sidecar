@@ -18,9 +18,10 @@ pub(super) struct LauncherProcess {
     released: bool,
 }
 impl LauncherProcess {
-    pub(super) fn spawn(command: Command, io: ProcessIo) -> io::Result<Self> {
+    pub(super) fn spawn(mut command: Command, io: ProcessIo) -> io::Result<Self> {
         // No controlling PTY or Windows kill-on-close Job: a successful command
         // may have handed its URL to a desktop process that must remain alive.
+        super::process::apply_monitored_env(&mut command, false);
         let (child, guard) = native::spawn(command, false, ManagedLifetime::Persistent, io)?;
         Ok(Self {
             child,

@@ -29,6 +29,7 @@ mod ignore_control;
 mod invitation_control;
 mod ldap_control;
 mod license_control;
+#[path = "../local_api/mod.rs"]
 mod local_api;
 mod local_sync_control;
 mod local_sync_workflows;

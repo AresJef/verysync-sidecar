@@ -68,69 +68,39 @@
 #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "mips64"))]
 const _: () = assert!(libc::SOCK_STREAM == 2 && libc::SOCK_DGRAM == 1);
 
-mod auth;
-mod auxiliary;
-mod capabilities;
+mod admin;
 mod client;
-mod configuration;
-mod control_observation;
-mod control_operation;
-mod delivery;
-mod device_options;
+mod core;
 mod devices;
-mod diagnostics_preferences;
-mod directory_creation;
-mod endpoint;
-mod engine_source;
 mod error;
-mod events;
-mod file_history;
-mod file_mutations;
-mod file_transfers;
 mod files;
-mod folder_options;
-mod folder_policies;
 mod folders;
-mod gui_listener;
-mod gui_preferences;
-mod gui_session;
-mod hardware;
-mod ignores;
 mod internal;
-mod invitations;
-mod ldap;
-mod licenses;
-mod local_sync;
-mod local_sync_events;
-mod local_sync_workflows;
-mod maintenance;
 mod managed;
-mod management_auth;
-mod management_transport;
 mod network;
-mod official_account;
-mod operation_diagnostics;
-mod operation_options;
-mod operation_summary;
-mod operations;
-mod path;
-mod preferences;
-mod raw;
-mod recovery;
-mod relay;
 mod releases;
-mod remote_management;
-mod scans;
-mod scheduling;
-mod selective;
-mod sharing;
-mod status;
-mod sync_observation;
-mod system_preferences;
+mod sync;
+
+use admin::{
+    auxiliary, configuration, diagnostics_preferences, gui_listener, gui_preferences, gui_session,
+    hardware, ldap, licenses, maintenance, management_auth, official_account, preferences,
+    system_preferences,
+};
+use core::{
+    auth, capabilities, control_observation, control_operation, endpoint, engine_source,
+    management_transport, operation_diagnostics, operation_options, operation_summary, operations,
+    path, raw, status,
+};
+use devices::device_options;
+use files::{directory_creation, file_history, file_mutations, file_transfers};
+use folders::{
+    delivery, folder_options, folder_policies, ignores, invitations, recovery, scans, scheduling,
+    selective, sharing,
+};
 use internal::timestamps;
-mod transports;
-mod upgrade_receipt;
-mod upgrades;
+use managed::{upgrade_receipt, upgrades};
+use network::{relay, remote_management, transports};
+use sync::{events, local_sync, local_sync_events, local_sync_workflows, sync_observation};
 
 pub use auth::{ApiKey, DeviceId};
 pub use auxiliary::{
@@ -142,10 +112,11 @@ pub use auxiliary::{
     TargetPathCompletions,
 };
 pub use capabilities::{
-    library_capabilities, Capability, CapabilityReport, ImplementationStatus, InstanceConditions,
-    InstanceObservation, LibraryCapability, OperationPreflightReport, PreflightLicense,
-    PreflightObservation, PreflightReadAccess, PreflightReads, TargetSnapshot, TargetValidation,
-    UpgradePreflightSource, UpgradeSourceEvidence, VerificationStatus,
+    library_capabilities, AdvisoryStatus, Capability, CapabilityReport, ImplementationStatus,
+    InstanceConditions, InstanceObservation, KnownUpstreamLimit, LibraryCapability,
+    OperationPreflightReport, PreflightLicense, PreflightObservation, PreflightReadAccess,
+    PreflightReads, TargetSnapshot, TargetValidation, UpgradePreflightSource,
+    UpgradeSourceEvidence, VerificationStatus,
 };
 pub use client::{
     Client, ConnectOptions, ControlIdentityObservation, DeviceRemovalEffect, DeviceRemovalRecovery,
@@ -348,8 +319,8 @@ pub use relay::{
     RelayServerStatus, RelayServerUpdate,
 };
 pub use releases::{
-    official_programs, ArchiveFormat, BuildVariant, OfficialProgram, PinnedVersion, ProgramAbi,
-    ProgramArchitecture, ProgramOs, ProgramTarget,
+    official_programs, ArchiveFormat, BuildVariant, OfficialProgram, PinnedProgramSpec,
+    PinnedVersion, ProgramAbi, ProgramArchitecture, ProgramOs, ProgramTarget,
 };
 pub use remote_management::DeviceTunnelProbe;
 pub use scans::{FolderScanConfig, FolderScanPatch, FolderScanUpdate};

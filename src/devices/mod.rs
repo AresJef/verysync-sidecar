@@ -1,4 +1,6 @@
 //! Explicit peer configuration, independent of connection and transfer state.
+pub(crate) mod device_options;
+
 use crate::{DeviceId, DeviceTransport, Error, FolderId, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};

@@ -1,5 +1,8 @@
 //! Explicit ownership of a program and a library-owned private state directory.
 
+pub(crate) mod upgrade_receipt;
+pub(crate) mod upgrades;
+
 mod appconf;
 #[cfg(feature = "download")]
 mod archive;

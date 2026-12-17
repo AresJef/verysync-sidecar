@@ -1,6 +1,6 @@
 //! Immutable program generations with a cross-process preparation lock and atomic index.
 
-use super::{download, native, PROGRAM_CACHE_MARKER};
+use super::{native, PROGRAM_CACHE_MARKER};
 use crate::internal::{fs_safe, hex_digest::encode_lower as hex};
 use crate::{DownloadOptions, Error, LocalProgram, OfficialProgram, Result};
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,7 @@ impl CachedProgram {
 pub struct ProgramCache {
     root: PathBuf,
     source: Option<Url>,
+    fallbacks: Vec<Url>,
     timeout: Duration,
 }
 impl std::fmt::Debug for ProgramCache {
@@ -79,6 +80,15 @@ impl std::fmt::Debug for ProgramCache {
     }
 }
 impl ProgramCache {
+    /// Select verified fallback mirrors for permitted cache misses.
+    pub fn fallback_sources(mut self, sources: impl IntoIterator<Item = Url>) -> Result<Self> {
+        self.fallbacks = sources.into_iter().collect();
+        for url in &self.fallbacks {
+            crate::internal::http::validate_source(url)?;
+        }
+        Ok(self)
+    }
+
     /// Select a new, empty private, or already library-marked absolute root.
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
@@ -96,6 +106,7 @@ impl ProgramCache {
         Ok(Self {
             root,
             source: None,
+            fallbacks: Vec::new(),
             timeout: Duration::from_secs(300),
         })
     }
@@ -110,7 +121,7 @@ impl ProgramCache {
     /// Explicit mirror for the selected asset, retaining its fixed archive SHA/size.
     /// Uses the same HTTPS/literal-loopback and credential restrictions as preparation.
     pub fn source_url(mut self, source: Url) -> Result<Self> {
-        download::validate_source(&source)?;
+        crate::internal::http::validate_source(&source)?;
         self.source = Some(source);
         Ok(self)
     }
@@ -144,6 +155,7 @@ impl ProgramCache {
             let generation = format!("generation-{}", random_id()?);
             let destination = lease.directory.join(&generation);
             let mut options = DownloadOptions::new(asset.clone(), &destination)?
+                .fallback_sources(self.fallbacks.clone())?
                 .timeout(deadline.saturating_duration_since(Instant::now()))?
                 .cache_lease(lease.clone());
             if let Some(source) = &self.source {
@@ -306,6 +318,9 @@ fn read_index(
         || index.version != asset.version().as_str()
         || index.target != asset.target().id()
         || index.archive_sha256 != asset.archive_sha256()
+        || asset
+            .binary_sha256()
+            .is_some_and(|pin| pin != index.executable_sha256)
         || !valid_generation(&index.generation)
         || index.executable_bytes == 0
         || index.executable_bytes > MAX_PROGRAM

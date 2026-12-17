@@ -7,6 +7,48 @@ use crate::{
 };
 
 impl Client {
+    /// Report known risks. Selected reads check only engine identity and platform.
+    pub async fn preflight(&self, reads: PreflightReads) -> OperationPreflightReport {
+        self.identity_preflight(Capability::Connection, reads).await
+    }
+
+    /// Validate Local Sync endpoints without creating a job or contacting either endpoint.
+    /// Selected reads check the management identity only.
+    pub async fn preflight_local_sync_job(
+        &self,
+        options: &crate::CreateLocalSyncJob,
+        reads: PreflightReads,
+    ) -> Result<OperationPreflightReport> {
+        self.local_sync_creation_body(options)?;
+        Ok(self.identity_preflight(Capability::LocalSync, reads).await)
+    }
+
+    async fn identity_preflight(
+        &self,
+        capability: Capability,
+        reads: PreflightReads,
+    ) -> OperationPreflightReport {
+        use crate::{AdvisoryStatus, KnownUpstreamLimit};
+        let mut report = self.preflight_report(capability);
+        let mut identity = KnownUpstreamLimit {
+            code: "identity",
+            domain: "connection",
+            summary: "Current device, version and platform have not been confirmed.",
+            status: AdvisoryStatus::Unverified,
+        };
+        if reads == PreflightReads::SelectedOperation {
+            let result = self.preflight_identity().await;
+            let confirmed = result.is_ok();
+            if confirmed {
+                identity.status = AdvisoryStatus::Observed;
+                identity.summary = "Device, version and platform matched the connection.";
+            }
+            report.observation = Some(PreflightObservation::from_read(result, confirmed, false));
+        }
+        report.advisories.push(identity);
+        report
+    }
+
     /// Inspect listener-change prerequisites without preparing or sending a PATCH.
     ///
     /// With selected reads, the existing connection checks version and device,

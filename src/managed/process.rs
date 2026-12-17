@@ -24,11 +24,12 @@ pub(super) struct OwnedProcess {
 
 impl OwnedProcess {
     pub(super) fn spawn(
-        command: Command,
+        mut command: Command,
         helper: bool,
         lifetime: super::ManagedLifetime,
         io: ProcessIo,
     ) -> io::Result<Self> {
+        apply_monitored_env(&mut command, helper);
         let (child, guard) = native::spawn(command, helper, lifetime, io)?;
         Ok(Self { child, guard })
     }
@@ -75,5 +76,39 @@ impl Drop for OwnedProcess {
         // This guard is owned by a dedicated thread, never an async executor
         // thread. It retains the exact child and native containment until reaped.
         let _ = self.abort();
+    }
+}
+
+// Re-audit direct-core and helper monitor behavior on every baseline change.
+pub(super) fn apply_monitored_env(command: &mut Command, helper: bool) {
+    const {
+        assert!(matches!(
+            crate::BASELINE_ENGINE_VERSION.as_bytes(),
+            b"v2.33.2"
+        ))
+    }
+    command.env_remove("VSMONITORED");
+    if cfg!(target_os = "linux") || (cfg!(windows) && !helper) {
+        command.env("VSMONITORED", "yes");
+    }
+}
+
+#[test]
+fn monitor_policy_replaces_ambient_values() {
+    for helper in [false, true] {
+        let mut command = Command::new("synthetic");
+        command.env("VSMONITORED", "ambient");
+        apply_monitored_env(&mut command, helper);
+        let value = command
+            .get_envs()
+            .find(|(key, _)| *key == "VSMONITORED")
+            .unwrap()
+            .1;
+        #[cfg(target_os = "linux")]
+        assert_eq!(value, Some("yes".as_ref()));
+        #[cfg(windows)]
+        assert_eq!(value, (!helper).then_some("yes".as_ref()));
+        #[cfg(all(unix, not(target_os = "linux")))]
+        assert_eq!(value, None);
     }
 }

@@ -1,5 +1,4 @@
 //! Exact Windows process creation with an explicit inherited-handle list.
-#![allow(unsafe_code)]
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
@@ -41,6 +40,7 @@ impl Child {
     pub(in crate::managed) fn id(&self) -> u32 {
         self.pid
     }
+    #[allow(unsafe_code)]
     pub(in crate::managed) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         if self.status.is_some() {
             return Ok(self.status);
@@ -52,6 +52,7 @@ impl Child {
             _ => Err(io::Error::last_os_error()),
         }
     }
+    #[allow(unsafe_code)]
     pub(in crate::managed) fn wait(&mut self) -> io::Result<ExitStatus> {
         if let Some(status) = self.status {
             return Ok(status);
@@ -62,6 +63,7 @@ impl Child {
         }
         self.exit_status()
     }
+    #[allow(unsafe_code)]
     fn exit_status(&mut self) -> io::Result<ExitStatus> {
         let mut code = 0;
         // SAFETY: Live retained process and initialized writable output. Its
@@ -74,6 +76,7 @@ impl Child {
         Ok(status)
     }
     #[cfg(test)]
+    #[allow(unsafe_code)]
     pub(in crate::managed) fn kill(&mut self) -> io::Result<()> {
         // SAFETY: Only this retained exact child is terminated on creation errors.
         if unsafe {
@@ -123,6 +126,7 @@ fn argument(output: &mut Vec<u16>, value: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+#[allow(unsafe_code)]
 fn inheritable(file: &File) -> io::Result<OwnedHandle> {
     let mut handle = ptr::null_mut();
     // SAFETY: Duplicate only our private selected file; the original's flags
@@ -152,6 +156,7 @@ fn null(input: bool) -> io::Result<OwnedHandle> {
             .open(r"\\.\NUL")?,
     )
 }
+#[allow(unsafe_code)]
 fn stdin(pipe: bool) -> io::Result<(OwnedHandle, Option<File>)> {
     if !pipe {
         return Ok((null(true)?, None));
@@ -168,6 +173,7 @@ fn stdin(pipe: bool) -> io::Result<(OwnedHandle, Option<File>)> {
     }
     // SAFETY: Successful CreatePipe returned two uniquely owned handles.
     let read = unsafe { OwnedHandle::from_raw_handle(read) };
+    // SAFETY: The second returned handle is the uniquely owned writer.
     let write = unsafe { File::from_raw_handle(write) };
     // SAFETY: Change only this newly allocated private parent writer's flag.
     if unsafe { SetHandleInformation(write.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
@@ -181,6 +187,7 @@ struct Attributes<'values> {
     _values: PhantomData<&'values [HANDLE]>,
 }
 impl<'values> Attributes<'values> {
+    #[allow(unsafe_code)]
     fn new(handles: &'values [HANDLE], jobs: &'values [HANDLE]) -> io::Result<Self> {
         let mut bytes = 0;
         // SAFETY: The documented sizing call writes only the required length.
@@ -207,6 +214,7 @@ impl<'values> Attributes<'values> {
         Ok(result)
     }
 
+    #[allow(unsafe_code)]
     fn set(&mut self, attribute: u32, values: &'values [HANDLE]) -> io::Result<()> {
         // SAFETY: The initialized list and the live handle arrays remain
         // available until the list is destroyed after process creation.
@@ -228,6 +236,7 @@ impl<'values> Attributes<'values> {
     }
 }
 impl Drop for Attributes<'_> {
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
         // SAFETY: This owner is constructed only after successful initialization.
         unsafe {
@@ -236,6 +245,7 @@ impl Drop for Attributes<'_> {
     }
 }
 
+#[allow(unsafe_code)]
 pub(super) fn create(
     command: &Command,
     io: crate::managed::process::ProcessIo,
@@ -320,6 +330,7 @@ pub(super) fn create(
     }
     // SAFETY: Successful creation returned two uniquely owned exact handles.
     let process = unsafe { OwnedHandle::from_raw_handle(created.hProcess) };
+    // SAFETY: The initial thread handle is distinct and uniquely owned.
     let thread = unsafe { OwnedHandle::from_raw_handle(created.hThread) };
     Ok((
         Child {

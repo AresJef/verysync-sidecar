@@ -435,7 +435,7 @@ impl Client {
         use LocalSyncRegistrationOutcome as Outcome;
         const REGISTER: &str = "register the selected Local Sync job";
         const VERIFY: &str = "identify the new Local Sync job";
-        let body = self.preflight_local_sync_job(input)?;
+        let body = self.local_sync_creation_body(input)?;
         let context = options.start()?;
         let deadline = context.dispatch_deadline();
         let mut guard = None;

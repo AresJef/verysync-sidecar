@@ -1,4 +1,9 @@
 //! Logical remote file-manager volumes and bounded resource metadata.
+pub(crate) mod directory_creation;
+pub(crate) mod file_history;
+pub(crate) mod file_mutations;
+pub(crate) mod file_transfers;
+
 use crate::{Error, PathStyle, Result, TargetPath};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::BTreeMap, fmt};

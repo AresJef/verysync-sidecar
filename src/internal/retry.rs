@@ -108,7 +108,7 @@ impl FirstRead {
     }
 }
 
-fn interrupted_gui_read(error: &Error) -> bool {
+fn interrupted_read(error: &Error) -> bool {
     use std::{error::Error as _, io::ErrorKind};
     let Error::Transport { source, .. } = error else {
         return false;
@@ -150,7 +150,7 @@ impl<'a> ReadRetryExecutor<'a> {
         error: &Error,
     ) -> std::result::Result<Self, ReadRetryDecision> {
         Self::admit(client, enabled, deadline, delay, first, || {
-            retryable_read(error) || interrupted_gui_read(error)
+            retryable_read(error) || interrupted_read(error)
         })
     }
 
@@ -226,4 +226,11 @@ async fn cloned_device_budgets_share_four_slots_until_expiry() {
     tokio::time::sleep(ReadRetryBudget::WINDOW).await;
     assert!(second.take());
     assert_eq!(first.reservations(), 1);
+}
+
+#[cfg(feature = "download")]
+pub(crate) fn retryable_download(error: &Error) -> bool {
+    retryable_read(error)
+        || interrupted_read(error)
+        || matches!(error,Error::Transport{source,..} if source.is_timeout() || source.is_body())
 }

@@ -1,13 +1,13 @@
 //! Explicit bounded transfers; a short-lived native owner survives future/runtime cancellation.
 
 use super::{archive, native};
+use crate::internal::{fs_safe::PrivateStage, http::validate_source, retry::retryable_download};
 use crate::{Error, LocalProgram, OfficialProgram, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::Write,
-    net::IpAddr,
-    path::{Component, PathBuf},
+    io::{Read, Seek, Write},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
-use url::{Host, Url};
+use url::Url;
 
 /// An explicit transfer request. Construction never creates files or contacts a server.
 /// Enable the optional `download` feature to use this API.
@@ -24,6 +24,11 @@ pub struct DownloadOptions {
     asset: OfficialProgram,
     destination: PathBuf,
     source: Url,
+    local: Option<PathBuf>,
+    fallbacks: Vec<Url>,
+    retention: Option<PathBuf>,
+    #[cfg(test)]
+    after_verify: Option<fn(&Path)>,
     timeout: Duration,
     cache_lease: Option<Arc<dyn Send + Sync>>,
 }
@@ -35,24 +40,126 @@ impl std::fmt::Debug for DownloadOptions {
             .finish_non_exhaustive()
     }
 }
+fn validate_path(path: &Path) -> Result<()> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || bytes.contains(&0)
+        || bytes
+            .split(|&b| b == b'/' || cfg!(windows) && b == b'\\')
+            .any(|part| matches!(part, b"." | b".."))
+    {
+        return Err(rejected(
+            "expected an absolute path without dot components or NUL",
+        ));
+    }
+    Ok(())
+}
 impl DownloadOptions {
+    /// Copy a local archive into private staging. No network source is consulted.
+    pub fn from_local_archive(
+        asset: OfficialProgram,
+        archive_path: impl Into<PathBuf>,
+        destination: impl Into<PathBuf>,
+    ) -> Result<Self> {
+        let path = archive_path.into();
+        validate_path(&path)?;
+        let mut options = Self::new(asset, destination)?;
+        options.local = Some(path);
+        Ok(options)
+    }
+    /// Select ordered mirrors for transient transfer failures only. All pins remain mandatory.
+    pub fn fallback_sources(mut self, sources: impl IntoIterator<Item = Url>) -> Result<Self> {
+        self.require_network()?;
+        self.fallbacks = sources.into_iter().collect();
+        for source in &self.fallbacks {
+            validate_source(source)?;
+        }
+        Ok(self)
+    }
+    fn require_network(&self) -> Result<()> {
+        if self.local.is_some() {
+            return Err(rejected("local archives cannot use network sources"));
+        }
+        Ok(())
+    }
+    /// Preserve verified bytes in an existing directory. Any filename collision fails closed.
+    pub fn retain_archive_in(mut self, directory: impl Into<PathBuf>) -> Result<Self> {
+        let path = directory.into();
+        validate_path(&path)?;
+        self.retention = Some(path);
+        Ok(self)
+    }
+    async fn transfer(&self, sender: &mpsc::SyncSender<Message>) -> Result<()> {
+        let mut first = None;
+        for source in std::iter::once(&self.source).chain(&self.fallbacks) {
+            for attempt in 0..=3 {
+                if first.is_some() {
+                    send(sender, Message::Reset).await?;
+                }
+                match self.get(source.clone(), sender).await {
+                    Ok(()) => return Ok(()),
+                    Err(error) if retryable_download(&error) => {
+                        first.get_or_insert(error);
+                        if attempt < 3 {
+                            tokio::time::sleep(Duration::from_millis(25 << attempt)).await;
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Err(first.expect("the primary source was attempted"))
+    }
+    async fn get(&self, source: Url, sender: &mpsc::SyncSender<Message>) -> Result<()> {
+        let mut response = crate::internal::http::download_client(source.clone())?
+            .get(source)
+            .send()
+            .await
+            .map_err(transport)?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(Error::DownloadHttp {
+                status: response.status().as_u16(),
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n != self.asset.archive_bytes())
+        {
+            return Err(rejected(
+                "source content length does not match the fixed archive",
+            ));
+        }
+        let mut received = 0_u64;
+        while let Some(chunk) = response.chunk().await.map_err(transport)? {
+            received = received
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| rejected("archive length overflow"))?;
+            if received > self.asset.archive_bytes() {
+                return Err(rejected("source exceeded the fixed archive size"));
+            }
+            for part in chunk.chunks(64 * 1024) {
+                send(sender, Message::Chunk(part.to_vec())).await?;
+            }
+        }
+        if received != self.asset.archive_bytes() {
+            return Err(rejected("source ended before the fixed archive size"));
+        }
+        Ok(())
+    }
+
     /// Prepare one fixed official asset in a new directory below an existing parent.
     /// Existing destinations are refused; this operation is not an implicit cache lookup.
     pub fn new(asset: OfficialProgram, destination: impl Into<PathBuf>) -> Result<Self> {
         let destination = destination.into();
-        if !destination.is_absolute()
-            || destination.file_name().is_none()
-            || destination
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-            || destination.as_os_str().as_encoded_bytes().contains(&0)
-        {
-            return Err(rejected(
-                "destination must be an absolute directory without dot components or NUL",
-            ));
-        }
+        validate_path(&destination)?;
         Ok(Self {
             source: asset.download_url().clone(),
+            local: None,
+            fallbacks: Vec::new(),
+            retention: None,
+            #[cfg(test)]
+            after_verify: None,
             asset,
             destination,
             timeout: Duration::from_secs(300),
@@ -71,6 +178,7 @@ impl DownloadOptions {
     /// HTTPS or literal loopback HTTP only; no userinfo, query or fragment.
     /// Ambient proxies are ignored, and redirects cannot change the source host.
     pub fn source_url(mut self, source: Url) -> Result<Self> {
+        self.require_network()?;
         validate_source(&source)?;
         self.source = source;
         Ok(self)
@@ -104,61 +212,10 @@ impl DownloadOptions {
             ready_rx
                 .await
                 .map_err(|_| rejected("preparation owner ended before readiness"))??;
-            let original = self.source.clone();
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                    let url = attempt.url();
-                    if attempt.previous().len() < 4
-                        && url.scheme() == original.scheme()
-                        && url.host_str() == original.host_str()
-                        && url.port_or_known_default() == original.port_or_known_default()
-                        && url.username().is_empty()
-                        && url.password().is_none()
-                        && url.query().is_none()
-                        && url.fragment().is_none()
-                    {
-                        attempt.follow()
-                    } else {
-                        attempt.stop()
-                    }
-                }))
-                .build()
-                .map_err(transport)?;
-            let mut response = client
-                .get(self.source.clone())
-                .send()
-                .await
-                .map_err(transport)?;
-            if response.status() != reqwest::StatusCode::OK {
-                return Err(Error::DownloadHttp {
-                    status: response.status().as_u16(),
-                });
+            if self.local.is_none() {
+                self.transfer(&sender).await?;
+                send(&sender, Message::Finish).await?;
             }
-            if response
-                .content_length()
-                .is_some_and(|n| n != self.asset.archive_bytes())
-            {
-                return Err(rejected(
-                    "source content length does not match the fixed archive",
-                ));
-            }
-            let mut received = 0_u64;
-            while let Some(chunk) = response.chunk().await.map_err(transport)? {
-                received = received
-                    .checked_add(chunk.len() as u64)
-                    .ok_or_else(|| rejected("archive length overflow"))?;
-                if received > self.asset.archive_bytes() {
-                    return Err(rejected("source exceeded the fixed archive size"));
-                }
-                for part in chunk.chunks(64 * 1024) {
-                    send(&sender, Message::Chunk(part.to_vec())).await?;
-                }
-            }
-            if received != self.asset.archive_bytes() {
-                return Err(rejected("source ended before the fixed archive size"));
-            }
-            send(&sender, Message::Finish).await?;
             drop(sender);
             result_rx
                 .await
@@ -209,6 +266,7 @@ impl PreparedProgram {
 }
 
 enum Message {
+    Reset,
     Chunk(Vec<u8>),
     Finish,
 }
@@ -246,26 +304,6 @@ fn transport(source: reqwest::Error) -> Error {
         source: source.without_url(),
     }
 }
-pub(super) fn validate_source(source: &Url) -> Result<()> {
-    let loopback = match source.host() {
-        Some(Host::Ipv4(ip)) => IpAddr::V4(ip).is_loopback(),
-        Some(Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback(),
-        _ => false,
-    };
-    if !(source.scheme() == "https" || source.scheme() == "http" && loopback)
-        || source.host().is_none()
-        || !source.username().is_empty()
-        || source.password().is_some()
-        || source.query().is_some()
-        || source.fragment().is_some()
-    {
-        return Err(rejected(
-            "source must be HTTPS or literal loopback HTTP without credentials, query or fragment",
-        ));
-    }
-    Ok(())
-}
-
 struct Staging {
     directory: PathBuf,
     handle: Option<File>,
@@ -304,7 +342,7 @@ impl Drop for Staging {
         }
         // The retained Windows directory handle denies rename/replacement until cleanup.
         let _ = fs::remove_file(self.directory.join("archive.part"));
-        let _ = fs::remove_file(self.directory.join("program.part"));
+
         if self.committed && !self.retain_committed {
             let _ = fs::remove_file(self.directory.join(&self.executable_name));
         }
@@ -312,6 +350,52 @@ impl Drop for Staging {
         if !self.committed || !self.retain_committed {
             let _ = fs::remove_dir(&self.directory);
         }
+    }
+}
+fn open_input(path: &Path, cancelled: &AtomicBool, deadline: Instant) -> Result<File> {
+    let mut retries = 0;
+    loop {
+        check(cancelled, deadline)?;
+        let error = match native::open_observed_resource(path, false) {
+            Ok(file) => return Ok(file),
+            Err(e) => io("open regular archive input", e),
+        };
+        let Some(delay) = crate::internal::fs_safe::windows_sharing_retry_delay(&error, retries)
+        else {
+            return Err(error);
+        };
+        std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+        retries += 1;
+    }
+}
+
+fn copy_bounded(
+    input: File,
+    output: &mut File,
+    limit: u64,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<(u64, Sha256)> {
+    let mut input = input.take(limit + 1);
+    let mut buffer = [0; 65536];
+    let mut size = 0;
+    let mut hash = Sha256::new();
+    loop {
+        check(cancelled, deadline)?;
+        let n = input
+            .read(&mut buffer)
+            .map_err(|e| io("read archive input", e))?;
+        if n == 0 {
+            return Ok((size, hash));
+        }
+        size += n as u64;
+        if size > limit {
+            return Err(rejected("archive exceeds fixed size"));
+        }
+        output
+            .write_all(&buffer[..n])
+            .map_err(|e| io("stage archive bytes", e))?;
+        hash.update(&buffer[..n]);
     }
 }
 fn worker(
@@ -367,25 +451,44 @@ fn worker(
         .map_err(|_| rejected("preparation was cancelled before transfer"))?;
     let mut hash = Sha256::new();
     let mut size = 0_u64;
-    loop {
-        check(&cancelled, deadline)?;
-        match receiver.recv_timeout(Duration::from_millis(50)) {
-            Ok(Message::Chunk(bytes)) => {
-                size = size
-                    .checked_add(bytes.len() as u64)
-                    .ok_or_else(|| rejected("archive length overflow"))?;
-                if size > options.asset.archive_bytes() {
-                    return Err(rejected("archive exceeds fixed size"));
+    if let Some(path) = &options.local {
+        let input = open_input(path, &cancelled, deadline)?;
+        (size, hash) = copy_bounded(
+            input,
+            &mut archive,
+            options.asset.archive_bytes(),
+            &cancelled,
+            deadline,
+        )?;
+    } else {
+        loop {
+            check(&cancelled, deadline)?;
+            match receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(Message::Reset) => {
+                    archive
+                        .set_len(0)
+                        .and_then(|()| archive.rewind())
+                        .map_err(|e| io("reset partial archive", e))?;
+                    size = 0;
+                    hash = Sha256::new();
                 }
-                archive
-                    .write_all(&bytes)
-                    .map_err(|e| io("write partial archive", e))?;
-                hash.update(bytes);
-            }
-            Ok(Message::Finish) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(rejected("archive transfer was interrupted"))
+                Ok(Message::Chunk(bytes)) => {
+                    size = size
+                        .checked_add(bytes.len() as u64)
+                        .ok_or_else(|| rejected("archive length overflow"))?;
+                    if size > options.asset.archive_bytes() {
+                        return Err(rejected("archive exceeds fixed size"));
+                    }
+                    archive
+                        .write_all(&bytes)
+                        .map_err(|e| io("write partial archive", e))?;
+                    hash.update(bytes);
+                }
+                Ok(Message::Finish) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(rejected("archive transfer was interrupted"))
+                }
             }
         }
     }
@@ -399,28 +502,62 @@ fn worker(
     archive
         .sync_all()
         .map_err(|e| io("sync verified archive", e))?;
-    drop(archive);
-    let program_path = staging.directory.join("program.part");
-    let mut program =
-        native::create_private(&program_path).map_err(|e| io("create partial executable", e))?;
-    let executable_sha256 = archive::extract(&archive_path, &options.asset, &mut program, || {
-        check(&cancelled, deadline)
-    })?;
+    #[cfg(test)]
+    if let (Some(hook), Some(path)) = (options.after_verify, &options.local) {
+        hook(path);
+    }
+    archive
+        .rewind()
+        .map_err(|e| io("rewind verified archive", e))?;
+    let (program_stage, mut program) =
+        PrivateStage::create(&staging.directory).map_err(|e| io("create partial executable", e))?;
+    let executable_sha256 = archive::extract(
+        archive
+            .try_clone()
+            .map_err(|e| io("duplicate verified handle", e))?,
+        &options.asset,
+        &mut program,
+        || check(&cancelled, deadline),
+    )?;
+    if options
+        .asset
+        .binary_sha256()
+        .is_some_and(|pin| pin != executable_sha256)
+    {
+        return Err(rejected("executable SHA-256 mismatch"));
+    }
     program
         .sync_all()
         .map_err(|e| io("sync verified executable", e))?;
     make_executable(&program)?;
     drop(program);
-    // Inspect actual native ownership/permissions (including the Windows ACL)
-    // before enabling the complete executable, rather than trusting creation alone.
-    drop(
-        native::open_private(&program_path, true)
-            .map_err(|e| io("verify prepared executable privacy", e))?,
-    );
+    if let Some(directory) = &options.retention {
+        let _directory = native::open_observed_resource(directory, true)
+            .map_err(|e| io("open retention directory", e))?;
+        archive
+            .rewind()
+            .map_err(|e| io("rewind archive for retention", e))?;
+        let (stage, mut retained) =
+            PrivateStage::create(directory).map_err(|e| io("stage retained archive", e))?;
+        let (bytes, digest) = copy_bounded(archive, &mut retained, size, &cancelled, deadline)?;
+        if bytes != size || <[u8; 32]>::from(digest.finalize()) != options.asset.archive_sha256() {
+            return Err(rejected("verified archive changed before retention"));
+        }
+        retained
+            .sync_all()
+            .map_err(|e| io("sync retained archive", e))?;
+        drop(retained);
+        check(&cancelled, deadline)?;
+        stage
+            .publish_new(&directory.join(options.asset.archive_filename()))
+            .map_err(|e| io("publish retained archive without replacement", e))?;
+    } else {
+        drop(archive);
+    }
     check(&cancelled, deadline)?;
     let final_path = staging.directory.join(options.asset.executable_name());
-    // Same-directory hard linking commits a complete file without overwriting a destination.
-    fs::hard_link(&program_path, &final_path)
+    program_stage
+        .publish_new(&final_path)
         .map_err(|e| io("commit verified executable without replacement", e))?;
     staging.committed = true;
     // A cache transaction retains this exact directory owner until its index
@@ -428,8 +565,7 @@ fn worker(
     let cache_owner = if options.cache_lease.is_some() {
         fs::remove_file(&archive_path)
             .map_err(|e| io("remove verified cache archive staging file", e))?;
-        fs::remove_file(&program_path)
-            .map_err(|e| io("remove verified cache executable staging link", e))?;
+
         Some(staging)
     } else {
         None
@@ -505,5 +641,179 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+}
+
+#[cfg(test)]
+mod verified_transfer_tests {
+    use super::*;
+    use crate::{
+        ArchiveFormat, BuildVariant, PinnedProgramSpec, ProgramArchitecture, ProgramOs,
+        ProgramTarget,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    fn fixture(path: &Path) -> (OfficialProgram, Vec<u8>, Vec<u8>) {
+        let mut binary = vec![0; 64];
+        binary[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        binary[16] = 2;
+        binary[18] = 62;
+        let mut writer = rawzip::ZipArchiveWriter::new(File::create(path).unwrap());
+        {
+            let (mut entry, config) = writer
+                .new_file("root/verysync")
+                .unix_permissions(0o100700)
+                .start()
+                .unwrap();
+            let mut content = config.wrap(&mut entry);
+            content.write_all(&binary).unwrap();
+            let (_, descriptor) = content.finish().unwrap();
+            entry.finish(descriptor).unwrap();
+        }
+        writer.finish().unwrap();
+        let bytes = fs::read(path).unwrap();
+        let asset = OfficialProgram::from_pinned_manifest(PinnedProgramSpec {
+            version: "v2.33.2".into(),
+            target: ProgramTarget::new(
+                ProgramOs::Linux,
+                ProgramArchitecture::Amd64,
+                BuildVariant::Standard,
+            ),
+            url: "https://example.invalid/root.zip".parse().unwrap(),
+            archive_bytes: bytes.len() as u64,
+            archive_sha256: format!("{:x}", Sha256::digest(&bytes)),
+            binary_sha256: Some(format!("{:x}", Sha256::digest(&binary))),
+            format: ArchiveFormat::Zip,
+            executable_name: "verysync".into(),
+        })
+        .unwrap();
+        (asset, bytes, binary)
+    }
+
+    #[tokio::test]
+    async fn local_mutation_after_hash_cannot_change_extraction_or_retention() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = native::private_test_directory(temp.path());
+        let external = root.join("input");
+        let (asset, bytes, binary) = fixture(&external);
+        let mut options =
+            DownloadOptions::from_local_archive(asset.clone(), &external, root.join("dest"))
+                .unwrap()
+                .retain_archive_in(&root)
+                .unwrap();
+        assert!(options
+            .clone()
+            .fallback_sources([asset.download_url().clone()])
+            .is_err());
+        assert!(options
+            .clone()
+            .source_url(asset.download_url().clone())
+            .is_err());
+        assert!(DownloadOptions::from_local_archive(
+            asset.clone(),
+            root.join("./input"),
+            root.join("dest")
+        )
+        .is_err());
+        options.after_verify = Some(|path| fs::write(path, b"untrusted replacement").unwrap());
+        let prepared = options.prepare().await.unwrap();
+        assert_eq!(fs::read(&external).unwrap(), b"untrusted replacement");
+        assert_eq!(fs::read(prepared.program().path()).unwrap(), binary);
+        let retained = root.join("root.zip");
+        assert_eq!(fs::read(&retained).unwrap(), bytes);
+        assert!(!root.join("archive.part").exists());
+        let dest = root.join("collision");
+        let retry = DownloadOptions::from_local_archive(asset, &external, &dest)
+            .unwrap()
+            .retain_archive_in(&root)
+            .unwrap();
+        assert!(retry.clone().prepare().await.is_err());
+        assert!(!dest.exists());
+        fs::write(&external, &bytes).unwrap();
+        fs::write(&retained, b"existing").unwrap();
+        assert!(retry.prepare().await.is_err());
+        assert_eq!(fs::read(retained).unwrap(), b"existing");
+        assert!(!dest.exists());
+    }
+
+    async fn listener() -> (TcpListener, Url) {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/root.zip", server.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        (server, url)
+    }
+    async fn serve(server: TcpListener, bytes: Vec<u8>, attempts: usize, truncate: bool) {
+        for _ in 0..attempts {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream
+                .write_all(if truncate { &bytes[..20] } else { &bytes })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_retries_reset_partial_bytes_and_only_then_use_a_mirror() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = native::private_test_directory(temp.path());
+        let (asset, bytes, binary) = fixture(&root.join("input"));
+        let (primary, url) = listener().await;
+        let (mirror, fallback) = listener().await;
+        let first = tokio::spawn(serve(primary, bytes.clone(), 4, true));
+        let second = tokio::spawn(serve(mirror, bytes.clone(), 1, false));
+        let prepared = DownloadOptions::new(asset.clone(), root.join("success"))
+            .unwrap()
+            .source_url(url.clone())
+            .unwrap()
+            .fallback_sources([fallback.clone()])
+            .unwrap()
+            .retain_archive_in(&root)
+            .unwrap()
+            .prepare()
+            .await
+            .unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(fs::read(prepared.program().path()).unwrap(), binary);
+        assert_eq!(fs::read(root.join("root.zip")).unwrap(), bytes);
+        let failed = DownloadOptions::new(asset.clone(), root.join("failed"))
+            .unwrap()
+            .source_url(url)
+            .unwrap()
+            .fallback_sources([fallback])
+            .unwrap()
+            .prepare()
+            .await;
+        assert!(matches!(failed, Err(Error::Transport { .. })));
+        let (primary, url) = listener().await;
+        let (unused, fallback) = listener().await;
+        let server = tokio::spawn(serve(primary, vec![0; bytes.len()], 1, false));
+        let bad = DownloadOptions::new(asset, root.join("bad"))
+            .unwrap()
+            .source_url(url)
+            .unwrap()
+            .fallback_sources([fallback])
+            .unwrap()
+            .prepare()
+            .await;
+        server.await.unwrap();
+        assert!(matches!(bad, Err(Error::DownloadRejected { .. })));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), unused.accept())
+                .await
+                .is_err()
+        );
+        assert!(!root.join("bad").exists());
     }
 }

@@ -545,3 +545,41 @@ async fn provider_read_does_not_trigger_upgrade_and_retains_observed_release_or_
         witness.confirm().await;
     }
 }
+
+#[tokio::test]
+async fn general_preflight_distinguishes_observed_identity_from_recorded_risks() {
+    use verysync_sidecar::AdvisoryStatus::{Observed, StaticRisk, Unverified};
+    for reads in [PreflightReads::None, PreflightReads::SelectedOperation] {
+        let mut script = gui_handshake();
+        if reads == PreflightReads::SelectedOperation {
+            script.extend(gui_handshake());
+        }
+        let witness = Witness::start(true, script).await;
+        let gui = witness.gui().await;
+        let report = gui.preflight(reads).await;
+        for code in ["provider", "R26", "R17", "R18-U04", "R12/R13", "cdn"] {
+            assert!(report
+                .advisories
+                .iter()
+                .any(|item| item.code == code && item.status == StaticRisk));
+        }
+        let identity = report
+            .advisories
+            .iter()
+            .find(|item| item.code == "identity")
+            .unwrap();
+        assert_eq!(
+            identity.status,
+            if reads == PreflightReads::None {
+                Unverified
+            } else {
+                Observed
+            }
+        );
+        assert_eq!(
+            report.observation.is_some(),
+            reads == PreflightReads::SelectedOperation
+        );
+        witness.confirm().await;
+    }
+}

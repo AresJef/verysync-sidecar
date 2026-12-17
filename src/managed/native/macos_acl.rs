@@ -12,6 +12,7 @@ const NEXT_ENTRY: c_int = -1;
 const ALLOW: c_int = 1;
 const DENY: c_int = 2;
 
+#[allow(unsafe_code)]
 unsafe extern "C" {
     fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
     fn acl_valid(acl: *mut c_void) -> c_int;
@@ -25,6 +26,7 @@ unsafe extern "C" {
 struct AclAllocation(NonNull<c_void>);
 
 impl Drop for AclAllocation {
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
         // SAFETY: This allocation was returned by Darwin's ACL library.
         unsafe { acl_free(self.0.as_ptr()) };
@@ -38,6 +40,7 @@ fn privacy_error() -> io::Error {
     )
 }
 
+#[allow(unsafe_code)]
 pub(super) fn check(file: &File, owner: libc::uid_t) -> io::Result<()> {
     // SAFETY: The file owns an open descriptor. Darwin returns either a new ACL
     // allocation or null, and never changes the underlying object.

@@ -192,12 +192,109 @@ pub struct OfficialProgram {
     url: Url,
     filename: String,
     sha256: [u8; 32],
+    binary_sha256: Option<[u8; 32]>,
     bytes: u64,
     format: ArchiveFormat,
     executable_name: String,
     abi: ProgramAbi,
 }
+
+/// Caller-authenticated artifact metadata. A pin does not certify the publisher
+/// or change the version policy used when connecting to an engine.
+#[derive(Clone)]
+pub struct PinnedProgramSpec {
+    /// Canonical numeric version with a leading v.
+    pub version: String,
+    /// Exact upstream platform and build variant.
+    pub target: ProgramTarget,
+    /// HTTPS or literal loopback URL ending in the original archive filename.
+    pub url: Url,
+    /// Exact compressed size, at most 256 MiB.
+    pub archive_bytes: u64,
+    /// Lowercase hexadecimal archive SHA-256.
+    pub archive_sha256: String,
+    /// Encoding matching the archive suffix.
+    pub format: ArchiveFormat,
+    /// Single executable filename inside the archive root.
+    pub executable_name: String,
+    /// Optional independent lowercase hexadecimal executable SHA-256.
+    pub binary_sha256: Option<String>,
+}
+
+fn pin(text: &str) -> Result<[u8; 32]> {
+    crate::internal::hex_digest::decode_fixed(text)
+        .filter(|_| !text.bytes().any(|b| b.is_ascii_uppercase()))
+        .ok_or(Error::InvalidConfiguration {
+            reason: "expected a lowercase SHA-256 digest",
+        })
+}
+
+fn clean_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        && !name.chars().any(char::is_control)
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "archive.part" | "program.part"
+        )
+}
+
 impl OfficialProgram {
+    /// Validate caller-supplied pins without I/O. This does not extend the bundled catalog.
+    pub fn from_pinned_manifest(spec: PinnedProgramSpec) -> Result<Self> {
+        let version = PinnedVersion::new(&spec.version)?;
+        crate::internal::http::validate_source(&spec.url)?;
+        let filename = spec.url.path().rsplit('/').next().unwrap_or_default();
+        let suffix = match spec.format {
+            ArchiveFormat::Zip => ".zip",
+            ArchiveFormat::TarGz => ".tar.gz",
+        };
+        let architecture = spec.target.architecture();
+        use ProgramArchitecture::{Amd64, Arm64, X86};
+        let supported = match spec.target.os() {
+            ProgramOs::Linux => true,
+            ProgramOs::Windows => matches!(architecture, X86 | Amd64 | Arm64),
+            ProgramOs::MacOs => matches!(architecture, Amd64 | Arm64),
+        };
+        if !supported {
+            return Err(Error::UnsupportedProgramTarget {
+                target: spec.target,
+            });
+        }
+        if !(1..=256 * 1024 * 1024).contains(&spec.archive_bytes)
+            || !clean_name(&spec.executable_name)
+            || !filename.strip_suffix(suffix).is_some_and(clean_name)
+            || filename.contains('%')
+        {
+            return Err(Error::InvalidConfiguration {
+                reason: "invalid pinned archive name, size or executable",
+            });
+        }
+        Ok(Self {
+            version,
+            target: spec.target,
+            filename: filename.to_owned(),
+            url: spec.url,
+            bytes: spec.archive_bytes,
+            sha256: pin(&spec.archive_sha256)?,
+            binary_sha256: spec.binary_sha256.as_deref().map(pin).transpose()?,
+            format: spec.format,
+            executable_name: spec.executable_name,
+            abi: ProgramAbi {
+                controller_target_candidates: Vec::new(),
+                runtime_abi_note: "Caller pin only".into(),
+                mapping_note: "Not verified by the SDK".into(),
+                minimum_os_note: "Unknown".into(),
+                minimum_os_runtime_verified: false,
+            },
+        })
+    }
+    /// Independently pinned executable digest, if provided by the caller.
+    pub fn binary_sha256(&self) -> Option<[u8; 32]> {
+        self.binary_sha256
+    }
+
     /// Select a listed version/tuple only; unknown requests never fall back.
     pub fn select(version: &PinnedVersion, target: ProgramTarget) -> Result<Self> {
         if version.as_str() != BASELINE_ENGINE_VERSION {
@@ -311,7 +408,7 @@ fn target(a: &Asset) -> Result<ProgramTarget> {
 /// The two FreeBSD reference records remain outside this library's project scope.
 pub fn official_programs() -> Result<Vec<OfficialProgram>> {
     let manifest: Manifest =
-        serde_json::from_str(include_str!("../releases/verysync-v2.33.2.json"))
+        serde_json::from_str(include_str!("../../releases/verysync-v2.33.2.json"))
             .map_err(|_| invalid())?;
     if manifest.schema_version != 1 || manifest.version != BASELINE_ENGINE_VERSION {
         return Err(invalid());
@@ -363,6 +460,7 @@ pub fn official_programs() -> Result<Vec<OfficialProgram>> {
                 url,
                 filename: a.filename,
                 sha256,
+                binary_sha256: None,
                 bytes: a.bytes,
                 format,
                 executable_name: a.executable_name,

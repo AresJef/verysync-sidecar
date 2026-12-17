@@ -1,4 +1,8 @@
 //! Network configuration and live observations have separate result types.
+pub(crate) mod relay;
+pub(crate) mod remote_management;
+pub(crate) mod transports;
+
 use crate::{DeviceId, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};

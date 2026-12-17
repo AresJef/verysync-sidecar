@@ -1,5 +1,4 @@
 //! Windows private resources; all unsafe operations stay at this native boundary.
-#![allow(unsafe_code)]
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
@@ -44,6 +43,7 @@ pub(in crate::managed) struct ProcessGuard(OwnedHandle);
 #[cfg(test)]
 pub(in crate::managed) struct TestChildObservation(OwnedHandle);
 #[cfg(test)]
+#[allow(unsafe_code)]
 pub(in crate::managed) fn observe_test_descendant(
     _group: u32,
     pid: u32,
@@ -62,6 +62,7 @@ pub(in crate::managed) fn observe_test_descendant(
 }
 #[cfg(test)]
 impl TestChildObservation {
+    #[allow(unsafe_code)]
     pub(in crate::managed) fn stopped(&self) -> io::Result<bool> {
         use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -75,22 +76,14 @@ impl TestChildObservation {
 }
 
 pub(in crate::managed) fn spawn(
-    mut command: Command,
+    command: Command,
     helper: bool,
     lifetime: crate::managed::ManagedLifetime,
     io: crate::managed::process::ProcessIo,
 ) -> io::Result<(Child, ProcessGuard)> {
     let guard = private_job(helper || lifetime == crate::managed::ManagedLifetime::CallerOwned)?;
-    if !helper {
-        // The SDK owns monitoring/restart for this fixed baseline. Select the
-        // direct core so suspended creation and private Job ownership apply to
-        // that core, without another upstream monitoring generation.
-        command.env("VSMONITORED", "yes");
-    }
     let (mut child, thread) = launch::create(&command, io, &guard.0)?;
-    // SAFETY: The exact initial thread returned by CreateProcess remains owned
-    // and suspended, after the process joined its private Job.
-    if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
+    if !resume_initial_thread(&thread) {
         let error = io::Error::other("unexpected initial suspend count");
         let _ = guard.stop(&mut child);
         let _ = child.wait();
@@ -99,6 +92,13 @@ pub(in crate::managed) fn spawn(
     Ok((child, guard))
 }
 
+#[allow(unsafe_code)]
+fn resume_initial_thread(thread: &OwnedHandle) -> bool {
+    // SAFETY: The suspended initial thread is retained after creation in our private Job.
+    unsafe { ResumeThread(thread.as_raw_handle()) == 1 }
+}
+
+#[allow(unsafe_code)]
 fn private_job(caller_owned: bool) -> io::Result<ProcessGuard> {
     // SAFETY: Null attributes/name create an unnamed noninheritable private Job.
     let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
@@ -127,6 +127,7 @@ fn private_job(caller_owned: bool) -> io::Result<ProcessGuard> {
 }
 
 impl ProcessGuard {
+    #[allow(unsafe_code)]
     pub(in crate::managed) fn stop(&self, _child: &mut Child) -> io::Result<()> {
         if !self.tree_stopped()? {
             // SAFETY: Only the private contained tree is terminated.
@@ -137,6 +138,7 @@ impl ProcessGuard {
         Ok(())
     }
 
+    #[allow(unsafe_code)]
     pub(in crate::managed) fn tree_stopped(&self) -> io::Result<bool> {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         // SAFETY: Correct native class, writable structure, byte length and live Job.
@@ -158,6 +160,7 @@ impl ProcessGuard {
 
 struct LocalAllocation(*mut core::ffi::c_void);
 impl Drop for LocalAllocation {
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
         // SAFETY: Only successful LocalAlloc-based API results enter this owner.
         unsafe {
@@ -166,6 +169,7 @@ impl Drop for LocalAllocation {
     }
 }
 
+#[allow(unsafe_code)]
 fn owner_sid() -> io::Result<String> {
     let mut token = ptr::null_mut();
     // SAFETY: Current-process pseudo handle and a valid writable output.
@@ -224,6 +228,7 @@ fn owner_sid() -> io::Result<String> {
     Err(io::Error::other("SID string exceeds limit"))
 }
 
+#[allow(unsafe_code)]
 fn sid(text: &str) -> io::Result<LocalAllocation> {
     let wide: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
     let mut result = ptr::null_mut();
@@ -241,6 +246,7 @@ fn allowed_principals(caller: &str) -> impl Iterator<Item = &str> {
     std::iter::once(caller).chain((caller != SYSTEM).then_some(SYSTEM))
 }
 
+#[allow(unsafe_code)]
 fn private_acl(file: &File, directory: bool) -> io::Result<()> {
     let mut owner = ptr::null_mut();
     let mut acl: *mut ACL = ptr::null_mut();
@@ -327,6 +333,7 @@ fn private_acl(file: &File, directory: bool) -> io::Result<()> {
         }
         let Some(matched) = principals
             .iter()
+            // SAFETY: Both validated SIDs remain live during comparison.
             .position(|known| unsafe { EqualSid(principal, known.0) } != 0)
         else {
             return Err(io::Error::new(
@@ -372,6 +379,7 @@ pub(in crate::managed) fn create_directory(path: &Path) -> io::Result<()> {
     retain_private_directory(path).map(drop)
 }
 
+#[allow(unsafe_code)]
 fn create_directory_with_sddl(path: &Path, sddl: &str) -> io::Result<()> {
     let sddl: Vec<_> = sddl.encode_utf16().chain(Some(0)).collect();
     let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -457,6 +465,7 @@ pub(in crate::managed) fn open_download_removal(path: &Path) -> io::Result<File>
     validate_control_file(file)
 }
 
+#[allow(unsafe_code)]
 pub(in crate::managed) fn remove_download_entry(
     _directory: &File,
     _path: &Path,
@@ -536,6 +545,7 @@ pub(crate) fn observed_file_stamp(file: &File) -> io::Result<super::FileStamp> {
         FileBasicInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
         FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_STANDARD_INFO,
     };
+    #[allow(unsafe_code)]
     fn read<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> io::Result<T> {
         let mut record = T::default();
         // SAFETY: The file handle remains open. The requested class and output
@@ -569,6 +579,43 @@ pub(crate) fn observed_file_stamp(file: &File) -> io::Result<super::FileStamp> {
     })
 }
 
+#[cfg(test)]
+#[allow(unsafe_code)]
+fn query_membership(guard: &ProcessGuard, child: &Child) -> (bool, u64, i32, i32) {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::{JobObjects::IsProcessInJob, Threading::GetProcessTimes},
+    };
+    let job = guard.0.as_raw_handle();
+    let mut child_member = 0;
+    let mut host_member = 0;
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: The private Job, child, initial thread and host handles are
+    // live, and each native query has separate writable output.
+    let measured = unsafe {
+        IsProcessInJob(child.as_raw_handle(), job, &mut child_member) != 0
+            && IsProcessInJob(GetCurrentProcess(), job, &mut host_member) != 0
+            && GetProcessTimes(
+                child.as_raw_handle(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            ) != 0
+    };
+    let born = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    (measured, born, child_member, host_member)
+}
+#[cfg(test)]
+#[allow(unsafe_code)]
+fn wait_for_close(child: &Child) -> bool {
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+    // SAFETY: Wait only on the exact still-unresumed process with a bound.
+    unsafe { WaitForSingleObject(child.as_raw_handle(), 10_000) == WAIT_OBJECT_0 }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,10 +688,6 @@ mod tests {
 
     #[test]
     fn windows_job_contains_child_before_the_first_resume() -> io::Result<()> {
-        use windows_sys::Win32::Foundation::{FILETIME, WAIT_OBJECT_0};
-        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
-        use windows_sys::Win32::System::Threading::{GetProcessTimes, WaitForSingleObject};
-
         let guard = private_job(true)?;
         let mut command = Command::new(std::env::current_exe()?);
         command.arg("--list").env_clear().envs(std::env::vars_os());
@@ -654,32 +697,11 @@ mod tests {
             stderr: None,
         };
         let (mut child, thread) = launch::create(&command, io, &guard.0)?;
-        let job = guard.0.as_raw_handle();
-        let mut child_member = 0;
-        let mut host_member = 0;
-        let mut created = FILETIME::default();
-        let mut exited = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
-        // SAFETY: The private Job, child, initial thread and host handles are
-        // live, and each native query has separate writable output.
-        let measured = unsafe {
-            IsProcessInJob(child.as_raw_handle(), job, &mut child_member) != 0
-                && IsProcessInJob(GetCurrentProcess(), job, &mut host_member) != 0
-                && GetProcessTimes(
-                    child.as_raw_handle(),
-                    &mut created,
-                    &mut exited,
-                    &mut kernel,
-                    &mut user,
-                ) != 0
-        };
-        let born = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        let (measured, born, child_member, host_member) = query_membership(&guard, &child);
         let pid = child.id();
         assert!(child.try_wait()?.is_none());
         drop(guard);
-        // SAFETY: Wait only on the exact still-unresumed process with a bound.
-        let closed = unsafe { WaitForSingleObject(child.as_raw_handle(), 10_000) } == WAIT_OBJECT_0;
+        let closed = wait_for_close(&child);
         if !closed {
             child.kill()?;
             child.wait()?;

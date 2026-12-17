@@ -150,6 +150,9 @@ def literal(token):
 SITE_LAYOUTS = ({
     "src/client.rs": ['.', 'user_agent', '(', 'concat', '!', '(', '"verysync-sidecar/"', ','],
     "src/capabilities.rs": ['library_version', ':'],
+}, {
+    "src/client/mod.rs": ['.', 'user_agent', '(', 'concat', '!', '(', '"verysync-sidecar/"', ','],
+    "src/core/capabilities.rs": ['library_version', ':'],
 },)
 CLOSE = {"(": ")", "[": "]", "{": "}"}
 

@@ -97,3 +97,92 @@ fn unknown_versions_and_combinations_fail_without_io_or_runtime() -> TestResult 
     assert!(matches!(source, EngineSource::Official(_)));
     Ok(())
 }
+
+#[test]
+fn caller_pins_are_canonical_and_do_not_extend_the_catalog() -> TestResult {
+    use verysync_sidecar::PinnedProgramSpec;
+    let spec = PinnedProgramSpec {
+        version: "v2.33.3".into(),
+        target: ProgramTarget::new(
+            ProgramOs::Linux,
+            ProgramArchitecture::Amd64,
+            BuildVariant::Standard,
+        ),
+        url: "https://example.invalid/root.tar.gz".parse()?,
+        archive_bytes: 123,
+        archive_sha256: "ab".repeat(32),
+        format: ArchiveFormat::TarGz,
+        executable_name: "verysync".into(),
+        binary_sha256: Some("cd".repeat(32)),
+    };
+    let asset = OfficialProgram::from_pinned_manifest(spec.clone())?;
+    assert_eq!(asset.binary_sha256(), Some([0xcd; 32]));
+    assert_eq!(asset.archive_sha256(), [0xab; 32]);
+    assert!(OfficialProgram::select(asset.version(), asset.target()).is_err());
+    let rejected = |input| assert!(OfficialProgram::from_pinned_manifest(input).is_err());
+    for name in [
+        "",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "a:b",
+        "a\0b",
+        "archive.part",
+        "program.part",
+    ] {
+        rejected(PinnedProgramSpec {
+            executable_name: name.into(),
+            ..spec.clone()
+        });
+    }
+    for version in ["latest", "2.33.2", "v02.33.2"] {
+        rejected(PinnedProgramSpec {
+            version: version.into(),
+            ..spec.clone()
+        });
+    }
+    for archive_bytes in [0, 256 * 1024 * 1024 + 1] {
+        rejected(PinnedProgramSpec {
+            archive_bytes,
+            ..spec.clone()
+        });
+    }
+    for digest in ["AA".repeat(32), "0".repeat(63), "g".repeat(64)] {
+        rejected(PinnedProgramSpec {
+            archive_sha256: digest.clone(),
+            ..spec.clone()
+        });
+        rejected(PinnedProgramSpec {
+            binary_sha256: Some(digest),
+            ..spec.clone()
+        });
+    }
+    for url in [
+        "http://localhost/a.tar.gz",
+        "https://a:b@example.invalid/a.tar.gz",
+        "https://example.invalid/a.tar.gz?q",
+        "https://example.invalid/a.tar.gz#f",
+        "https://example.invalid/a.zip",
+    ] {
+        rejected(PinnedProgramSpec {
+            url: url.parse()?,
+            ..spec.clone()
+        });
+    }
+    for url in ["http://127.0.0.1/a.tar.gz", "http://[::1]/a.tar.gz"] {
+        OfficialProgram::from_pinned_manifest(PinnedProgramSpec {
+            url: url.parse()?,
+            ..spec.clone()
+        })?;
+    }
+    rejected(PinnedProgramSpec {
+        target: ProgramTarget::new(
+            ProgramOs::Windows,
+            ProgramArchitecture::S390x,
+            BuildVariant::Standard,
+        ),
+        ..spec
+    });
+    Ok(())
+}
