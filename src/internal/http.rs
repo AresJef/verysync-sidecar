@@ -115,6 +115,7 @@ pub(crate) async fn send_bounded_observing_headers(
         .await
         .map_err(|error| uncertain(transport_error(operation, error)))?;
     let status = response.status().as_u16();
+    super::retry::observe_headers(status);
     observe_headers(status);
     let headers = response
         .headers()

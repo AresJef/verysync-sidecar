@@ -434,6 +434,24 @@ impl ManagedInstance {
         Ok(report)
     }
 
+    pub(super) async fn first_installation_identity(
+        &self,
+        context: &OperationContext,
+        read_deadline: Instant,
+        admission_attempts: &mut u8,
+    ) -> (
+        crate::internal::retry::FirstRead,
+        Result<crate::client::ControlIdentityObservation>,
+    ) {
+        crate::internal::retry::FirstRead::observe(context.wait(read_deadline, CHECK, async {
+            *admission_attempts = 1;
+            self.observe_owned_control_identity()
+                .await
+                .map_err(classify_control_read_trust)
+        }))
+        .await
+    }
+
     async fn install_fixed_kernel(
         &self,
         archive: PathBuf,
@@ -481,13 +499,8 @@ impl ManagedInstance {
                 } else {
                     dispatch_deadline
                 };
-                let first = context
-                    .wait(read_deadline, CHECK, async {
-                        admission_attempts = 1;
-                        self.observe_owned_control_identity()
-                            .await
-                            .map_err(classify_control_read_trust)
-                    })
+                let (headers, first) = self
+                    .first_installation_identity(context, read_deadline, &mut admission_attempts)
                     .await;
                 if let Err(source) = first {
                     let delay = retry_delay(attempt.operation_id());
@@ -496,6 +509,7 @@ impl ManagedInstance {
                         retry,
                         dispatch_deadline,
                         delay,
+                        headers,
                         &source,
                     ) {
                         Ok(executor) => executor,

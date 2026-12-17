@@ -706,3 +706,6 @@ fn exit_signal(status: Option<&ExitStatus>) -> Option<i32> {
 #[cfg(all(test, feature = "engine-tests"))]
 #[path = "instance_regressions.rs"]
 mod instance_regressions;
+
+#[cfg(test)]
+mod retry_tests;

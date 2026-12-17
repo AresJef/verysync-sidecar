@@ -131,11 +131,12 @@ mod tests {
     use super::*;
     #[test]
     fn staged_file_substitution_is_neither_published_nor_deleted() -> io::Result<()> {
-        let root = tempfile::tempdir()?;
-        let target = root.path().join("owned");
+        let temp = tempfile::tempdir()?;
+        let root = native::private_test_directory(temp.path());
+        let target = root.join("owned");
         let stage = PrivateStage::write(&target, b"pending")?;
         let private_path = stage.path.clone();
-        fs::rename(&private_path, root.path().join("moved"))?;
+        fs::rename(&private_path, root.join("moved"))?;
         native::create_private(&private_path)?.write_all(b"foreign")?;
         assert!(stage.replace(&target).is_err());
         assert_eq!(fs::read(private_path)?, b"foreign");
@@ -146,8 +147,9 @@ mod tests {
     #[cfg(feature = "download")]
     #[test]
     fn immutable_publication_cannot_replace_existing_data() -> io::Result<()> {
-        let root = tempfile::tempdir()?;
-        let path = root.path().join("record");
+        let temp = tempfile::tempdir()?;
+        let root = native::private_test_directory(temp.path());
+        let path = root.join("record");
         PrivateStage::write(&path, b"first")?.publish_new(&path)?;
         let second = PrivateStage::write(&path, b"second")?;
         assert_eq!(
@@ -155,7 +157,7 @@ mod tests {
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(fs::read(&path)?, b"first");
-        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        assert_eq!(fs::read_dir(root)?.count(), 1);
         Ok(())
     }
 

@@ -142,13 +142,16 @@ impl Client {
             } else {
                 context.deadline
             };
-            let mut observed = context
-                .wait(first_deadline, READ, async {
+            let (headers, mut observed) = crate::internal::retry::FirstRead::observe(context.wait(
+                first_deadline,
+                READ,
+                async {
                     report.reconnect_attempts = 1;
                     self.read_changed_gui_credentials(&generation, credentials)
                         .await
-                })
-                .await;
+                },
+            ))
+            .await;
             if let Err(error) = observed {
                 const BACKOFF: Duration = Duration::from_millis(200);
                 let reservation = crate::internal::retry::ReadRetryExecutor::reserve_gui_read(
@@ -156,6 +159,7 @@ impl Client {
                     enabled,
                     context.deadline,
                     BACKOFF,
+                    headers,
                     &error,
                 );
                 observed = if let Ok(executor) = reservation {

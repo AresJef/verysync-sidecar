@@ -4,6 +4,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -31,6 +32,11 @@ impl ReadRetryBudget {
                     .is_some_and(|used| now.duration_since(*used) < Self::WINDOW)
         });
         Arc::clone(budgets.entry(id.clone()).or_default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reservations(&self) -> usize {
+        self.0.lock().unwrap().len()
     }
 
     fn take(&self) -> bool {
@@ -78,6 +84,59 @@ fn retryable_read(error: &Error) -> bool {
     }
 }
 
+tokio::task_local! {
+    static RESPONSE_STATUS: std::cell::Cell<Option<u16>>;
+}
+
+pub(super) fn observe_headers(status: u16) {
+    // Ordinary requests have no active retry scope.
+    let _ = RESPONSE_STATUS.try_with(|slot| slot.set(Some(status)));
+}
+
+pub(crate) struct FirstRead(Option<u16>);
+
+impl FirstRead {
+    // Scope the entire deadline wait, so dropping its inner future cannot
+    // erase headers already received by any of the sequential subreads.
+    pub(crate) async fn observe<T>(read: impl Future<Output = Result<T>>) -> (Self, Result<T>) {
+        RESPONSE_STATUS
+            .scope(std::cell::Cell::new(None), async {
+                let result = read.await;
+                (Self(RESPONSE_STATUS.with(std::cell::Cell::get)), result)
+            })
+            .await
+    }
+}
+
+fn interrupted_gui_read(error: &Error) -> bool {
+    use std::{error::Error as _, io::ErrorKind};
+    let Error::Transport { source, .. } = error else {
+        return false;
+    };
+    if source.is_connect() {
+        return false;
+    }
+    let mut cause = source.source();
+    while let Some(error) = cause {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+            );
+        }
+        // reqwest does not expose hyper's typed incomplete-message predicate.
+        // Accept only its exact terminal EOF diagnostic. Unknown causes fail closed.
+        if error.source().is_none() {
+            return error.to_string() == "connection closed before message completed";
+        }
+        cause = error.source();
+    }
+    false
+}
+
 /// Only these named reads can run a second attempt. No raw builder,
 /// method, login, write callback or request factory crosses this boundary.
 pub(crate) struct ReadRetryExecutor<'a>(&'a Client);
@@ -87,17 +146,12 @@ impl<'a> ReadRetryExecutor<'a> {
         enabled: bool,
         deadline: Instant,
         delay: Duration,
+        first: FirstRead,
         error: &Error,
     ) -> std::result::Result<Self, ReadRetryDecision> {
-        // The core can close a read connection while reloading GUI settings.
-        let interrupted = matches!(error, Error::Transport {source,..} if !source.is_connect() && (source.is_request() || source.is_body()));
-        Self::admit(
-            client,
-            enabled,
-            deadline,
-            delay,
-            interrupted || retryable_read(error),
-        )
+        Self::admit(client, enabled, deadline, delay, first, || {
+            retryable_read(error) || interrupted_gui_read(error)
+        })
     }
 
     pub(crate) fn reserve(
@@ -105,9 +159,12 @@ impl<'a> ReadRetryExecutor<'a> {
         enabled: bool,
         deadline: Instant,
         delay: Duration,
+        first: FirstRead,
         error: &Error,
     ) -> std::result::Result<Self, ReadRetryDecision> {
-        Self::admit(client, enabled, deadline, delay, retryable_read(error))
+        Self::admit(client, enabled, deadline, delay, first, || {
+            retryable_read(error)
+        })
     }
 
     fn admit(
@@ -115,11 +172,12 @@ impl<'a> ReadRetryExecutor<'a> {
         enabled: bool,
         deadline: Instant,
         delay: Duration,
-        eligible: bool,
+        first: FirstRead,
+        eligible: impl FnOnce() -> bool,
     ) -> std::result::Result<Self, ReadRetryDecision> {
         if !enabled {
             Err(ReadRetryDecision::Disabled)
-        } else if !eligible {
+        } else if first.0.is_some_and(|status| status >= 400) || !eligible() {
             Err(ReadRetryDecision::CauseNotEligible)
         } else if deadline.saturating_duration_since(Instant::now()) <= delay {
             Err(ReadRetryDecision::InsufficientTime)
@@ -152,4 +210,20 @@ impl<'a> ReadRetryExecutor<'a> {
     ) -> Result<crate::client::ControlIdentityObservation> {
         owner.observe_owned_control_identity().await
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cloned_device_budgets_share_four_slots_until_expiry() {
+    let id =
+        DeviceId::parse("CAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA").unwrap();
+    let first = ReadRetryBudget::for_device(&id);
+    let second = ReadRetryBudget::for_device(&id);
+    for budget in [&first, &second, &first, &second] {
+        assert!(budget.take());
+    }
+    assert!(!first.take());
+    tokio::time::sleep(ReadRetryBudget::WINDOW).await;
+    assert!(second.take());
+    assert_eq!(first.reservations(), 1);
 }

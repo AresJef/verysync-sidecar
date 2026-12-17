@@ -23,3 +23,10 @@ pub(crate) struct FileStamp {
     modified: [i64; 2],
     changed: [i64; 2],
 }
+
+#[cfg(test)]
+pub(crate) fn private_test_directory(root: &std::path::Path) -> std::path::PathBuf {
+    let path = root.join("private");
+    create_directory(&path).unwrap();
+    path
+}

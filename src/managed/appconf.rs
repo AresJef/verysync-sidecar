@@ -102,8 +102,9 @@ mod tests {
     use super::*;
     #[test]
     fn known_settings_round_trip_and_preserve_windows_choice() -> Result<()> {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("appconf.yaml");
+        let temp = tempfile::tempdir().unwrap();
+        let root = native::private_test_directory(temp.path());
+        let path = root.join("appconf.yaml");
         for choice in [None, Some(false), Some(true)] {
             let text = canonical(choice);
             assert_eq!(parse(&text)?, choice);
@@ -116,8 +117,9 @@ mod tests {
     }
     #[test]
     fn oversized_and_native_settings_survive_updates() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("appconf.yaml");
+        let temp = tempfile::tempdir().unwrap();
+        let root = native::private_test_directory(temp.path());
+        let path = root.join("appconf.yaml");
         for input in [
             vec![b'x'; 4097],
             b"verysync:\n  auto_startup: true\n".to_vec(),

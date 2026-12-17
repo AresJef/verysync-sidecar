@@ -50,12 +50,17 @@ impl Client {
         } else {
             deadline
         };
-        let result = self
-            .read_kernel_release(context, first_deadline, &attempt)
-            .await;
+        let (first, result) = crate::internal::retry::FirstRead::observe(self.read_kernel_release(
+            context,
+            first_deadline,
+            &attempt,
+        ))
+        .await;
         let delay = super::retry_delay(attempt.operation_id());
         let reservation = result.as_ref().err().map(|error| {
-            crate::internal::retry::ReadRetryExecutor::reserve(self, retry, deadline, delay, error)
+            crate::internal::retry::ReadRetryExecutor::reserve(
+                self, retry, deadline, delay, first, error,
+            )
         });
         let executor = match reservation {
             Some(Ok(executor)) => executor,
