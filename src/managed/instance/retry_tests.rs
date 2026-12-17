@@ -18,7 +18,7 @@ const SHUTDOWN: &str = "POST /rest/system/shutdown";
 const PATCH: &str = "PATCH /rest/config/gui";
 const GUI: &str = "GET /rest/config/gui";
 const LOGIN: &str = "POST /rest/noauth/auth/password";
-const SHORT: Duration = Duration::from_millis(180);
+const SHORT: Duration = Duration::from_millis(500);
 const LONG: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug)]
@@ -524,7 +524,9 @@ async fn running_owner(peer: &Peer) -> (tempfile::TempDir, ManagedInstance, Loca
 case "$1" in
 version) echo 'verysync v2.33.2' ;;
 device-id) echo '{identity}' ;;
-serve) while [ ! -f stop ]; do /bin/sleep 0.03; done ;;
+serve)
+    while [ ! -f stop ]; do /bin/sleep 0.03; done
+    if [ -s stop ]; then exit "$(/bin/cat stop)"; fi ;;
 debug) exit 0 ;;
 upgrade) if [ -f pause ]; then echo ready > entered; exec /bin/sleep 15; fi
 /bin/cp "$0" "$0.next" && echo '# replaced' >> "$0.next" && /bin/mv "$0.next" "$0" ;;
@@ -853,5 +855,127 @@ async fn gui_preferences_respect_denials_deadlines_and_shared_retry_admission() 
             }
             assert!(report.client.is_none());
         }
+    }
+}
+
+#[tokio::test]
+async fn managed_workflow_frames_stay_bounded() {
+    fn bounded<T: std::future::Future>(future: T) {
+        let bytes = std::mem::size_of_val(&future);
+        assert!(
+            bytes <= 12 * 1024,
+            "{} uses {bytes} bytes",
+            std::any::type_name::<T>()
+        );
+    }
+    let peer = Peer::start("unused", false, Fault::Drop, true).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut owner = fixture_owner(&peer, &temp);
+    let target = crate::official_programs().unwrap().remove(0);
+    let options = || OperationOptions::new(LONG);
+    bounded(ManagedInstance::start(owner.options.clone()));
+    bounded(owner.restart(None, options()));
+    bounded(owner.shutdown(options()));
+    bounded(owner.install_kernel_upgrade(temp.path(), &target, options()));
+    bounded(owner.upgrade_kernel_and_wait_ready(temp.path(), &target, options()));
+    bounded(owner.change_preferences(
+        crate::PreferenceChange::Gui(&crate::GuiPreferencesPatch::default()),
+        options(),
+    ));
+}
+
+#[cfg(unix)]
+fn signal_exit(stop: &Path, code: i32) {
+    let pending = stop.with_extension("pending");
+    std::fs::write(&pending, code.to_string()).unwrap();
+    std::fs::rename(pending, stop).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_relaunch_exits_require_the_original_generation_program_and_identity() {
+    use crate::{managed::StateBackupOptions, OperationCompletion};
+    for code in [3, 4] {
+        let peer = Peer::start("unused", false, Fault::Drop, true).await;
+        let (temp, mut owner, _) = running_owner(&peer).await;
+        let stop = owner.state_directory().join("stop");
+        signal_exit(&stop, code);
+        assert_eq!(owner.wait_for_exit().await.unwrap().code, Some(code));
+        std::fs::remove_file(stop).unwrap();
+        let backup = StateBackupOptions::new(temp.path().join("backup")).unwrap();
+        assert!(owner.backup_state(backup).await.is_err());
+        let identity = owner.state_directory().join(".verysync-sidecar-identity");
+        let original = std::fs::read(&identity).unwrap();
+        for mismatch in ["generation", "program", "identity"] {
+            let generation = owner.generation;
+            let digest = owner.info.sha256;
+            match mismatch {
+                "generation" => owner.generation[0] ^= 1,
+                "program" => owner.info.sha256[0] ^= 1,
+                _ => std::fs::write(
+                    &identity,
+                    "BAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA",
+                )
+                .unwrap(),
+            }
+            let failed = owner
+                .restart(None, OperationOptions::new(LONG))
+                .await
+                .unwrap();
+            assert!(
+                failed.startup_attempted && failed.startup_error.is_some(),
+                "{mismatch}"
+            );
+            assert_eq!(failed.completion(), OperationCompletion::PartiallyCompleted);
+            owner.generation = generation;
+            owner.info.sha256 = digest;
+            std::fs::write(&identity, &original).unwrap();
+        }
+        let report = owner
+            .restart(None, OperationOptions::new(LONG))
+            .await
+            .unwrap();
+        assert!(!report.shutdown.request.dispatched);
+        assert_eq!(
+            report.completion(),
+            OperationCompletion::Completed,
+            "{report:?}"
+        );
+        stop_script(&mut owner).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_refuses_force_crash_and_nonzero_shutdown_responses() {
+    for code in [None, Some(1), Some(3), Some(4)] {
+        let peer = Peer::start("unused", false, Fault::Drop, true).await;
+        let (_temp, mut owner, _) = running_owner(&peer).await;
+        let stop = owner.state_directory().join("stop");
+        let dispatched = matches!(code, Some(3 | 4));
+        if code.is_none() {
+            assert!(owner.force_stop(LONG).await.unwrap().forced);
+        } else if !dispatched {
+            signal_exit(&stop, 1);
+            assert_eq!(owner.wait_for_exit().await.unwrap().code, code);
+        }
+        let signal = async {
+            if dispatched {
+                tokio::time::timeout(LONG, async {
+                    while peer.count(SHUTDOWN) == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                signal_exit(&stop, code.unwrap());
+            }
+        };
+        let (_, report) = tokio::join!(signal, owner.restart(None, OperationOptions::new(LONG)));
+        let report = report.unwrap();
+        assert_eq!(report.shutdown.request.dispatched, dispatched);
+        assert_eq!(report.shutdown.confirmed_exit().unwrap().code, code);
+        assert!(!report.startup_attempted && report.transition.is_none());
+        assert_eq!(report.completion(), crate::OperationCompletion::GoalNotMet);
     }
 }

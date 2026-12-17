@@ -579,6 +579,7 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
         eprintln!("Native upgrade response requires inspection of private task-owned diagnostics.");
     }
     let exit = tokio::time::timeout(Duration::from_secs(20), core.wait_for_exit()).await??;
+    println!("Native kernel upgrade exit code {:?}", exit.code);
     assert!(exit.tree_stopped && !exit.forced);
     let new_sha: [u8; 32] = Sha256::digest(
         std::fs::read(&program)
@@ -1521,7 +1522,7 @@ async fn exact_program_pids(program: &std::path::Path) -> TestResult<Vec<u32>> {
 #[tokio::test]
 async fn cancelled_new_version_start_retains_selection_and_releases_exact_tree() -> TestResult {
     use sha2::{Digest, Sha256};
-    use verysync_sidecar::{managed::StateBackupOptions, ManagementEndpoint};
+    use verysync_sidecar::managed::StateBackupOptions;
     let root = tempfile::Builder::new().prefix("vsc-").tempdir()?.keep();
     let next = root.join(
         upgrade_source()?
@@ -1532,19 +1533,33 @@ async fn cancelled_new_version_start_retains_selection_and_releases_exact_tree()
     let base = options(&root.join("c"))?;
     std::fs::copy(base.program().path(), &next)?;
     let next_sha: [u8; 32] = Sha256::digest(std::fs::read(&next)?).into();
-    let reservation = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-    let address = reservation.local_addr()?;
-    let endpoint = ManagementEndpoint::http(&format!("http://{address}/"))?;
+    // Use the private state socket on Unix, avoiding a port handoff during startup.
+    let endpoint = base.management_endpoint().clone();
+    #[cfg(windows)]
+    let address = endpoint
+        .http_url()
+        .ok_or("missing HTTP endpoint")?
+        .socket_addrs(|| None)?
+        .into_iter()
+        .next()
+        .ok_or("missing loopback address")?;
     let settings = ManagedOptions::new(upgrade_source()?, base.state_directory(), endpoint)?
         .version_policy(VersionPolicy::AllowUnverified);
-    drop(reservation);
     let mut core = ManagedInstance::start(settings).await?;
     let identity = core.client().system_status().await?.device_id;
     let old_info = core.program_info().clone();
     let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_file(base.state_directory().join(".verysync-sidecar-core.log"))?;
+    #[cfg(windows)]
     let blocker = std::net::TcpListener::bind(address)?;
+    #[cfg(unix)]
+    let blocker = base.state_directory().join("gui.sock");
+    #[cfg(unix)]
+    {
+        std::fs::create_dir(&blocker)?;
+        std::fs::write(blocker.join("busy"), [])?;
+    }
     let selected = LocalProgram::new(&next)?.expected_sha256(next_sha);
     let mut pending = Box::pin(core.restart(
         Some(selected),
@@ -1579,6 +1594,11 @@ async fn cancelled_new_version_start_retains_selection_and_releases_exact_tree()
     })
     .await??;
     released_copy_lease(&base.state_directory().join(".verysync-sidecar-lease")).await?;
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(blocker.join("busy"))?;
+        std::fs::remove_dir(&blocker)?;
+    }
     drop(blocker);
     core.restart(
         None,

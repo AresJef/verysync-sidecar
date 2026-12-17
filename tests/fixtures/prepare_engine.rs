@@ -89,7 +89,19 @@ async fn prepare(
         }
         None => DownloadOptions::new(asset, directory)?,
     };
-    let prepared = options.retain_archive_in(directory)?.prepare().await?;
+    let prepared = options
+        .retain_archive_in(directory)?
+        .prepare()
+        .await
+        .inspect_err(|error| {
+            if let verysync_sidecar::Error::LocalIo { operation, source } = error {
+                eprintln!(
+                    "Engine preparation failed during {operation} (kind {:?}, OS code {:?}).",
+                    source.kind(),
+                    source.raw_os_error()
+                );
+            }
+        })?;
     let asset = prepared.asset();
     let mut digest = Sha256::new();
     io::copy(&mut File::open(binary)?, &mut digest)?;

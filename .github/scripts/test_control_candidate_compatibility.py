@@ -2,6 +2,7 @@
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -52,6 +53,14 @@ else:
         sys.exit(100)
 """)
         self.checker.chmod(0o700)
+        rustup = self.root / "rustup"
+        rustup.write_text(f"""#!{sys.executable}
+import sys
+if sys.argv[1:] != ["run", "1.99.1", "rustc", "-vV"]:
+    sys.exit(2)
+print("rustc 1.99.1 (synthetic)")
+""")
+        rustup.chmod(0o700)
         self.script = SCRIPT
 
     def invoke(self, *options):
@@ -59,7 +68,7 @@ else:
             sys.executable, "-B", self.script, "--candidate", self.candidate,
             "--identity", self.identity, "--checker", self.checker, "--cargo", self.root / "cargo",
             "--parent", self.root, "--evidence", self.evidence, *options,
-        ], capture_output=True, text=True)
+        ], capture_output=True, text=True, env={"PATH": str(self.root) + os.pathsep + os.defpath})
 
     def test_arguments(self):
         for options in ((), ("--self-check", "--baseline", self.baseline),

@@ -377,6 +377,14 @@ inspection remains a failure to confirm exit. The retained direct child is reape
 
 ## Restart the owned generation
 
+An owned restart requires an unforced tree exit and state release. A shutdown
+sent by this call must exit with code 0. If the owner already observed a native
+restart or upgrade exit (3 or 4), it can relaunch without sending shutdown.
+The state lease still protects generation, program digest and device identity
+checks. These nonzero exits do not qualify for a clean backup or CLI upgrade.
+A refused launch reports `GoalNotMet`. A failed startup after an admitted exit
+reports `PartiallyCompleted` and preserves the startup error.
+
 `restart(None, options)` normally shuts down the current generation and starts
 with its retained local program, state, endpoint and startup settings. Its transition is present only after the new generation authenticates as the persisted identity and
 accepts management queries. The total deadline covers both phases; the configured

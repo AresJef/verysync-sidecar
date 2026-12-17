@@ -75,11 +75,17 @@ pub(crate) fn windows_sharing_retry_delay(error: &Error, retries: usize) -> Opti
 
 #[cfg(any(windows, test))]
 pub(crate) fn sharing_retry_delay(error: &Error, retries: usize) -> Option<Duration> {
+    match error {
+        Error::LocalIo { source, .. } => sharing_delay(source, retries),
+        _ => None,
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn sharing_delay(source: &io::Error, retries: usize) -> Option<Duration> {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const DELAYS_MS: [u64; 8] = [10, 25, 50, 100, 200, 400, 600, 1000];
-    if matches!(error, Error::LocalIo { source, .. }
-        if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
-    {
+    if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
         return DELAYS_MS.get(retries).copied().map(Duration::from_millis);
     }
     None
@@ -202,6 +208,16 @@ impl<'a> DownloadStage<'a> {
         self.cleanup = false;
         self.directory.unlink_checked_in(&self.name, self.identity)
     }
+    #[cfg(windows)]
+    pub(crate) fn publish_new(mut self, destination: &Path) -> io::Result<native::FileIdentity> {
+        self.directory.verify()?;
+        self.directory
+            .rename_new_in(&self.name, destination, self.identity)?;
+        self.cleanup = false;
+        Ok(self.identity)
+    }
+
+    #[cfg(unix)]
     pub(crate) fn publish_new(self, destination: &Path) -> io::Result<native::FileIdentity> {
         self.directory.verify()?;
         let source = self.directory.checked_file(&self.name, self.identity)?;

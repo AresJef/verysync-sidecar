@@ -494,7 +494,7 @@ mod native {
             }
         }
         for core in [&mut a, &mut b] {
-            let exit = crate::lifecycle::shutdown(&mut core).await?;
+            let exit = crate::lifecycle::shutdown(core).await?;
             assert!(
                 exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0)
             );

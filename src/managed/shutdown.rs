@@ -278,7 +278,7 @@ impl ManagedInstance {
     /// the request, actual exit, and release of the private state.
     pub async fn shutdown(&mut self, options: OperationOptions) -> Result<ManagedShutdownReport> {
         let context = options.start()?;
-        let report = self.shutdown_before(&context, context.deadline).await;
+        let report = Box::pin(self.shutdown_before(&context, context.deadline)).await;
         context.finish_diagnostics(report.operation_summary().completion);
         context.phase(OperationPhase::Finished);
         Ok(report)

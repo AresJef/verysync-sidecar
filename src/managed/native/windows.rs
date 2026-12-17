@@ -455,12 +455,17 @@ pub(in crate::managed) fn open_movable_copy_lock(path: &Path) -> io::Result<File
 }
 
 pub(in crate::managed) fn open_download_removal(path: &Path) -> io::Result<File> {
-    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_SHARE_DELETE};
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+    open_for_removal(path, FILE_SHARE_READ | FILE_SHARE_DELETE)
+}
+
+fn open_for_removal(path: &Path, sharing: u32) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
     // Deny concurrent writers. An existing reader that excluded deletion
     // causes this open to fail, so its file is preserved.
     let file = options()
         .access_mode(FILE_GENERIC_READ | DELETE)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .share_mode(sharing)
         .open(path)?;
     validate_control_file(file)
 }
@@ -489,7 +494,31 @@ pub(in crate::managed) fn remove_download_entry(
         )
     } == 0
     {
-        return Err(io::Error::last_os_error());
+        use windows_sys::Win32::{
+            Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED},
+            Storage::FileSystem::{FileDispositionInfo, FILE_DISPOSITION_INFO},
+        };
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)
+        ) {
+            return Err(error);
+        }
+        let legacy = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: Only the unsupported disposition class changes. The same
+        // checked DELETE handle remains open through this call.
+        if unsafe {
+            SetFileInformationByHandle(
+                expected.as_raw_handle(),
+                FileDispositionInfo,
+                ptr::from_ref(&legacy).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
 }
@@ -722,6 +751,24 @@ mod preparation {
         DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_TRAVERSE,
     };
 
+    fn open_stage_for_removal(path: &Path) -> io::Result<File> {
+        let mut attempt = 0;
+        loop {
+            // The source must not move between validation and publication.
+            match open_for_removal(path, FILE_SHARE_READ) {
+                Ok(file) => return Ok(file),
+                Err(error) => {
+                    let Some(delay) = crate::internal::fs_safe::sharing_delay(&error, attempt)
+                    else {
+                        return Err(error);
+                    };
+                    attempt += 1;
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+
     fn pin(path: &Path, access: u32) -> io::Result<File> {
         // Deny delete and write sharing for the lifetime of every component.
         // A rename or conversion to a junction must fail while the chain is held.
@@ -796,25 +843,70 @@ mod preparation {
             self.check_private()?;
             create_private(&self.path.join(leaf(path)?))
         }
-        pub(crate) fn checked_file(&self, path: &Path, expected: FileIdentity) -> io::Result<File> {
-            let file = open_private(&self.path.join(leaf(path)?), true)?;
-            if observed_file_stamp(&file)?.identity != expected {
-                return Err(io::Error::other("staged file changed"));
+        // Publish by the verified handle in one no-replace operation. Creating
+        // a second link first would require reopening the newly visible file
+        // for DELETE while other readers may already deny delete sharing.
+        #[allow(unsafe_code)]
+        pub(crate) fn rename_new_in(
+            &self,
+            source: &Path,
+            destination: &Path,
+            expected: FileIdentity,
+        ) -> io::Result<()> {
+            use windows_sys::Win32::Storage::FileSystem::{
+                FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
+            };
+            let path = self.path.join(leaf(source)?);
+            let destination = self.path.join(leaf(destination)?);
+            let file = open_stage_for_removal(&path)?;
+            let stamp = observed_file_stamp(&file)?;
+            if stamp.identity != expected || stamp.links != 1 {
+                return Err(io::Error::other(
+                    "staged file changed or has multiple links",
+                ));
             }
-            Ok(file)
-        }
-        pub(crate) fn link_new_in(&self, source: &Path, destination: &Path) -> io::Result<()> {
-            std::fs::hard_link(
-                self.path.join(leaf(source)?),
-                self.path.join(leaf(destination)?),
-            )
+            let name: Vec<u16> = destination.as_os_str().encode_wide().collect();
+            if name.len() > 32767 || name.contains(&0) {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            let bytes = size_of_val(name.as_slice());
+            let size = size_of::<FILE_RENAME_INFO>() + bytes;
+            // Zeroed, naturally aligned storage leaves ReplaceIfExists false
+            // and RootDirectory null for the absolute destination.
+            let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
+            let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+            // SAFETY: The allocation covers the header and UTF-16 tail, including
+            // a spare NUL. Both the buffer and verified handle outlive the call.
+            let renamed = unsafe {
+                (*info).FileNameLength = bytes as u32;
+                ptr::copy_nonoverlapping(
+                    name.as_ptr(),
+                    ptr::addr_of_mut!((*info).FileName).cast(),
+                    name.len(),
+                );
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileRenameInfo,
+                    info.cast(),
+                    size as u32,
+                )
+            };
+            if renamed == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            drop(file);
+            let published = open_private(&destination, true)?;
+            if observed_file_stamp(&published)?.identity != expected {
+                return Err(io::Error::other("published file changed"));
+            }
+            Ok(())
         }
         pub(crate) fn unlink_checked_in(
             &self,
             path: &Path,
             expected: FileIdentity,
         ) -> io::Result<()> {
-            let file = open_download_removal(&self.path.join(leaf(path)?))?;
+            let file = open_stage_for_removal(&self.path.join(leaf(path)?))?;
             if observed_file_stamp(&file)?.identity != expected {
                 return Err(io::Error::other("staged file changed"));
             }

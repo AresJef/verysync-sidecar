@@ -1,4 +1,4 @@
-//! Explicit normal stop followed by authenticated startup of the same state.
+//! Verified owned exit followed by authenticated startup of the same state.
 
 use std::fmt;
 
@@ -13,7 +13,7 @@ use crate::{
 
 const START: &str = "start the selected owned program";
 
-/// Actual normal exit and newly authenticated executable metadata.
+/// Actual owned exit and newly authenticated executable metadata.
 /// This is not a database rollback or a file-backup receipt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProgramTransition {
@@ -47,7 +47,7 @@ impl ManagedRestartReport {
             return OperationCompletion::Completed;
         }
         match self.shutdown.confirmed_exit() {
-            Some(exit) if normal_stop(exit) => OperationCompletion::PartiallyCompleted,
+            Some(_) if self.startup_attempted => OperationCompletion::PartiallyCompleted,
             Some(_) => OperationCompletion::GoalNotMet,
             None if !self.shutdown.request.dispatched => OperationCompletion::GoalNotMet,
             None => OperationCompletion::Unconfirmed,
@@ -97,9 +97,10 @@ impl fmt::Display for ManagedRestartReport {
 impl ManagedInstance {
     /// Pass None to reuse the selected program or Some to select a local replacement.
     /// Normally stop the original generation and start the selected local
-    /// program on the same state. A normal tree exit and state release are
-    /// required before startup. A failed startup retains the new program as
-    /// the selected program and the original exit in the report.
+    /// program on the same state. The tree must stop unforced and release the state.
+    /// A shutdown dispatched here requires exit zero. An already observed
+    /// restart or upgrade exit (3 or 4) also permits authenticated startup.
+    /// A failed startup retains the new program as the selected program and the original exit in the report.
     ///
     /// After cancellation, wait for cleanup before retrying the same program.
     /// A pending generation must match this owner, selected path and digest.
@@ -117,25 +118,33 @@ impl ManagedInstance {
                 .deadline
                 .duration_since(context.started)
                 .mul_f64(2.0 / 3.0);
-        let shutdown = self.shutdown_before(&context, stop_deadline).await;
+        let shutdown = Box::pin(self.shutdown_before(&context, stop_deadline)).await;
         let mut report = ManagedRestartReport {
             shutdown,
             startup_attempted: false,
             transition: None,
             startup_error: None,
         };
-        if let Some(exit) = report
-            .shutdown
-            .confirmed_exit()
-            .filter(|exit| normal_stop(exit))
-        {
+        if let Some(exit) = report.shutdown.confirmed_exit().filter(|exit| {
+            normal_stop(exit)
+                || (!report.shutdown.request.dispatched
+                    && !exit.forced
+                    && exit.tree_stopped
+                    && exit.state_released
+                    && matches!(exit.code, Some(3 | 4)))
+        }) {
             let startup = context
                 .wait(context.deadline, START, async {
                     context.phase(OperationPhase::Starting);
                     report.startup_attempted = true;
-                    let origin = self.restart_origin(true);
-                    self.start_on_stopped_state(program, exit.clone(), context.deadline, origin)
-                        .await
+                    let origin = self.restart_origin(normal_stop(exit));
+                    Box::pin(self.start_on_stopped_state(
+                        program,
+                        exit.clone(),
+                        context.deadline,
+                        origin,
+                    ))
+                    .await
                 })
                 .await;
             match startup {

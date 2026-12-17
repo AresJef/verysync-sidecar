@@ -197,7 +197,7 @@ async fn native_copy_ownership_from_parent_changes_received_group_and_preserves_
         receiver_id
     );
     for core in [&mut sender, &mut receiver] {
-        let exit = crate::lifecycle::shutdown(&mut core).await?;
+        let exit = crate::lifecycle::shutdown(core).await?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     println!(

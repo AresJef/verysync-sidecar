@@ -427,7 +427,11 @@ fn host_diagnostic(root: &Path, status: Option<std::process::ExitStatus>) -> Tes
 fn record_host_failure(error: &(dyn std::error::Error + Send + Sync + 'static)) -> TestResult {
     let root =
         PathBuf::from(std::env::var_os(HOST_ROOT).ok_or("private host diagnostic root missing")?);
-    let library = error.downcast_ref::<verysync_sidecar::Error>();
+    let library = error.downcast_ref::<verysync_sidecar::Error>().or_else(|| {
+        error
+            .downcast_ref::<verysync_sidecar::managed::ManagedStartError>()
+            .map(|start| start.cause())
+    });
     let io = error.downcast_ref::<std::io::Error>();
     let diagnostic = json!({"library_error":library.map(ToString::to_string),"io_kind":io.map(|e|format!("{:?}",e.kind())),"native_code":io.and_then(std::io::Error::raw_os_error),"unclassified_error":library.is_none()&&io.is_none()});
     std::fs::write(

@@ -313,9 +313,9 @@ impl ManagedInstance {
         options: OperationOptions,
     ) -> Result<KernelInstallationReport> {
         let context = options.start()?;
-        let result = self
-            .install_fixed_kernel(archive.into(), target, &context, context.deadline)
-            .await;
+        let result =
+            Box::pin(self.install_fixed_kernel(archive.into(), target, &context, context.deadline))
+                .await;
         if let Ok(report) = &result {
             context.finish_diagnostics(report.completion());
         }
@@ -339,9 +339,8 @@ impl ManagedInstance {
         options: OperationOptions,
     ) -> Result<KernelReadinessReport> {
         let context = options.start()?;
-        let result = self
-            .upgrade_fixed_kernel_ready(archive.into(), target, &context)
-            .await;
+        let result =
+            Box::pin(self.upgrade_fixed_kernel_ready(archive.into(), target, &context)).await;
         if let Ok(report) = &result {
             context.finish_diagnostics(report.completion());
         }

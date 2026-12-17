@@ -142,8 +142,9 @@ impl ManagedInstance {
                     );
                     if plan.may_modify && observation.tree_stopped {
                         // The worker still owns the state lease after cancellation.
-                        // Give cleanup its own bounded window, independent of the receiver.
-                        let reconcile_deadline = Instant::now() + Duration::from_secs(2);
+                        // Budget for both release and a full executable hash on slow
+                        // debug builds, independently of the receiver's deadline.
+                        let reconcile_deadline = Instant::now() + Duration::from_secs(15);
                         lease.confirm_engine_released(reconcile_deadline)?;
                         lease.require_stopped_generation(generation, expected, false)?;
                         let (_, mut file) = bootstrap::open_selected_program(&source)?;

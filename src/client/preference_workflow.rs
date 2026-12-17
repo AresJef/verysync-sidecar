@@ -131,6 +131,14 @@ impl crate::admin::AdminClient<'_> {
         change: PreferenceChange<'_>,
         options: OperationOptions,
     ) -> Result<PreferenceReport> {
+        Box::pin(self.apply_preferences(change, options)).await
+    }
+
+    async fn apply_preferences(
+        self,
+        change: PreferenceChange<'_>,
+        options: OperationOptions,
+    ) -> Result<PreferenceReport> {
         const WRITE: &str = "change selected native preferences";
 
         let style = self.0.folder_path_style()?;

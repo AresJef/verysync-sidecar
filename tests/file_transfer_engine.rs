@@ -165,7 +165,18 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
     );
     assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
     println!("native process fault phase: before_explicit_restart");
-    crate::lifecycle::restart(&mut core).await?;
+    let refused = core
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?;
+    assert_eq!(
+        refused.completion(),
+        verysync_sidecar::OperationCompletion::GoalNotMet
+    );
+    assert!(!refused.startup_attempted && refused.transition.is_none());
+    core = ManagedInstance::start(options(&state)?).await?;
     println!("native process fault phase: explicit_restart_returned_ready");
     assert_ne!(core.process_id(), original_pid);
     assert_eq!(core.client().system_status().await?.device_id, identity);

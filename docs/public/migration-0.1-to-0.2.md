@@ -15,6 +15,14 @@ under host control. The validated engine remains v2.33.2.
 * D covers the pre-Stage-3 checkout at 36160dde, including later development
   operations and receipts. C and D were development snapshots, not releases.
 
+An owned restart requires an unforced tree exit and state release. A shutdown
+sent by this call must exit with code 0. If the owner already observed a native
+restart or upgrade exit (3 or 4), it can relaunch without sending shutdown.
+The state lease still protects generation, program digest and device identity
+checks. These nonzero exits do not qualify for a clean backup or CLI upgrade.
+A refused launch reports `GoalNotMet`. A failed startup after an admitted exit
+reports `PartiallyCompleted` and preserves the startup error.
+
 ## Move imports and borrow a domain
 
 Before (published 0.1.1)

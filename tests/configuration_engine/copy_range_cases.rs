@@ -240,7 +240,7 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         receiver_id
     );
     for core in [&mut sender, &mut receiver] {
-        let exit = crate::lifecycle::shutdown(&mut core).await?;
+        let exit = crate::lifecycle::shutdown(core).await?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     fs::remove_dir_all(&root)?;
