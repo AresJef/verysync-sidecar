@@ -83,8 +83,15 @@ jobs:
         run: |
           set -e -o pipefail
           mkdir "$RUNNER_TEMP/production-evidence" "$RUNNER_TEMP/pr-inputs"
-          python -m pip install -r .github/scripts/resource-test-requirements.txt
-          python -m unittest discover -s .github/scripts/venv_tests -p 'test_sample_production_resources.py'
+          python -m venv "$RUNNER_TEMP/resource-venv"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            VERYSYNC_RESOURCE_TEST_PYTHON="$RUNNER_TEMP/resource-venv/Scripts/python.exe"
+          else
+            VERYSYNC_RESOURCE_TEST_PYTHON="$RUNNER_TEMP/resource-venv/bin/python"
+          fi
+          echo "VERYSYNC_RESOURCE_TEST_PYTHON=$VERYSYNC_RESOURCE_TEST_PYTHON" >> "$GITHUB_ENV"
+          "$VERYSYNC_RESOURCE_TEST_PYTHON" -m pip install -r .github/scripts/resource-test-requirements.txt
+          "$VERYSYNC_RESOURCE_TEST_PYTHON" -B -m unittest discover -s .github/scripts/venv_tests -p 'test_sample_production_resources.py'
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
           rustc +"$TEST_TOOLCHAIN" -vV | tee "$RUNNER_TEMP/production-evidence/rust-version.txt"
           cargo +"$TEST_TOOLCHAIN" fetch --locked
@@ -99,9 +106,9 @@ jobs:
       - name: Check the packaged workload and backup repository before calibration
         run: |
           set -e -o pipefail
-          python .github/scripts/run-production-reliability.py --scope smoke --root "$RUNNER_TEMP/pr-smoke" \
+          "$VERYSYNC_RESOURCE_TEST_PYTHON" .github/scripts/run-production-reliability.py --scope smoke --root "$RUNNER_TEMP/pr-smoke" \
             --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
-          python .github/scripts/check-production-continuity.py "$RUNNER_TEMP/pr-smoke" \
+          "$VERYSYNC_RESOURCE_TEST_PYTHON" .github/scripts/check-production-continuity.py "$RUNNER_TEMP/pr-smoke" \
             --output "$RUNNER_TEMP/production-evidence/smoke.json"
       - name: Check Windows staging rollback and repeat the concurrent downloads
         if: runner.os == 'Windows'
@@ -118,16 +125,16 @@ jobs:
           done
           grep -F 'staging retry native control: os_code=32 attempts=2 private_cleanup=true' \
             "$RUNNER_TEMP/production-evidence/download_staging.log"
-          python .github/scripts/run-production-reliability.py --scope smoke --root "$RUNNER_TEMP/pr-windows-repeat" \
+          "$VERYSYNC_RESOURCE_TEST_PYTHON" .github/scripts/run-production-reliability.py --scope smoke --root "$RUNNER_TEMP/pr-windows-repeat" \
             --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
-          python .github/scripts/check-production-continuity.py "$RUNNER_TEMP/pr-windows-repeat" \
+          "$VERYSYNC_RESOURCE_TEST_PYTHON" .github/scripts/check-production-continuity.py "$RUNNER_TEMP/pr-windows-repeat" \
             --output "$RUNNER_TEMP/production-evidence/windows-repeat.json"
       - name: Establish three comparable idle windows before formal collection
         run: |
           set -e -o pipefail
-          python .github/scripts/run-production-reliability.py --scope calibration --root "$RUNNER_TEMP/pr-calibration" \
+          "$VERYSYNC_RESOURCE_TEST_PYTHON" .github/scripts/run-production-reliability.py --scope calibration --root "$RUNNER_TEMP/pr-calibration" \
             --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
-          python .github/scripts/check-production-continuity.py "$RUNNER_TEMP/pr-calibration" \
+          "$VERYSYNC_RESOURCE_TEST_PYTHON" .github/scripts/check-production-continuity.py "$RUNNER_TEMP/pr-calibration" \
             --output "$RUNNER_TEMP/production-evidence/calibration.json"
       - name: Confirm exact calibration exit and collect original receipts
         if: always() && env.VERYSYNC_TEST_BINARY != ''

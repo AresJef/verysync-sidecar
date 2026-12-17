@@ -1,6 +1,7 @@
 """Require complete and disjoint governance and private-interpreter test suites."""
 import ast
 from pathlib import Path
+import shlex
 import unittest
 
 ROOT = Path(__file__).resolve().parent
@@ -70,8 +71,39 @@ class ScriptInventory(unittest.TestCase):
                 if isinstance(handler, ast.ExceptHandler) and handler.type:
                     self.assertNotIn("ImportError", ast.unparse(handler.type), name)
 
+    def check_private_command(self, source, name, interpreter):
+        expected = [
+            interpreter, "-B", "-m", "unittest", "discover",
+            "-s", ".github/scripts/venv_tests", "-p", Path(name).name,
+        ]
+        # Both jobs use literal bash blocks. Require a standalone discovery line.
+        run_indent = None
+        for line in source.splitlines():
+            command = line.lstrip()
+            if not command or command.startswith("#"):
+                continue
+            indent = len(line) - len(command)
+            if run_indent is not None and indent <= run_indent:
+                run_indent = None
+            if command in ("run: |", "run: |-"):
+                run_indent = indent
+            elif run_indent is not None and indent == run_indent + 2:
+                if command.startswith(f'"{interpreter}"') and shlex.split(command, comments=True) == expected:
+                    return
+        self.fail(f"missing active {interpreter} discovery for {name}")
+
     def test_private_jobs(self):
         for name, workflow in VENV_TESTS:
-            commands = (ROOT.parent / workflow).read_text().splitlines()
-            self.assertTrue(any("unittest discover -s .github/scripts/venv_tests -p " in line
-                                and Path(name).name in line for line in commands), name)
+            interpreter = ("$VERYSYNC_STORAGE_TEST_PYTHON" if workflow.startswith("actions/")
+                           else "$VERYSYNC_RESOURCE_TEST_PYTHON")
+            self.check_private_command((ROOT.parent / workflow).read_text(), name, interpreter)
+
+    def test_commented_discovery_is_inactive(self):
+        name, workflow = VENV_TESTS[1]
+        source = (ROOT.parent / workflow).read_text()
+        commented = "\n".join(
+            "# " + line if Path(name).name in line else line for line in source.splitlines()
+        )
+        self.assertNotEqual(source, commented)
+        with self.assertRaises(AssertionError):
+            self.check_private_command(commented, name, "$VERYSYNC_STORAGE_TEST_PYTHON")
