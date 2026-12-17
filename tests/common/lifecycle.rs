@@ -1,4 +1,4 @@
-//! Shared native lifecycle calls for cases that inspect the original outcome.
+//! Shared native lifecycle calls for owned engines.
 use std::time::Duration;
 use verysync_sidecar::{managed::ManagedExit, ManagedInstance, OperationOptions, Result};
 
@@ -11,9 +11,20 @@ pub async fn restart(core: &mut ManagedInstance) -> Result<()> {
     Ok(())
 }
 
-/// Preserve both shutdown errors and the original exit for case-specific assertions.
+/// Accept a later exit of the same generation, retaining the first error otherwise.
+pub fn confirmed_exit(
+    report: verysync_sidecar::managed::ManagedShutdownReport,
+) -> Result<ManagedExit> {
+    report
+        .confirmed_exit()
+        .cloned()
+        .map(Ok)
+        .unwrap_or(report.original)
+}
+
+/// Use the full shutdown budget without sending another request.
 pub async fn shutdown(core: &mut ManagedInstance) -> Result<ManagedExit> {
     core.shutdown(OperationOptions::new(Duration::from_secs(10)))
-        .await?
-        .original
+        .await
+        .and_then(confirmed_exit)
 }

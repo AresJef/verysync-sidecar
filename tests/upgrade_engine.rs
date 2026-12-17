@@ -1002,8 +1002,8 @@ async fn actual_2331_to_baseline_switch_preserves_index_identity_and_credentials
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(stopped.tree_stopped && !stopped.forced && stopped.code == Some(0));
     let saved_old = core
         .backup_state(verysync_sidecar::managed::StateBackupOptions::new(

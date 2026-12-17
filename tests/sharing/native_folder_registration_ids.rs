@@ -18,8 +18,8 @@ async fn existing_dot_registration_is_readable_and_ordinary_lifecycles_keep_owne
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     root.close()?;
     println!("native registration cleanup: normal_exit=true state_removed=true");

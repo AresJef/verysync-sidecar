@@ -248,8 +248,8 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(
         stopped.tree_stopped
             && stopped.state_released
@@ -304,8 +304,8 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
             .shutdown(verysync_sidecar::OperationOptions::new(
                 Duration::from_secs(10),
             ))
-            .await?
-            .original?;
+            .await
+            .and_then(crate::lifecycle::confirmed_exit)?;
         assert!(
             stopped.tree_stopped
                 && stopped.state_released

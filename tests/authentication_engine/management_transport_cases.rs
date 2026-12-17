@@ -241,12 +241,12 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     let initial = listener.local_addr()?;
     assert_ne!(initial.port(), 18886);
     drop(listener);
-    let mut core = ManagedInstance::start(ManagedOptions::new(
+    let selected = ManagedOptions::new(
         base.program().clone(),
         base.state_directory(),
         ManagementEndpoint::http(&format!("http://{initial}/"))?,
-    )?)
-    .await?;
+    )?;
+    let mut core = ManagedInstance::start(selected.clone()).await?;
     let id = core.client().instance().device_id.clone();
     let key = core
         .client()
@@ -282,24 +282,35 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     let changed = listener.local_addr()?;
     assert_ne!(changed.port(), 18886);
     drop(listener);
-    let update = core
+    let tls_patch = GuiListenerPatch::default()
+        .address(GuiListenAddress::tcp(&changed.to_string())?)
+        .use_tls(true);
+    let update = match core
         .client()
         .admin()
         .execute_gui_listener_change(
-            core.client().admin().prepare_gui_listener_change(
-                &GuiListenerPatch::default()
-                    .address(GuiListenAddress::tcp(&changed.to_string())?)
-                    .use_tls(true),
-            )?,
+            core.client()
+                .admin()
+                .prepare_gui_listener_change(&tls_patch)?,
             None,
         )
         .await
-        .result?;
+        .result
+    {
+        Ok(receipt) => {
+            assert_eq!(
+                receipt.previous_configuration.address.tcp_authority(),
+                Some(initial.to_string().as_str())
+            );
+            Some(receipt)
+        }
+        Err(error @ Error::MutationOutcomeUnknown { .. }) => {
+            eprintln!("native_gui_listener_tls_request={error}");
+            None
+        }
+        Err(error) => return Err(error.into()),
+    };
     println!("native_gui_listener_stage=tls_reconnect");
-    assert_eq!(
-        update.previous_configuration.address.tcp_authority(),
-        Some(initial.to_string().as_str())
-    );
     let tls_options = ConnectOptions::new(
         ManagementEndpoint::http(&format!("https://localhost:{}/", changed.port()))?,
         key.clone(),
@@ -312,7 +323,15 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
             .request_timeout(Duration::from_secs(2))?,
     )
     .await?;
-    assert!(update.requested_fields_match(&tls.admin().gui_listener().await?));
+    let readback = tls.admin().gui_listener().await?;
+    assert_eq!(
+        readback.address.tcp_authority(),
+        Some(changed.to_string().as_str())
+    );
+    assert!(readback.use_tls);
+    if let Some(receipt) = update {
+        assert!(receipt.requested_fields_match(&readback));
+    }
     assert_eq!(tls.system_status().await?.device_id, id);
     println!("native_gui_listener_stage=http_restore");
     let initial_guard = std::net::TcpListener::bind(initial)?;
@@ -347,7 +366,7 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     let restore = match request_client
         .admin()
         .execute_gui_listener_change(
-            core.client()
+            request_client
                 .admin()
                 .prepare_gui_listener_change(&restore_patch)?,
             None,
@@ -434,8 +453,7 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     let disabled = http
         .admin()
         .execute_gui_listener_change(
-            core.client()
-                .admin()
+            http.admin()
                 .prepare_gui_listener_change(&GuiListenerPatch::default().enabled(false))?,
             None,
         )
@@ -522,7 +540,7 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     // write fallback. It must still stop and release the exact owned process tree.
     let forced = core.force_stop(Duration::from_secs(10)).await?;
     assert!(forced.forced && forced.tree_stopped && forced.state_released);
-    crate::lifecycle::restart(&mut core).await?;
+    core = ManagedInstance::start(selected).await?;
     assert!(core.client().admin().gui_listener().await?.enabled);
     assert_eq!(core.client().instance().device_id, id);
     assert_eq!(

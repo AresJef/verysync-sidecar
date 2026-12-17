@@ -587,8 +587,8 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
             .shutdown(verysync_sidecar::OperationOptions::new(
                 Duration::from_secs(10),
             ))
-            .await?
-            .original?;
+            .await
+            .and_then(crate::lifecycle::confirmed_exit)?;
         assert!(
             stop.code == Some(0) && stop.tree_stopped && stop.state_released && !stop.forced,
             "{role} did not complete normal shutdown: {stop:?}"

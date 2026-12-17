@@ -60,8 +60,8 @@ async fn actual_native_restart_request_exits_inner_core_and_explicit_relaunch_re
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert_eq!(exited.code, Some(0));
     assert!(exited.tree_stopped && exited.state_released && !exited.forced);
     std::fs::remove_dir_all(root)?;

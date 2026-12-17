@@ -148,8 +148,8 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(
         normal.tree_stopped && normal.state_released && !normal.forced && normal.code == Some(0)
     );
@@ -166,3 +166,6 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

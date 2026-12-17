@@ -80,7 +80,7 @@ async fn unapproved_inbound_stop_retains_truthful_deadline_and_explicit_owned_cl
             Duration::from_secs(10),
         ))
         .await
-        .and_then(|report| report.original)
+        .and_then(crate::lifecycle::confirmed_exit)
     {
         Ok(exit) => ("normal_before_deadline", exit),
         Err(Error::Timeout { .. }) => {
@@ -112,8 +112,8 @@ async fn unapproved_inbound_stop_retains_truthful_deadline_and_explicit_owned_cl
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(sender_exit.tree_stopped && !sender_exit.forced && sender_exit.code == Some(0));
     println!("private unapproved inbound actual exit mode: {mode}");
     println!(
@@ -305,7 +305,7 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
             Duration::from_secs(10),
         ))
         .await
-        .and_then(|report| report.original)
+        .and_then(crate::lifecycle::confirmed_exit)
     {
         Ok(exit) => (exit, "normal"),
         Err(Error::Timeout { .. }) => (

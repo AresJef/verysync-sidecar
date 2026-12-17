@@ -56,8 +56,8 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(!exit.forced && exit.tree_stopped && exit.state_released);
     drop(disabled);
     let mut enabled = ManagedInstance::start(selected.local_api_enabled(true)?).await?;
@@ -563,8 +563,8 @@ async fn native_tunnel_permissions_negative_probe_and_restart_preserve_owned_dat
             .shutdown(verysync_sidecar::OperationOptions::new(
                 Duration::from_secs(30),
             ))
-            .await?
-            .original?;
+            .await
+            .and_then(crate::lifecycle::confirmed_exit)?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     println!("native_remote_tunnel_effects=20 licensed_gateway_session_pending=true");
@@ -735,7 +735,8 @@ async fn gui_preferences_reload_preserve_credentials_and_control_actual_metrics_
         .prefix("vs-gui-preferences-")
         .tempdir()?
         .keep();
-    let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
+    let mut core =
+        ManagedInstance::start(options(&root.join("core"))?.with_transient_read_retries()).await?;
     let identity = core.client().instance().device_id.clone();
     let pid = core.process_id();
     let before = core.client().admin().configuration().await?;

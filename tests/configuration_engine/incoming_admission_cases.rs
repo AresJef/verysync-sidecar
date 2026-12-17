@@ -628,7 +628,7 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
         ("receiver-1", exits.2),
         ("receiver-2", exits.3),
     ] {
-        let receipt: TestResult = match result.and_then(|report| report.original) {
+        let receipt: TestResult = match result.and_then(crate::lifecycle::confirmed_exit) {
             Ok(exit) => {
                 println!(
                     "native incoming admission normal-stop receipt: {}",

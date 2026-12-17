@@ -185,8 +185,8 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     temp.close()?;
     println!("file-only transfer owned cleanup: normal_exit=true state_removed=true");

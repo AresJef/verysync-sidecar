@@ -583,8 +583,8 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(a_exit.tree_stopped && !a_exit.forced && a_exit.code == Some(0));
 
     // C has no state, files, identity or peer relationship while A is alive.

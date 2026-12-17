@@ -22,8 +22,8 @@ async fn actual_state_copy_inventory_cleanup_preserves_independent_recovery() ->
     let source_id = instance.client().instance().device_id.clone();
     let exit = instance
         .shutdown(verysync_sidecar::OperationOptions::new(timeout))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
 
     let mut snapshots = Vec::new();

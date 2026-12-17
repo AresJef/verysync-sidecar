@@ -736,25 +736,34 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         saved_results = Vec::new();
         let terminated = core.force_stop(Duration::from_secs(10)).await?;
         assert!(terminated.tree_stopped && terminated.state_released && terminated.forced);
-        if let Err(error) = core
+        let refused = match core
             .restart(
                 None,
                 verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
             )
             .await
         {
-            for name in [".verysync-sidecar-lease", "verysync.lock"] {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(root.join("core").join(name))?;
-                eprintln!(
-                    "private restart lock {name}: {:?}",
-                    file.try_lock().map_err(|e| std::io::Error::from(e).kind())
-                );
+            Ok(report) => report,
+            Err(error) => {
+                for name in [".verysync-sidecar-lease", "verysync.lock"] {
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(root.join("core").join(name))?;
+                    eprintln!(
+                        "private restart lock {name}: {:?}",
+                        file.try_lock().map_err(|e| std::io::Error::from(e).kind())
+                    );
+                }
+                return Err(error.into());
             }
-            return Err(error.into());
-        }
+        };
+        assert_eq!(
+            refused.completion(),
+            verysync_sidecar::OperationCompletion::GoalNotMet
+        );
+        assert!(!refused.startup_attempted && refused.transition.is_none());
+        core = ManagedInstance::start(options(&root.join("core"))?).await?;
         assert_eq!(core.client().system_status().await?.device_id, identity);
         true
     };

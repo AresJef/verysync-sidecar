@@ -207,8 +207,8 @@ async fn exercise_shutdown(late: bool) -> TestResult {
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     drop(replacement);
     root.close()?;

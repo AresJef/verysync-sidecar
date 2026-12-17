@@ -208,7 +208,10 @@ async fn native_tunnel_probe_uses_explicit_nondefault_auxiliary_ports() -> TestR
             Duration::from_secs(30)
         ))
     )?;
-    for exit in [b_exit.original?, a_exit.original?] {
+    for exit in [
+        crate::lifecycle::confirmed_exit(b_exit)?,
+        crate::lifecycle::confirmed_exit(a_exit)?,
+    ] {
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     // Keep a negative native observation as a failing positive requirement;

@@ -501,8 +501,8 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     root.close()?;
     println!("Verified single-file owned exit and fixture removal: true");
@@ -583,8 +583,8 @@ async fn verified_download_native_empty_zip_and_preflight() -> TestResult {
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     root.close()?;
     println!("Verified single-file basic fixture owned exit and removal: true");

@@ -320,8 +320,8 @@ async fn packed_observer_stops_and_resumes_in_an_independent_process() -> TestRe
     assert_eq!(std::fs::read(sample)?, SAMPLE);
     let exit = instance
         .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.code == Some(0) && exit.tree_stopped && exit.state_released && !exit.forced);
     drop(instance);
     root.close()?;
@@ -445,8 +445,8 @@ async fn native_folder_observation_reopens_saved_cursor_after_owned_generation_c
 
     let exit = instance
         .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.code == Some(0) && exit.tree_stopped && exit.state_released && !exit.forced);
     assert_eq!(std::fs::read(sample)?, SAMPLE);
     drop(instance);
@@ -466,3 +466,6 @@ async fn native_folder_observation_reopens_saved_cursor_after_owned_generation_c
     );
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

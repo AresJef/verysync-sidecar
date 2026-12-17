@@ -194,8 +194,8 @@ async fn managed_start_separates_created_from_ready_and_keeps_legacy_cause() -> 
     core.shutdown(verysync_sidecar::OperationOptions::new(
         Duration::from_secs(10),
     ))
-    .await?
-    .original?;
+    .await
+    .and_then(crate::lifecycle::confirmed_exit)?;
     case.cleanup().await?;
     Ok(())
 }
@@ -253,14 +253,14 @@ async fn cancelled_start_case(persistent: bool) -> TestResult {
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     canary
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     case.cleanup().await?;
     let label = if persistent {
         "cancelled persistent startup"
@@ -303,8 +303,8 @@ async fn cancelled_start_by_caller_deadline_releases_actual_created_processes() 
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     case.cleanup().await?;
     println!("public caller startup deadline evidence: {{\"actual_core_observed\":true,\"owned_future_deadline_elapsed\":true,\"independent_process_exit_confirmed\":true,\"partial_state_retained\":true,\"explicit_retry_ready\":true}}");
     Ok(())
@@ -355,8 +355,8 @@ async fn cancelled_start_by_sdk_deadline_cleans_an_observed_process() -> TestRes
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     case.cleanup().await?;
     println!("public SDK startup deadline evidence: {{\"actual_core_observed\":true,\"actual_retained_root_frozen\":true,\"typed_sdk_timeout\":true,\"independent_process_exit_confirmed\":true,\"lease_released_separately\":true,\"explicit_retry_same_identity\":true}}");
     Ok(())
@@ -432,14 +432,14 @@ async fn cancelled_start_by_runtime_shutdown_keeps_cleanup_independent() -> Test
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     canary
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     case.cleanup().await?;
     println!("public runtime startup cancellation evidence: {{\"actual_core_observed\":true,\"pending_runtime_dropped\":true,\"native_cleanup_without_runtime\":true,\"other_instance_untouched\":true,\"identity_retained\":true,\"explicit_retry_ready\":true}}");
     Ok(())
@@ -460,8 +460,8 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     wait_no_processes(&case.binary).await?;
     let cert_path = case.state.join("cert.pem");
     let certificate = std::fs::read(&cert_path)?;
@@ -612,8 +612,8 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     case.cleanup().await?;
     #[cfg(unix)]
     println!("public private resource admission evidence: {{\"certificate_alias_rejected\":true,\"external_synthetic_target_unchanged\":true,\"link_preserved_for_explicit_repair\":true,\"fifo_configuration_rejected_without_blocking\":true}}");
@@ -691,8 +691,8 @@ async fn cancelled_start_dangling_control_links_are_not_fresh_state() -> TestRes
                 .shutdown(verysync_sidecar::OperationOptions::new(
                     Duration::from_secs(10),
                 ))
-                .await?
-                .original?;
+                .await
+                .and_then(crate::lifecycle::confirmed_exit)?;
         }
         case.cleanup().await?;
     }

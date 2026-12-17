@@ -172,8 +172,8 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(stop.code == Some(0) && stop.tree_stopped && stop.state_released && !stop.forced);
     let mut exact_recovery_after_source_exit = false;
     let mut third_normal_exit = false;
@@ -463,8 +463,8 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
             .shutdown(verysync_sidecar::OperationOptions::new(
                 Duration::from_secs(10),
             ))
-            .await?
-            .original?;
+            .await
+            .and_then(crate::lifecycle::confirmed_exit)?;
         assert!(stop.code == Some(0) && stop.tree_stopped && stop.state_released && !stop.forced);
         third_normal_exit = true;
     }
@@ -472,8 +472,8 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(stop.code == Some(0) && stop.tree_stopped && stop.state_released && !stop.forced);
     fs::remove_dir_all(root)?;
     println!(

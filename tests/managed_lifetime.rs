@@ -743,8 +743,8 @@ async fn exercise(mode: &'static str) -> TestResult {
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     std::fs::remove_dir_all(&root)?;
     let mut evidence = json!({"case":mode,"actual_core_observed":true,
         "actual_host_exit_observed":true,"exact_core_exited_before_any_fallback":true,"identity_hashes_retained":true,
@@ -917,7 +917,7 @@ async fn persistent_exercise(mode: &'static str) -> TestResult {
             let mut retry=ManagedInstance::start(settings(&binary,&state)?).await?;
             require(Some(retry.client().instance().device_id.as_str())==ready["identity"].as_str(),"retry after persistent force changed identity")?;
             require(identity_files(&state)?==identity,"persistent force retry changed identity files")?;
-            let exit=retry.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?.original?;
+            let exit=retry.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await.and_then(crate::lifecycle::confirmed_exit)?;
             require(exit.tree_stopped&&!exit.forced,"retry after force did not normally exit")?;
             processes_gone(&binary).await?;
             println!("public persistent force evidence: {}",json!({"actual_ready_core_observed":true,"explicit_force_selected":true,
@@ -964,7 +964,7 @@ async fn persistent_exercise(mode: &'static str) -> TestResult {
         require(canary.client().system_status().await?.device_id==canary_id,"persistent lifecycle affected another instance")?;
         let mut retry=ManagedInstance::start(retained).await?;
         require(Some(retry.client().instance().device_id.as_str())==ready["identity"].as_str(),"explicit owned retry changed identity")?;
-        let exit=retry.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?.original?;
+        let exit=retry.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await.and_then(crate::lifecycle::confirmed_exit)?;
         require(exit.tree_stopped&&!exit.forced&&exit.code==Some(0),"explicit owned retry did not normally end")?;
         processes_gone(&binary).await?;
         println!("public persistent core evidence: {}",json!({"case":mode,"actual_core_observed":true,"actual_caller_exit_observed":true,
@@ -994,8 +994,8 @@ async fn persistent_exercise(mode: &'static str) -> TestResult {
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     std::fs::remove_dir_all(&root)?;
     Ok(())
 }

@@ -121,8 +121,8 @@ async fn production_reliability_continuous() -> TestResult {
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(20),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert_eq!(core.process_id(), pid);
     assert_eq!(core.client().instance().device_id, checkout);
     journal.log(|| {
@@ -490,8 +490,8 @@ async fn backup_round(
     fs::write(&sentinel, b"fixed production resource fixture")?;
     let exit = second
         .shutdown(verysync_sidecar::OperationOptions::new(timeout))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     let backups = root.join("backups");
     let newest = backups.join(format!("round-{round:02}"));

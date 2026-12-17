@@ -128,8 +128,8 @@ async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_ru
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced);
     root.close()?;
     println!("Checked Local Sync workflow: owned tree exited and fixture removed");

@@ -752,10 +752,14 @@ mod preparation {
     };
 
     fn open_stage_for_removal(path: &Path) -> io::Result<File> {
+        // The source must not move between validation and publication.
+        retry_sharing_violation(|| open_for_removal(path, FILE_SHARE_READ))
+    }
+
+    fn retry_sharing_violation(open: impl Fn() -> io::Result<File>) -> io::Result<File> {
         let mut attempt = 0;
         loop {
-            // The source must not move between validation and publication.
-            match open_for_removal(path, FILE_SHARE_READ) {
+            match open() {
                 Ok(file) => return Ok(file),
                 Err(error) => {
                     let Some(delay) = crate::internal::fs_safe::sharing_delay(&error, attempt)
@@ -770,10 +774,10 @@ mod preparation {
     }
 
     fn pin(path: &Path, access: u32) -> io::Result<File> {
-        // Deny delete and write sharing for the lifetime of every component.
-        // A rename or conversion to a junction must fail while the chain is held.
+        // Publishing a child needs write sharing on its parent. Keep delete
+        // sharing denied so the pinned components cannot be moved or removed.
         let file = options()
-            .share_mode(FILE_SHARE_READ)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | access)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)?;
@@ -895,7 +899,7 @@ mod preparation {
                 return Err(io::Error::last_os_error());
             }
             drop(file);
-            let published = open_private(&destination, true)?;
+            let published = retry_sharing_violation(|| open_private(&destination, true))?;
             if observed_file_stamp(&published)?.identity != expected {
                 return Err(io::Error::other("published file changed"));
             }

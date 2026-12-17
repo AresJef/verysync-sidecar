@@ -246,8 +246,8 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(
         stopped.tree_stopped
             && stopped.state_released
@@ -300,8 +300,8 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(
         stopped.tree_stopped
             && stopped.state_released

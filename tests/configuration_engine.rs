@@ -1438,8 +1438,8 @@ async fn native_socks5_proxy_authentication_transfer_and_explicit_disable_preser
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!(
         "native SOCKS5 sender exit: before_disable={before_disable:?} after_old_exit={:?}",
@@ -1735,8 +1735,8 @@ async fn native_remote_device_name_policy_uses_global_selection_and_preserves_re
             .shutdown(verysync_sidecar::OperationOptions::new(
                 Duration::from_secs(20),
             ))
-            .await?
-            .original?;
+            .await
+            .and_then(crate::lifecycle::confirmed_exit)?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;

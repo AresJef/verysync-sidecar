@@ -85,8 +85,8 @@ async fn verified_upload_native_checks_destination_bytes_without_replacing_an_ex
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(stopped.tree_stopped && stopped.state_released && !stopped.forced);
     root.close()?;
     verified
@@ -209,8 +209,8 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(
         normal.tree_stopped && normal.state_released && !normal.forced && normal.code == Some(0)
     );

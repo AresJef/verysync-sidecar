@@ -62,6 +62,10 @@ pub(crate) fn retry_delay(operation_id: [u8; 16]) -> Duration {
 }
 
 fn retryable_read(error: &Error) -> bool {
+    retryable_connection(error, false)
+}
+
+fn retryable_connection(error: &Error, reloading_socket: bool) -> bool {
     use std::{error::Error as _, io::ErrorKind};
     match error {
         Error::Timeout { .. } => true,
@@ -69,12 +73,14 @@ fn retryable_read(error: &Error) -> bool {
             let mut cause = source.source();
             while let Some(error) = cause {
                 if let Some(io) = error.downcast_ref::<std::io::Error>() {
-                    return matches!(
-                        io.kind(),
-                        ErrorKind::ConnectionRefused
-                            | ErrorKind::ConnectionReset
-                            | ErrorKind::ConnectionAborted
-                    );
+                    // VerySync unlinks its Unix socket while reloading the GUI.
+                    return (reloading_socket && io.kind() == ErrorKind::NotFound)
+                        || matches!(
+                            io.kind(),
+                            ErrorKind::ConnectionRefused
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::ConnectionAborted
+                        );
                 }
                 cause = error.source();
             }
@@ -150,7 +156,8 @@ impl<'a> ReadRetryExecutor<'a> {
         error: &Error,
     ) -> std::result::Result<Self, ReadRetryDecision> {
         Self::admit(client, enabled, deadline, delay, first, || {
-            retryable_read(error) || interrupted_read(error)
+            retryable_connection(error, client.endpoint().socket_path().is_some())
+                || interrupted_read(error)
         })
     }
 
@@ -240,4 +247,27 @@ pub(crate) fn retryable_download(error: &Error) -> bool {
     retryable_read(error)
         || interrupted_read(error)
         || matches!(error,Error::Transport{source,..} if source.is_timeout() || source.is_body())
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn missing_gui_socket_is_transient_only_during_socket_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let source = reqwest::Client::builder()
+        .no_proxy()
+        .unix_socket(root.path().join("gui.sock"))
+        .build()
+        .unwrap()
+        .get("http://localhost/rest/system/version")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(source.is_connect() && source.is_request());
+    let error = Error::Transport {
+        operation: "read version",
+        source,
+    };
+    assert!(retryable_connection(&error, true));
+    assert!(!retryable_read(&error));
+    assert!(!interrupted_read(&error));
 }

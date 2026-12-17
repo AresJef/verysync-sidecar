@@ -192,7 +192,7 @@ async fn native_settings_preview_retains_unrelated_state_and_moves_the_listener(
     let cleanup = core
         .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
         .await
-        .and_then(|report| report.original);
+        .and_then(crate::lifecycle::confirmed_exit);
     if cleanup.is_err() {
         let forced = core.force_stop(WAIT).await?;
         assert!(forced.tree_stopped && forced.state_released);
@@ -205,3 +205,6 @@ async fn native_settings_preview_retains_unrelated_state_and_moves_the_listener(
     println!("p4 native cleanup: normal owned exit, released state, removed test directory");
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

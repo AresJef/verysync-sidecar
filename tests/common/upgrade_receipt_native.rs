@@ -333,8 +333,8 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
 
     let file =
@@ -507,8 +507,8 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     assert!(exact_program_pids(&program).await?.is_empty());
     assert_eq!(hash(&program)?, old);
@@ -1269,8 +1269,8 @@ async fn native_business_upgrade_and_ready_reuses_owned_data_and_same_device() -
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(ended.tree_stopped && ended.state_released && !ended.forced);
     assert!(exact_program_pids(&program).await?.is_empty());
     drop(core);
@@ -1534,8 +1534,8 @@ async fn native_business_install_exercises_preflight_response_and_live_writer_bo
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(stopped.tree_stopped && stopped.state_released && !stopped.forced);
     assert!(exact_program_pids(&executable).await?.is_empty());
     service.abort();
@@ -1699,8 +1699,8 @@ async fn native_business_install_timed_out_checkpoint_cannot_replace_the_final_r
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(ended.tree_stopped && ended.state_released && !ended.forced);
     assert!(exact_program_pids(&program).await?.is_empty());
     relay.abort();
@@ -1867,8 +1867,8 @@ async fn native_same_attempt_observes_replacement_after_upload_reply_loss() -> T
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     assert!(exact_program_pids(&program).await?.is_empty());
     assert_eq!(requests.load(Ordering::SeqCst), 1);
@@ -1894,8 +1894,8 @@ async fn stopped_cli_blocked_check_preserves_actual_nonzero_exit_with_no_install
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(ended.tree_stopped && ended.state_released && !ended.forced && ended.code == Some(0));
     let before = hash(&settings.state_directory().join("setting.dat"))?;
     let attempt = core
@@ -1944,8 +1944,8 @@ async fn stopped_cli_blocked_check_preserves_actual_nonzero_exit_with_no_install
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     assert!(exact_program_pids(&program).await?.is_empty());
     root.close()?;

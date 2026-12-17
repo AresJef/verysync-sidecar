@@ -2135,7 +2135,7 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
                 Duration::from_secs(10),
             ))
             .await
-            .and_then(|report| report.original)
+            .and_then(crate::lifecycle::confirmed_exit)
         {
             Ok(exit) => exit,
             Err(error) => {

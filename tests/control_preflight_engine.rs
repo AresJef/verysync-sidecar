@@ -405,7 +405,7 @@ async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -
     let exit = core
         .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
         .await
-        .and_then(|report| report.original);
+        .and_then(crate::lifecycle::confirmed_exit);
     operation?;
     let exit = exit?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
@@ -425,3 +425,6 @@ async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -
     );
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

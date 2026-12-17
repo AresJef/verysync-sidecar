@@ -301,8 +301,8 @@ async fn await_listener(
 async fn confirmed_exit(core: &mut ManagedInstance) -> TestResult {
     let exit = core
         .shutdown(verysync_sidecar::OperationOptions::new(SHORT_WAIT))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert_eq!(exit.code, Some(0));
     assert!(exit.tree_stopped && exit.state_released && !exit.forced);
     Ok(())
@@ -1359,8 +1359,8 @@ async fn native_shutdown_once_observes_late_exit_or_expiry_of_the_same_generatio
                 .await?;
             let exit = owner
                 .shutdown(verysync_sidecar::OperationOptions::new(SHORT_WAIT))
-                .await?
-                .original?;
+                .await
+                .and_then(crate::lifecycle::confirmed_exit)?;
             assert!(
                 exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0)
             );
@@ -1374,3 +1374,6 @@ async fn native_shutdown_once_observes_late_exit_or_expiry_of_the_same_generatio
 
 #[path = "common/test_scripts.rs"]
 pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

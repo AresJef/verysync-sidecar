@@ -310,7 +310,7 @@ async fn shutdown_confirms_exit_keeps_files_and_another_instance() -> TestResult
             Duration::from_secs(10),
         ))
         .await
-        .and_then(|report| report.original)
+        .and_then(crate::lifecycle::confirmed_exit)
     {
         Ok(exit) => exit,
         Err(error) => {
@@ -340,7 +340,7 @@ async fn shutdown_confirms_exit_keeps_files_and_another_instance() -> TestResult
             Duration::from_secs(10),
         ))
         .await
-        .and_then(|report| report.original)
+        .and_then(crate::lifecycle::confirmed_exit)
     {
         print_owned_group(reused.process_id());
         return Err(error.into());
@@ -636,8 +636,8 @@ async fn restart_preserves_identity_folders_settings_and_samples() -> TestResult
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     println!("public managed restart evidence: {{\"invalid_deadline_no_effect\":true,\"new_process_generation\":true,\"authenticated_same_identity\":true,\"actual_management_ready\":true,\"key_sha_unchanged\":true,\"cert_sha_unchanged\":true,\"folder_retained\":true,\"devices_and_options_unchanged\":true,\"sample_sha_unchanged\":true,\"api_key_unchanged\":true}}");
     Ok(())
 }
@@ -729,8 +729,8 @@ async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_i
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(
         stopped.tree_stopped
             && stopped.state_released
@@ -781,8 +781,8 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     std::fs::write(
         &copy,
         b"synthetic changed executable, rejected before launch",
@@ -853,8 +853,8 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     let python = crate::test_scripts::python();
     let cleanup = std::process::Command::new(python)
         .arg(crate::test_scripts::directory().join("verify-owned-processes.py"))
@@ -909,8 +909,8 @@ async fn restart_stop_timeout_retains_the_old_owner_without_a_second_start() -> 
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert_eq!(old_exit.code, Some(0));
     assert!(!old_exit.forced && old_exit.tree_stopped);
     instance
@@ -926,8 +926,8 @@ async fn restart_stop_timeout_retains_the_old_owner_without_a_second_start() -> 
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     println!("public managed restart stop-timeout evidence: {{\"actual_root_paused\":true,\"deadline_not_success\":true,\"old_owner_and_pid_retained\":true,\"state_still_exclusive\":true,\"no_implicit_force_or_second_start\":true,\"explicit_retry_authenticated\":true}}");
     Ok(())
 }
@@ -968,8 +968,8 @@ async fn supervisor_records_real_capture_reset_and_keeps_management_responsive()
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced);
     root.close()?;
     outcome

@@ -180,13 +180,13 @@ async fn acceptance_pair_observes_real_files_and_disconnect_recovery() -> TestRe
             Duration::from_secs(15),
         ))
         .await
-        .and_then(|report| report.original);
+        .and_then(crate::lifecycle::confirmed_exit);
     let b_exit = b
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
         .await
-        .and_then(|report| report.original);
+        .and_then(crate::lifecycle::confirmed_exit);
     for exit in [a_exit?, b_exit?] {
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }

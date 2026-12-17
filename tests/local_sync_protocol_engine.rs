@@ -625,8 +625,8 @@ async fn public_sftp_inline_key_copies_real_bytes_and_preserves_native_probe_bou
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(15),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert_eq!(exit.code, Some(0));
     assert!(!exit.forced && exit.tree_stopped && exit.state_released);
     peer.stop()?;
@@ -947,8 +947,8 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
             .shutdown(verysync_sidecar::OperationOptions::new(
                 Duration::from_secs(15),
             ))
-            .await?
-            .original?;
+            .await
+            .and_then(crate::lifecycle::confirmed_exit)?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
         peer.stop()?;
         std::fs::remove_dir_all(root)?;

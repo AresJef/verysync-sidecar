@@ -14,8 +14,8 @@ async fn restart_normal(core: &mut ManagedInstance, state: &Path, peer: &DeviceI
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(30),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     *core = ManagedInstance::start(options(state)?).await?;
     assert_eq!(core.client().instance().device_id, identity);
@@ -161,8 +161,8 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(30),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(
         announcing_exit.tree_stopped
             && announcing_exit.state_released
@@ -190,8 +190,8 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(30),
         ))
-        .await?
-        .original?;
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     let receiving_ms = receiving_stop.elapsed().as_millis();
     assert_eq!(std::fs::read(sentinel)?, b"retained private probe");
@@ -458,7 +458,11 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
         b.shutdown(verysync_sidecar::OperationOptions::new(timeout)),
         a.shutdown(verysync_sidecar::OperationOptions::new(timeout))
     )?;
-    for exit in [c_exit.original?, b_exit.original?, a_exit.original?] {
+    for exit in [
+        crate::lifecycle::confirmed_exit(c_exit)?,
+        crate::lifecycle::confirmed_exit(b_exit)?,
+        crate::lifecycle::confirmed_exit(a_exit)?,
+    ] {
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     let shutdown_ms = shutdown.elapsed().as_millis();

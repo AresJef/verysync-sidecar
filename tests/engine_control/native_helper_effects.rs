@@ -674,7 +674,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
                 Duration::from_secs(10),
             ))
             .await
-            .and_then(|report| report.original);
+            .and_then(crate::lifecycle::confirmed_exit);
         println!(
             "native partial-peer shutdown observation: {}",
             serde_json::json!({

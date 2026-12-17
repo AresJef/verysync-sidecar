@@ -159,8 +159,8 @@ async fn worker(root: &Path) -> TestResult {
                 .shutdown(verysync_sidecar::OperationOptions::new(
                     Duration::from_secs(15),
                 ))
-                .await?
-                .original?;
+                .await
+                .and_then(crate::lifecycle::confirmed_exit)?;
             assert_eq!(exit.code, Some(0));
             assert!(!exit.forced && exit.tree_stopped && exit.state_released);
             let mut record = effect?;
