@@ -63,8 +63,18 @@ class NativeShards(unittest.TestCase):
             self.assertRegex(action, "@[a-f0-9]{40}$")
         for marker in ["upload-artifact", "continue-on-error:"]:
             self.assertNotIn(marker, workflow)
-        for kind in ["upgrade_metadata", "wallpaper", "official_tracker", "ldap_public_ca"]:
-            self.assertEqual(workflow.count("--verify-probe-log " + kind), 2)
+        plan, probes = workflow.split("  probe-non-macos:\n")
+        other, macos = probes.split("  probe-macos:\n")
+        self.assertIn("python3 -B", plan)
+        self.assertIn("windows-arm64-standard", other)
+        self.assertIn("VERYSYNC_STORAGE_BASE_PYTHON", other)
+        self.assertNotIn("windows-arm64-standard", macos)
+        self.assertNotIn("VERYSYNC_STORAGE_BASE_PYTHON", macos)
+        for job in (other, macos):
+            self.assertNotIn("python3", job)
+            for kind in ["upgrade_metadata", "wallpaper", "official_tracker", "ldap_public_ca"]:
+                command = "python -B .github/scripts/run-native-shard.py --verify-probe-log "
+                self.assertEqual(job.count(command + kind), 1)
         for name in ["inputs.probe_upgrade_metadata", "inputs.probe_ldap_public_ca"]:
             self.assertEqual(workflow.count("if: always() && " + name), 2)
         self.assertNotIn("upstream-live-probes.yml", Path(NATIVE.__file__).with_name("publish-github-release.py").read_text())
@@ -203,7 +213,7 @@ class NativeShards(unittest.TestCase):
         for key, job in jobs.items():
             template, = re.findall(r"^    name: (.+)$", job, re.M)
             conditions = re.findall(r"^    if: *(.*)$", job, re.M)
-            expected_conditions = ["always() && needs.artifact-catalog.result == 'success'"]
+            expected_conditions = ["${{ !cancelled() && needs.artifact-catalog.result == 'success' }}"]
             self.assertEqual(conditions, expected_conditions if key == "native-macos-wave2" else [])
             if key == "artifact-catalog":
                 actual[template] = job
@@ -315,6 +325,34 @@ class NativeShards(unittest.TestCase):
         with self.assertRaises(ValueError):
             NATIVE.cargo_result(start + summary(2), {"witnesses": ["child-marker"]})
 
+    def verify_probe(self, kind, log, valid):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "probe.log"
+            path.write_text(log, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "-B", "-S", NATIVE.__file__, "--verify-probe-log", kind, path],
+                capture_output=True, text=True, timeout=10)
+        if valid:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("ValueError", result.stderr)
+
+    def test_single_run_probe_logs(self):
+        probes = {
+            "wallpaper": (1, ["native_wallpaper_image_resource=true native_conditional_304=true"]),
+            "official_tracker": (1, ["native tracker registration and controlled disconnect: ok"]),
+            "ldap_public_ca": (2, ["native_ldap_trusted_ca_effects=12", "strict_chain_and_hostname=true",
+                                   "system_trust_mutations=0", '"same_certificate_strict_ldaps_control_login":true',
+                                   '"native_missing_server_name_refusal_preserved":true']),
+        }
+        for kind, (count, markers) in probes.items():
+            with self.subTest(kind=kind):
+                log = f"running {count} tests\n" + "\n".join(markers) + "\n" + summary(count)
+                self.verify_probe(kind, log, valid=True)
+                for marker in markers:
+                    self.verify_probe(kind, log.replace(marker, ""), valid=False)
+
     def test_upgrade_requires_three_sequential_children_of_one_active_parent(self):
         prefix = "upgrade_receipt_native::sdk31_upgrade_process_contracts::"
         parent = prefix + "sdk31_native_upgrade_reopen_after_three_real_initiator_exits"
@@ -329,6 +367,21 @@ class NativeShards(unittest.TestCase):
             run = f"running 1 test\ntest {child} ... ok\n" + summary(1, filtered=count - 1) + "\n"
             end = "ok\n" + summary(count - 3, ignored=3)
             NATIVE.cargo_result(start + run * 3 + end, case)
+            witness = "public native kernel upgrade evidence: ok\n"
+            log = start + run * 3 + witness + end
+            self.verify_probe("upgrade_metadata", log, valid=True)
+            for reason, invalid in {
+                "no children": start + witness + end,
+                "two children": start + run * 2 + witness + end,
+                "wrong parent": log.replace(parent, "other_parent"),
+                "wrong child": log.replace(f"test {child} ... ok", "test other_child ... ok", 1),
+                "wrong filtered": log.replace(f"{count - 1} filtered", "0 filtered", 1),
+                "failed child": log.replace(f"{child} ... ok", f"{child} ... FAILED", 1),
+                "missing witness": start + run * 3 + end,
+                "child witness": start + run.replace("test result:", witness + "test result:") + run * 2 + end,
+            }.items():
+                with self.subTest(package=package, reason=reason):
+                    self.verify_probe("upgrade_metadata", invalid, valid=False)
             for reason, tail in {
                 "wrong count": run.replace(f"{count - 1} filtered", "0 filtered") + run * 2 + end,
                 "missing": run * 2 + end,

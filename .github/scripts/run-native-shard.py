@@ -421,6 +421,7 @@ def main():
                        if c["target"] == "upgrade_engine" and c["kind"] == "isolated_cargo_test")
         probes = {
             "upgrade_metadata": dict(allowed_ignored_helpers=upgrade["allowed_ignored_helpers"],
+                                     child_summaries=upgrade["child_summaries"],
                                      witnesses=["public native kernel upgrade evidence: "]),
             "wallpaper": dict(expected_passed=1, witnesses=["native_wallpaper_image_resource=true native_conditional_304=true"]),
             "official_tracker": dict(expected_passed=1, witnesses=["native tracker registration and controlled disconnect: "]),

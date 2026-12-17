@@ -43,11 +43,11 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads(result.stdout)
         rows = summary.pop("jobs")
-        self.assertEqual(summary, dict(total_jobs=6, macos_job_count=4, peak_macos_concurrency=2,
+        self.assertEqual(summary, dict(total_jobs=6, reused_job_count=0, macos_job_count=4, peak_macos_concurrency=2,
                                        max_macos_queued_seconds=9, macos_zero_step_cancelled_count=1))
         self.assertEqual(rows[0], dict(name="test", status="completed", conclusion="success",
                                        queued_seconds=1, run_seconds=4, total_seconds=5,
-                                       zero_step_cancelled=False,
+                                       zero_step_cancelled=False, reused_from_earlier_attempt=False,
                                        steps=[dict(name="build", conclusion="success", run_seconds=2)]))
         self.assertTrue(rows[-1]["zero_step_cancelled"])
         result = self.invoke([first], options=("--format", "text"))
@@ -68,6 +68,31 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(summary["peak_macos_concurrency"], 1)
         self.assertTrue(summary["jobs"][1]["zero_step_cancelled"])
         self.assertEqual(summary["jobs"][1]["total_seconds"], 6)
+
+    def test_rerun_separates_reused_jobs_in_both_formats(self):
+        reused = [dict(job(1, 8), created_at=stamp(9)), dict(job(2, 6), created_at=stamp(3)),
+                  dict(job(4, 4, labels=["ubuntu"]), created_at=stamp(9))]
+        for fresh, peak in [(job(3, 7), 1), (dict(job(3, 7), conclusion="cancelled"), 0)]:
+            jobs = reused + [fresh]
+            result = self.invoke(jobs)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = json.loads(result.stdout)
+            self.assertEqual(summary["reused_job_count"], 3)
+            self.assertEqual(summary["peak_macos_concurrency"], peak)
+            self.assertEqual(summary["max_macos_queued_seconds"], 3)
+            for row in summary["jobs"][:-1]:
+                self.assertTrue(row["reused_from_earlier_attempt"])
+                self.assertIsNone(row["queued_seconds"])
+                self.assertEqual(row["total_seconds"], row["run_seconds"])
+            current = summary["jobs"][-1]
+            self.assertFalse(current["reused_from_earlier_attempt"])
+            self.assertEqual(current["queued_seconds"], 3)
+            self.assertEqual(current["run_seconds"], 4)
+            result = self.invoke(jobs, options=("--format", "text"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("reused_job_count = 3", result.stdout)
+            self.assertEqual(result.stdout.count("queued_seconds=null"), 3)
+            self.assertEqual(result.stdout.count("reused_from_earlier_attempt=true"), 3)
 
     def test_required_job_and_step_fields_in_both_formats(self):
         step = dict(name="build", conclusion="success", started_at=stamp(2), completed_at=stamp(3))
@@ -101,7 +126,7 @@ class TimingTests(unittest.TestCase):
         missing = job(1, 5)
         del missing["created_at"]
         for data in [
-            {}, {"jobs": {}}, [missing], [job(3, 2)], [dict(job(2, 4), created_at=stamp(3))],
+            {}, {"jobs": {}}, [missing], [job(3, 2)], [dict(job(3, 2), created_at=stamp(5))],
             [dict(job(1, 2), completed_at="sensitive")],
             [dict(job(1, 2), started_at="2026-01-01T00:00:01+01:00")],
             [dict(job(1, 2), steps=[job(2, 1)])],

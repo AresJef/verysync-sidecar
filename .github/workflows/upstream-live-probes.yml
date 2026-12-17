@@ -151,22 +151,22 @@ jobs:
         if: inputs.probe_upgrade_metadata
         run: |
           python scripts/run-isolated-engine-tests.py --test-target upgrade_engine --toolchain "$TEST_TOOLCHAIN" --allow-upgrade-metadata --serve-pinned-upgrade-archive --evidence-dir "$RUNNER_TEMP/upgrade_metadata"
-          python3 -B .github/scripts/run-native-shard.py --verify-probe-log upgrade_metadata "$RUNNER_TEMP/upgrade_metadata/upgrade-engine.log"
+          python -B .github/scripts/run-native-shard.py --verify-probe-log upgrade_metadata "$RUNNER_TEMP/upgrade_metadata/upgrade-engine.log"
       - name: Probe wallpaper
         if: inputs.probe_wallpaper
         run: |
           python scripts/run-isolated-engine-tests.py --test-target wallpaper_engine --toolchain "$TEST_TOOLCHAIN" --allow-wallpaper-source --evidence-dir "$RUNNER_TEMP/wallpaper"
-          python3 -B .github/scripts/run-native-shard.py --verify-probe-log wallpaper "$RUNNER_TEMP/wallpaper/wallpaper-engine.log"
+          python -B .github/scripts/run-native-shard.py --verify-probe-log wallpaper "$RUNNER_TEMP/wallpaper/wallpaper-engine.log"
       - name: Probe official tracker
         if: inputs.probe_official_tracker
         run: |
           python scripts/run-official-tracker-test.py --toolchain "$TEST_TOOLCHAIN" --allow-official-tracker --evidence-dir "$RUNNER_TEMP/official_tracker"
-          python3 -B .github/scripts/run-native-shard.py --verify-probe-log official_tracker "$RUNNER_TEMP/official_tracker/native-tracker.log"
+          python -B .github/scripts/run-native-shard.py --verify-probe-log official_tracker "$RUNNER_TEMP/official_tracker/native-tracker.log"
       - name: Probe ldap public ca
         if: inputs.probe_ldap_public_ca
         run: |
           python scripts/run-isolated-engine-tests.py --test-target ldap_trusted_ca_engine --toolchain "$TEST_TOOLCHAIN" --test-filter live_public_ca_ --evidence-dir "$RUNNER_TEMP/ldap_public_ca"
-          python3 -B .github/scripts/run-native-shard.py --verify-probe-log ldap_public_ca "$RUNNER_TEMP/ldap_public_ca/ldap-trusted-ca-engine.log"
+          python -B .github/scripts/run-native-shard.py --verify-probe-log ldap_public_ca "$RUNNER_TEMP/ldap_public_ca/ldap-trusted-ca-engine.log"
       - name: Check owned engine cleanup
         if: always()
         run: python scripts/prepare-test-engine.py check-cleanup
@@ -221,18 +221,8 @@ jobs:
           --package "${{ matrix.package }}"
           --parent "${{ runner.temp }}"
           --github-env "${{ github.env }}"
-      - name: Select separate x64 protocol-peer tools on Windows ARM
-        if: inputs.probe_ldap_public_ca && matrix.package == 'windows-arm64-standard'
-        id: storage_tools_python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.13'
-          architecture: x64
-          update-environment: false
       - name: Explicitly prepare private protocol peer tools, separate from native SDK and core
         if: inputs.probe_ldap_public_ca
-        env:
-          VERYSYNC_STORAGE_BASE_PYTHON: ${{ steps.storage_tools_python.outputs.python-path }}
         run: >-
           python scripts/prepare-storage-test-environment.py
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
@@ -253,22 +243,22 @@ jobs:
         if: inputs.probe_upgrade_metadata
         run: |
           python scripts/run-isolated-engine-tests.py --test-target upgrade_engine --toolchain "$TEST_TOOLCHAIN" --allow-upgrade-metadata --serve-pinned-upgrade-archive --evidence-dir "$RUNNER_TEMP/upgrade_metadata"
-          python3 -B .github/scripts/run-native-shard.py --verify-probe-log upgrade_metadata "$RUNNER_TEMP/upgrade_metadata/upgrade-engine.log"
+          python -B .github/scripts/run-native-shard.py --verify-probe-log upgrade_metadata "$RUNNER_TEMP/upgrade_metadata/upgrade-engine.log"
       - name: Probe wallpaper
         if: inputs.probe_wallpaper
         run: |
           python scripts/run-isolated-engine-tests.py --test-target wallpaper_engine --toolchain "$TEST_TOOLCHAIN" --allow-wallpaper-source --evidence-dir "$RUNNER_TEMP/wallpaper"
-          python3 -B .github/scripts/run-native-shard.py --verify-probe-log wallpaper "$RUNNER_TEMP/wallpaper/wallpaper-engine.log"
+          python -B .github/scripts/run-native-shard.py --verify-probe-log wallpaper "$RUNNER_TEMP/wallpaper/wallpaper-engine.log"
       - name: Probe official tracker
         if: inputs.probe_official_tracker
         run: |
           python scripts/run-official-tracker-test.py --toolchain "$TEST_TOOLCHAIN" --allow-official-tracker --evidence-dir "$RUNNER_TEMP/official_tracker"
-          python3 -B .github/scripts/run-native-shard.py --verify-probe-log official_tracker "$RUNNER_TEMP/official_tracker/native-tracker.log"
+          python -B .github/scripts/run-native-shard.py --verify-probe-log official_tracker "$RUNNER_TEMP/official_tracker/native-tracker.log"
       - name: Probe ldap public ca
         if: inputs.probe_ldap_public_ca
         run: |
           python scripts/run-isolated-engine-tests.py --test-target ldap_trusted_ca_engine --toolchain "$TEST_TOOLCHAIN" --test-filter live_public_ca_ --evidence-dir "$RUNNER_TEMP/ldap_public_ca"
-          python3 -B .github/scripts/run-native-shard.py --verify-probe-log ldap_public_ca "$RUNNER_TEMP/ldap_public_ca/ldap-trusted-ca-engine.log"
+          python -B .github/scripts/run-native-shard.py --verify-probe-log ldap_public_ca "$RUNNER_TEMP/ldap_public_ca/ldap-trusted-ca-engine.log"
       - name: Check owned engine cleanup
         if: always()
         run: python scripts/prepare-test-engine.py check-cleanup

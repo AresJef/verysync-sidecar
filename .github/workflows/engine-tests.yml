@@ -125,7 +125,7 @@ jobs:
 
   native-macos-wave2:
     needs: [artifact-catalog, native-macos-wave1]
-    if: always() && needs.artifact-catalog.result == 'success'
+    if: ${{ !cancelled() && needs.artifact-catalog.result == 'success' }}
     name: ${{ matrix.package }} / ${{ matrix.shard }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout_minutes }}

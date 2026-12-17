@@ -34,7 +34,7 @@ def timing(record):
 def summarize(jobs):
     rows = []
     events = []
-    mac_count = cancelled = max_queue = 0
+    mac_count = cancelled = max_queue = reused_count = 0
     for job in jobs:
         start, end, row = timing(job)
         created = timestamp(job["created_at"])
@@ -43,14 +43,20 @@ def summarize(jobs):
         if (not isinstance(labels, list) or not all(isinstance(label, str) for label in labels)
                 or not isinstance(steps, list) or not isinstance(job["status"], str) or not job["status"]):
             raise ValueError("invalid job metadata")
-        queued = duration(created, start)
+        # A failed-job rerun can refresh created_at while retaining an earlier run.
+        reused = start < created
+        reused_count += int(reused)
+        queued = None if reused else duration(created, start)
         empty_cancel = row["conclusion"] == "cancelled" and not steps
-        row.update(status=job["status"], queued_seconds=queued, total_seconds=duration(created, end),
+        row.update(status=job["status"], reused_from_earlier_attempt=reused, queued_seconds=queued,
+                   total_seconds=row["run_seconds"] if reused else duration(created, end),
                    zero_step_cancelled=empty_cancel, steps=[timing(step)[2] for step in steps])
         rows.append(row)
         if "macos-" in row["name"].lower() or any("macos" in label.lower() for label in labels):
             mac_count += 1
             cancelled += int(empty_cancel)
+            if reused:
+                continue
             max_queue = max(max_queue, queued)
             if not empty_cancel and start < end:
                 events.extend([(start, 1), (end, -1)])
@@ -60,7 +66,7 @@ def summarize(jobs):
     for _, delta in sorted(events):
         active += delta
         peak = max(peak, active)
-    return dict(total_jobs=len(rows), jobs=rows, macos_job_count=mac_count,
+    return dict(total_jobs=len(rows), jobs=rows, reused_job_count=reused_count, macos_job_count=mac_count,
                 peak_macos_concurrency=peak, max_macos_queued_seconds=max_queue,
                 macos_zero_step_cancelled_count=cancelled)
 
