@@ -530,17 +530,30 @@ fn worker(
         .map_err(|e| io("sync verified executable", e))?;
     make_executable(&program)?;
     drop(program);
-    if let Some(directory) = &options.retention {
-        let retention =
-            native::Directory::walk(directory).map_err(|e| io("open retention directory", e))?;
+    if let Some(retention_path) = &options.retention {
+        let retention = native::Directory::walk(retention_path)
+            .map_err(|e| io("open retention directory", e))?;
         retention
             .check_private()
             .map_err(|e| io("validate private retention directory", e))?;
+        let peers = [&staging.parent, directory];
+        let (target, peers) = if retention
+            .identity()
+            .map_err(|e| io("identify retention directory", e))?
+            == directory
+                .identity()
+                .map_err(|e| io("identify preparation directory", e))?
+        {
+            drop(retention);
+            (directory, &peers[..1])
+        } else {
+            (&retention, &peers[..])
+        };
         archive
             .rewind()
             .map_err(|e| io("rewind archive for retention", e))?;
         let (stage, mut retained) =
-            DownloadStage::temporary(&retention).map_err(|e| io("stage retained archive", e))?;
+            DownloadStage::temporary(target).map_err(|e| io("stage retained archive", e))?;
         let (bytes, digest) = copy_bounded(archive, &mut retained, size, &cancelled, deadline)?;
         if bytes != size || <[u8; 32]>::from(digest.finalize()) != options.asset.archive_sha256() {
             return Err(rejected("verified archive changed before retention"));
@@ -551,7 +564,7 @@ fn worker(
         drop(retained);
         check(&cancelled, deadline)?;
         stage
-            .publish_new(Path::new(options.asset.archive_filename()))
+            .publish_new_with_peers(Path::new(options.asset.archive_filename()), peers)
             .map_err(|e| io("publish retained archive without replacement", e))?;
     } else {
         drop(archive);
@@ -646,7 +659,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod verified_transfer_tests {
+pub(super) mod verified_transfer_tests {
     use super::*;
     use crate::{
         ArchiveFormat, BuildVariant, PinnedProgramSpec, ProgramArchitecture, ProgramOs,
@@ -692,6 +705,27 @@ mod verified_transfer_tests {
         })
         .unwrap();
         (asset, bytes, binary)
+    }
+
+    #[cfg(windows)]
+    pub(in crate::managed) async fn prepare_same_directory(root: &Path, check_pins: fn(&Path)) {
+        let external = root.join("input");
+        let dest = root.join("dest");
+        let (asset, bytes, binary) = fixture(&external);
+        let mut options = DownloadOptions::from_local_archive(asset.clone(), &external, &dest)
+            .unwrap()
+            .retain_archive_in(&dest)
+            .unwrap();
+        options.after_verify = Some(check_pins);
+        // Keep the original staging pins alive for the post-publication probe.
+        let mut prepared = options.cache_lease(Arc::new(())).prepare().await.unwrap();
+        check_pins(&external);
+        prepared.retain_in_cache();
+        assert_eq!(fs::read(prepared.program().path()).unwrap(), binary);
+        assert_eq!(
+            fs::read(dest.join(asset.archive_filename())).unwrap(),
+            bytes
+        );
     }
 
     #[tokio::test]

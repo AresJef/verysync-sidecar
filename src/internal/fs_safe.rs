@@ -208,17 +208,29 @@ impl<'a> DownloadStage<'a> {
         self.cleanup = false;
         self.directory.unlink_checked_in(&self.name, self.identity)
     }
+    pub(crate) fn publish_new(self, destination: &Path) -> io::Result<native::FileIdentity> {
+        self.publish_new_with_peers(destination, &[])
+    }
+
     #[cfg(windows)]
-    pub(crate) fn publish_new(mut self, destination: &Path) -> io::Result<native::FileIdentity> {
+    pub(crate) fn publish_new_with_peers(
+        mut self,
+        destination: &Path,
+        peers: &[&native::Directory],
+    ) -> io::Result<native::FileIdentity> {
         self.directory.verify()?;
         self.directory
-            .rename_new_in(&self.name, destination, self.identity)?;
+            .rename_new_in_with_peers(&self.name, destination, self.identity, peers)?;
         self.cleanup = false;
         Ok(self.identity)
     }
 
     #[cfg(unix)]
-    pub(crate) fn publish_new(self, destination: &Path) -> io::Result<native::FileIdentity> {
+    pub(crate) fn publish_new_with_peers(
+        self,
+        destination: &Path,
+        _peers: &[&native::Directory],
+    ) -> io::Result<native::FileIdentity> {
         self.directory.verify()?;
         let source = self.directory.checked_file(&self.name, self.identity)?;
         if native::observed_file_stamp(&source)?.links != 1 {

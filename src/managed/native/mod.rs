@@ -34,9 +34,8 @@ pub(crate) fn private_test_directory(root: &std::path::Path) -> std::path::PathB
 #[cfg(feature = "download")]
 mod preparation {
     #[cfg(unix)]
-    use super::observed_file_stamp;
+    use std::fs::File;
     use std::{
-        fs::File,
         io,
         path::{Path, PathBuf},
     };
@@ -46,17 +45,12 @@ mod preparation {
         #[cfg(unix)]
         pub(super) file: File,
         #[cfg(windows)]
-        pub(super) file: std::sync::Mutex<Option<File>>,
+        pub(super) file: super::windows::PinnedHandle,
         #[cfg(windows)]
-        pub(super) _ancestors: Vec<File>,
+        pub(super) _ancestors: Vec<super::windows::PinnedHandle>,
     }
 
     impl Directory {
-        #[cfg(unix)]
-        fn identity(&self) -> io::Result<super::FileIdentity> {
-            Ok(observed_file_stamp(&self.file)?.identity)
-        }
-
         pub(crate) fn verify(&self) -> io::Result<()> {
             let current = Self::walk(&self.path)?;
             if current.identity()? != self.identity()? {

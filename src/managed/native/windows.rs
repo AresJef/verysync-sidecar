@@ -743,6 +743,13 @@ mod tests {
 }
 
 #[cfg(feature = "download")]
+pub(super) struct PinnedHandle {
+    path: std::path::PathBuf,
+    identity: super::FileIdentity,
+    file: std::sync::Mutex<Option<File>>,
+}
+
+#[cfg(feature = "download")]
 mod preparation {
     use super::*;
     use crate::managed::native::{preparation::leaf, Directory, FileIdentity};
@@ -812,7 +819,7 @@ mod preparation {
         slot: &'a mut Option<File>,
         path: &'a Path,
         identity: FileIdentity,
-        result: &'a mut io::Result<()>,
+        error: &'a mut Option<io::Error>,
     }
 
     impl Drop for RestorePin<'_> {
@@ -825,15 +832,35 @@ mod preparation {
                 Ok(file) => *self.slot = Some(file),
                 Err(error) => {
                     *self.slot = None;
-                    *self.result = Err(error);
+                    *self.error = Some(error);
                 }
             }
         }
     }
 
+    impl PinnedHandle {
+        fn open(path: &Path) -> io::Result<Self> {
+            let file = pin(path, 0)?;
+            Ok(Self {
+                path: path.to_owned(),
+                identity: observed_file_stamp(&file)?.identity,
+                file: std::sync::Mutex::new(Some(file)),
+            })
+        }
+    }
+
     impl Directory {
         fn lock_pin(&self) -> io::Result<std::sync::MutexGuard<'_, Option<File>>> {
+            // A failed restoration of an ancestor invalidates this walk too.
+            for ancestor in &self._ancestors {
+                let slot = ancestor
+                    .file
+                    .try_lock()
+                    .map_err(|_| io::Error::other("ancestor directory pin unavailable"))?;
+                pinned(&slot)?;
+            }
             let guard = self
+                .file
                 .file
                 .lock()
                 .map_err(|_| io::Error::other("directory pin poisoned"))?;
@@ -841,7 +868,7 @@ mod preparation {
             Ok(guard)
         }
 
-        pub(in crate::managed::native) fn identity(&self) -> io::Result<FileIdentity> {
+        pub(crate) fn identity(&self) -> io::Result<FileIdentity> {
             let guard = self.lock_pin()?;
             Ok(observed_file_stamp(pinned(&guard)?)?.identity)
         }
@@ -868,7 +895,7 @@ mod preparation {
                 return Err(io::Error::other("expected absolute volume path"));
             }
             let mut current = Path::new(prefix.as_os_str()).join(r"\");
-            let mut file = pin(&current, 0)?;
+            let mut file = PinnedHandle::open(&current)?;
             let mut ancestors = Vec::new();
             for component in parts {
                 let Component::Normal(name) = component else {
@@ -876,10 +903,10 @@ mod preparation {
                 };
                 ancestors.push(file);
                 current.push(leaf(Path::new(name))?);
-                file = pin(&current, 0)?;
+                file = PinnedHandle::open(&current)?;
             }
             Ok(Self {
-                file: std::sync::Mutex::new(Some(file)),
+                file,
                 path: current,
                 _ancestors: ancestors,
             })
@@ -908,17 +935,28 @@ mod preparation {
         // Publish by the verified handle in one no-replace operation. Creating
         // a second link first would require reopening the newly visible file
         // for DELETE while other readers may already deny delete sharing.
-        #[allow(unsafe_code)]
-        pub(crate) fn rename_new_in(
+        #[cfg(test)]
+        fn rename_new_in(
             &self,
             source: &Path,
             destination: &Path,
             expected: FileIdentity,
         ) -> io::Result<()> {
+            self.rename_new_in_with_peers(source, destination, expected, &[])
+        }
+
+        #[allow(unsafe_code)]
+        pub(crate) fn rename_new_in_with_peers(
+            &self,
+            source: &Path,
+            destination: &Path,
+            expected: FileIdentity,
+            peers: &[&Directory],
+        ) -> io::Result<()> {
             use windows_sys::Win32::Storage::FileSystem::{
                 FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
             };
-            let mut guard = self.lock_pin()?;
+            let guard = self.lock_pin()?;
             let identity = self.private_identity(pinned(&guard)?)?;
             let path = self.path.join(leaf(source)?);
             let destination = self.path.join(leaf(destination)?);
@@ -939,18 +977,45 @@ mod preparation {
             // and RootDirectory null for the absolute destination.
             let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
             let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-            // The verified stage prevents this private directory becoming empty
-            // while Windows opens the rename destination. Ancestors stay strict.
-            let shared = pin_with_share(&self.path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
-            verify_identity(&shared, identity)?;
-            let mut restored = Ok(());
-            *guard = Some(shared);
-            let restore = RestorePin {
-                slot: &mut guard,
-                path: &self.path,
-                identity,
-                result: &mut restored,
-            };
+            // Only pins on the verified, non-empty target can conflict with
+            // Windows opening the rename destination. Keep every other pin strict.
+            let mut pins = vec![(&self.file, guard, None)];
+            for peer in peers {
+                for handle in std::iter::once(&peer.file).chain(&peer._ancestors) {
+                    if handle.identity != identity
+                        || pins.iter().any(|(other, _, _)| ptr::eq(*other, handle))
+                    {
+                        continue;
+                    }
+                    // Never wait on a peer that could be waiting on this directory.
+                    let slot = handle
+                        .file
+                        .try_lock()
+                        .map_err(|_| io::Error::other("peer directory pin unavailable"))?;
+                    verify_identity(pinned(&slot)?, identity)?;
+                    pins.push((handle, slot, None));
+                }
+            }
+            // Prepare all replacements before changing any slot. Even a failed
+            // open or identity check therefore leaves all strict pins in place.
+            let shared = pins
+                .iter()
+                .map(|(handle, _, _)| {
+                    let file = pin_with_share(&handle.path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+                    verify_identity(&file, identity)?;
+                    Ok(file)
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let mut restore = Vec::with_capacity(pins.len());
+            for ((handle, slot, error), file) in pins.iter_mut().zip(shared) {
+                **slot = Some(file);
+                restore.push(RestorePin {
+                    slot,
+                    path: &handle.path,
+                    identity,
+                    error,
+                });
+            }
             // SAFETY: The allocation covers the header and UTF-16 tail, including
             // a spare NUL. Both the buffer and verified handle outlive the call.
             let renamed = unsafe {
@@ -969,7 +1034,9 @@ mod preparation {
             };
             let rename_error = (renamed == 0).then(io::Error::last_os_error);
             drop(restore);
-            restored?;
+            if let Some(error) = pins.iter_mut().find_map(|(_, _, error)| error.take()) {
+                return Err(error);
+            }
             if let Some(error) = rename_error {
                 return Err(error);
             }
@@ -1026,6 +1093,63 @@ mod preparation {
             let mut file = directory.create_private_file_in(name)?;
             file.write_all(bytes)?;
             Ok(observed_file_stamp(&file)?.identity)
+        }
+
+        #[tokio::test]
+        async fn retain_archive_beside_executable() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let root = crate::managed::native::private_test_directory(temp.path());
+            let parent = Directory::walk(&root)?;
+            crate::managed::download::verified_transfer_tests::prepare_same_directory(
+                &root,
+                |input| {
+                    let root = input.parent().unwrap();
+                    assert_strict(root);
+                    assert_strict(&root.join("dest"));
+                },
+            )
+            .await;
+            // Exercise the same target with a second leaf pin and repeated peers.
+            let child = Directory::walk(&root.join("dest"))?;
+            let peer = Directory::walk(&child.path)?;
+            let source = Path::new("stage");
+            let destination = Path::new("published");
+            let id = stage(&child, source, b"archive")?;
+            assert_strict(&child.path);
+            child.rename_new_in_with_peers(
+                source,
+                destination,
+                id,
+                &[&parent, &child, &peer, &peer],
+            )?;
+            assert_strict(&child.path);
+            drop(peer);
+            assert_strict(&child.path);
+            child.unlink_checked_in(destination, id)?;
+            Ok(())
+        }
+
+        #[test]
+        fn retain_archive_in_pinned_parent() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let root = crate::managed::native::private_test_directory(temp.path());
+            let parent = Directory::walk(&root)?;
+            let name = Path::new("child");
+            let child = parent.create_private_directory_in(name)?;
+            let source = Path::new("stage");
+            let destination = Path::new("published");
+            let id = stage(&parent, source, b"archive")?;
+            assert_strict(&parent.path);
+            assert_strict(&child.path);
+            parent.rename_new_in_with_peers(source, destination, id, &[&child])?;
+            assert_strict(&parent.path);
+            assert_strict(&child.path);
+            assert_eq!(fs::read(root.join(destination))?, b"archive");
+            parent.unlink_checked_in(destination, id)?;
+            parent.remove_child(name, child)?;
+            assert_strict(&parent.path);
+            assert_eq!(fs::read_dir(root)?.count(), 0);
+            Ok(())
         }
 
         #[test]

@@ -655,6 +655,10 @@ mod preparation {
     const DIRECTORY: i32 = libc::O_RDONLY | libc::O_DIRECTORY;
 
     impl Directory {
+        pub(crate) fn identity(&self) -> io::Result<FileIdentity> {
+            Ok(observed_file_stamp(&self.file)?.identity)
+        }
+
         pub(crate) fn walk(path: &Path) -> io::Result<Self> {
             let mut parts = path.components();
             if parts.next() != Some(Component::RootDir) {
