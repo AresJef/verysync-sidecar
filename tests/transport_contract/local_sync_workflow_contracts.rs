@@ -996,7 +996,7 @@ async fn changed_generation_cannot_supply_result_pages_for_original_receipt() ->
 }
 
 #[tokio::test]
-async fn s311_result_pages_only_credit_the_acknowledged_generation_and_run() -> TestResult {
+async fn result_pages_only_credit_the_acknowledged_generation_and_run() -> TestResult {
     use std::error::Error as _;
     use verysync_sidecar::{sync::LocalSyncActionRange, OperationCompletion};
 
@@ -1100,13 +1100,13 @@ async fn s311_result_pages_only_credit_the_acknowledged_generation_and_run() -> 
         let retained: Vec<_> = report.results.iter().map(|row| row.action_id).collect();
         let debug = format!("{report:?}");
         println!(
-            "s311 {name}: retained={retained:?} outcome={:?} completion={:?} original={:?} write={:?} selected_summary={:?} observation={:?} cause={:?} display={report} debug={debug}",
+            "result_pages {name}: retained={retained:?} outcome={:?} completion={:?} original={:?} write={:?} selected_summary={:?} observation={:?} cause={:?} display={report} debug={debug}",
             report.outcome, report.completion(), report.initial, report.write,
             report.selected_summary, report.observation_error,
             report.observation_error.as_ref().and_then(|error| error.source()),
         );
         for (i, request) in requests.iter().enumerate() {
-            println!("s311 {name} request {} {request}", i + 1);
+            println!("result_pages {name} request {} {request}", i + 1);
         }
         assert_eq!(retained, action_ids[..disputed], "{name}");
         assert!(
@@ -1341,7 +1341,7 @@ async fn receipt_trace_save_failure_keeps_the_original_run_and_its_verified_term
 }
 
 #[tokio::test]
-async fn s312_zero_page_cancellation_requires_a_verified_terminal() -> TestResult {
+async fn zero_page_cancellation_requires_a_verified_terminal() -> TestResult {
     use std::error::Error as _;
     use verysync_sidecar::{
         operation::OperationDispatch, operation::OperationNextStep,
@@ -1447,7 +1447,7 @@ async fn s312_zero_page_cancellation_requires_a_verified_terminal() -> TestResul
         let debug = format!("{report:?}");
         let display = report.to_string();
         println!(
-            "s312 {case}: run_posts={} result_gets={} other_writes={} terminal={} outcome={:?} completion={:?} original={:?} write={:?} selected_summary={:?} observation={:?} cause={:?} display={display} debug={debug}",
+            "zero_page_cancel {case}: run_posts={} result_gets={} other_writes={} terminal={} outcome={:?} completion={:?} original={:?} write={:?} selected_summary={:?} observation={:?} cause={:?} display={display} debug={debug}",
             requests.iter().filter(|&&request| request == POST).count(),
             requests.iter().filter(|request| request.contains("/results?")).count(),
             requests.iter().filter(|&&request| request != POST && !request.starts_with("GET ")).count(),
@@ -1456,7 +1456,7 @@ async fn s312_zero_page_cancellation_requires_a_verified_terminal() -> TestResul
             report.observation_error.as_ref().and_then(|error| error.source()),
         );
         for (index, request) in requests.iter().enumerate() {
-            println!("s312 {case} request {} {request}", index + 1);
+            println!("zero_page_cancel {case} request {} {request}", index + 1);
         }
         assert_eq!(requests, expected, "{case}");
         assert!(report.write.dispatched && report.write.response_complete);
