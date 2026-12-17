@@ -187,7 +187,8 @@ impl fmt::Debug for LocalSyncEventSubscription {
             .finish_non_exhaustive()
     }
 }
-impl Client {
+
+impl crate::sync::LocalSyncClient<'_> {
     /// Create an explicit pull-driven Local Sync subscription. With no resume
     /// cursor, the retained native history is requested from sequence zero;
     /// native missed/reset flags remain visible. No network read starts here.
@@ -195,7 +196,7 @@ impl Client {
     /// ```no_run
     /// use verysync_sidecar::{Client, LocalSyncEventOptions, Result};
     /// # async fn observe(client: &Client) -> Result<()> {
-    /// let mut events = client.subscribe_local_sync_events(LocalSyncEventOptions::default())?;
+    /// let mut events = client.local_sync().subscribe_events(LocalSyncEventOptions::default())?;
     /// let cancellation = events.cancellation_handle();
     /// if let Some(item) = events.next().await {
     ///     let _item = item?; // Inspect the event or gap and correlate actual state.
@@ -205,15 +206,15 @@ impl Client {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn subscribe_local_sync_events(
-        &self,
+    pub fn subscribe_events(
+        self,
         options: LocalSyncEventOptions,
     ) -> Result<LocalSyncEventSubscription> {
         if let Some(cursor) = &options.cursor {
-            if cursor.device_id != self.instance().device_id {
+            if cursor.device_id != self.0.instance().device_id {
                 return Err(Error::IdentityMismatch {
                     expected: cursor.device_id.clone(),
-                    actual: self.instance().device_id.clone(),
+                    actual: self.0.instance().device_id.clone(),
                 });
             }
         }
@@ -221,13 +222,13 @@ impl Client {
             .cursor
             .clone()
             .unwrap_or_else(|| LocalSyncEventCursor {
-                device_id: self.instance().device_id.clone(),
+                device_id: self.0.instance().device_id.clone(),
                 engine_started_at: None,
                 last_sequence: 0,
             });
         let (sender, cancelled) = watch::channel(false);
         let mut stream = LocalSyncEventSubscription {
-            client: self.clone(),
+            client: self.0.clone(),
             options,
             cursor,
             pending: VecDeque::new(),
@@ -242,6 +243,7 @@ impl Client {
         Ok(stream)
     }
 }
+
 impl LocalSyncEventSubscription {
     /// Position of the last delivered event or gap. Empty polls keep the
     /// entire cursor unchanged, including the observed engine start time.
@@ -299,7 +301,7 @@ impl LocalSyncEventSubscription {
             let wait = self.options.wait_seconds;
             let read = async move {
                 let before = client.system_status().await?;
-                let batch = client.local_sync_events(sequence, wait).await?;
+                let batch = client.local_sync().events(sequence, wait).await?;
                 let after = client.system_status().await?;
                 Ok::<_, Error>((before.start_time, batch, after.start_time))
             };

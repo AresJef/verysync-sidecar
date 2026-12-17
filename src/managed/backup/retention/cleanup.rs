@@ -227,7 +227,7 @@ fn replacement_lock(
     directory: &Path,
     witness: &StateCopyRecoveryWitness,
     control: &Control,
-) -> Result<File> {
+) -> Result<fs_safe::LockedFile> {
     if witness.snapshot.parent() != Some(directory) {
         return Err(rejected(
             "the recovery witness must identify a snapshot in the selected directory",
@@ -268,7 +268,11 @@ fn lease_name(kind: StateCopyKind) -> &'static str {
     }
 }
 
-fn admit(path: &Path, kind: StateCopyKind, replacement_device: Option<&DeviceId>) -> Result<File> {
+fn admit(
+    path: &Path,
+    kind: StateCopyKind,
+    replacement_device: Option<&DeviceId>,
+) -> Result<fs_safe::LockedFile> {
     let _id = dir_id(path)?;
     super::require_unreserved(path)?;
     let lease = removal_lease(path, kind)?;
@@ -304,10 +308,10 @@ fn admit(path: &Path, kind: StateCopyKind, replacement_device: Option<&DeviceId>
     Ok(lease)
 }
 
-fn removal_lease(path: &Path, kind: StateCopyKind) -> Result<File> {
+fn removal_lease(path: &Path, kind: StateCopyKind) -> Result<fs_safe::LockedFile> {
     let lease = native::open_movable_copy_lock(&path.join(lease_name(kind)))
         .map_err(|error| io_error("open the private state-copy cleanup lease", error))?;
-    fs_safe::try_lock_exclusive(&lease)
+    let lease = fs_safe::LockedFile::exclusive(lease)
         .map_err(|error| io_error("reserve the private state copy for cleanup", error.into()))?;
     Ok(lease)
 }
@@ -469,7 +473,7 @@ fn remove_copy(
     parent: &Path,
     path: &Path,
     copy: &PlannedCopy,
-    lease: File,
+    lease: fs_safe::LockedFile,
     control: &Control,
 ) -> Result<()> {
     // First take the checked copy out of the ordinary namespace. Never erase

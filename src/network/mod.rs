@@ -1,6 +1,7 @@
 //! Network configuration and live observations have separate result types.
 pub(crate) mod relay;
 pub(crate) mod remote_management;
+pub use crate::remote_management::DeviceTunnelProbe;
 pub(crate) mod transports;
 
 use crate::{DeviceId, Error, Result};
@@ -191,33 +192,6 @@ impl NetworkPatch {
         }
         Ok(())
     }
-    pub(crate) fn matches(&self, v: &NetworkConfig) -> bool {
-        self.listen_addresses
-            .as_ref()
-            .is_none_or(|x| *x == v.listen_addresses)
-            && self
-                .global_announce_enabled
-                .is_none_or(|x| x == v.global_announce_enabled)
-            && self
-                .local_announce_enabled
-                .is_none_or(|x| x == v.local_announce_enabled)
-            && self
-                .local_announce_port
-                .is_none_or(|x| x == v.local_announce_port)
-            && self
-                .local_announce_mc_addr
-                .as_ref()
-                .is_none_or(|x| *x == v.local_announce_mc_addr)
-            && self
-                .reconnection_interval_seconds
-                .is_none_or(|x| x == v.reconnection_interval_seconds)
-            && self
-                .connection_limit_max
-                .is_none_or(|x| Some(x) == v.connection_limit_max)
-            && self
-                .connection_limit_enough
-                .is_none_or(|x| Some(x) == v.connection_limit_enough)
-    }
 }
 impl fmt::Debug for NetworkPatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -227,14 +201,6 @@ impl fmt::Debug for NetworkPatch {
             .field("local_discovery", &self.local_announce_enabled)
             .finish_non_exhaustive()
     }
-}
-/// Actual configuration readback following one partial network change.
-#[derive(Clone, Debug)]
-pub struct NetworkUpdate {
-    /// The current engine configuration.
-    pub configuration: NetworkConfig,
-    /// Whether every explicit setting matches; not a listener/connection verdict.
-    pub requested_fields_match: bool,
 }
 
 /// Observed connection kind, retaining unrecognized future types.
@@ -392,3 +358,18 @@ impl fmt::Debug for DiscoveryRecord {
             .finish_non_exhaustive()
     }
 }
+
+pub use crate::relay::RelayProbe;
+pub use crate::relay::RelayProbeResult;
+pub use crate::relay::RelayRuntimeOptions;
+pub use crate::relay::RelayServerConfig;
+pub use crate::relay::RelayServerPatch;
+pub use crate::relay::RelayServerStatus;
+pub use crate::transports::TrackerStatus;
+pub use crate::transports::TransportConfig;
+pub use crate::transports::TransportPatch;
+pub use crate::transports::TransportStatus;
+
+/// Borrowed network operations sharing the connection and mutation lock.
+#[derive(Clone, Copy)]
+pub struct NetworkClient<'a>(pub(crate) &'a crate::Client);

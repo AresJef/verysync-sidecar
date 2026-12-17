@@ -74,82 +74,80 @@ pub(crate) struct UpgradeObservationScope {
     pub(crate) target: [u8; 32],
 }
 
-impl ManagedOptions {
-    /// Compare the currently selected executable with a reopened fixed-upgrade receipt.
-    ///
-    /// Choose the trusted private state and dedicated executable independently
-    /// of the receipt. The state must be stopped and belong to the device
-    /// recorded in the receipt. This only checks the current file. It cannot
-    /// recover the original response, attribute the file to the earlier upload,
-    /// or establish engine readiness. No program starts and no requests are sent.
-    pub async fn observe_current_upgrade_program(
-        &self,
-        receipt: &UpgradeReceipt,
-        timeout: Duration,
-    ) -> Result<UpgradeProgramObservation> {
-        use UpgradeProgramMatch::Unconfirmed;
-        use UpgradeProgramUncertainty::*;
+/// Compare the currently selected executable with a reopened fixed-upgrade receipt.
+///
+/// Choose the trusted private state and dedicated executable independently
+/// of the receipt. The state must be stopped and belong to the device
+/// recorded in the receipt. This only checks the current file. It cannot
+/// recover the original response, attribute the file to the earlier upload,
+/// or establish engine readiness. No program starts and no requests are sent.
+pub async fn observe_current_upgrade_program(
+    options: &ManagedOptions,
+    receipt: &UpgradeReceipt,
+    timeout: Duration,
+) -> Result<UpgradeProgramObservation> {
+    use UpgradeProgramMatch::Unconfirmed;
+    use UpgradeProgramUncertainty::*;
 
-        let deadline = read_deadline(timeout)?;
-        let mut report = UpgradeProgramObservation {
-            operation_id: receipt.operation_id(),
-            original_outcome: receipt.outcome(),
-            observed_at: SystemTime::now(),
-            current_sha256: None,
-            comparison: Unconfirmed(NoTrustedTarget),
-            source: None,
-        };
-        let (Some(previous), Some(target)) = (
-            receipt.previous_program_sha256(),
-            receipt.target_program_sha256(),
-        ) else {
-            return Ok(report);
-        };
-        if previous == target || receipt.action().is_query() {
-            return Ok(report);
-        }
-        let selected = self.program().path().to_owned();
-        let state = self.state_directory().to_owned();
-        let expected = receipt.device_id().clone();
-        let current = run_read_worker(deadline, move |cancelled| {
-            let guard = state::StoppedProgramObservation::acquire(&state)?;
-            let verify_device = || {
-                let actual = guard.device_id()?;
-                if actual == expected {
-                    Ok(())
-                } else {
-                    Err(Error::IdentityMismatch {
-                        expected: expected.clone(),
-                        actual,
-                    })
-                }
-            };
-            verify_device()?;
-            let scope = UpgradeObservationScope::at_position(&selected, previous, target)?;
-            let current = scope.read_program(&cancelled, deadline)?;
-            verify_device()?;
-            bootstrap::check_active(&cancelled, deadline)?;
-            Ok((current, scope.compare(current)))
-        })
-        .await;
-        match current {
-            Ok((digest, comparison)) => {
-                report.current_sha256 = Some(digest);
-                report.comparison = comparison;
-            }
-            Err(source) => {
-                report.comparison = Unconfirmed(match source {
-                    Error::IdentityMismatch { .. } => OwnerChanged,
-                    Error::ManagedStateInUse { .. } => WriterNotFinished,
-                    Error::Timeout { .. } => TimedOut,
-                    _ => FileUnverified,
-                });
-                report.source = Some(source);
-            }
-        }
-        report.observed_at = SystemTime::now();
-        Ok(report)
+    let deadline = read_deadline(timeout)?;
+    let mut report = UpgradeProgramObservation {
+        operation_id: receipt.operation_id(),
+        original_outcome: receipt.outcome(),
+        observed_at: SystemTime::now(),
+        current_sha256: None,
+        comparison: Unconfirmed(NoTrustedTarget),
+        source: None,
+    };
+    let (Some(previous), Some(target)) = (
+        receipt.previous_program_sha256(),
+        receipt.target_program_sha256(),
+    ) else {
+        return Ok(report);
+    };
+    if previous == target || receipt.action().is_query() {
+        return Ok(report);
     }
+    let selected = options.program().path().to_owned();
+    let state = options.state_directory().to_owned();
+    let expected = receipt.device_id().clone();
+    let current = run_read_worker(deadline, move |cancelled| {
+        let guard = state::StoppedProgramObservation::acquire(&state)?;
+        let verify_device = || {
+            let actual = guard.device_id()?;
+            if actual == expected {
+                Ok(())
+            } else {
+                Err(Error::IdentityMismatch {
+                    expected: expected.clone(),
+                    actual,
+                })
+            }
+        };
+        verify_device()?;
+        let scope = UpgradeObservationScope::at_position(&selected, previous, target)?;
+        let current = scope.read_program(&cancelled, deadline)?;
+        verify_device()?;
+        bootstrap::check_active(&cancelled, deadline)?;
+        Ok((current, scope.compare(current)))
+    })
+    .await;
+    match current {
+        Ok((digest, comparison)) => {
+            report.current_sha256 = Some(digest);
+            report.comparison = comparison;
+        }
+        Err(source) => {
+            report.comparison = Unconfirmed(match source {
+                Error::IdentityMismatch { .. } => OwnerChanged,
+                Error::ManagedStateInUse { .. } => WriterNotFinished,
+                Error::Timeout { .. } => TimedOut,
+                _ => FileUnverified,
+            });
+            report.source = Some(source);
+        }
+    }
+    report.observed_at = SystemTime::now();
+    Ok(report)
 }
 
 impl ManagedInstance {
@@ -252,16 +250,22 @@ impl ManagedInstance {
         let root = self.state_directory().to_owned();
         let selected = self.selected_program().path().to_owned();
         let generation = self.generation;
+        let cli_program = self.cli_program.clone();
         let result = run_read_worker(deadline, move |cancelled| {
             let guard = state::StoppedProgramObservation::acquire(&root)?;
-            if !guard.matches_generation(generation, scope.previous)? {
+            let stopped_digest = cli_program
+                .lock()
+                .map_err(|_| Error::UnmanagedState)?
+                .as_ref()
+                .map_or(scope.previous, |program| program.digest);
+            if !guard.matches_generation(generation, stopped_digest)? {
                 return Ok((Unconfirmed(OwnerChanged), None));
             }
             if canonical_position(&selected)? != scope.position {
                 return Ok((Unconfirmed(OwnerChanged), None));
             }
             let current = scope.read_program(&cancelled, deadline)?;
-            if !guard.matches_generation(generation, scope.previous)? {
+            if !guard.matches_generation(generation, stopped_digest)? {
                 return Ok((Unconfirmed(OwnerChanged), None));
             }
             Ok((scope.compare(current), Some(current)))

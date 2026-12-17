@@ -78,25 +78,11 @@ pub(super) fn existing(path: &Path) -> Result<PathBuf> {
 
 pub(super) struct StateLease {
     path: PathBuf,
-    _file: File,
+    // Release the engine probe before admitting another library owner.
+    engine_lock: Option<fs_safe::LockedFile>,
+    _file: fs_safe::LockedFile,
     #[cfg(windows)]
     _directory: File,
-    engine_lock: Option<File>,
-    owner_process: u32,
-}
-
-impl Drop for StateLease {
-    fn drop(&mut self) {
-        // flock belongs to an open-file description: an incidental dup/fork can
-        // keep it alive after close. Release at the creating owner's lifetime
-        // boundary, while an inherited copy must never unlock its parent's lease.
-        if self.owner_process == std::process::id() {
-            if let Some(lock) = &self.engine_lock {
-                let _ = fs_safe::unlock(lock);
-            }
-            let _ = fs_safe::unlock(&self._file);
-        }
-    }
 }
 
 impl StateLease {
@@ -155,7 +141,7 @@ impl StateLease {
         {
             return Err(Error::UnmanagedState);
         }
-        fs_safe::try_lock_exclusive(&file).map_err(|error| {
+        let file = fs_safe::LockedFile::exclusive(file).map_err(|error| {
             lock_error(
                 error,
                 crate::ManagedStateLock::LibraryLease,
@@ -195,7 +181,7 @@ impl StateLease {
         let engine_lock = if engine_lock_exists {
             let lock = native::open_owned_lock(&engine_lock_path)
                 .map_err(|e| io_error("open upstream state lock", e))?;
-            fs_safe::try_lock_exclusive(&lock).map_err(|error| {
+            let lock = fs_safe::LockedFile::exclusive(lock).map_err(|error| {
                 lock_error(
                     error,
                     crate::ManagedStateLock::EngineLock,
@@ -212,15 +198,22 @@ impl StateLease {
             #[cfg(windows)]
             _directory: directory,
             engine_lock,
-            owner_process: std::process::id(),
         })
     }
 
     pub(super) fn begin_generation(&self) -> Result<Generation> {
+        self.begin_attempt(|_| Ok(()))
+    }
+
+    pub(super) fn begin_attempt(
+        &self,
+        remember: impl FnOnce(Generation) -> Result<()>,
+    ) -> Result<Generation> {
         let mut generation = [0; 32];
         getrandom::fill(&mut generation).map_err(|_| Error::ManagedFailure {
             reason: "could not create a unique state run identifier",
         })?;
+        remember(generation)?;
         self.write_generation(&GenerationRecord {
             generation,
             stopped_program: None,
@@ -265,6 +258,14 @@ impl StateLease {
         Ok(())
     }
 
+    pub(super) fn require_unspawned(&self, expected: Generation) -> Result<()> {
+        let record = self.read_generation()?;
+        if record.generation != expected || record.stopped_program.is_some() {
+            return Err(Error::UnmanagedState);
+        }
+        Ok(())
+    }
+
     fn read_generation(&self) -> Result<GenerationRecord> {
         read_generation(&self.path)
     }
@@ -298,11 +299,7 @@ impl StateLease {
     }
 
     pub(super) fn release_engine_lock_for_spawn(&mut self) {
-        if let Some(lock) = self.engine_lock.take() {
-            if self.owner_process == std::process::id() {
-                let _ = fs_safe::unlock(&lock);
-            }
-        }
+        self.engine_lock = None;
     }
 
     /// Confirm the exact owned state's upstream lock is available after native
@@ -315,14 +312,14 @@ impl StateLease {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(io_error("observe owned engine state release", error)),
             };
-            match fs_safe::try_lock_exclusive(&lock) {
-                Ok(()) => return Ok(()),
+            match fs_safe::LockedFile::exclusive(lock) {
+                Ok(_probe) => return Ok(()),
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(error) => {
                     return Err(io_error("observe owned engine lock release", error.into()))
                 }
             }
-            drop(lock);
+
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(Error::Timeout {
@@ -349,8 +346,8 @@ fn canonical(path: &Path) -> std::io::Result<PathBuf> {
 // record. A shared lock excludes the startup and stopped CLI writers.
 pub(super) struct StoppedProgramObservation {
     path: PathBuf,
-    _lease: File,
-    _engine_lock: Option<File>,
+    _engine_lock: Option<fs_safe::LockedFile>,
+    _lease: fs_safe::LockedFile,
     #[cfg(windows)]
     _directory: File,
 }
@@ -363,11 +360,11 @@ impl StoppedProgramObservation {
             .map_err(|e| io_error("retain existing private state", e))?;
         let lease = native::open_private(&path.join(LEASE), true)
             .map_err(|e| io_error("open existing state lease for observation", e))?;
-        lock_for_observation(&lease, crate::ManagedStateLock::LibraryLease)?;
+        let lease = lock_for_observation(lease, crate::ManagedStateLock::LibraryLease)?;
         let engine_path = path.join("verysync.lock");
         let engine_lock = match native::open_snapshot_input(&engine_path) {
             Ok(file) => {
-                lock_for_observation(&file, crate::ManagedStateLock::EngineLock)?;
+                let file = lock_for_observation(file, crate::ManagedStateLock::EngineLock)?;
                 Some(file)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -396,8 +393,8 @@ impl StoppedProgramObservation {
     }
 }
 
-fn lock_for_observation(file: &File, lock: crate::ManagedStateLock) -> Result<()> {
-    fs_safe::try_lock_shared(file)
+fn lock_for_observation(file: File, lock: crate::ManagedStateLock) -> Result<fs_safe::LockedFile> {
+    fs_safe::LockedFile::shared(file)
         .map_err(|error| lock_error(error, lock, "lock existing state for observation"))
 }
 fn lock_error(
@@ -600,7 +597,7 @@ mod tests {
             .map_err(|e| io_error("duplicate foreign lease", e))?;
         // The stored creator differs from the process dropping the copied value,
         // as it does in a fork child. The real duplicated OS lock must stay held.
-        owner.owner_process = std::process::id().wrapping_add(1);
+        owner._file.simulate_inherited_copy();
         drop(owner);
         assert!(matches!(
             StateLease::acquire(&path),
@@ -631,7 +628,7 @@ mod tests {
         owner.release_engine_lock_for_spawn();
         let probe = native::open_owned_lock(&path.join("verysync.lock"))
             .map_err(|e| io_error("reopen upstream probe", e))?;
-        fs_safe::try_lock_exclusive(&probe)
+        let _probe = fs_safe::LockedFile::exclusive(probe)
             .map_err(|e| io_error("check upstream release", e.into()))?;
         drop(inherited);
         Ok(())
@@ -649,7 +646,7 @@ mod tests {
         );
         let held = native::create_private(&path.join("verysync.lock"))
             .map_err(|e| io_error("create release test lock", e))?;
-        fs_safe::try_lock_exclusive(&held)
+        let held = fs_safe::LockedFile::exclusive(held)
             .map_err(|e| io_error("hold release test lock", e.into()))?;
         assert!(matches!(
             lease.confirm_engine_released(Instant::now() + Duration::from_millis(20)),
@@ -722,7 +719,7 @@ mod tests {
         drop(StateLease::acquire(&path)?);
         let held = native::create_private(&path.join("verysync.lock"))
             .map_err(|e| io_error("create test engine lock", e))?;
-        fs_safe::try_lock_exclusive(&held)
+        let held = fs_safe::LockedFile::exclusive(held)
             .map_err(|e| io_error("hold test engine lock", e.into()))?;
         assert!(matches!(
             StateLease::acquire(&path),

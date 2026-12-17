@@ -148,7 +148,12 @@ impl ReadOnlyControl {
     pub(super) async fn gui_listener(
         &self,
     ) -> Result<(ControlIdentityObservation, GuiListenerConfig)> {
-        let current = self.0.gui_listener().await.map_err(recovery_read_error)?;
+        let current = self
+            .0
+            .admin()
+            .gui_listener()
+            .await
+            .map_err(recovery_read_error)?;
         let identity = self
             .0
             .observe_control_identity()

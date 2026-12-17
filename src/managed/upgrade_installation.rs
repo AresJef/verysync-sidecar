@@ -54,6 +54,7 @@ impl fmt::Display for KernelInstallationOutcome {
 /// The original upload result and any later read-only facts about this owner.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct KernelInstallationReport {
     /// The business result on disk; readiness is a separate claim.
     pub outcome: KernelInstallationOutcome,
@@ -238,6 +239,7 @@ impl fmt::Display for KernelReadinessOutcome {
 /// The disk result and the separately authorized startup of the same state.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct KernelReadinessReport {
     /// Whether the final instance was authenticated and ready.
     pub outcome: KernelReadinessOutcome,
@@ -408,7 +410,7 @@ impl ManagedInstance {
                         })?;
                     let origin = self.restart_origin(false);
                     let transition = self
-                        .start_on_stopped_state(program, old_exit, context.deadline, Some(origin))
+                        .start_on_stopped_state(program, old_exit, context.deadline, origin)
                         .await?;
                     let current = self.client().instance();
                     if current.device_id != original_identity
@@ -568,21 +570,9 @@ impl ManagedInstance {
             .await;
 
         let already_installed = matches!(prepared, Ok(UploadResult::AlreadyInstalled));
-        let result = prepared.map(|_| ()).map_err(|source| {
-            if matches!(attempt.dispatch(), UpgradeDispatch::Http { .. })
-                && matches!(
-                    source,
-                    Error::Timeout { .. } | Error::OperationWaitCancelled { .. }
-                )
-            {
-                Error::MutationOutcomeUnknown {
-                    operation: UPLOAD,
-                    source: Box::new(source),
-                }
-            } else {
-                source
-            }
-        });
+        let result = prepared
+            .map(|_| ())
+            .map_err(|source| attempt.upload_error(source));
         let installation = attempt.finish(result, |_| {
             if already_installed {
                 UpgradeOutcome::NotSubmitted

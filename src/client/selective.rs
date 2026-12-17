@@ -9,16 +9,60 @@ use crate::{
 };
 use serde::Deserialize;
 impl Client {
+    async fn observe_selective_child(
+        &self,
+        folder: &FolderId,
+        parent: &SelectiveBrowseOptions,
+        name: &str,
+    ) -> Result<SelectiveEntry> {
+        let mut tree = self.folders().browse_selective(folder, parent).await?;
+        self.system_status().await?;
+        tree.entries
+            .remove(name)
+            .filter(|entry| entry.name == name)
+            .ok_or(Error::InvalidConfiguration {
+                reason: "the engine index did not return the exact selected path",
+            })
+    }
+
+    fn selection_url(
+        &self,
+        folder: &FolderId,
+        path: &str,
+        action: SelectiveAction,
+    ) -> Result<url::Url> {
+        let selected = if action == SelectiveAction::Select {
+            "true"
+        } else {
+            "false"
+        };
+        let remove = if action == SelectiveAction::RemoveFromAll {
+            "true"
+        } else {
+            "false"
+        };
+        self.connection.management_url(
+            "rest/folder/selector",
+            &[
+                ("folder", folder.as_str()),
+                ("path", path),
+                ("selected", selected),
+                ("removefromall", remove),
+            ],
+        )
+    }
+}
+impl crate::folders::FoldersClient<'_> {
     /// Read an actual index tree with bounded explicit depth.
     pub async fn browse_selective(
-        &self,
+        self,
         folder: &FolderId,
         options: &SelectiveBrowseOptions,
     ) -> Result<SelectiveTree> {
         options.validate()?;
-        let prefix = options.scope.protocol(self.folder_path_style()?)?;
-        self.system_status().await?;
-        self.folder(folder).await?;
+        let prefix = options.scope.protocol(self.0.folder_path_style()?)?;
+        self.0.system_status().await?;
+        self.get(folder).await?;
         let levels = options.levels.to_string();
         let mut query = vec![
             ("folder", folder.as_str()),
@@ -28,20 +72,22 @@ impl Client {
         if options.directories_only {
             query.push(("dirsonly", "true"));
         }
-        self.connection
+        self.0
+            .connection
             .get_json_with_query("browse selective index", "rest/db/browse/selective", &query)
             .await
     }
+
     /// Read exactly one search page; preserve its cursor and reported has_more.
     pub async fn search_selective(
-        &self,
+        self,
         folder: &FolderId,
         options: &SelectiveSearchOptions,
     ) -> Result<SelectiveSearchPage> {
         options.validate()?;
-        let prefix = options.scope.protocol(self.folder_path_style()?)?;
-        self.system_status().await?;
-        self.folder(folder).await?;
+        let prefix = options.scope.protocol(self.0.folder_path_style()?)?;
+        self.0.system_status().await?;
+        self.get(folder).await?;
         let limit = options.limit.to_string();
         let mut query = vec![
             ("folder", folder.as_str()),
@@ -56,9 +102,11 @@ impl Client {
             query.push(("cursor", cursor));
         }
         let url = self
+            .0
             .connection
             .management_url("rest/db/browse/selective", &query)?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 "search selective index",
@@ -81,11 +129,9 @@ impl Client {
         }
         Ok(page)
     }
+
     /// Read actual selective-mode settings without changing selections.
-    pub async fn folder_selective_configuration(
-        &self,
-        folder: &FolderId,
-    ) -> Result<FolderSelectiveConfig> {
+    pub async fn selective_configuration(self, folder: &FolderId) -> Result<FolderSelectiveConfig> {
         #[derive(Deserialize)]
         struct Entry {
             id: FolderId,
@@ -96,8 +142,9 @@ impl Client {
         struct Config {
             folders: Vec<Entry>,
         }
-        self.system_status().await?;
+        self.0.system_status().await?;
         let config: Config = self
+            .0
             .connection
             .get_json("read folder selective configuration", "rest/config")
             .await?;
@@ -108,18 +155,20 @@ impl Client {
             .map(|x| x.selective)
             .ok_or_else(|| Error::FolderNotFound { id: folder.clone() })
     }
+
     /// Change only the mode flag. Readback does not establish feature entitlement
     /// or select any file; enabling it can leave files unselected.
-    pub async fn set_folder_selective_enabled(
-        &self,
+    pub async fn set_selective_enabled(
+        self,
         folder: &FolderId,
         enabled: bool,
     ) -> Result<FolderSelectiveUpdate> {
-        let url = self.connection.folder_url(folder)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.folder(folder).await?;
-        self.connection
+        let url = self.0.connection.folder_url(folder)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.get(folder).await?;
+        self.0
+            .connection
             .request_bytes(
                 "set folder selective mode",
                 reqwest::Method::PATCH,
@@ -128,34 +177,36 @@ impl Client {
                 true,
             )
             .await?;
-        let configuration =
-            self.folder_selective_configuration(folder)
-                .await
-                .map_err(|source| Error::MutationOutcomeUnknown {
-                    operation: "read back changed selective mode",
-                    source: Box::new(source),
-                })?;
+        let configuration = self
+            .selective_configuration(folder)
+            .await
+            .map_err(|source| Error::MutationOutcomeUnknown {
+                operation: "read back changed selective mode",
+                source: Box::new(source),
+            })?;
         Ok(FolderSelectiveUpdate {
             requested_mode_match: configuration.enabled == enabled,
             configuration,
         })
     }
+
     /// Submit an explicit conditional selection request once. The fixed free
     /// engine returns LicenseRequired; licensed effects and root selection
     /// semantics have not yet passed native acceptance. Acknowledgement is not
     /// a receipt for file retention, removal, download or all-node completion.
     pub async fn request_selection(
-        &self,
+        self,
         folder: &FolderId,
         scope: &SelectiveScope,
         action: SelectiveAction,
     ) -> Result<SelectiveAcknowledgement> {
-        let path = scope.protocol(self.folder_path_style()?)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.folder(folder).await?;
-        let url = self.selection_url(folder, path, action)?;
+        let path = scope.protocol(self.0.folder_path_style()?)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.get(folder).await?;
+        let url = self.0.selection_url(folder, path, action)?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 "request selective selection",
@@ -177,7 +228,7 @@ impl Client {
     /// An explicit `RemoveFromAll` request is never skipped based on this
     /// device's selection flag. It can affect every participating device.
     pub async fn set_selective_path_and_verify(
-        &self,
+        self,
         folder: &FolderId,
         path: &TargetPath,
         action: SelectiveAction,
@@ -186,7 +237,7 @@ impl Client {
     ) -> Result<SelectivePathReport> {
         const APPLY: &str = "set selective state for the indexed path";
         const VERIFY: &str = "check the selected path in the engine index";
-        let style = self.folder_path_style()?;
+        let style = self.0.folder_path_style()?;
         let target = TargetPath::remote(style, crate::scans::validate_subpath(path, style)?)?;
         let path = crate::scans::validate_subpath(&target, style)?;
         let desired = action == SelectiveAction::Select;
@@ -198,7 +249,7 @@ impl Client {
                 ),
                 None => (SelectiveScope::FolderRoot, path),
             };
-        let url = self.selection_url(folder, path, action)?;
+        let url = self.0.selection_url(folder, path, action)?;
         let context = options.start()?;
         let dispatch = context.dispatch_deadline();
         let mut report = SelectivePathReport {
@@ -216,9 +267,9 @@ impl Client {
         let attempt = context
             .wait(dispatch, APPLY, async {
                 context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
-                before = Some(self.folder(folder).await?);
-                let config = self.folder_selective_configuration(folder).await?;
+                guard = Some(self.0.connection.mutation_lock.lock().await);
+                before = Some(self.get(folder).await?);
+                let config = self.selective_configuration(folder).await?;
                 let enabled = config.enabled;
                 report.configuration = Some(config);
                 if !enabled {
@@ -226,8 +277,8 @@ impl Client {
                         reason: "selective sync is disabled for the selected folder",
                     });
                 }
-                let selected = self.observe_selective_child(folder, &scope, name).await?;
-                let current = self.folder(folder).await?;
+                let selected = self.0.observe_selective_child(folder, &scope, name).await?;
+                let current = self.get(folder).await?;
                 if before
                     .as_ref()
                     .is_none_or(|original| original.path != current.path)
@@ -240,14 +291,16 @@ impl Client {
                     report.observed = Some(selected);
                     return Ok(None);
                 }
-                self.system_status().await?;
+                self.0.system_status().await?;
                 if tokio::time::Instant::now() >= dispatch {
                     return Err(Error::Timeout { operation: APPLY });
                 }
-                let request = self
-                    .connection
-                    .authorized_request(reqwest::Method::POST, url, None);
+                let request =
+                    self.0
+                        .connection
+                        .authorized_request(reqwest::Method::POST, url, None);
                 let response = self
+                    .0
                     .connection
                     .send_workflow_write(APPLY, request, &context, &mut report.write)
                     .await?;
@@ -299,16 +352,16 @@ impl Client {
                         {
                             break Ok(());
                         }
-                        let current = self.folder(folder).await?;
+                        let current = self.get(folder).await?;
                         if before
                             .as_ref()
                             .is_none_or(|original| original.path != current.path)
-                            || !self.folder_selective_configuration(folder).await?.enabled
+                            || !self.selective_configuration(folder).await?.enabled
                         {
                             report.outcome = SelectivePathOutcome::Unconfirmed;
                             return Err(Error::ConfigurationChanged);
                         }
-                        let snapshot = self.observe_selective_child(folder, &scope, name).await?;
+                        let snapshot = self.0.observe_selective_child(folder, &scope, name).await?;
                         let matches = snapshot.selected == desired;
                         report.observed = Some(snapshot);
                         report.outcome = if matches {
@@ -338,48 +391,5 @@ impl Client {
         drop(guard);
         context.phase(OperationPhase::Finished);
         Ok(report)
-    }
-
-    async fn observe_selective_child(
-        &self,
-        folder: &FolderId,
-        parent: &SelectiveBrowseOptions,
-        name: &str,
-    ) -> Result<SelectiveEntry> {
-        let mut tree = self.browse_selective(folder, parent).await?;
-        self.system_status().await?;
-        tree.entries
-            .remove(name)
-            .filter(|entry| entry.name == name)
-            .ok_or(Error::InvalidConfiguration {
-                reason: "the engine index did not return the exact selected path",
-            })
-    }
-
-    fn selection_url(
-        &self,
-        folder: &FolderId,
-        path: &str,
-        action: SelectiveAction,
-    ) -> Result<url::Url> {
-        let selected = if action == SelectiveAction::Select {
-            "true"
-        } else {
-            "false"
-        };
-        let remove = if action == SelectiveAction::RemoveFromAll {
-            "true"
-        } else {
-            "false"
-        };
-        self.connection.management_url(
-            "rest/folder/selector",
-            &[
-                ("folder", folder.as_str()),
-                ("path", path),
-                ("selected", selected),
-                ("removefromall", remove),
-            ],
-        )
     }
 }

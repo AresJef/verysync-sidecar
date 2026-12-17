@@ -469,7 +469,7 @@ pub(in crate::managed) fn open_download_removal(path: &Path) -> io::Result<File>
 pub(in crate::managed) fn remove_download_entry(
     _directory: &File,
     _path: &Path,
-    expected: File,
+    expected: &File,
 ) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         FileDispositionInfoEx, SetFileInformationByHandle, FILE_DISPOSITION_FLAG_DELETE,
@@ -818,7 +818,7 @@ mod preparation {
             if observed_file_stamp(&file)?.identity != expected {
                 return Err(io::Error::other("staged file changed"));
             }
-            remove_download_entry(&self.file, path, file)
+            remove_download_entry(&self.file, path, &file)
         }
         pub(crate) fn remove_child(&self, path: &Path, child: Self) -> io::Result<()> {
             let expected = observed_file_stamp(&child.file)?.identity;
@@ -827,7 +827,7 @@ mod preparation {
             if observed_file_stamp(&file)?.identity != expected {
                 return Err(io::Error::other("directory changed"));
             }
-            remove_download_entry(&self.file, path, file)
+            remove_download_entry(&self.file, path, &file)
         }
     }
 }

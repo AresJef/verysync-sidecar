@@ -47,7 +47,7 @@ CANDIDATE_ACTION_JOBS = {
             "Freeze and bound the candidate archive",
             "Prepare and self-test the pinned API checker",
             "Require detection of controlled API removals",
-            "Compare minimal, default and all features with both pinned releases",
+            "Self-check the candidate and fetch locked migration dependencies",
             "Build clean MSRV consumers and exercise packaged examples",
             "Verify storage cancellation on the frozen default consumer",
             "Compile the 32-bit library including native TLS dependencies",

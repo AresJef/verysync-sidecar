@@ -163,33 +163,6 @@ impl TransportPatch {
         }
         Ok(())
     }
-    pub(crate) fn matches(&self, v: &TransportConfig) -> bool {
-        self.tracker_enabled.is_none_or(|x| x == v.tracker_enabled)
-            && self.udp_enabled.is_none_or(|x| x == v.udp_enabled)
-            && self.udp_port.is_none_or(|x| x == v.udp_port)
-            && self.nat_enabled.is_none_or(|x| x == v.nat_enabled)
-            && self.relays_enabled.is_none_or(|x| x == v.relays_enabled)
-            && self
-                .tcp_punch_enabled
-                .is_none_or(|x| x == v.tcp_punch_enabled)
-            && self
-                .stun_servers
-                .as_ref()
-                .is_none_or(|x| *x == v.stun_servers)
-            && self
-                .custom_relay_addresses
-                .as_ref()
-                .is_none_or(|x| *x == v.custom_relay_addresses)
-            && self
-                .nat_lease_minutes
-                .is_none_or(|x| x == v.nat_lease_minutes)
-            && self
-                .nat_renewal_minutes
-                .is_none_or(|x| x == v.nat_renewal_minutes)
-            && self
-                .nat_timeout_seconds
-                .is_none_or(|x| x == v.nat_timeout_seconds)
-    }
 }
 impl fmt::Debug for TransportPatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -200,14 +173,6 @@ impl fmt::Debug for TransportPatch {
             .field("relay_client", &self.relays_enabled)
             .finish_non_exhaustive()
     }
-}
-/// Configuration receipt; does not assert any selected protocol is connected.
-#[derive(Clone, Debug)]
-pub struct TransportUpdate {
-    /// Actual configuration after one mutation.
-    pub configuration: TransportConfig,
-    /// Whether every explicitly requested field matches readback.
-    pub requested_fields_match: bool,
 }
 /// Current tracker observations, with unknown states and metadata retained.
 #[derive(Clone, Deserialize)]

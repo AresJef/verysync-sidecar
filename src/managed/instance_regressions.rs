@@ -66,9 +66,10 @@ async fn deep_repair_queued_shutdown_never_dispatches_to_the_replacement() -> Te
     let queued_client = first.client().clone();
     let gate = queued_client.test_hold_write_gate().await;
     let exit = first.exit.clone();
-    let mut queued = std::pin::pin!(first.shutdown(Duration::from_secs(45)));
+    let mut queued =
+        std::pin::pin!(first.shutdown(crate::OperationOptions::new(Duration::from_secs(45))));
     pending_once(queued.as_mut()).await;
-    direct.request_shutdown().await?;
+    direct.admin().request_shutdown().await?;
     let old = next_exit(exit).await?;
     assert!(old.tree_stopped && old.state_released && !old.forced && old.code == Some(0));
     assert_eq!(direct.test_shutdown_calls(), 1);
@@ -78,10 +79,16 @@ async fn deep_repair_queued_shutdown_never_dispatches_to_the_replacement() -> Te
     assert_eq!(next.client().instance().device_id, identity);
     assert!(bootstrap::test_persisted_key(next.state_directory())?.header() == key.header());
     drop(gate);
-    assert_eq!(queued.await?, old);
+    assert_eq!(queued.await?.original?, old);
     assert_eq!(queued_client.test_shutdown_calls(), 0);
     next.client().system_status().await?;
-    assert_eq!(next.shutdown(Duration::from_secs(10)).await?.code, Some(0));
+    assert_eq!(
+        next.shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
+            .await?
+            .original?
+            .code,
+        Some(0)
+    );
     assert_eq!(next.client().test_shutdown_calls(), 1);
     println!("owned shutdown evidence: old_pid={old_pid}, new_pid={new_pid}, endpoint_identity_and_api_key_reused=true, stale_posts=0, normal_posts=1, both_exited=true");
     Ok(())
@@ -94,7 +101,10 @@ async fn deep_repair_force_wait_distinguishes_normal_forced_and_missing() -> Tes
     let path = root.path().join("state");
     let settings = settings(baseline()?, &path)?;
     let mut instance = ManagedInstance::start(settings.clone()).await?;
-    let normal = instance.shutdown(Duration::from_secs(10)).await?;
+    let normal = instance
+        .shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
+        .await?
+        .original?;
     let (send, closing) = mpsc::channel();
     drop(closing);
     instance._owner = send;
@@ -164,7 +174,13 @@ async fn deep_repair_stopped_provenance_tracks_the_new_program_and_failed_run() 
     let previous = old.program_info().sha256;
     let sample = b"synthetic stopped-generation sample";
     std::fs::write(state.join("sample.bin"), sample)?;
-    assert_eq!(old.shutdown(Duration::from_secs(10)).await?.code, Some(0));
+    assert_eq!(
+        old.shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
+            .await?
+            .original?
+            .code,
+        Some(0)
+    );
     // The only layout change is our run record. Restore the old layout
     // in this synthetic fixture to verify that the next owner admits it.
     std::fs::remove_file(state.join(crate::managed::state::GENERATION))?;
@@ -172,7 +188,11 @@ async fn deep_repair_stopped_provenance_tracks_the_new_program_and_failed_run() 
     let mut current = ManagedInstance::start(settings(program.clone(), &state)?).await?;
     assert_ne!(current.program_info().sha256, previous);
     assert_eq!(
-        current.shutdown(Duration::from_secs(10)).await?.code,
+        current
+            .shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
+            .await?
+            .original?
+            .code,
         Some(0)
     );
     rejects_stale_owner(&mut old, &fixture.path().join("rejected-previous")).await?;
@@ -207,7 +227,9 @@ async fn deep_repair_stopped_provenance_tracks_the_new_program_and_failed_run() 
     }
     let bad = program.clone().expected_sha256([0; 32]);
     assert!(matches!(
-        ManagedInstance::start(settings(bad, &state)?).await,
+        ManagedInstance::start(settings(bad, &state)?)
+            .await
+            .map_err(Error::from),
         Err(Error::ProgramRejected { .. })
     ));
     rejects_stale_owner(&mut current, &fixture.path().join("rejected-after-failure")).await?;
@@ -238,7 +260,10 @@ async fn deep_repair_cancelled_preparation_never_recertifies_the_previous_owner(
     let path = root.path().join("state");
     let program = baseline()?;
     let mut first = ManagedInstance::start(settings(program.clone(), &path)?).await?;
-    let exit = first.shutdown(Duration::from_secs(10)).await?;
+    let exit = first
+        .shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced);
     let generation_file = path.join(GENERATION);
     let before = std::fs::read(&generation_file)?;
@@ -293,7 +318,7 @@ async fn deep_repair_pipe_is_refused_before_start_and_lease_can_be_reacquired() 
         settings(LocalProgram::new(&pipe)?, &state)?.startup_timeout(Duration::from_secs(4))?;
     let started = Instant::now();
     assert!(matches!(
-        ManagedInstance::start(wrong).await,
+        ManagedInstance::start(wrong).await.map_err(Error::from),
         Err(Error::ProgramRejected {
             reason: "executable must be a regular file"
         })
@@ -303,7 +328,10 @@ async fn deep_repair_pipe_is_refused_before_start_and_lease_can_be_reacquired() 
     assert!(!state.join("setting.dat").exists());
     let mut core = ManagedInstance::start(settings(baseline()?, &state)?).await?;
     core.client().system_status().await?;
-    let exit = core.shutdown(Duration::from_secs(10)).await?;
+    let exit = core
+        .shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
+        .await?
+        .original?;
     assert!(exit.tree_stopped && exit.state_released && exit.code == Some(0));
     println!("executable selection evidence: FIFO rejected before the deadline with no native state, same lease reopened with pinned program, clean exit");
     Ok(())
@@ -333,7 +361,9 @@ async fn deep_repair_macos_state_and_backup_refuse_inherited_read_grants() -> Te
     assert!(before.status.success());
     let denied_state = parent.join("state");
     assert!(matches!(
-        ManagedInstance::start(settings(baseline()?, &denied_state)?).await,
+        ManagedInstance::start(settings(baseline()?, &denied_state)?)
+            .await
+            .map_err(Error::from),
         Err(Error::LocalIo { .. })
     ));
     assert!(!denied_state.join("key.pem").exists());
@@ -342,7 +372,13 @@ async fn deep_repair_macos_state_and_backup_refuse_inherited_read_grants() -> Te
     let mut core = ManagedInstance::start(settings(baseline()?, &state)?).await?;
     let sample = b"synthetic file with a private fingerprint";
     std::fs::write(state.join("sample.bin"), sample)?;
-    assert_eq!(core.shutdown(Duration::from_secs(10)).await?.code, Some(0));
+    assert_eq!(
+        core.shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
+            .await?
+            .original?
+            .code,
+        Some(0)
+    );
     let rejected_backup = parent.join("backup");
     let error = core
         .backup_state(StateBackupOptions::new(&rejected_backup)?)

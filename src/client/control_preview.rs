@@ -402,7 +402,7 @@ impl Client {
     /// Read the targeted resources and show the selected fields without
     /// changing settings. Include each target once. Place a listener change
     /// last because it can interrupt the management address.
-    pub async fn preview_settings_changes(
+    pub async fn preview_settings(
         &self,
         changes: &[SettingsChange<'_>],
     ) -> Result<SettingsPreview> {
@@ -577,7 +577,7 @@ impl Client {
                 }
                 Ok(Snapshot::Folder(selected))
             }
-            Intent::GuiListener { .. } => self.gui_listener().await.map(Snapshot::Gui),
+            Intent::GuiListener { .. } => self.admin().gui_listener().await.map(Snapshot::Gui),
         }
     }
 
@@ -637,7 +637,7 @@ impl Client {
                 Ok(())
             }
             (Intent::GuiListener { patch, body }, Snapshot::Gui(previous)) => {
-                let mut receipt = self.prepare_gui_listener_change(patch)?.receipt;
+                let mut receipt = self.admin().prepare_gui_listener_change(patch)?.receipt;
                 let started = Instant::now();
                 let mut response_status = None;
                 result.mark_attempted();

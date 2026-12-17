@@ -18,139 +18,6 @@ use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 
 impl Client {
-    /// Request a whole-folder receive-only revert or send-only override once.
-    /// Review the folder's role and keep copies of edits before confirming it.
-    /// The engine may change files beyond those listed for verification. The
-    /// report compares only the selected bytes, using the original namespace
-    /// and explicit connections. It does not pause peers or replay recovery.
-    pub async fn recover_folder_and_verify(
-        &self,
-        expected_path: &TargetPath,
-        recovery: FolderRecovery<'_>,
-        options: OperationOptions,
-    ) -> Result<FolderRecoveryReport> {
-        const RECOVER: &str = "request selected native folder recovery";
-        const VERIFY: &str = "verify selected recovered folder files";
-        let (folder, files, mode, route) = match &recovery {
-            FolderRecovery::Revert { folder, files } => {
-                (*folder, *files, "receiveonly", "rest/db/revert")
-            }
-            FolderRecovery::Override { batch, .. } => {
-                self.require_delivery_source(batch)?;
-                (
-                    &batch.folder,
-                    batch.files.as_slice(),
-                    "sendonly",
-                    "rest/db/override",
-                )
-            }
-        };
-        let unique: BTreeSet<_> = files.iter().map(|file| file.components()).collect();
-        if !(1..=1024).contains(&files.len()) || unique.len() != files.len() {
-            return Err(Error::InvalidConfiguration {
-                reason: "recovery requires 1 through 1024 distinct files to verify",
-            });
-        }
-        let context = options.start()?;
-        let url = self
-            .connection
-            .management_url(route, &[("folder", folder.as_str())])?;
-        let mut guard = None;
-        let mut write = Default::default();
-        let mut before = None;
-        let mut selected = None;
-        let attempted = context.dispatch_write(self, &mut guard, RECOVER, async {
-            let generation = self.system_status().await?.start_time.ok_or(Error::InvalidConfiguration {
-                reason: "the selected engine did not report its start time",
-            })?;
-            let config = self.folder(folder).await?;
-            if config.paused {
-                return Err(Error::FolderPaused { id: folder.clone() });
-            }
-            if config.extra.get("type").and_then(serde_json::Value::as_str) != Some(mode)
-                || config.path.style() != expected_path.style()
-                || config.path.to_protocol()? != expected_path.to_protocol()?
-            {
-                return Err(Error::ConfigurationChanged);
-            }
-            let base = self.local_file_manager_base(&config.path).await?;
-            let round = self.recovery_readback(&recovery, &base, &context, context.dispatch_deadline()).await?;
-            let complete = round.completion() == OperationCompletion::Completed;
-            let readable = recovery_readable(&round);
-            before = Some(round);
-            self.require_recovery_scope(folder, &config, &base, &generation).await?;
-            if complete {
-                return Ok(None);
-            }
-            if !readable && !matches!(&recovery, FolderRecovery::Override { verification: DeliveryVerification::BestEffort, .. }) {
-                return Err(Error::InvalidConfiguration { reason: "at least one selected file cannot be verified with the supplied access" });
-            }
-            if let FolderRecovery::Override { batch, .. } = &recovery {
-                let peers = config.extra.get("devices").and_then(serde_json::Value::as_array)
-                    .ok_or(Error::InvalidConfiguration { reason: "the selected authority folder has no observable peer list" })?;
-                if batch.targets.keys().any(|id| !peers.iter().any(|peer| peer["deviceID"].as_str() == Some(id.as_str()))) {
-                    return Err(Error::ConfigurationChanged);
-                }
-                for file in files {
-                    let path = delivery_resource_path(&base, file.components())?;
-                    if !recovery_matches(self.resource_file_state(&path).await?, file) {
-                        return Err(Error::InvalidConfiguration { reason: "an authority file differs from the expected content" });
-                    }
-                }
-                self.require_recovery_scope(folder, &config, &base, &generation).await?;
-            }
-            if Instant::now() >= context.dispatch_deadline() {
-                return Err(Error::Timeout { operation: RECOVER });
-            }
-            selected = Some((generation, config, base));
-            let request = self.connection.authorized_request(Method::POST, url, None);
-            let reply = self.connection.send_workflow_write(RECOVER, request, &context, &mut write).await?;
-            validate_recovery_reply(RECOVER, reply.status, &reply.body)?;
-            Ok(Some(ResponseDiagnostic::new(reply.status, reply.body)))
-        }).await;
-        let original = workflow_write_result(RECOVER, write, attempted);
-        let refused = write.response_complete
-            && matches!(
-                original,
-                Err(Error::Authentication { .. } | Error::AccessDenied { .. })
-            );
-        let mut report = FolderRecoveryReport {
-            write,
-            original,
-            before,
-            current: None,
-            observation_error: None,
-        };
-        if let Some((generation, config, base)) = selected.filter(|_| write.dispatched && !refused)
-        {
-            context.phase(OperationPhase::Verifying);
-            report.observation_error = context
-                .wait(context.deadline, VERIFY, async {
-                    loop {
-                        self.require_recovery_scope(folder, &config, &base, &generation)
-                            .await?;
-                        let round = self
-                            .recovery_readback(&recovery, &base, &context, context.deadline)
-                            .await?;
-                        self.require_recovery_scope(folder, &config, &base, &generation)
-                            .await?;
-                        let stop = round.completion() == OperationCompletion::Completed
-                            || !recovery_readable(&round);
-                        report.current = Some(round);
-                        if stop {
-                            return Ok(());
-                        }
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                    }
-                })
-                .await
-                .err();
-        }
-        drop(guard);
-        context.phase(OperationPhase::Finished);
-        Ok(report)
-    }
-
     async fn require_recovery_scope(
         &self,
         folder: &FolderId,
@@ -158,7 +25,7 @@ impl Client {
         mount: &ResourcePath,
         generation: &str,
     ) -> Result<()> {
-        let now = self.folder(folder).await?;
+        let now = self.folders().get(folder).await?;
         if now.paused
             || now.path != initial.path
             || now.extra.get("type") != initial.extra.get("type")
@@ -195,7 +62,7 @@ impl Client {
                 let mut observed = Vec::with_capacity(files.len());
                 for (file_index, file) in files.iter().enumerate() {
                     let path = delivery_resource_path(base, file.components())?;
-                    let (matches, error) = match self.resource_file_state(&path).await {
+                    let (matches, error) = match self.files().resource_file_state(&path).await {
                         Ok(ResourceFileState::OtherKind) => {
                             (None, Some(Error::ResourceAlreadyExists))
                         }
@@ -213,11 +80,220 @@ impl Client {
         }
     }
 
+    async fn marker_resource(
+        &self,
+        id: &FolderId,
+        expected: &TargetPath,
+        generation: &str,
+    ) -> Result<ResourcePath> {
+        let folder = self.folders().get(id).await?;
+        if folder.path.style() != expected.style()
+            || folder.path.to_protocol()? != expected.to_protocol()?
+        {
+            return Err(Error::ConfigurationChanged);
+        }
+        let marker = folder
+            .extra
+            .get("markerName")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(Error::InvalidConfiguration {
+                reason: "the selected folder did not report its marker name",
+            })?;
+        let base = self.local_file_manager_base(&folder.path).await?;
+        let directory = self.files().resource_info(&base).await?;
+        if !directory.is_dir || directory.mode & (1 << 27) != 0 {
+            return Err(Error::InvalidConfiguration {
+                reason: "the selected folder has no regular directory on its native mount",
+            });
+        }
+        let resource = base.child(marker)?;
+        if self.system_status().await?.start_time.as_deref() != Some(generation) {
+            return Err(Error::ConfigurationChanged);
+        }
+        Ok(resource)
+    }
+
+    async fn marker_directory_present(&self, path: &ResourcePath) -> Result<bool> {
+        match self.files().resource_info(path).await {
+            Ok(info) if info.is_dir && info.mode & (1 << 27) == 0 => Ok(true),
+            Ok(_) => Err(Error::InvalidConfiguration {
+                reason: "a non-directory resource occupies the folder marker path",
+            }),
+            Err(Error::Http { response }) if response.status() == 404 => Ok(false),
+            Err(source) => Err(source),
+        }
+    }
+    async fn request_recovery_action(
+        &self,
+        folder: &FolderId,
+        mode: &'static str,
+        route: &'static str,
+        operation: &'static str,
+    ) -> Result<()> {
+        let _guard = self.connection.mutation_lock.lock().await;
+        self.system_status().await?;
+        let config = self.folders().get(folder).await?;
+        if config.paused {
+            return Err(Error::FolderPaused { id: folder.clone() });
+        }
+        if config.extra.get("type").and_then(serde_json::Value::as_str) != Some(mode) {
+            return Err(Error::InvalidConfiguration {
+                reason: "recovery request requires the corresponding verified folder mode",
+            });
+        }
+        let url = self
+            .connection
+            .management_url(route, &[("folder", folder.as_str())])?;
+        let (status, bytes) = self
+            .connection
+            .request_bytes(operation, reqwest::Method::POST, url, None, true)
+            .await?;
+        validate_recovery_reply(operation, status, &bytes)
+    }
+}
+impl crate::folders::FoldersClient<'_> {
+    /// Request a whole-folder receive-only revert or send-only override once.
+    /// Review the folder's role and keep copies of edits before confirming it.
+    /// The engine may change files beyond those listed for verification. The
+    /// report compares only the selected bytes, using the original namespace
+    /// and explicit connections. It does not pause peers or replay recovery.
+    pub async fn recover_and_verify(
+        self,
+        expected_path: &TargetPath,
+        recovery: FolderRecovery<'_>,
+        options: OperationOptions,
+    ) -> Result<FolderRecoveryReport> {
+        const RECOVER: &str = "request selected native folder recovery";
+        const VERIFY: &str = "verify selected recovered folder files";
+        let (folder, files, mode, route) = match &recovery {
+            FolderRecovery::Revert { folder, files } => {
+                (*folder, *files, "receiveonly", "rest/db/revert")
+            }
+            FolderRecovery::Override { batch, .. } => {
+                self.0.require_delivery_source(batch)?;
+                (
+                    &batch.folder,
+                    batch.files.as_slice(),
+                    "sendonly",
+                    "rest/db/override",
+                )
+            }
+        };
+        let unique: BTreeSet<_> = files.iter().map(|file| file.components()).collect();
+        if !(1..=1024).contains(&files.len()) || unique.len() != files.len() {
+            return Err(Error::InvalidConfiguration {
+                reason: "recovery requires 1 through 1024 distinct files to verify",
+            });
+        }
+        let context = options.start()?;
+        let url = self
+            .0
+            .connection
+            .management_url(route, &[("folder", folder.as_str())])?;
+        let mut guard = None;
+        let mut write = Default::default();
+        let mut before = None;
+        let mut selected = None;
+        let attempted = context.dispatch_write(self.0, &mut guard, RECOVER, async {
+            let generation = self.0.system_status().await?.start_time.ok_or(Error::InvalidConfiguration {
+                reason: "the selected engine did not report its start time",
+            })?;
+            let config = self.get(folder).await?;
+            if config.paused {
+                return Err(Error::FolderPaused { id: folder.clone() });
+            }
+            if config.extra.get("type").and_then(serde_json::Value::as_str) != Some(mode)
+                || config.path.style() != expected_path.style()
+                || config.path.to_protocol()? != expected_path.to_protocol()?
+            {
+                return Err(Error::ConfigurationChanged);
+            }
+            let base = self.0.local_file_manager_base(&config.path).await?;
+            let round = self.0.recovery_readback(&recovery, &base, &context, context.dispatch_deadline()).await?;
+            let complete = round.completion() == OperationCompletion::Completed;
+            let readable = recovery_readable(&round);
+            before = Some(round);
+            self.0.require_recovery_scope(folder, &config, &base, &generation).await?;
+            if complete {
+                return Ok(None);
+            }
+            if !readable && !matches!(&recovery, FolderRecovery::Override { verification: DeliveryVerification::BestEffort, .. }) {
+                return Err(Error::InvalidConfiguration { reason: "at least one selected file cannot be verified with the supplied access" });
+            }
+            if let FolderRecovery::Override { batch, .. } = &recovery {
+                let peers = config.extra.get("devices").and_then(serde_json::Value::as_array)
+                    .ok_or(Error::InvalidConfiguration { reason: "the selected authority folder has no observable peer list" })?;
+                if batch.targets.keys().any(|id| !peers.iter().any(|peer| peer["deviceID"].as_str() == Some(id.as_str()))) {
+                    return Err(Error::ConfigurationChanged);
+                }
+                for file in files {
+                    let path = delivery_resource_path(&base, file.components())?;
+                    if !recovery_matches(self.0.files().resource_file_state(&path).await?, file) {
+                        return Err(Error::InvalidConfiguration { reason: "an authority file differs from the expected content" });
+                    }
+                }
+                self.0.require_recovery_scope(folder, &config, &base, &generation).await?;
+            }
+            if Instant::now() >= context.dispatch_deadline() {
+                return Err(Error::Timeout { operation: RECOVER });
+            }
+            selected = Some((generation, config, base));
+            let request = self.0.connection.authorized_request(Method::POST, url, None);
+            let reply = self.0.connection.send_workflow_write(RECOVER, request, &context, &mut write).await?;
+            validate_recovery_reply(RECOVER, reply.status, &reply.body)?;
+            Ok(Some(ResponseDiagnostic::new(reply.status, reply.body)))
+        }).await;
+        let original = workflow_write_result(RECOVER, write, attempted);
+        let refused = write.response_complete
+            && matches!(
+                original,
+                Err(Error::Authentication { .. } | Error::AccessDenied { .. })
+            );
+        let mut report = FolderRecoveryReport {
+            write,
+            original,
+            before,
+            current: None,
+            observation_error: None,
+        };
+        if let Some((generation, config, base)) = selected.filter(|_| write.dispatched && !refused)
+        {
+            context.phase(OperationPhase::Verifying);
+            report.observation_error = context
+                .wait(context.deadline, VERIFY, async {
+                    loop {
+                        self.0
+                            .require_recovery_scope(folder, &config, &base, &generation)
+                            .await?;
+                        let round = self
+                            .0
+                            .recovery_readback(&recovery, &base, &context, context.deadline)
+                            .await?;
+                        self.0
+                            .require_recovery_scope(folder, &config, &base, &generation)
+                            .await?;
+                        let stop = round.completion() == OperationCompletion::Completed
+                            || !recovery_readable(&round);
+                        report.current = Some(round);
+                        if stop {
+                            return Ok(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                })
+                .await
+                .err();
+        }
+        drop(guard);
+        context.phase(OperationPhase::Finished);
+        Ok(report)
+    }
+
     /// Verify the exact folder path and its native local mount before asking
     /// VerySync to repair a missing marker. An existing marker requires no
     /// write. The report separates the marker directory from folder activity.
-    pub async fn repair_folder_marker_and_verify(
-        &self,
+    pub async fn repair_marker_and_verify(
+        self,
         folder: &FolderId,
         expected_path: &TargetPath,
         options: OperationOptions,
@@ -225,6 +301,7 @@ impl Client {
         const REPAIR: &str = "repair the selected folder marker";
         const CHECK: &str = "check the selected folder marker";
         let url = self
+            .0
             .connection
             .management_url("rest/folder/marker/repair", &[("folder", folder.as_str())])?;
         let context = options.start()?;
@@ -232,40 +309,45 @@ impl Client {
         let mut scope = None;
         let mut guarded = None;
         let mut marker_present = None;
-        let attempt =
-            context
-                .dispatch_write(self, &mut guarded, REPAIR, async {
-                    let generation = self.system_status().await?.start_time.ok_or(
-                        Error::InvalidConfiguration {
-                            reason: "the selected instance did not report its start time",
-                        },
-                    )?;
-                    let coordinate = self
-                        .marker_resource(folder, expected_path, &generation)
-                        .await?;
-                    let present = self.marker_directory_present(&coordinate).await?;
-                    let current = self
-                        .marker_resource(folder, expected_path, &generation)
-                        .await?;
-                    if !same_resource(&coordinate, &current) {
-                        return Err(Error::ConfigurationChanged);
-                    }
-                    scope = Some((generation, coordinate));
-                    if present {
-                        marker_present = Some(true);
-                        return Ok(None);
-                    }
-                    if Instant::now() >= context.dispatch_deadline() {
-                        return Err(Error::Timeout { operation: REPAIR });
-                    }
-                    let request = self.connection.authorized_request(Method::POST, url, None);
-                    let response = self
-                        .connection
-                        .send_workflow_write(REPAIR, request, &context, &mut write)
-                        .await?;
-                    decode_marker_reply(REPAIR, response.status, response.body).map(Some)
-                })
-                .await;
+        let attempt = context
+            .dispatch_write(self.0, &mut guarded, REPAIR, async {
+                let generation = self.0.system_status().await?.start_time.ok_or(
+                    Error::InvalidConfiguration {
+                        reason: "the selected instance did not report its start time",
+                    },
+                )?;
+                let coordinate = self
+                    .0
+                    .marker_resource(folder, expected_path, &generation)
+                    .await?;
+                let present = self.0.marker_directory_present(&coordinate).await?;
+                let current = self
+                    .0
+                    .marker_resource(folder, expected_path, &generation)
+                    .await?;
+                if !same_resource(&coordinate, &current) {
+                    return Err(Error::ConfigurationChanged);
+                }
+                scope = Some((generation, coordinate));
+                if present {
+                    marker_present = Some(true);
+                    return Ok(None);
+                }
+                if Instant::now() >= context.dispatch_deadline() {
+                    return Err(Error::Timeout { operation: REPAIR });
+                }
+                let request = self
+                    .0
+                    .connection
+                    .authorized_request(Method::POST, url, None);
+                let response = self
+                    .0
+                    .connection
+                    .send_workflow_write(REPAIR, request, &context, &mut write)
+                    .await?;
+                decode_marker_reply(REPAIR, response.status, response.body).map(Some)
+            })
+            .await;
         let mut report = MarkerRepairReport {
             write,
             original: workflow_write_result(REPAIR, write, attempt),
@@ -287,13 +369,15 @@ impl Client {
                 let observed = context
                     .wait(context.deadline, CHECK, async {
                         let before = self
+                            .0
                             .marker_resource(folder, expected_path, &generation)
                             .await?;
                         if !same_resource(&coordinate, &before) {
                             return Err(Error::ConfigurationChanged);
                         }
-                        let present = self.marker_directory_present(&coordinate).await?;
+                        let present = self.0.marker_directory_present(&coordinate).await?;
                         let after = self
+                            .0
                             .marker_resource(folder, expected_path, &generation)
                             .await?;
                         if !same_resource(&coordinate, &after) {
@@ -313,8 +397,9 @@ impl Client {
                         context.deadline,
                         "observe the selected folder activity",
                         async {
-                            let status = self.folder_status(folder).await?;
+                            let status = self.status(folder).await?;
                             let current = self
+                                .0
                                 .marker_resource(folder, expected_path, &generation)
                                 .await?;
                             if !same_resource(&coordinate, &current) {
@@ -335,114 +420,49 @@ impl Client {
         Ok(report)
     }
 
-    async fn marker_resource(
-        &self,
-        id: &FolderId,
-        expected: &TargetPath,
-        generation: &str,
-    ) -> Result<ResourcePath> {
-        let folder = self.folder(id).await?;
-        if folder.path.style() != expected.style()
-            || folder.path.to_protocol()? != expected.to_protocol()?
-        {
-            return Err(Error::ConfigurationChanged);
-        }
-        let marker = folder
-            .extra
-            .get("markerName")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(Error::InvalidConfiguration {
-                reason: "the selected folder did not report its marker name",
-            })?;
-        let base = self.local_file_manager_base(&folder.path).await?;
-        let directory = self.resource_info(&base).await?;
-        if !directory.is_dir || directory.mode & (1 << 27) != 0 {
-            return Err(Error::InvalidConfiguration {
-                reason: "the selected folder has no regular directory on its native mount",
-            });
-        }
-        let resource = base.child(marker)?;
-        if self.system_status().await?.start_time.as_deref() != Some(generation) {
-            return Err(Error::ConfigurationChanged);
-        }
-        Ok(resource)
-    }
-
-    async fn marker_directory_present(&self, path: &ResourcePath) -> Result<bool> {
-        match self.resource_info(path).await {
-            Ok(info) if info.is_dir && info.mode & (1 << 27) == 0 => Ok(true),
-            Ok(_) => Err(Error::InvalidConfiguration {
-                reason: "a non-directory resource occupies the folder marker path",
-            }),
-            Err(Error::Http { response }) if response.status() == 404 => Ok(false),
-            Err(source) => Err(source),
-        }
-    }
     /// Request receive-only local-change reversion once. This can overwrite
     /// edits. Unindexed local additions have a separate engine policy; this
     /// is not a filesystem reset. The fixed engine can restore RO-key
     /// deletions before this request. Ok acknowledges
     /// the request, not completion; observe actual files and local changes.
-    pub async fn request_revert_local_changes(&self, folder: &FolderId) -> Result<()> {
-        self.request_recovery_action(
-            folder,
-            "receiveonly",
-            "rest/db/revert",
-            "request receive-only revert",
-        )
-        .await
+    pub async fn request_revert_local_changes(self, folder: &FolderId) -> Result<()> {
+        self.0
+            .request_recovery_action(
+                folder,
+                "receiveonly",
+                "rest/db/revert",
+                "request receive-only revert",
+            )
+            .await
     }
+
     /// Request send-only authority override once. This can replace other peers'
     /// versions with the current local version. Ok is not peer completion.
-    pub async fn request_override_remote_changes(&self, folder: &FolderId) -> Result<()> {
-        self.request_recovery_action(
-            folder,
-            "sendonly",
-            "rest/db/override",
-            "request send-only override",
-        )
-        .await
-    }
-    async fn request_recovery_action(
-        &self,
-        folder: &FolderId,
-        mode: &'static str,
-        route: &'static str,
-        operation: &'static str,
-    ) -> Result<()> {
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let config = self.folder(folder).await?;
-        if config.paused {
-            return Err(Error::FolderPaused { id: folder.clone() });
-        }
-        if config.extra.get("type").and_then(serde_json::Value::as_str) != Some(mode) {
-            return Err(Error::InvalidConfiguration {
-                reason: "recovery request requires the corresponding verified folder mode",
-            });
-        }
-        let url = self
-            .connection
-            .management_url(route, &[("folder", folder.as_str())])?;
-        let (status, bytes) = self
-            .connection
-            .request_bytes(operation, reqwest::Method::POST, url, None, true)
-            .await?;
-        validate_recovery_reply(operation, status, &bytes)
+    pub async fn request_override_remote_changes(self, folder: &FolderId) -> Result<()> {
+        self.0
+            .request_recovery_action(
+                folder,
+                "sendonly",
+                "rest/db/override",
+                "request send-only override",
+            )
+            .await
     }
 
     /// Ask the engine to repair this configured folder's marker. The SDK never
     /// inspects, removes or creates paths itself. Inspect actual folder state
     /// afterward; a reported success is distinct from restored data/identity.
-    pub async fn request_marker_repair(&self, folder: &FolderId) -> Result<MarkerRepairResult> {
+    pub async fn request_marker_repair(self, folder: &FolderId) -> Result<MarkerRepairResult> {
         let operation = "request folder marker repair";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.folder(folder).await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.get(folder).await?;
         let url = self
+            .0
             .connection
             .management_url("rest/folder/marker/repair", &[("folder", folder.as_str())])?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(operation, reqwest::Method::POST, url, None, true)
             .await?;

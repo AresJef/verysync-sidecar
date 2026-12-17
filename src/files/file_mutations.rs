@@ -65,6 +65,7 @@ pub enum ResourceRelocationOutcome {
 /// Initial request and later independently read state for one file relocation.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct ResourceRelocationReport {
     /// Classification from the separately available facts.
     pub outcome: ResourceRelocationOutcome,
@@ -141,6 +142,7 @@ pub enum ResourceRemovalOutcome {
 /// Original deletion reply and separately observed path state.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct ResourceRemovalReport {
     /// Point-in-time effect on the selected resource.
     pub outcome: ResourceRemovalOutcome,

@@ -179,16 +179,11 @@ impl Drop for Cancel {
 }
 
 pub(super) struct CacheLease {
-    file: File,
+    _lock: fs_safe::LockedFile,
     directory: PathBuf,
     index: PathBuf,
     _root_handle: File,
     _directory_handle: File,
-}
-impl Drop for CacheLease {
-    fn drop(&mut self) {
-        let _ = fs_safe::unlock(&self.file);
-    }
 }
 enum Lookup {
     Hit(Box<CachedProgram>),
@@ -343,7 +338,7 @@ fn lookup(
         Err(error) => return Err(error),
     };
     let lease = Arc::new(CacheLease {
-        file,
+        _lock: file,
         directory: marker,
         index,
         _root_handle: root_handle,
@@ -375,7 +370,7 @@ fn lock_slot(
     policy: CachePolicy,
     cancelled: &AtomicBool,
     deadline: Instant,
-) -> Result<File> {
+) -> Result<fs_safe::LockedFile> {
     let file = native::open_private(lock, policy == CachePolicy::Offline).map_err(|e| {
         if policy == CachePolicy::Offline && e.kind() == std::io::ErrorKind::NotFound {
             Error::CacheMiss
@@ -391,7 +386,7 @@ fn lock_slot(
             Err(e) => return Err(io("lock cache preparation", e.into())),
         }
     }
-    Ok(file)
+    Ok(fs_safe::LockedFile::from_locked(file))
 }
 
 fn legacy_hit(

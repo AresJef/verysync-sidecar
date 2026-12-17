@@ -14,125 +14,6 @@ use std::{path::Path, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 impl Client {
-    /// Stream a remote file (or explicitly selected finite range) into a NEW
-    /// absolute local file. Existing files/symlinks are refused by create_new;
-    /// no Content-Disposition filename is used. Partial output is retained on
-    /// failure/cancellation; inspect or remove that exact destination yourself.
-    /// With the fixed engine, a complete download disables directory archiving
-    /// on the streaming request itself. Use the explicit archive methods for
-    /// directories or selections.
-    /// A pending Tokio filesystem write may finish after this future is dropped.
-    pub async fn download_resource(
-        &self,
-        path: &ResourcePath,
-        destination: &Path,
-        range: Option<ResourceByteRange>,
-        options: &ResourceTransferOptions,
-    ) -> Result<ResourceDownload> {
-        options.validate()?;
-        validate_destination(destination)?;
-        let mut url = self.resource_url("rest/f/api/raw", path)?;
-        if range.is_none() {
-            // In v2.33.2 the directory branch validates the archive algorithm
-            // before building an archive. The file branch streams the resolved
-            // object without consulting it, including an empty regular file.
-            url.query_pairs_mut().append_pair("algo", "none");
-        }
-        self.download_resource_url(url, destination, range, None, options)
-            .await
-    }
-
-    /// Ask the engine to archive an explicit directory, then stream the archive
-    /// to a NEW absolute local file. No SDK extraction or filename choice occurs.
-    /// Limits/deadlines and retained partial outputs match download_resource.
-    pub async fn download_resource_archive(
-        &self,
-        path: &ResourcePath,
-        format: ResourceArchiveFormat,
-        destination: &Path,
-        options: &ResourceTransferOptions,
-    ) -> Result<ResourceDownload> {
-        options.validate()?;
-        validate_destination(destination)?;
-        let mut url = self.resource_url("rest/f/api/raw", path)?;
-        url.query_pairs_mut().append_pair("algo", format.name());
-        within(options.deadline, "download resource archive", async {
-            if !self.resource_info(path).await?.is_dir {
-                return Err(rejected("archive input must be a directory"));
-            }
-            self.download_resource_url(url, destination, None, Some(format), options)
-                .await
-        })
-        .await
-    }
-
-    /// Archive 1..=1024 relative resources within one explicit base directory.
-    /// All paths use the target syntax. Each volume-relative resource URI is
-    /// escaped before the comma-separated selection is encoded as a query value;
-    /// literal comma, percent, Unicode and Unix control filenames stay data.
-    /// No local path is constructed from returned archive entry names.
-    pub async fn download_selected_resources(
-        &self,
-        base: &ResourcePath,
-        selected: &[TargetPath],
-        format: ResourceArchiveFormat,
-        destination: &Path,
-        options: &ResourceTransferOptions,
-    ) -> Result<ResourceDownload> {
-        options.validate()?;
-        validate_destination(destination)?;
-        if selected.is_empty() || selected.len() > 1024 {
-            return Err(rejected(
-                "archive selection must contain 1 to 1024 resources",
-            ));
-        }
-        let root = ResourcePath::root(base.volume.clone(), base.style);
-        let mut url = self.resource_url("rest/f/api/raw", &root)?;
-        let root_prefix = url.path().to_owned();
-        let mut names = Vec::with_capacity(selected.len());
-        let mut selected_bytes = 0usize;
-        for selected_path in selected {
-            if selected_path.to_protocol()?.len() > 64 * 1024 {
-                return Err(rejected("selected path exceeds the selection byte bound"));
-            }
-            let relative = ResourcePath::relative(base.volume.clone(), selected_path)?;
-            if relative.style != base.style {
-                return Err(rejected("archive selection syntax differs from its base"));
-            }
-            let mut full = base.clone();
-            for part in relative.components {
-                full = full.child(part)?;
-            }
-            let encoded = self.resource_url("rest/f/api/raw", &full)?;
-            let name = encoded
-                .path()
-                .strip_prefix(&root_prefix)
-                .ok_or_else(|| rejected("selected URI escaped its volume root"))?
-                .to_owned();
-            selected_bytes = selected_bytes.saturating_add(name.len() + 1);
-            if selected_bytes > 64 * 1024 {
-                return Err(rejected("encoded archive selection exceeds the URL bound"));
-            }
-            if names.contains(&name) {
-                return Err(rejected("archive selection contains a duplicate"));
-            }
-            names.push(name);
-        }
-        // The fixed native endpoint resolves files from the VOLUME root. It
-        // does not interpret the selection relative to the requested base URL.
-        url.query_pairs_mut()
-            .append_pair("files", &names.join(","))
-            .append_pair("algo", format.name());
-        within(options.deadline, "download selected resources", async {
-            if !self.resource_info(base).await?.is_dir {
-                return Err(rejected("archive selection base must be a directory"));
-            }
-            self.download_resource_url(url, destination, None, Some(format), options)
-                .await
-        })
-        .await
-    }
-
     async fn download_resource_url(
         &self,
         url: url::Url,
@@ -292,6 +173,155 @@ impl Client {
         .await
     }
 
+    async fn read_upload_target(&self, path: &ResourcePath) -> Result<ObservedUploadTarget> {
+        let algorithm = ResourceChecksum::Sha256;
+        let (info, status, body) = match self.read_resource_metadata(path, Some(algorithm)).await {
+            Ok(response) => response,
+            Err(Error::Http { response }) if response.status() == 404 => {
+                return Ok(ObservedUploadTarget::Absent)
+            }
+            Err(source) => return Err(source),
+        };
+        if info.is_dir {
+            return Ok(ObservedUploadTarget::Directory);
+        }
+        let sha256 = info
+            .checksums
+            .get(algorithm.name())
+            .and_then(|value| decode_sha256(value))
+            .ok_or(Error::InvalidResponse {
+                operation: "read the destination SHA-256",
+                response: ResponseDiagnostic::new(status, body),
+            })?;
+        Ok(ObservedUploadTarget::File(ResourceUpload {
+            bytes: info.size,
+            sha256,
+        }))
+    }
+}
+impl crate::files::FilesClient<'_> {
+    /// Stream a remote file (or explicitly selected finite range) into a NEW
+    /// absolute local file. Existing files/symlinks are refused by create_new;
+    /// no Content-Disposition filename is used. Partial output is retained on
+    /// failure/cancellation; inspect or remove that exact destination yourself.
+    /// With the fixed engine, a complete download disables directory archiving
+    /// on the streaming request itself. Use the explicit archive methods for
+    /// directories or selections.
+    /// A pending Tokio filesystem write may finish after this future is dropped.
+    pub async fn download_resource(
+        self,
+        path: &ResourcePath,
+        destination: &Path,
+        range: Option<ResourceByteRange>,
+        options: &ResourceTransferOptions,
+    ) -> Result<ResourceDownload> {
+        options.validate()?;
+        validate_destination(destination)?;
+        let mut url = self.0.resource_url("rest/f/api/raw", path)?;
+        if range.is_none() {
+            // In v2.33.2 the directory branch validates the archive algorithm
+            // before building an archive. The file branch streams the resolved
+            // object without consulting it, including an empty regular file.
+            url.query_pairs_mut().append_pair("algo", "none");
+        }
+        self.0
+            .download_resource_url(url, destination, range, None, options)
+            .await
+    }
+
+    /// Ask the engine to archive an explicit directory, then stream the archive
+    /// to a NEW absolute local file. No SDK extraction or filename choice occurs.
+    /// Limits/deadlines and retained partial outputs match download_resource.
+    pub async fn download_resource_archive(
+        self,
+        path: &ResourcePath,
+        format: ResourceArchiveFormat,
+        destination: &Path,
+        options: &ResourceTransferOptions,
+    ) -> Result<ResourceDownload> {
+        options.validate()?;
+        validate_destination(destination)?;
+        let mut url = self.0.resource_url("rest/f/api/raw", path)?;
+        url.query_pairs_mut().append_pair("algo", format.name());
+        within(options.deadline, "download resource archive", async {
+            if !self.resource_info(path).await?.is_dir {
+                return Err(rejected("archive input must be a directory"));
+            }
+            self.0
+                .download_resource_url(url, destination, None, Some(format), options)
+                .await
+        })
+        .await
+    }
+
+    /// Archive 1..=1024 relative resources within one explicit base directory.
+    /// All paths use the target syntax. Each volume-relative resource URI is
+    /// escaped before the comma-separated selection is encoded as a query value;
+    /// literal comma, percent, Unicode and Unix control filenames stay data.
+    /// No local path is constructed from returned archive entry names.
+    pub async fn download_selected_resources(
+        self,
+        base: &ResourcePath,
+        selected: &[TargetPath],
+        format: ResourceArchiveFormat,
+        destination: &Path,
+        options: &ResourceTransferOptions,
+    ) -> Result<ResourceDownload> {
+        options.validate()?;
+        validate_destination(destination)?;
+        if selected.is_empty() || selected.len() > 1024 {
+            return Err(rejected(
+                "archive selection must contain 1 to 1024 resources",
+            ));
+        }
+        let root = ResourcePath::root(base.volume.clone(), base.style);
+        let mut url = self.0.resource_url("rest/f/api/raw", &root)?;
+        let root_prefix = url.path().to_owned();
+        let mut names = Vec::with_capacity(selected.len());
+        let mut selected_bytes = 0usize;
+        for selected_path in selected {
+            if selected_path.to_protocol()?.len() > 64 * 1024 {
+                return Err(rejected("selected path exceeds the selection byte bound"));
+            }
+            let relative = ResourcePath::relative(base.volume.clone(), selected_path)?;
+            if relative.style != base.style {
+                return Err(rejected("archive selection syntax differs from its base"));
+            }
+            let mut full = base.clone();
+            for part in relative.components {
+                full = full.child(part)?;
+            }
+            let encoded = self.0.resource_url("rest/f/api/raw", &full)?;
+            let name = encoded
+                .path()
+                .strip_prefix(&root_prefix)
+                .ok_or_else(|| rejected("selected URI escaped its volume root"))?
+                .to_owned();
+            selected_bytes = selected_bytes.saturating_add(name.len() + 1);
+            if selected_bytes > 64 * 1024 {
+                return Err(rejected("encoded archive selection exceeds the URL bound"));
+            }
+            if names.contains(&name) {
+                return Err(rejected("archive selection contains a duplicate"));
+            }
+            names.push(name);
+        }
+        // The fixed native endpoint resolves files from the VOLUME root. It
+        // does not interpret the selection relative to the requested base URL.
+        url.query_pairs_mut()
+            .append_pair("files", &names.join(","))
+            .append_pair("algo", format.name());
+        within(options.deadline, "download selected resources", async {
+            if !self.resource_info(base).await?.is_dir {
+                return Err(rejected("archive selection base must be a directory"));
+            }
+            self.0
+                .download_resource_url(url, destination, None, Some(format), options)
+                .await
+        })
+        .await
+    }
+
     /// Stream a regular, non-symlink local file once. Hash the complete input
     /// before POST, then verify the remote SHA-256 after the known acknowledgement.
     /// Keep the input immutable throughout. No automatic retry/cleanup occurs;
@@ -299,7 +329,7 @@ impl Client {
     /// RejectExisting delegates conflict refusal to the kernel, without claiming
     /// an atomic transaction against other writers. Local input is never changed.
     pub async fn upload_resource(
-        &self,
+        self,
         path: &ResourcePath,
         source: &Path,
         conflict: ResourceUploadConflict,
@@ -312,7 +342,7 @@ impl Client {
         if path.components.is_empty() {
             return Err(rejected("an upload must name a file within its volume"));
         }
-        let mut url = self.resource_url("rest/f/api/resources", path)?;
+        let mut url = self.0.resource_url("rest/f/api/resources", path)?;
         url.query_pairs_mut().append_pair(
             "override",
             match conflict {
@@ -325,22 +355,24 @@ impl Client {
         // The outer deadline also covers input hashing and post-upload checksum.
         // It does not imply rollback or that the server stopped writing on cancel.
         within(options.deadline, operation, async {
-            let _guard = self.connection.mutation_lock.lock().await;
-            self.system_status().await?;
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
             let input = prepare_upload(source, options.max_bytes).await?;
             let total = input.bytes;
             let sha256 = input.sha256;
             let request = self
+                .0
                 .connection
                 .http
                 .post(url)
-                .header("X-API-Key", self.connection.key.header())
+                .header("X-API-Key", self.0.connection.key.header())
                 .header("Content-Type", "application/octet-stream")
                 .header("Content-Length", total)
                 .timeout(options.deadline)
                 .body(input.stream());
             attempted = true;
             let (status, body) = self
+                .0
                 .connection
                 .request_prepared(operation, request, true)
                 .await?;
@@ -388,7 +420,7 @@ impl Client {
     /// other writers to this destination. Readback proves the observed bytes,
     /// including when the original acknowledgement remains unknown.
     pub async fn upload_file_and_verify(
-        &self,
+        self,
         path: &ResourcePath,
         source: &Path,
         conflict: ResourceUploadConflict,
@@ -401,12 +433,12 @@ impl Client {
         if !source.is_absolute() || path.components.is_empty() || max_bytes == 0 {
             return Err(rejected("a verified upload requires an absolute local file, a destination filename and a positive byte bound"));
         }
-        if self.instance().version.version != crate::BASELINE_ENGINE_VERSION {
+        if self.0.instance().version.version != crate::BASELINE_ENGINE_VERSION {
             return Err(rejected(
                 "the selected engine version has no verified upload contract",
             ));
         }
-        let mut url = self.resource_url("rest/f/api/resources", path)?;
+        let mut url = self.0.resource_url("rest/f/api/resources", path)?;
         url.query_pairs_mut().append_pair(
             "override",
             if conflict == ResourceUploadConflict::Replace {
@@ -429,14 +461,14 @@ impl Client {
         let attempt = context
             .wait(deadline, UPLOAD, async {
                 context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
+                guard = Some(self.0.connection.mutation_lock.lock().await);
                 let input = prepare_upload(source, max_bytes).await?;
                 let expected = ResourceUpload {
                     bytes: input.bytes,
                     sha256: input.sha256,
                 };
                 report.input = Some(expected.clone());
-                match self.read_upload_target(path).await? {
+                match self.0.read_upload_target(path).await? {
                     ObservedUploadTarget::Absent => {}
                     _ if conflict == ResourceUploadConflict::RejectExisting => {
                         return Err(Error::ResourceAlreadyExists)
@@ -450,12 +482,13 @@ impl Client {
                     }
                     ObservedUploadTarget::File(_) => {}
                 }
-                self.system_status().await?;
+                self.0.system_status().await?;
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining < Duration::from_millis(1) {
                     return Err(Error::Timeout { operation: UPLOAD });
                 }
                 let request = self
+                    .0
                     .connection
                     .authorized_request(reqwest::Method::POST, url, None)
                     .header("Content-Type", "application/octet-stream")
@@ -463,6 +496,7 @@ impl Client {
                     .timeout(remaining)
                     .body(input.stream());
                 let response = self
+                    .0
                     .connection
                     .send_workflow_write(UPLOAD, request, &context, &mut report.write)
                     .await?;
@@ -499,7 +533,7 @@ impl Client {
             } else if report.write.dispatched {
                 context.phase(OperationPhase::Verifying);
                 match context
-                    .wait(context.deadline, CHECK, self.read_upload_target(path))
+                    .wait(context.deadline, CHECK, self.0.read_upload_target(path))
                     .await
                 {
                     Ok(ObservedUploadTarget::Absent) => report.outcome = Outcome::CurrentAbsent,
@@ -526,32 +560,6 @@ impl Client {
         drop(guard);
         context.phase(OperationPhase::Finished);
         Ok(report)
-    }
-
-    async fn read_upload_target(&self, path: &ResourcePath) -> Result<ObservedUploadTarget> {
-        let algorithm = ResourceChecksum::Sha256;
-        let (info, status, body) = match self.read_resource_metadata(path, Some(algorithm)).await {
-            Ok(response) => response,
-            Err(Error::Http { response }) if response.status() == 404 => {
-                return Ok(ObservedUploadTarget::Absent)
-            }
-            Err(source) => return Err(source),
-        };
-        if info.is_dir {
-            return Ok(ObservedUploadTarget::Directory);
-        }
-        let sha256 = info
-            .checksums
-            .get(algorithm.name())
-            .and_then(|value| decode_sha256(value))
-            .ok_or(Error::InvalidResponse {
-                operation: "read the destination SHA-256",
-                response: ResponseDiagnostic::new(status, body),
-            })?;
-        Ok(ObservedUploadTarget::File(ResourceUpload {
-            bytes: info.size,
-            sha256,
-        }))
     }
 }
 

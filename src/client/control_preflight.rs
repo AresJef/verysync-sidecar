@@ -12,17 +12,6 @@ impl Client {
         self.identity_preflight(Capability::Connection, reads).await
     }
 
-    /// Validate Local Sync endpoints without creating a job or contacting either endpoint.
-    /// Selected reads check the management identity only.
-    pub async fn preflight_local_sync_job(
-        &self,
-        options: &crate::CreateLocalSyncJob,
-        reads: PreflightReads,
-    ) -> Result<OperationPreflightReport> {
-        self.local_sync_creation_body(options)?;
-        Ok(self.identity_preflight(Capability::LocalSync, reads).await)
-    }
-
     async fn identity_preflight(
         &self,
         capability: Capability,
@@ -49,6 +38,37 @@ impl Client {
         report
     }
 
+    fn preflight_report(&self, capability: Capability) -> OperationPreflightReport {
+        OperationPreflightReport::new(
+            capability,
+            self.instance(),
+            self.connection.endpoint_kind,
+            self.connection.base.scheme() == "https",
+        )
+    }
+
+    async fn preflight_identity(&self) -> Result<()> {
+        let observed = self.observe_control_identity().await?;
+        compare_preflight_platform(observed.engine_version(), &self.instance().version)
+    }
+}
+impl crate::sync::LocalSyncClient<'_> {
+    /// Validate Local Sync endpoints without creating a job or contacting either endpoint.
+    /// Selected reads check the management identity only.
+    pub async fn preflight_job(
+        self,
+        options: &crate::CreateLocalSyncJob,
+        reads: PreflightReads,
+    ) -> Result<OperationPreflightReport> {
+        self.0.local_sync_creation_body(options)?;
+        Ok(self
+            .0
+            .identity_preflight(Capability::LocalSync, reads)
+            .await)
+    }
+}
+
+impl crate::admin::AdminClient<'_> {
     /// Inspect listener-change prerequisites without preparing or sending a PATCH.
     ///
     /// With selected reads, the existing connection checks version and device,
@@ -56,13 +76,13 @@ impl Client {
     /// again. A successful read establishes current read access. The permission
     /// to change the listener, TLS configuration and ability to bind a new
     /// address remain untested.
-    pub async fn preflight_gui_listener(&self, reads: PreflightReads) -> OperationPreflightReport {
-        let mut report = self.preflight_report(Capability::GuiListener);
+    pub async fn preflight_gui_listener(self, reads: PreflightReads) -> OperationPreflightReport {
+        let mut report = self.0.preflight_report(Capability::GuiListener);
         if reads == PreflightReads::SelectedOperation {
-            report.observation = Some(match self.preflight_identity().await {
+            report.observation = Some(match self.0.preflight_identity().await {
                 Ok(()) => {
                     let read = self.gui_listener().await.map(|_| ());
-                    match self.preflight_identity().await {
+                    match self.0.preflight_identity().await {
                         Ok(()) => PreflightObservation::from_read(read, true, false),
                         Err(error) => PreflightObservation::from_read(Err(error), false, false),
                     }
@@ -72,7 +92,9 @@ impl Client {
         }
         report
     }
+}
 
+impl crate::managed::UpgradesClient<'_> {
     /// Inspect exactly one upgrade path without triggering an upgrade.
     ///
     /// For a fixed catalog or URL path, selected reads confirm the management
@@ -81,13 +103,14 @@ impl Client {
     /// check, which may contact the engine's configured release feed.
     /// Installation permission, the requested archive's contents, and whether
     /// an upgrade succeeds remain separate checks.
+    /// **Compatibility only.** The v2.33.2 hardcoded feed can serve plaintext HTTP assets and lacks Windows ARM64 packages. No automatic fallback.
     pub async fn preflight_upgrade(
-        &self,
+        self,
         source: UpgradePreflightSource<'_>,
         reads: PreflightReads,
     ) -> Result<OperationPreflightReport> {
-        let mut report = self.preflight_report(Capability::EngineDownloadUpgrade);
-        let version = &self.instance().version;
+        let mut report = self.0.preflight_report(Capability::EngineDownloadUpgrade);
+        let version = &self.0.instance().version;
         let mut source_evidence = match source {
             UpgradePreflightSource::ServerProvider => UpgradeSourceEvidence::ServerProvider {
                 recorded_windows_arm64_gap: version.version == BASELINE_ENGINE_VERSION
@@ -116,14 +139,14 @@ impl Client {
             UpgradePreflightSource::ExplicitUrl => UpgradeSourceEvidence::ExplicitUrlUninspected,
         };
         if reads == PreflightReads::SelectedOperation {
-            report.observation = Some(match self.preflight_identity().await {
+            report.observation = Some(match self.0.preflight_identity().await {
                 Ok(()) => {
                     if let UpgradeSourceEvidence::ServerProvider {
                         observed_release, ..
                     } = &mut source_evidence
                     {
-                        let read = self.check_kernel_upgrade().await;
-                        match self.preflight_identity().await {
+                        let read = self.0.check_kernel_upgrade_inner(None).await;
+                        match self.0.preflight_identity().await {
                             Ok(()) => {
                                 let read = read.map(|metadata| *observed_release = Some(metadata));
                                 PreflightObservation::from_read(read, true, false)
@@ -139,20 +162,6 @@ impl Client {
         }
         report.upgrade_source = Some(source_evidence);
         Ok(report)
-    }
-
-    fn preflight_report(&self, capability: Capability) -> OperationPreflightReport {
-        OperationPreflightReport::new(
-            capability,
-            self.instance(),
-            self.connection.endpoint_kind,
-            self.connection.base.scheme() == "https",
-        )
-    }
-
-    async fn preflight_identity(&self) -> Result<()> {
-        let observed = self.observe_control_identity().await?;
-        compare_preflight_platform(observed.engine_version(), &self.instance().version)
     }
 }
 

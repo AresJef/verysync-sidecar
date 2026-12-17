@@ -2,7 +2,7 @@
 
 use super::{
     maintenance_control::{core_log_level_body, verify_empty_maintenance_reply},
-    workflow_write_result, Client,
+    workflow_write_result,
 };
 use crate::{
     CoreErrorLog, CoreLogChange, CoreLogChangeReport, CoreLogLevels, CoreLogObservation, Error,
@@ -12,12 +12,12 @@ use reqwest::Method;
 use std::collections::BTreeMap;
 use tokio::time::Instant;
 
-impl Client {
+impl crate::admin::AdminClient<'_> {
     /// Record one correlated error, clear observed errors or change selected
     /// runtime levels. Check the original reply and separate native readback.
     /// This does not log on the controller, retry writes or preserve removed logs.
     pub async fn change_core_logging_and_verify(
-        &self,
+        self,
         change: CoreLogChange<'_>,
         options: OperationOptions,
     ) -> Result<CoreLogChangeReport> {
@@ -52,7 +52,7 @@ impl Client {
                 Some(serde_json::json!(core_log_level_body(levels)?)),
             ),
         };
-        let url = self.connection.management_url(route, &[])?;
+        let url = self.0.connection.management_url(route, &[])?;
         let context = options.start()?;
         let mut guard = None;
         let mut write = Default::default();
@@ -60,9 +60,9 @@ impl Client {
         let mut original_errors = None;
         let mut unchanged = None;
         let result = context
-            .dispatch_write(self, &mut guard, CHANGE, async {
+            .dispatch_write(self.0, &mut guard, CHANGE, async {
                 let generation =
-                    self.system_status().await?.start_time.ok_or_else(|| {
+                    self.0.system_status().await?.start_time.ok_or_else(|| {
                         invalid("the selected engine did not report its start time")
                     })?;
                 match change {
@@ -103,7 +103,7 @@ impl Client {
                         }
                     }
                 }
-                self.require_configuration_generation(&generation).await?;
+                self.0.require_configuration_generation(&generation).await?;
                 if unchanged.is_some() {
                     return Ok(None);
                 }
@@ -111,9 +111,10 @@ impl Client {
                     return Err(Error::Timeout { operation: CHANGE });
                 }
                 chosen = Some(generation);
-                let request = self
-                    .connection
-                    .authorized_request(Method::POST, url, body.as_ref());
+                let request =
+                    self.0
+                        .connection
+                        .authorized_request(Method::POST, url, body.as_ref());
                 let request = if let Some(text) = text {
                     request
                         .header("Content-Type", "text/plain; charset=utf-8")
@@ -122,6 +123,7 @@ impl Client {
                     request
                 };
                 let reply = self
+                    .0
                     .connection
                     .send_workflow_write(CHANGE, request, &context, &mut write)
                     .await?;
@@ -144,7 +146,7 @@ impl Client {
         if let Some(generation) = chosen.filter(|_| write.dispatched && !refused) {
             let verified = context
                 .verify_write(READ, async {
-                    self.require_configuration_generation(&generation).await?;
+                    self.0.require_configuration_generation(&generation).await?;
                     let observation = match change {
                         CoreLogChange::Record { .. } => {
                             let log = self.core_errors().await?;
@@ -166,7 +168,7 @@ impl Client {
                             level_observation(levels, self.core_log_levels().await?)
                         }
                     };
-                    self.require_configuration_generation(&generation).await?;
+                    self.0.require_configuration_generation(&generation).await?;
                     Ok(observation)
                 })
                 .await;

@@ -31,15 +31,15 @@ pub(super) enum CopyRole {
     Restore,
 }
 
-pub(super) fn register(directory: &Path, role: CopyRole) -> Result<File> {
+pub(super) fn register(directory: &Path, role: CopyRole) -> Result<fs_safe::LockedFile> {
     let result = (|| {
         let marker = match role {
             CopyRole::Snapshot => COPY_OWNER,
             CopyRole::Restore => state::LEASE,
         };
-        let mut lease = native::create_private(&directory.join(marker))?;
-        fs_safe::try_lock_exclusive(&lease)?;
-        lease.write_all(match role {
+        let lease = native::create_private(&directory.join(marker))?;
+        let lease = fs_safe::LockedFile::exclusive(lease)?;
+        (&*lease).write_all(match role {
             CopyRole::Snapshot => SNAPSHOT,
             CopyRole::Restore => RESTORE,
         })?;
@@ -49,7 +49,7 @@ pub(super) fn register(directory: &Path, role: CopyRole) -> Result<File> {
     result.map_err(|error| io_error("seal the private state-copy registration", error))
 }
 
-pub(super) fn borrow_snapshot(directory: &Path) -> Result<Option<File>> {
+pub(super) fn borrow_snapshot(directory: &Path) -> Result<Option<fs_safe::LockedFile>> {
     require_unreserved(directory)?;
     let lease = match native::open_private(&directory.join(COPY_OWNER), true) {
         Ok(lease) => lease,
@@ -59,7 +59,7 @@ pub(super) fn borrow_snapshot(directory: &Path) -> Result<Option<File>> {
         }
         Err(error) => return Err(io_error("open the private snapshot registration", error)),
     };
-    fs_safe::try_lock_shared(&lease)
+    let lease = fs_safe::LockedFile::shared(lease)
         .map_err(|error| io_error("borrow the private snapshot", error.into()))?;
     require_unreserved(directory)?;
     if read_role(&lease)
@@ -214,9 +214,10 @@ impl super::StateBackup {
             let destination_lease =
                 native::open_existing_private_writable(&restored.join(state::LEASE))
                     .map_err(|error| io_error("open the restored state for verification", error))?;
-            fs_safe::try_lock_exclusive(&destination_lease).map_err(|error| {
-                io_error("lock the restored state for verification", error.into())
-            })?;
+            let _destination_lease =
+                fs_safe::LockedFile::exclusive(destination_lease).map_err(|error| {
+                    io_error("lock the restored state for verification", error.into())
+                })?;
             let (file_count, logical_bytes) = verify_tree(&restored, &manifest, control)?;
             if super::identity(&restored)? != manifest.device {
                 return Err(rejected("the independently read restored identity differs"));
@@ -352,14 +353,15 @@ fn observe_entry(directory: PathBuf, control: &Control) -> StateCopyEntry {
         Ok(lease) => lease,
         Err(_) => return entry,
     };
-    if let Some(file) = &lease {
-        if let Err(error) = fs_safe::try_lock_exclusive(file) {
+    let lease = match lease.map(fs_safe::LockedFile::exclusive).transpose() {
+        Ok(lease) => lease,
+        Err(error) => {
             if matches!(error, std::fs::TryLockError::WouldBlock) {
                 entry.kind = StateCopyKind::Active;
             }
             return entry;
         }
-    }
+    };
     let role = lease
         .as_ref()
         .and_then(|file| read_role(file).ok().flatten());

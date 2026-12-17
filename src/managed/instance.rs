@@ -58,6 +58,11 @@ impl fmt::Display for ManagedStartError {
     }
 }
 
+impl From<ManagedStartError> for Error {
+    fn from(error: ManagedStartError) -> Self {
+        error.source
+    }
+}
 impl std::error::Error for ManagedStartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.source)
@@ -129,6 +134,8 @@ pub struct ManagedInstance {
     pub(super) shutdown_admission: Arc<super::ShutdownAdmission>,
     pub(super) state_ready_for_backup: bool,
     pub(super) generation: super::state::Generation,
+    pub(super) pending_startup: Arc<Mutex<Option<bootstrap::PendingStartAttempt>>>,
+    pub(super) cli_program: Arc<Mutex<Option<bootstrap::CliProgram>>>,
 }
 
 struct ReadyContext {
@@ -164,17 +171,9 @@ impl ManagedInstance {
     /// future does not synchronously wait for process exit. An immediate explicit
     /// retry can return [`Error::ManagedStateInUse`] while cleanup owns the lease.
     /// Dropping a Tokio task's JoinHandle alone does not cancel that task.
-    pub async fn start(options: ManagedOptions) -> Result<Self> {
-        Self::start_bound(options, None, None).await
-    }
-
-    /// Start the same owned program, with typed creation evidence if readiness fails.
-    ///
     /// On failure, normal ownership cleanup still applies. The error does not
     /// establish that the old process has exited or its state lease was released.
-    pub async fn start_detailed(
-        options: ManagedOptions,
-    ) -> std::result::Result<Self, ManagedStartError> {
+    pub async fn start(options: ManagedOptions) -> std::result::Result<Self, ManagedStartError> {
         let tracking = Arc::new(StartupTracking::default());
         Self::start_tracked(options, None, None, tracking.clone())
             .await
@@ -284,6 +283,8 @@ impl ManagedInstance {
                 log_health: context.log_health,
                 state_ready_for_backup: true,
                 generation: context.generation,
+                pending_startup: Arc::default(),
+                cli_program: Arc::default(),
             })
         };
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), startup)
@@ -292,22 +293,28 @@ impl ManagedInstance {
                 operation: "start managed instance",
             })?
     }
+    /// Apply one preference change and adopt a verified replacement connection
+    /// after GUI reload. The write workflow owns the mutation lock.
+    pub async fn change_preferences(
+        &mut self,
+        change: crate::PreferenceChange<'_>,
+        options: crate::OperationOptions,
+    ) -> Result<crate::PreferenceReport> {
+        let report = self
+            .client
+            .admin()
+            .change_preferences(change, options)
+            .await?;
+        if let Some(fresh) = &report.client {
+            self.client = fresh.clone();
+        }
+        Ok(report)
+    }
 
     /// Borrow management access; cloning the Client never takes ownership.
     pub fn client(&self) -> &Client {
         &self.client
     }
-    /// Update GUI preferences once and adopt the same-key connection after reload.
-    pub async fn update_gui_preferences(
-        &mut self,
-        patch: &crate::GuiPreferencesPatch,
-        timeout: Duration,
-    ) -> Result<crate::GuiPreferencesUpdate> {
-        let update = self.client.update_gui_preferences(patch, timeout).await?;
-        self.client = update.client.clone();
-        Ok(update)
-    }
-
     /// Select a native GUI authentication mode once and adopt the API-key
     /// connection after GUI reload. Actual LDAP login is verified separately.
     pub async fn set_gui_auth_mode(
@@ -315,7 +322,7 @@ impl ManagedInstance {
         mode: &crate::GuiAuthMode,
         timeout: Duration,
     ) -> Result<crate::GuiAuthModeUpdate> {
-        let update = self.client.set_gui_auth_mode(mode, timeout).await?;
+        let update = self.client.admin().set_gui_auth_mode(mode, timeout).await?;
         self.client = update.client.clone();
         Ok(update)
     }
@@ -330,6 +337,7 @@ impl ManagedInstance {
     ) -> Result<crate::GuiCredentialUpdate> {
         let update = self
             .client
+            .admin()
             .set_local_gui_credentials(credentials, timeout)
             .await?;
         self.client = update.client.clone();
@@ -346,7 +354,7 @@ impl ManagedInstance {
         key: ApiKey,
         timeout: Duration,
     ) -> Result<crate::ApiKeyRotation> {
-        let rotation = self.client.rotate_api_key(key, timeout).await?;
+        let rotation = self.client.admin().rotate_api_key(key, timeout).await?;
         self.client = rotation.client.clone();
         Ok(rotation)
     }
@@ -355,7 +363,7 @@ impl ManagedInstance {
     /// authentication leaves the owner and its original connection intact.
     /// Performs no key change, restart or process termination.
     pub async fn reconnect_with_api_key(&mut self, key: ApiKey) -> Result<()> {
-        let client = self.client.reconnect_with_api_key(key).await?;
+        let client = self.client.admin().reconnect_with_api_key(key).await?;
         self.client = client;
         Ok(())
     }
@@ -523,6 +531,12 @@ fn owner_thread(
     {
         return;
     }
+    if let Some(origin) = &origin {
+        if let Err(error) = origin.mark_spawning() {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    }
     let spawned = spawn_core(
         &prepared.binary,
         &state,
@@ -534,6 +548,10 @@ fn owner_thread(
     let (mut process, mut capture) = match spawned {
         Ok(pair) => pair,
         Err(error) => {
+            // No child was returned. Never certify a normal exit.
+            let _ = prepared
+                .lease
+                .record_stop(prepared.generation, prepared.info.sha256, false);
             drop(prepared.lease);
             let _ = ready.send(Err(error));
             return;
@@ -556,11 +574,8 @@ fn owner_thread(
         pid: process.id(),
     };
     let lease = prepared.lease;
-    if ready.send(Ok(context)).is_err() {
-        drop(process);
-        drop(lease);
-        return;
-    }
+    // Even if the receiver has gone away, reap and verify the tree below.
+    let _ = ready.send(Ok(context));
     let mut forced = false;
     let status = loop {
         log_health::check_capture(&mut capture, log_health.as_deref());
@@ -612,13 +627,13 @@ fn owner_thread(
     };
     drop(process);
     shutdown_admission.wait_for_dispatch();
-    if state_released && tracking.committed.load(Ordering::Acquire) {
+    if state_released {
         // A failed write leaves the prior pending record or an invalid body.
         // Readers cannot certify either as a stopped generation.
         let _ = lease.record_stop(
             generation,
             program_digest,
-            !forced && report.code == Some(0),
+            tracking.committed.load(Ordering::Acquire) && !forced && report.code == Some(0),
         );
     }
     drop(lease);

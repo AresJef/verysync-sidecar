@@ -18,6 +18,19 @@ fn validate_log_since(since: Option<&str>) -> Result<()> {
 }
 
 impl Client {
+    async fn maintenance_empty_ack(
+        &self,
+        operation: &'static str,
+        request: reqwest::RequestBuilder,
+    ) -> Result<()> {
+        let (status, bytes) = self
+            .connection
+            .request_prepared(operation, request, true)
+            .await?;
+        verify_empty_maintenance_reply(operation, status, &bytes)
+    }
+}
+impl crate::admin::AdminClient<'_> {
     /// Explicitly request a native synchronization-index reset for one configured
     /// folder or all folders. The native program can exit for restart; this does
     /// not stop/restart an owned instance on the caller's behalf.
@@ -27,7 +40,7 @@ impl Client {
     /// synchronization can change files. The SDK does not delete controller
     /// paths, pause peers, retry or roll back this native operation.
     pub async fn request_index_reset(
-        &self,
+        self,
         scope: &IndexResetScope,
     ) -> Result<IndexResetAcknowledgement> {
         #[derive(serde::Deserialize)]
@@ -37,11 +50,11 @@ impl Client {
             extra: BTreeMap<String, serde_json::Value>,
         }
         let operation = "request native synchronization index reset";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
         let (query, expected) = match scope {
             IndexResetScope::Folder(id) => {
-                self.folder(id).await?;
+                self.0.folders().get(id).await?;
                 (
                     vec![("folder", id.as_str())],
                     format!("resetting folder {}", id.as_str()),
@@ -50,9 +63,11 @@ impl Client {
             IndexResetScope::AllFolders => (Vec::new(), "resetting database".to_owned()),
         };
         let url = self
+            .0
             .connection
             .management_url("rest/system/reset", &query)?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(operation, reqwest::Method::POST, url, None, true)
             .await?;
@@ -83,6 +98,7 @@ impl Client {
             extra: ack.extra,
         })
     }
+
     /// Collect one explicitly requested native profile. This GET is treated as
     /// a mutation: heap collection invokes native GC and CPU collection changes
     /// native profiler state. No automatic retry, storage, global controller
@@ -97,14 +113,14 @@ impl Client {
     /// ```rust,no_run
     /// # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
     /// use verysync_sidecar::CoreProfileRequest;
-    /// let profile = client.collect_core_profile(CoreProfileRequest::Cpu {
+    /// let profile = client.admin().collect_core_profile(CoreProfileRequest::Cpu {
     ///     duration_seconds: 1,
     /// }).await?;
     /// // Explicit access can reveal private native profiling data.
     /// assert!(!profile.body_bytes().is_empty());
     /// # Ok(()) }
     /// ```
-    pub async fn collect_core_profile(&self, request: CoreProfileRequest) -> Result<CoreProfile> {
+    pub async fn collect_core_profile(self, request: CoreProfileRequest) -> Result<CoreProfile> {
         let (operation, endpoint, duration) = match request {
             CoreProfileRequest::Heap => {
                 ("collect native heap profile", "rest/debug/heapprof", None)
@@ -120,14 +136,15 @@ impl Client {
                 )
             }
         };
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
         let query = duration
             .as_ref()
             .map(|d| vec![("duration", d.as_str())])
             .unwrap_or_default();
-        let url = self.connection.management_url(endpoint, &query)?;
+        let url = self.0.connection.management_url(endpoint, &query)?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(operation, reqwest::Method::GET, url, None, true)
             .await?;
@@ -162,17 +179,21 @@ impl Client {
     ///
     /// ```rust,no_run
     /// # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-    /// let bundle = client.collect_core_support_bundle().await?;
+    /// let bundle = client.admin().collect_core_support_bundle().await?;
     /// // Inspect or store privately only when explicitly selected by your caller.
     /// assert!(!bundle.body_bytes().is_empty());
     /// # Ok(()) }
     /// ```
-    pub async fn collect_core_support_bundle(&self) -> Result<crate::CoreSupportBundle> {
+    pub async fn collect_core_support_bundle(self) -> Result<crate::CoreSupportBundle> {
         let operation = "collect native support bundle";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let url = self.connection.management_url("rest/debug/support", &[])?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let url = self
+            .0
+            .connection
+            .management_url("rest/debug/support", &[])?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(operation, reqwest::Method::GET, url, None, true)
             .await?;
@@ -193,11 +214,12 @@ impl Client {
     /// selected management base path. The API key is attached normally. This
     /// does not enable unauthenticated metrics, open another listener, parse
     /// rates, convert units or configure the caller's metrics exporter.
-    pub async fn core_metrics(&self) -> Result<CoreMetricsSnapshot> {
-        self.system_status().await?;
+    pub async fn core_metrics(self) -> Result<CoreMetricsSnapshot> {
+        self.0.system_status().await?;
         let operation = "read native core metrics";
-        let url = self.connection.management_url("metrics", &[])?;
+        let url = self.0.connection.management_url("metrics", &[])?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(operation, reqwest::Method::GET, url, None, false)
             .await?;
@@ -216,87 +238,98 @@ impl Client {
 
     /// Read the actual core error log. Native null is retained; malformed or
     /// missing error containers are errors, not successful empty logs.
-    pub async fn core_errors(&self) -> Result<CoreErrorLog> {
-        self.system_status().await?;
-        self.connection
+    pub async fn core_errors(self) -> Result<CoreErrorLog> {
+        self.0.system_status().await?;
+        self.0
+            .connection
             .get_json("read core error log", "rest/system/error")
             .await
     }
+
     /// Register one explicit nonempty UTF-8 message of at most 8 KiB in the
     /// target core's error log, then return actual readback. The native core
     /// wraps external reports in its own message format; the SDK preserves it.
     /// No write is retried.
     /// This does not write to the caller's global logger or stderr.
-    pub async fn record_core_error(&self, message: &str) -> Result<CoreErrorLog> {
+    pub async fn record_core_error(self, message: &str) -> Result<CoreErrorLog> {
         if message.is_empty() || message.len() > 8192 || message.contains('\0') {
             return Err(invalid(
                 "core error message must be nonempty, NUL-free and at most 8 KiB",
             ));
         }
         let operation = "record explicit core error";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let url = self.connection.management_url("rest/system/error", &[])?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let url = self.0.connection.management_url("rest/system/error", &[])?;
         let request = self
+            .0
             .connection
             .http
             .post(url)
-            .header("X-API-Key", self.connection.key.header())
+            .header("X-API-Key", self.0.connection.key.header())
             .header("Content-Type", "text/plain; charset=utf-8")
             .body(message.to_owned());
-        self.maintenance_empty_ack(operation, request).await?;
+        self.0.maintenance_empty_ack(operation, request).await?;
         self.core_errors()
             .await
             .map_err(|e| mutation_error(operation, true, e))
     }
+
     /// Clear the target's current error log once, then observe its actual log.
     /// Concurrent native errors can appear again; inspect the returned snapshot.
     /// No retry, backup or restoration of removed log entries is implicit.
-    pub async fn clear_core_errors(&self) -> Result<CoreErrorLog> {
+    pub async fn clear_core_errors(self) -> Result<CoreErrorLog> {
         let operation = "clear core error log";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
         let url = self
+            .0
             .connection
             .management_url("rest/system/error/clear", &[])?;
         let request = self
+            .0
             .connection
             .http
             .post(url)
-            .header("X-API-Key", self.connection.key.header());
-        self.maintenance_empty_ack(operation, request).await?;
+            .header("X-API-Key", self.0.connection.key.header());
+        self.0.maintenance_empty_ack(operation, request).await?;
         self.core_errors()
             .await
             .map_err(|e| mutation_error(operation, true, e))
     }
+
     /// Read a bounded native log snapshot, optionally using an exact native
     /// timestamp from an earlier entry. No timezone conversion, retry, polling,
     /// deduplication or controller logging is performed.
-    pub async fn core_log(&self, since: Option<&str>) -> Result<CoreLogSnapshot> {
+    pub async fn core_log(self, since: Option<&str>) -> Result<CoreLogSnapshot> {
         validate_log_since(since)?;
-        self.system_status().await?;
+        self.0.system_status().await?;
         let query = since.map(|s| vec![("since", s)]).unwrap_or_default();
-        self.connection
+        self.0
+            .connection
             .get_json_with_query("read core log", "rest/system/log", &query)
             .await
     }
+
     /// Read the native plain-text log once, optionally preserving an exact
     /// native timestamp's offset and precision. Text and line endings remain
     /// unchanged; an empty filtered snapshot is valid. Identity checks,
     /// response bounds and deadlines apply. Invalid UTF-8 retains bounded
     /// diagnostics as an error; no lossy replacement or automatic retry occurs.
     /// The SDK does not drain logs, parse lines or install a controller logger.
-    pub async fn core_log_text(&self, since: Option<&str>) -> Result<CoreLogText> {
+    pub async fn core_log_text(self, since: Option<&str>) -> Result<CoreLogText> {
         validate_log_since(since)?;
-        self.system_status().await?;
+        self.0.system_status().await?;
         let operation = "read native text log";
         let query = since.map(|s| vec![("since", s)]).unwrap_or_default();
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection
+                self.0
+                    .connection
                     .management_url("rest/system/log.txt", &query)?,
                 None,
                 false,
@@ -308,14 +341,17 @@ impl Client {
         })?;
         Ok(CoreLogText { text })
     }
+
     /// Read active core-side package levels. This neither installs a logger nor
     /// changes the calling application's logging configuration.
-    pub async fn core_log_levels(&self) -> Result<CoreLogLevels> {
-        self.system_status().await?;
-        self.connection
+    pub async fn core_log_levels(self) -> Result<CoreLogLevels> {
+        self.0.system_status().await?;
+        self.0
+            .connection
             .get_json("read core log levels", "rest/system/loglevels")
             .await
     }
+
     /// Set 1..=128 exact existing packages to verified native levels, preserving
     /// unselected packages. Readback reports actual runtime settings; persistence
     /// after program restart is a separate condition. Changes are never retried.
@@ -324,21 +360,22 @@ impl Client {
     /// # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
     /// use std::collections::BTreeMap;
     /// use verysync_sidecar::CoreLogLevel;
-    /// let result = client.set_core_log_levels(&BTreeMap::from([
+    /// let result = client.admin().set_core_log_levels(&BTreeMap::from([
     ///     ("main".to_owned(), CoreLogLevel::Info),
     /// ])).await?;
     /// assert!(result.requested_levels_match);
     /// # Ok(()) }
     /// ```
     pub async fn set_core_log_levels(
-        &self,
+        self,
         levels: &BTreeMap<String, CoreLogLevel>,
     ) -> Result<CoreLogLevelUpdate> {
         let body = core_log_level_body(levels)?;
         let operation = "set core log levels";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
         let before: CoreLogLevels = self
+            .0
             .connection
             .get_json(operation, "rest/system/loglevels")
             .await?;
@@ -348,9 +385,11 @@ impl Client {
             ));
         }
         let url = self
+            .0
             .connection
             .management_url("rest/system/loglevels", &[])?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
@@ -382,9 +421,10 @@ impl Client {
             requested_levels_match,
         })
     }
+
     /// Read native database-size metadata and explicit target-syntax locations.
     /// This opens no controller path and does not infer filesystem permissions.
-    pub async fn core_diagnostics(&self) -> Result<CoreDiagnostics> {
+    pub async fn core_diagnostics(self) -> Result<CoreDiagnostics> {
         #[derive(serde::Deserialize)]
         struct Wire {
             #[serde(rename = "databaseSize")]
@@ -393,12 +433,14 @@ impl Client {
             #[serde(flatten)]
             extra: BTreeMap<String, serde_json::Value>,
         }
-        self.system_status().await?;
+        self.0.system_status().await?;
         let operation = "read core diagnostics";
         let url = self
+            .0
             .connection
             .management_url("rest/system/diagnostics", &[])?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(operation, reqwest::Method::GET, url, None, false)
             .await?;
@@ -407,7 +449,7 @@ impl Client {
             response: ResponseDiagnostic::new(status, bytes.clone()),
         };
         let wire: Wire = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        let style = self.folder_path_style()?;
+        let style = self.0.folder_path_style()?;
         let locations = wire
             .locations
             .into_iter()
@@ -423,18 +465,8 @@ impl Client {
             extra: wire.extra,
         })
     }
-    async fn maintenance_empty_ack(
-        &self,
-        operation: &'static str,
-        request: reqwest::RequestBuilder,
-    ) -> Result<()> {
-        let (status, bytes) = self
-            .connection
-            .request_prepared(operation, request, true)
-            .await?;
-        verify_empty_maintenance_reply(operation, status, &bytes)
-    }
 }
+
 fn invalid(reason: &'static str) -> Error {
     Error::InvalidConfiguration { reason }
 }

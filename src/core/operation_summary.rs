@@ -148,6 +148,7 @@ impl fmt::Display for OperationNextStep {
 /// rows, file digests and private receipts.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct OperationSummary<'a, Effect> {
     /// Dispatch evidence from the initiating call.
     pub dispatch: OperationDispatch,
@@ -229,4 +230,32 @@ pub(crate) fn access_refused(error: &Error) -> bool {
         operation_cause(error),
         Error::Authentication { .. } | Error::AccessDenied { .. } | Error::LicenseRequired { .. }
     )
+}
+
+#[cfg(test)]
+mod api_contract {
+    #[test]
+    fn core_evidence_is_must_use() {
+        for (source, name) in [
+            (include_str!("operation_summary.rs"), "OperationSummary"),
+            (
+                include_str!("control_operation.rs"),
+                "PreparedControlOperation",
+            ),
+            (
+                include_str!("../managed/upgrade_receipt.rs"),
+                "UpgradeReceipt",
+            ),
+            (
+                include_str!("../managed/restart.rs"),
+                "ManagedRestartReport",
+            ),
+            (include_str!("../admin/preferences.rs"), "PreferenceReport"),
+        ] {
+            assert!(
+                source.contains(&format!("#[must_use]\npub struct {name}")),
+                "{name}"
+            );
+        }
+    }
 }

@@ -169,6 +169,7 @@ impl VerifiedDownloadOptions {
 
 /// Evidence from downloading one specific remote version into a new file.
 #[non_exhaustive]
+#[must_use]
 pub struct VerifiedDownloadReport {
     /// The verified write received by the caller's local destination.
     pub completed: Option<ResourceDownload>,
@@ -339,6 +340,7 @@ pub enum VerifiedUploadOutcome {
 /// Original upload result and separately checked destination state.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct VerifiedUploadReport {
     /// Exact destination state verified by the SDK, when available.
     pub outcome: VerifiedUploadOutcome,

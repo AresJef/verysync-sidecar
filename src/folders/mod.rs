@@ -12,8 +12,7 @@ pub(crate) mod selective;
 pub(crate) mod sharing;
 
 use crate::{
-    Error, FolderId, FolderState, FolderStatus, ManagementWriteEvidence, OperationCompletion,
-    PathStyle, Result, TargetPath,
+    Error, FolderId, ManagementWriteEvidence, OperationCompletion, PathStyle, Result, TargetPath,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -163,6 +162,7 @@ impl fmt::Debug for FolderRuntimeObservation {
 
 /// The original folder write and the current configuration observed afterward.
 #[non_exhaustive]
+#[must_use]
 pub struct FolderConfigurationReport {
     /// Confirmation status of the requested fields.
     pub outcome: FolderConfigurationOutcome,
@@ -293,6 +293,7 @@ pub enum FolderUnregistrationOutcome {
 /// File retention requires a separate observation on the device.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct FolderUnregistrationReport {
     /// What the SDK can confirm about the selected registration.
     pub outcome: FolderUnregistrationOutcome,
@@ -429,3 +430,87 @@ impl WireFolder {
         })
     }
 }
+
+pub use crate::delivery::DeliveryBatch;
+pub use crate::delivery::DeliveryEvidence;
+pub use crate::delivery::DeliveryEvidenceSource;
+pub use crate::delivery::DeliveryFile;
+pub use crate::delivery::DeliveryFileOutcome;
+pub use crate::delivery::DeliveryFileReport;
+pub use crate::delivery::DeliveryReceipt;
+pub use crate::delivery::DeliveryRecipientReport;
+pub use crate::delivery::DeliveryReport;
+pub use crate::delivery::DeliveryScanReport;
+pub use crate::delivery::DeliveryVerification;
+pub use crate::folder_options::FolderAdvancedConfig;
+pub use crate::folder_options::FolderAdvancedPatch;
+pub use crate::folder_policies::BlockPullOrder;
+pub use crate::folder_policies::CopyRangeMethod;
+pub use crate::folder_policies::ExtendedAttributeFilter;
+pub use crate::folder_policies::ExtendedAttributeRule;
+pub use crate::folder_policies::FolderType;
+pub use crate::ignores::IgnoreChange;
+pub use crate::ignores::IgnoreDefaults;
+pub use crate::ignores::IgnorePatterns;
+pub use crate::ignores::IgnoreReadback;
+pub use crate::ignores::IgnoreSnapshot;
+pub use crate::ignores::IgnoreUpdate;
+pub use crate::ignores::IgnoreWorkflowReport;
+pub use crate::invitations::DeviceIgnoreUpdate;
+pub use crate::invitations::FolderIntroductionChange;
+pub use crate::invitations::FolderIntroductionObservationError;
+pub use crate::invitations::FolderIntroductionReadStage;
+pub use crate::invitations::FolderIntroductionReport;
+pub use crate::invitations::FolderPeerChange;
+pub use crate::invitations::FolderPeerEncryptionUpdate;
+pub use crate::invitations::FolderPeerUpdate;
+pub use crate::invitations::FolderPeerWorkflowReport;
+pub use crate::invitations::IgnoredDevice;
+pub use crate::invitations::IgnoredFolder;
+pub use crate::invitations::IgnoredFolderUpdate;
+pub use crate::invitations::PendingDeviceInfo;
+pub use crate::invitations::PendingDismissal;
+pub use crate::invitations::PendingFolderOffer;
+pub use crate::invitations::PendingFolderOffers;
+pub use crate::recovery::FolderRecovery;
+pub use crate::recovery::FolderRecoveryReport;
+pub use crate::recovery::MarkerRepairReport;
+pub use crate::recovery::MarkerRepairResult;
+pub use crate::recovery::RecoveredFile;
+pub use crate::recovery::RecoveryReadback;
+pub use crate::scans::FolderScanConfig;
+pub use crate::scans::FolderScanPatch;
+pub use crate::scans::FolderScanUpdate;
+pub use crate::scheduling::BandwidthPatch;
+pub use crate::scheduling::FilePriorityReport;
+pub use crate::scheduling::FilePriorityState;
+pub use crate::scheduling::FolderPullOrder;
+pub use crate::scheduling::FolderSchedulingConfig;
+pub use crate::scheduling::FolderSchedulingUpdate;
+pub use crate::scheduling::GlobalBandwidthConfig;
+pub use crate::selective::FolderSelectiveConfig;
+pub use crate::selective::FolderSelectiveUpdate;
+pub use crate::selective::SelectiveAcknowledgement;
+pub use crate::selective::SelectiveAction;
+pub use crate::selective::SelectiveBrowseOptions;
+pub use crate::selective::SelectiveEntry;
+pub use crate::selective::SelectiveMatch;
+pub use crate::selective::SelectivePathOutcome;
+pub use crate::selective::SelectivePathReport;
+pub use crate::selective::SelectiveScope;
+pub use crate::selective::SelectiveSearchOptions;
+pub use crate::selective::SelectiveSearchPage;
+pub use crate::selective::SelectiveTree;
+pub use crate::sharing::GeneratedShare;
+pub use crate::sharing::JoinFolderOptions;
+pub use crate::sharing::JoinFolderResult;
+pub use crate::sharing::JoinPeerObservation;
+pub use crate::sharing::ShareKey;
+pub use crate::sharing::SharePermission;
+pub use crate::sharing::ValidatedShare;
+pub use crate::status::FolderState;
+pub use crate::status::FolderStatus;
+
+/// Borrowed folders operations sharing the connection and mutation lock.
+#[derive(Clone, Copy)]
+pub struct FoldersClient<'a>(pub(crate) &'a crate::Client);

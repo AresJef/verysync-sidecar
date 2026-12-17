@@ -13,92 +13,6 @@ use crate::{LocalSyncControlReceipt, LocalSyncOperationControl, LocalSyncOperati
 use serde::de::DeserializeOwned;
 
 impl Client {
-    /// Read one native Local Sync event response after an explicit sequence.
-    /// Wait is 0..=55 seconds, separately bounded by the selected management
-    /// deadline. Returned cursor/reset/missed flags are not normalized away.
-    pub async fn local_sync_events(
-        &self,
-        after: u64,
-        wait_seconds: u8,
-    ) -> Result<crate::LocalSyncEventBatch> {
-        if wait_seconds > 55 {
-            return Err(invalid("Local Sync event wait exceeds native bound"));
-        }
-        self.local_sync_read(
-            "read native Local Sync events",
-            &["events"],
-            &[
-                ("after", &after.to_string()),
-                ("wait", &wait_seconds.to_string()),
-            ],
-        )
-        .await
-    }
-    /// Read actual native Local Sync availability, independent of entitlement or
-    /// evidence for an individual storage protocol.
-    pub async fn local_sync_health(&self) -> Result<LocalSyncHealth> {
-        self.local_sync_read("read Local Sync health", &["health"], &[])
-            .await
-    }
-    /// Read the complete native configuration without changing jobs or schedules.
-    pub async fn local_sync_configuration(&self) -> Result<LocalSyncConfiguration> {
-        self.local_sync_read("read Local Sync configuration", &["config"], &[])
-            .await
-    }
-    /// Read the actual complete job list. A missing/malformed list is an error.
-    pub async fn local_sync_jobs(&self) -> Result<Vec<LocalSyncJob>> {
-        self.local_sync_read("read Local Sync jobs", &["jobs"], &[])
-            .await
-    }
-    /// Read all actual native job states, retaining unknown states and unassigned
-    /// operation identities. This observation starts no job.
-    pub async fn local_sync_statuses(&self) -> Result<Vec<LocalSyncStatus>> {
-        self.local_sync_read("read all Local Sync job states", &["status"], &[])
-            .await
-    }
-    /// Read one exact opaque registration without addressing a P2P folder ID.
-    pub async fn local_sync_job(&self, id: &LocalSyncJobId) -> Result<LocalSyncJob> {
-        let job: LocalSyncJob = self
-            .local_sync_read("read Local Sync job", &["jobs", id.as_str()], &[])
-            .await?;
-        if &job.job_id != id {
-            return Err(invalid("native Local Sync job identity differs"));
-        }
-        Ok(job)
-    }
-    /// Register both explicit endpoints. Automatic triggers default off; explicit
-    /// startup/watch/schedule choices can cause native writes. On any uncertain
-    /// write, reconcile the job list; the SDK never retries creation.
-    pub async fn create_local_sync_job(
-        &self,
-        options: &CreateLocalSyncJob,
-    ) -> Result<LocalSyncJob> {
-        let body = self.local_sync_creation_body(options)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        let operation = "create Local Sync job";
-        let job: LocalSyncJob = self
-            .local_sync_json(
-                operation,
-                reqwest::Method::POST,
-                &["jobs"],
-                &[],
-                Some(&body),
-                true,
-            )
-            .await?;
-        let observed = self
-            .local_sync_job(&job.job_id)
-            .await
-            .map_err(|e| unknown(operation, e))?;
-        if !requested_subset(&body, &value(&observed).map_err(|e| unknown(operation, e))?) {
-            return Err(unknown(
-                operation,
-                invalid("created Local Sync settings differ from the request"),
-            ));
-        }
-        Ok(observed)
-    }
-
     pub(super) fn local_sync_creation_body(
         &self,
         options: &CreateLocalSyncJob,
@@ -108,46 +22,6 @@ impl Client {
         a.validate_target(style)?;
         b.validate_target(style)?;
         value(options)
-    }
-    /// Replace selected native job settings in a freshly read full object,
-    /// preserving unselected endpoint credentials and unknown options. This
-    /// is serialized for clones, but does not lock other management writers.
-    pub async fn update_local_sync_job(
-        &self,
-        id: &LocalSyncJobId,
-        patch: &LocalSyncJobPatch,
-    ) -> Result<LocalSyncJobUpdate> {
-        self.validate_local_sync_job_patch(patch)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        let job = self.local_sync_job(id).await?;
-        let body = local_sync_job_patch_body(patch, job)?;
-        let operation = "update Local Sync job";
-        let acknowledged: LocalSyncJob = self
-            .local_sync_json(
-                operation,
-                reqwest::Method::PUT,
-                &["jobs", id.as_str()],
-                &[],
-                Some(&body),
-                true,
-            )
-            .await?;
-        if &acknowledged.job_id != id {
-            return Err(unknown(
-                operation,
-                invalid("native Local Sync update acknowledges a different job"),
-            ));
-        }
-        let configuration = self
-            .local_sync_job(id)
-            .await
-            .map_err(|e| unknown(operation, e))?;
-        let requested_fields_match = local_sync_job_patch_matches(patch, &configuration)
-            .map_err(|error| unknown(operation, error))?;
-        Ok(LocalSyncJobUpdate {
-            configuration,
-            requested_fields_match,
-        })
     }
     pub(super) fn validate_local_sync_job_patch(&self, patch: &LocalSyncJobPatch) -> Result<()> {
         if patch.label.is_none()
@@ -165,285 +39,11 @@ impl Client {
         Ok(())
     }
 
-    /// Delete one native job registration, then require its actual absence.
-    /// Coordinate active work separately: this is not a rollback, file deletion
-    /// or proof that an already started native operation stopped.
-    pub async fn delete_local_sync_job(&self, id: &LocalSyncJobId) -> Result<LocalSyncJobRemoval> {
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.local_sync_job(id).await?;
-        let operation = "delete Local Sync job";
-        let ack: serde_json::Value = self
-            .local_sync_json(
-                operation,
-                reqwest::Method::DELETE,
-                &["jobs", id.as_str()],
-                &[],
-                None,
-                true,
-            )
-            .await?;
-        if ack.as_object().is_none_or(|object| !object.is_empty()) {
-            return Err(unknown(
-                operation,
-                invalid("Local Sync deletion acknowledgement differs from the known empty object"),
-            ));
-        }
-        if self
-            .local_sync_jobs()
-            .await
-            .map_err(|e| unknown(operation, e))?
-            .iter()
-            .any(|j| &j.job_id == id)
-        {
-            return Err(unknown(
-                operation,
-                invalid("deleted Local Sync registration is still observed"),
-            ));
-        }
-        Ok(LocalSyncJobRemoval { job_id: id.clone() })
-    }
-    /// Probe one explicit target-side endpoint. Native capability flags are
-    /// observations, not proof of all data operations or an SDK fallback.
-    pub async fn probe_storage_endpoint(&self, endpoint: &StorageEndpoint) -> Result<StorageProbe> {
-        endpoint.validate_target(self.folder_path_style()?)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        // A native probe may create/remove a temporary target object.
-        self.local_sync_json(
-            "probe native storage endpoint",
-            reqwest::Method::POST,
-            &["probe"],
-            &[],
-            Some(&value(endpoint)?),
-            true,
-        )
-        .await
-    }
-    /// List a bounded logical subpath on one explicit endpoint. The subpath is
-    /// interpreted by the target backend, never by the controller filesystem.
-    pub async fn browse_storage_endpoint(
-        &self,
-        endpoint: &StorageEndpoint,
-        path: &str,
-    ) -> Result<StorageDirectory> {
-        logical_subpath(path)?;
-        endpoint.validate_target(self.folder_path_style()?)?;
-        self.local_sync_json(
-            "browse native storage endpoint",
-            reqwest::Method::POST,
-            &["browse"],
-            &[],
-            Some(&serde_json::json!({"side":endpoint,"path":path})),
-            false,
-        )
-        .await
-    }
-    /// Create one directory below an explicit logical parent, then independently
-    /// browse the parent and require an actual matching directory. No retries,
-    /// controller mkdir, rollback or backup occur.
-    pub async fn create_storage_directory(
-        &self,
-        endpoint: &StorageEndpoint,
-        parent: &str,
-        name: &str,
-    ) -> Result<StorageEntry> {
-        logical_subpath(parent)?;
-        logical_subpath(name)?;
-        if name.is_empty() || name.contains('/') {
-            return Err(invalid(
-                "storage directory name must be one nonempty component",
-            ));
-        }
-        endpoint.validate_target(self.folder_path_style()?)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        let operation = "create native storage directory";
-        let entry: StorageEntry = self
-            .local_sync_json(
-                operation,
-                reqwest::Method::POST,
-                &["mkdir"],
-                &[],
-                Some(&serde_json::json!({"side":endpoint,"parent":parent,"name":name})),
-                true,
-            )
-            .await?;
-        let expected = if parent.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{parent}/{name}")
-        };
-        let listing = self
-            .browse_storage_endpoint(endpoint, parent)
-            .await
-            .map_err(|e| unknown(operation, e))?;
-        if entry.path != expected
-            || !entry.directory
-            || !listing
-                .entries
-                .iter()
-                .any(|e| e.path == expected && e.directory)
-        {
-            return Err(unknown(
-                operation,
-                invalid("created storage directory was not independently observed"),
-            ));
-        }
-        Ok(entry)
-    }
-    /// Read a point-in-time job state and verify its exact registration identity.
-    /// A state string alone does not identify a particular completed operation.
-    pub async fn local_sync_status(&self, id: &LocalSyncJobId) -> Result<LocalSyncStatus> {
-        let status: LocalSyncStatus = self
-            .local_sync_read(
-                "read Local Sync job status",
-                &["jobs", id.as_str(), "status"],
-                &[],
-            )
-            .await?;
-        if &status.job_id != id {
-            return Err(invalid("native Local Sync status identity differs"));
-        }
-        Ok(status)
-    }
-    /// Control only the currently identified operation of this job. Clone writers
-    /// serialize the preflight, known empty acknowledgement and fresh readback;
-    /// other management writers still require caller coordination. A receipt is
-    /// not proof that in-flight I/O stopped or that prior writes were rolled back.
-    pub async fn control_local_sync_operation(
-        &self,
-        id: &LocalSyncJobId,
-        expected: &LocalSyncOperationId,
-        control: LocalSyncOperationControl,
-    ) -> Result<LocalSyncControlReceipt> {
-        let _guard = self.connection.mutation_lock.lock().await;
-        if self.local_sync_status(id).await?.operation_id.as_ref() != Some(expected) {
-            return Err(invalid(
-                "Local Sync operation changed before explicit control",
-            ));
-        }
-        let route = local_sync_control_route(control);
-        let operation = "control exact native Local Sync operation";
-        let ack: serde_json::Value = self
-            .local_sync_json(
-                operation,
-                reqwest::Method::POST,
-                &["jobs", id.as_str(), route],
-                &[],
-                None,
-                true,
-            )
-            .await?;
-        if ack.as_object().is_none_or(|v| !v.is_empty()) {
-            return Err(unknown(
-                operation,
-                invalid("native Local Sync control acknowledgement differs"),
-            ));
-        }
-        let observed = self
-            .local_sync_status(id)
-            .await
-            .map_err(|e| unknown(operation, e))?;
-        if observed.operation_id.as_ref() != Some(expected) {
-            return Err(unknown(
-                operation,
-                invalid("Local Sync operation changed before control readback"),
-            ));
-        }
-        Ok(LocalSyncControlReceipt {
-            job_id: id.clone(),
-            operation_id: expected.clone(),
-            control,
-            observed,
-        })
-    }
-    /// Explicitly rebuild native endpoint markers for a reviewed job snapshot.
-    /// The entire fresh configuration must still match that snapshot and the
-    /// native operation must be quiescent. This deliberately repairs a safety
-    /// marker; verify endpoint ownership and mounts before calling. No endpoint
-    /// directory creation, host filesystem fallback, retry or run is performed
-    /// by the SDK. The acknowledgement/status are separate from filesystem proof.
-    pub async fn rebuild_local_sync_markers(
-        &self,
-        expected: &LocalSyncJob,
-    ) -> Result<crate::LocalSyncMarkerRepair> {
-        let _guard = self.connection.mutation_lock.lock().await;
-        let current = self.local_sync_repair_snapshot(expected).await?;
-        let operation = "rebuild native Local Sync markers";
-        let ack: serde_json::Value = self
-            .local_sync_json(
-                operation,
-                reqwest::Method::POST,
-                &["jobs", current.job_id.as_str(), "markers", "rebuild"],
-                &[],
-                Some(&serde_json::json!({"confirmed":true,"job":current})),
-                true,
-            )
-            .await?;
-        if ack.as_object().is_none_or(|o| !o.is_empty()) {
-            return Err(unknown(
-                operation,
-                invalid(
-                    "native marker rebuild acknowledgement differs from the known empty object",
-                ),
-            ));
-        }
-        let observed = self
-            .local_sync_status(&expected.job_id)
-            .await
-            .map_err(|e| unknown(operation, e))?;
-        Ok(crate::LocalSyncMarkerRepair {
-            job_id: expected.job_id.clone(),
-            observed,
-        })
-    }
-    /// Explicitly discard an incompatible two-way baseline and return a native
-    /// recovery preview for the entire reviewed job snapshot. This can change
-    /// deletion/conflict interpretation. It is not backup restoration or file
-    /// execution; review the new preview and choose a separate explicit run.
-    /// Current settings must still match and work must be quiescent. No retries,
-    /// automatic run, controller baseline edits or filesystem fallback occur.
-    pub async fn recover_local_sync_baseline(
-        &self,
-        expected: &LocalSyncJob,
-    ) -> Result<LocalSyncPreview> {
-        if expected.mode != "bisync" {
-            return Err(invalid("native baseline recovery requires a two-way job"));
-        }
-        let _guard = self.connection.mutation_lock.lock().await;
-        let current = self.local_sync_repair_snapshot(expected).await?;
-        let operation = "recover native Local Sync baseline";
-        let preview: LocalSyncPreview = self
-            .local_sync_json(
-                operation,
-                reqwest::Method::POST,
-                &["jobs", current.job_id.as_str(), "baseline", "recover"],
-                &[],
-                Some(&serde_json::json!({"confirmed":true,"job":current})),
-                true,
-            )
-            .await?;
-        if preview.job_id != expected.job_id {
-            return Err(unknown(
-                operation,
-                invalid("native baseline recovery selects a different job"),
-            ));
-        }
-        let observed = self
-            .local_sync_preview(&expected.job_id)
-            .await
-            .map_err(|e| unknown(operation, e))?;
-        if observed.id != preview.id || observed.operation_id != preview.operation_id {
-            return Err(unknown(
-                operation,
-                invalid("native baseline recovery preview changed before readback"),
-            ));
-        }
-        Ok(observed)
-    }
     pub(super) async fn local_sync_repair_snapshot(
         &self,
         expected: &LocalSyncJob,
     ) -> Result<LocalSyncJob> {
-        let current = self.local_sync_job(&expected.job_id).await?;
+        let current = self.local_sync().job(&expected.job_id).await?;
         if value(&current)? != value(expected)? {
             return Err(invalid(
                 "native repair configuration changed since the reviewed snapshot",
@@ -451,226 +51,13 @@ impl Client {
         }
         current.side_a.validate_target(self.folder_path_style()?)?;
         current.side_b.validate_target(self.folder_path_style()?)?;
-        let status = self.local_sync_status(&expected.job_id).await?;
+        let status = self.local_sync().status(&expected.job_id).await?;
         if !matches!(status.state.as_str(), "idle" | "error") {
             return Err(invalid(
                 "native repair requires a known quiescent operation state",
             ));
         }
         Ok(current)
-    }
-    /// Explicitly start analysis only. This acknowledges an operation; poll its
-    /// exact identity and read the completed preview before choosing execution.
-    pub async fn start_local_sync_preview(
-        &self,
-        id: &LocalSyncJobId,
-    ) -> Result<LocalSyncOperation> {
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.local_sync_job(id).await?;
-        let operation = "start Local Sync preview";
-        let ack: LocalSyncOperation = self
-            .local_sync_json(
-                operation,
-                reqwest::Method::POST,
-                &["jobs", id.as_str(), "preview"],
-                &[],
-                None,
-                true,
-            )
-            .await?;
-        if &ack.job_id != id {
-            return Err(unknown(
-                operation,
-                invalid("native preview acknowledgement selects a different job"),
-            ));
-        }
-        Ok(ack)
-    }
-    /// Read the current native preview. Compare its operation with the explicit
-    /// start acknowledgement; another writer may have replaced the operation.
-    pub async fn local_sync_preview(&self, id: &LocalSyncJobId) -> Result<LocalSyncPreview> {
-        let preview: LocalSyncPreview = self
-            .local_sync_read(
-                "read Local Sync preview",
-                &["jobs", id.as_str(), "preview"],
-                &[],
-            )
-            .await?;
-        if &preview.job_id != id {
-            return Err(invalid("native Local Sync preview identity differs"));
-        }
-        Ok(preview)
-    }
-    /// Read a bounded page of the exact preview's actions. An action ID of zero
-    /// is valid. No filtering or automatic execution occurs.
-    pub async fn local_sync_preview_actions(
-        &self,
-        id: &LocalSyncJobId,
-        preview: &LocalSyncPreviewId,
-        offset: u64,
-        limit: u16,
-    ) -> Result<Vec<LocalSyncAction>> {
-        page_limit(limit)?;
-        self.local_sync_read(
-            "page Local Sync preview actions",
-            &["jobs", id.as_str(), "previews", preview.as_str(), "actions"],
-            &[
-                ("offset", &offset.to_string()),
-                ("limit", &limit.to_string()),
-            ],
-        )
-        .await
-    }
-    /// Explicitly execute every action in one exact preview. Mirror deletion,
-    /// permission changes and conflicts follow that job's native settings.
-    /// Preflight requires the still-current preview identity and no scan issues;
-    /// expiry/races remain authoritative on the target. This is an initial run
-    /// receipt, not completed-data proof. Cancellation does not imply native stop.
-    ///
-    /// ```no_run
-    /// use verysync_sidecar::{Client, LocalSyncJobId, LocalSyncPreviewId,
-    ///     LocalSyncRun, Result};
-    /// # async fn execute(client: &Client, job: &LocalSyncJobId,
-    /// # reviewed_preview: &LocalSyncPreviewId) -> Result<LocalSyncRun> {
-    /// let receipt = client.run_local_sync_preview_all(job, reviewed_preview).await?;
-    /// // Observe this exact receipt.id and actual target data separately.
-    /// # Ok(receipt)
-    /// # }
-    /// ```
-    pub async fn run_local_sync_preview_all(
-        &self,
-        id: &LocalSyncJobId,
-        preview: &LocalSyncPreviewId,
-    ) -> Result<LocalSyncRun> {
-        self.run_local_sync_preview(id, preview, &LocalSyncSelection::all())
-            .await
-    }
-    /// Read native totals for an explicit selection without running it. The body
-    /// is a selection object; predicted bytes are not transferred-data evidence.
-    pub async fn local_sync_selection_summary(
-        &self,
-        id: &LocalSyncJobId,
-        preview: &LocalSyncPreviewId,
-        selection: &LocalSyncSelection,
-    ) -> Result<LocalSyncSelectionSummary> {
-        let current = self.local_sync_preview(id).await?;
-        if &current.id != preview {
-            return Err(invalid(
-                "Local Sync preview changed before selection summary",
-            ));
-        }
-        selection.selected_count(current.count)?;
-        self.local_sync_json(
-            "read native Local Sync selection totals",
-            reqwest::Method::POST,
-            &[
-                "jobs",
-                id.as_str(),
-                "previews",
-                preview.as_str(),
-                "selection-summary",
-            ],
-            &[],
-            Some(&value(selection)?),
-            false,
-        )
-        .await
-    }
-    /// Resolve reviewed conflicts in one exact preview without executing them.
-    /// The native core returns its replacement preview; the SDK independently
-    /// reads that identity back. A selected missing side can plan deletions.
-    pub async fn resolve_local_sync_conflict(
-        &self,
-        id: &LocalSyncJobId,
-        preview: &LocalSyncPreviewId,
-        resolution: &LocalSyncConflictResolution,
-    ) -> Result<LocalSyncPreview> {
-        let _guard = self.connection.mutation_lock.lock().await;
-        if &self.local_sync_preview(id).await?.id != preview {
-            return Err(invalid(
-                "Local Sync preview changed before conflict resolution",
-            ));
-        }
-        let operation = "resolve exact native Local Sync conflicts";
-        let ack: LocalSyncPreview = self
-            .local_sync_json(
-                operation,
-                reqwest::Method::POST,
-                &[
-                    "jobs",
-                    id.as_str(),
-                    "previews",
-                    preview.as_str(),
-                    "resolve-conflicts",
-                ],
-                &[],
-                Some(&value(resolution)?),
-                true,
-            )
-            .await?;
-        if &ack.job_id != id {
-            return Err(unknown(
-                operation,
-                invalid("native conflict resolution selects another job"),
-            ));
-        }
-        let observed = self
-            .local_sync_preview(id)
-            .await
-            .map_err(|e| unknown(operation, e))?;
-        if observed.id != ack.id {
-            return Err(unknown(
-                operation,
-                invalid("native resolved preview changed before readback"),
-            ));
-        }
-        Ok(observed)
-    }
-    /// Execute only the explicit ranges in one still-current preview. The SDK
-    /// rejects out-of-range/empty selections and scan issues before native POST;
-    /// expiry, native dependencies and races remain authoritative on the core.
-    /// No automatic action expansion, conflict resolution, retry or rollback.
-    pub async fn run_local_sync_preview(
-        &self,
-        id: &LocalSyncJobId,
-        preview: &LocalSyncPreviewId,
-        selection: &LocalSyncSelection,
-    ) -> Result<LocalSyncRun> {
-        let _guard = self.connection.mutation_lock.lock().await;
-        let current = self.local_sync_preview(id).await?;
-        if &current.id != preview || current.scan_issue_count != 0 {
-            return Err(invalid(
-                "Local Sync preview changed or has unresolved scan issues",
-            ));
-        }
-        if selection.selected_count(current.count)? == 0 {
-            return Err(invalid(
-                "Local Sync execution requires a nonempty exact selection",
-            ));
-        }
-        let operation = "run exact Local Sync preview selection";
-        let run: LocalSyncRun = self
-            .local_sync_json(
-                operation,
-                reqwest::Method::POST,
-                &["jobs", id.as_str(), "run"],
-                &[],
-                Some(&serde_json::json!({"previewId":preview,"selection":selection})),
-                true,
-            )
-            .await?;
-        if &run.job_id != id {
-            return Err(unknown(
-                operation,
-                invalid("native run acknowledgement selects a different job"),
-            ));
-        }
-        Ok(run)
-    }
-    /// Read the current run snapshot; compare the exact run ID with its start
-    /// receipt before interpreting its finish timestamp, summary or results.
-    pub async fn local_sync_run(&self, id: &LocalSyncJobId) -> Result<LocalSyncRun> {
-        self.local_sync_run_in_generation(id, None).await
     }
 
     pub(super) async fn local_sync_run_in_generation(
@@ -690,18 +77,6 @@ impl Client {
             return Err(invalid("native Local Sync run identity differs"));
         }
         Ok(run)
-    }
-    /// Page the exact native execution results. Failed action details remain
-    /// private metadata; an HTTP success is not an all-actions-success claim.
-    pub async fn local_sync_run_results(
-        &self,
-        id: &LocalSyncJobId,
-        run: &LocalSyncRunId,
-        offset: u64,
-        limit: u16,
-    ) -> Result<Vec<LocalSyncActionResult>> {
-        self.local_sync_run_results_in_generation(id, run, offset, limit, None)
-            .await
     }
 
     pub(super) async fn local_sync_run_results_in_generation(
@@ -723,27 +98,6 @@ impl Client {
             expected_generation,
         )
         .await
-    }
-    /// Read a bounded history page, optionally for one explicit job. Native
-    /// history rows are operation records, not file-version archives.
-    pub async fn local_sync_history(
-        &self,
-        id: Option<&LocalSyncJobId>,
-        page: u64,
-        limit: u16,
-    ) -> Result<LocalSyncHistory> {
-        page_limit(limit)?;
-        if page == 0 {
-            return Err(invalid("Local Sync history pages start at one"));
-        }
-        let page = page.to_string();
-        let limit = limit.to_string();
-        let mut query = vec![("page", page.as_str()), ("limit", limit.as_str())];
-        if let Some(id) = id {
-            query.push(("jobId", id.as_str()));
-        }
-        self.local_sync_read("read Local Sync operation history", &["history"], &query)
-            .await
     }
     async fn local_sync_read<T: DeserializeOwned>(
         &self,
@@ -824,6 +178,655 @@ impl Client {
             }
         }
         Ok(url)
+    }
+}
+impl crate::sync::LocalSyncClient<'_> {
+    /// Read one native Local Sync event response after an explicit sequence.
+    /// Wait is 0..=55 seconds, separately bounded by the selected management
+    /// deadline. Returned cursor/reset/missed flags are not normalized away.
+    pub async fn events(self, after: u64, wait_seconds: u8) -> Result<crate::LocalSyncEventBatch> {
+        if wait_seconds > 55 {
+            return Err(invalid("Local Sync event wait exceeds native bound"));
+        }
+        self.0
+            .local_sync_read(
+                "read native Local Sync events",
+                &["events"],
+                &[
+                    ("after", &after.to_string()),
+                    ("wait", &wait_seconds.to_string()),
+                ],
+            )
+            .await
+    }
+
+    /// Read actual native Local Sync availability, independent of entitlement or
+    /// evidence for an individual storage protocol.
+    pub async fn health(self) -> Result<LocalSyncHealth> {
+        self.0
+            .local_sync_read("read Local Sync health", &["health"], &[])
+            .await
+    }
+
+    /// Read the complete native configuration without changing jobs or schedules.
+    pub async fn configuration(self) -> Result<LocalSyncConfiguration> {
+        self.0
+            .local_sync_read("read Local Sync configuration", &["config"], &[])
+            .await
+    }
+
+    /// Read the actual complete job list. A missing/malformed list is an error.
+    pub async fn jobs(self) -> Result<Vec<LocalSyncJob>> {
+        self.0
+            .local_sync_read("read Local Sync jobs", &["jobs"], &[])
+            .await
+    }
+
+    /// Read all actual native job states, retaining unknown states and unassigned
+    /// operation identities. This observation starts no job.
+    pub async fn statuses(self) -> Result<Vec<LocalSyncStatus>> {
+        self.0
+            .local_sync_read("read all Local Sync job states", &["status"], &[])
+            .await
+    }
+
+    /// Read one exact opaque registration without addressing a P2P folder ID.
+    pub async fn job(self, id: &LocalSyncJobId) -> Result<LocalSyncJob> {
+        let job: LocalSyncJob = self
+            .0
+            .local_sync_read("read Local Sync job", &["jobs", id.as_str()], &[])
+            .await?;
+        if &job.job_id != id {
+            return Err(invalid("native Local Sync job identity differs"));
+        }
+        Ok(job)
+    }
+
+    /// Register both explicit endpoints. Automatic triggers default off; explicit
+    /// startup/watch/schedule choices can cause native writes. On any uncertain
+    /// write, reconcile the job list; the SDK never retries creation.
+    pub async fn create_job(self, options: &CreateLocalSyncJob) -> Result<LocalSyncJob> {
+        let body = self.0.local_sync_creation_body(options)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        let operation = "create Local Sync job";
+        let job: LocalSyncJob = self
+            .0
+            .local_sync_json(
+                operation,
+                reqwest::Method::POST,
+                &["jobs"],
+                &[],
+                Some(&body),
+                true,
+            )
+            .await?;
+        let observed = self
+            .job(&job.job_id)
+            .await
+            .map_err(|e| unknown(operation, e))?;
+        if !requested_subset(&body, &value(&observed).map_err(|e| unknown(operation, e))?) {
+            return Err(unknown(
+                operation,
+                invalid("created Local Sync settings differ from the request"),
+            ));
+        }
+        Ok(observed)
+    }
+
+    /// Replace selected native job settings in a freshly read full object,
+    /// preserving unselected endpoint credentials and unknown options. This
+    /// is serialized for clones, but does not lock other management writers.
+    pub async fn update_job(
+        self,
+        id: &LocalSyncJobId,
+        patch: &LocalSyncJobPatch,
+    ) -> Result<LocalSyncJobUpdate> {
+        self.0.validate_local_sync_job_patch(patch)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        let job = self.job(id).await?;
+        let body = local_sync_job_patch_body(patch, job)?;
+        let operation = "update Local Sync job";
+        let acknowledged: LocalSyncJob = self
+            .0
+            .local_sync_json(
+                operation,
+                reqwest::Method::PUT,
+                &["jobs", id.as_str()],
+                &[],
+                Some(&body),
+                true,
+            )
+            .await?;
+        if &acknowledged.job_id != id {
+            return Err(unknown(
+                operation,
+                invalid("native Local Sync update acknowledges a different job"),
+            ));
+        }
+        let configuration = self.job(id).await.map_err(|e| unknown(operation, e))?;
+        let requested_fields_match = local_sync_job_patch_matches(patch, &configuration)
+            .map_err(|error| unknown(operation, error))?;
+        Ok(LocalSyncJobUpdate {
+            configuration,
+            requested_fields_match,
+        })
+    }
+
+    /// Delete one native job registration, then require its actual absence.
+    /// Coordinate active work separately: this is not a rollback, file deletion
+    /// or proof that an already started native operation stopped.
+    pub async fn delete_job(self, id: &LocalSyncJobId) -> Result<LocalSyncJobRemoval> {
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.job(id).await?;
+        let operation = "delete Local Sync job";
+        let ack: serde_json::Value = self
+            .0
+            .local_sync_json(
+                operation,
+                reqwest::Method::DELETE,
+                &["jobs", id.as_str()],
+                &[],
+                None,
+                true,
+            )
+            .await?;
+        if ack.as_object().is_none_or(|object| !object.is_empty()) {
+            return Err(unknown(
+                operation,
+                invalid("Local Sync deletion acknowledgement differs from the known empty object"),
+            ));
+        }
+        if self
+            .jobs()
+            .await
+            .map_err(|e| unknown(operation, e))?
+            .iter()
+            .any(|j| &j.job_id == id)
+        {
+            return Err(unknown(
+                operation,
+                invalid("deleted Local Sync registration is still observed"),
+            ));
+        }
+        Ok(LocalSyncJobRemoval { job_id: id.clone() })
+    }
+
+    /// Probe one explicit target-side endpoint. Native capability flags are
+    /// observations, not proof of all data operations or an SDK fallback.
+    pub async fn probe_storage_endpoint(self, endpoint: &StorageEndpoint) -> Result<StorageProbe> {
+        endpoint.validate_target(self.0.folder_path_style()?)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        // A native probe may create/remove a temporary target object.
+        self.0
+            .local_sync_json(
+                "probe native storage endpoint",
+                reqwest::Method::POST,
+                &["probe"],
+                &[],
+                Some(&value(endpoint)?),
+                true,
+            )
+            .await
+    }
+
+    /// List a bounded logical subpath on one explicit endpoint. The subpath is
+    /// interpreted by the target backend, never by the controller filesystem.
+    pub async fn browse_storage_endpoint(
+        self,
+        endpoint: &StorageEndpoint,
+        path: &str,
+    ) -> Result<StorageDirectory> {
+        logical_subpath(path)?;
+        endpoint.validate_target(self.0.folder_path_style()?)?;
+        self.0
+            .local_sync_json(
+                "browse native storage endpoint",
+                reqwest::Method::POST,
+                &["browse"],
+                &[],
+                Some(&serde_json::json!({"side":endpoint,"path":path})),
+                false,
+            )
+            .await
+    }
+
+    /// Create one directory below an explicit logical parent, then independently
+    /// browse the parent and require an actual matching directory. No retries,
+    /// controller mkdir, rollback or backup occur.
+    pub async fn create_storage_directory(
+        self,
+        endpoint: &StorageEndpoint,
+        parent: &str,
+        name: &str,
+    ) -> Result<StorageEntry> {
+        logical_subpath(parent)?;
+        logical_subpath(name)?;
+        if name.is_empty() || name.contains('/') {
+            return Err(invalid(
+                "storage directory name must be one nonempty component",
+            ));
+        }
+        endpoint.validate_target(self.0.folder_path_style()?)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        let operation = "create native storage directory";
+        let entry: StorageEntry = self
+            .0
+            .local_sync_json(
+                operation,
+                reqwest::Method::POST,
+                &["mkdir"],
+                &[],
+                Some(&serde_json::json!({"side":endpoint,"parent":parent,"name":name})),
+                true,
+            )
+            .await?;
+        let expected = if parent.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{parent}/{name}")
+        };
+        let listing = self
+            .browse_storage_endpoint(endpoint, parent)
+            .await
+            .map_err(|e| unknown(operation, e))?;
+        if entry.path != expected
+            || !entry.directory
+            || !listing
+                .entries
+                .iter()
+                .any(|e| e.path == expected && e.directory)
+        {
+            return Err(unknown(
+                operation,
+                invalid("created storage directory was not independently observed"),
+            ));
+        }
+        Ok(entry)
+    }
+
+    /// Read a point-in-time job state and verify its exact registration identity.
+    /// A state string alone does not identify a particular completed operation.
+    pub async fn status(self, id: &LocalSyncJobId) -> Result<LocalSyncStatus> {
+        let status: LocalSyncStatus = self
+            .0
+            .local_sync_read(
+                "read Local Sync job status",
+                &["jobs", id.as_str(), "status"],
+                &[],
+            )
+            .await?;
+        if &status.job_id != id {
+            return Err(invalid("native Local Sync status identity differs"));
+        }
+        Ok(status)
+    }
+
+    /// Control only the currently identified operation of this job. Clone writers
+    /// serialize the preflight, known empty acknowledgement and fresh readback;
+    /// other management writers still require caller coordination. A receipt is
+    /// not proof that in-flight I/O stopped or that prior writes were rolled back.
+    pub async fn control_operation(
+        self,
+        id: &LocalSyncJobId,
+        expected: &LocalSyncOperationId,
+        control: LocalSyncOperationControl,
+    ) -> Result<LocalSyncControlReceipt> {
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        if self.status(id).await?.operation_id.as_ref() != Some(expected) {
+            return Err(invalid(
+                "Local Sync operation changed before explicit control",
+            ));
+        }
+        let route = local_sync_control_route(control);
+        let operation = "control exact native Local Sync operation";
+        let ack: serde_json::Value = self
+            .0
+            .local_sync_json(
+                operation,
+                reqwest::Method::POST,
+                &["jobs", id.as_str(), route],
+                &[],
+                None,
+                true,
+            )
+            .await?;
+        if ack.as_object().is_none_or(|v| !v.is_empty()) {
+            return Err(unknown(
+                operation,
+                invalid("native Local Sync control acknowledgement differs"),
+            ));
+        }
+        let observed = self.status(id).await.map_err(|e| unknown(operation, e))?;
+        if observed.operation_id.as_ref() != Some(expected) {
+            return Err(unknown(
+                operation,
+                invalid("Local Sync operation changed before control readback"),
+            ));
+        }
+        Ok(LocalSyncControlReceipt {
+            job_id: id.clone(),
+            operation_id: expected.clone(),
+            control,
+            observed,
+        })
+    }
+
+    /// Explicitly rebuild native endpoint markers for a reviewed job snapshot.
+    /// The entire fresh configuration must still match that snapshot and the
+    /// native operation must be quiescent. This deliberately repairs a safety
+    /// marker; verify endpoint ownership and mounts before calling. No endpoint
+    /// directory creation, host filesystem fallback, retry or run is performed
+    /// by the SDK. The acknowledgement/status are separate from filesystem proof.
+    pub async fn rebuild_markers(
+        self,
+        expected: &LocalSyncJob,
+    ) -> Result<crate::LocalSyncMarkerRepair> {
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        let current = self.0.local_sync_repair_snapshot(expected).await?;
+        let operation = "rebuild native Local Sync markers";
+        let ack: serde_json::Value = self
+            .0
+            .local_sync_json(
+                operation,
+                reqwest::Method::POST,
+                &["jobs", current.job_id.as_str(), "markers", "rebuild"],
+                &[],
+                Some(&serde_json::json!({"confirmed":true,"job":current})),
+                true,
+            )
+            .await?;
+        if ack.as_object().is_none_or(|o| !o.is_empty()) {
+            return Err(unknown(
+                operation,
+                invalid(
+                    "native marker rebuild acknowledgement differs from the known empty object",
+                ),
+            ));
+        }
+        let observed = self
+            .status(&expected.job_id)
+            .await
+            .map_err(|e| unknown(operation, e))?;
+        Ok(crate::LocalSyncMarkerRepair {
+            job_id: expected.job_id.clone(),
+            observed,
+        })
+    }
+
+    /// Explicitly discard an incompatible two-way baseline and return a native
+    /// recovery preview for the entire reviewed job snapshot. This can change
+    /// deletion/conflict interpretation. It is not backup restoration or file
+    /// execution; review the new preview and choose a separate explicit run.
+    /// Current settings must still match and work must be quiescent. No retries,
+    /// automatic run, controller baseline edits or filesystem fallback occur.
+    pub async fn recover_baseline(self, expected: &LocalSyncJob) -> Result<LocalSyncPreview> {
+        if expected.mode != "bisync" {
+            return Err(invalid("native baseline recovery requires a two-way job"));
+        }
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        let current = self.0.local_sync_repair_snapshot(expected).await?;
+        let operation = "recover native Local Sync baseline";
+        let preview: LocalSyncPreview = self
+            .0
+            .local_sync_json(
+                operation,
+                reqwest::Method::POST,
+                &["jobs", current.job_id.as_str(), "baseline", "recover"],
+                &[],
+                Some(&serde_json::json!({"confirmed":true,"job":current})),
+                true,
+            )
+            .await?;
+        if preview.job_id != expected.job_id {
+            return Err(unknown(
+                operation,
+                invalid("native baseline recovery selects a different job"),
+            ));
+        }
+        let observed = self
+            .preview(&expected.job_id)
+            .await
+            .map_err(|e| unknown(operation, e))?;
+        if observed.id != preview.id || observed.operation_id != preview.operation_id {
+            return Err(unknown(
+                operation,
+                invalid("native baseline recovery preview changed before readback"),
+            ));
+        }
+        Ok(observed)
+    }
+
+    /// Explicitly start analysis only. This acknowledges an operation; poll its
+    /// exact identity and read the completed preview before choosing execution.
+    pub async fn start_preview(self, id: &LocalSyncJobId) -> Result<LocalSyncOperation> {
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.job(id).await?;
+        let operation = "start Local Sync preview";
+        let ack: LocalSyncOperation = self
+            .0
+            .local_sync_json(
+                operation,
+                reqwest::Method::POST,
+                &["jobs", id.as_str(), "preview"],
+                &[],
+                None,
+                true,
+            )
+            .await?;
+        if &ack.job_id != id {
+            return Err(unknown(
+                operation,
+                invalid("native preview acknowledgement selects a different job"),
+            ));
+        }
+        Ok(ack)
+    }
+
+    /// Read the current native preview. Compare its operation with the explicit
+    /// start acknowledgement; another writer may have replaced the operation.
+    pub async fn preview(self, id: &LocalSyncJobId) -> Result<LocalSyncPreview> {
+        let preview: LocalSyncPreview = self
+            .0
+            .local_sync_read(
+                "read Local Sync preview",
+                &["jobs", id.as_str(), "preview"],
+                &[],
+            )
+            .await?;
+        if &preview.job_id != id {
+            return Err(invalid("native Local Sync preview identity differs"));
+        }
+        Ok(preview)
+    }
+
+    /// Read a bounded page of the exact preview's actions. An action ID of zero
+    /// is valid. No filtering or automatic execution occurs.
+    pub async fn preview_actions(
+        self,
+        id: &LocalSyncJobId,
+        preview: &LocalSyncPreviewId,
+        offset: u64,
+        limit: u16,
+    ) -> Result<Vec<LocalSyncAction>> {
+        page_limit(limit)?;
+        self.0
+            .local_sync_read(
+                "page Local Sync preview actions",
+                &["jobs", id.as_str(), "previews", preview.as_str(), "actions"],
+                &[
+                    ("offset", &offset.to_string()),
+                    ("limit", &limit.to_string()),
+                ],
+            )
+            .await
+    }
+
+    /// Read native totals for an explicit selection without running it. The body
+    /// is a selection object; predicted bytes are not transferred-data evidence.
+    pub async fn selection_summary(
+        self,
+        id: &LocalSyncJobId,
+        preview: &LocalSyncPreviewId,
+        selection: &LocalSyncSelection,
+    ) -> Result<LocalSyncSelectionSummary> {
+        let current = self.preview(id).await?;
+        if &current.id != preview {
+            return Err(invalid(
+                "Local Sync preview changed before selection summary",
+            ));
+        }
+        selection.selected_count(current.count)?;
+        self.0
+            .local_sync_json(
+                "read native Local Sync selection totals",
+                reqwest::Method::POST,
+                &[
+                    "jobs",
+                    id.as_str(),
+                    "previews",
+                    preview.as_str(),
+                    "selection-summary",
+                ],
+                &[],
+                Some(&value(selection)?),
+                false,
+            )
+            .await
+    }
+
+    /// Resolve reviewed conflicts in one exact preview without executing them.
+    /// The native core returns its replacement preview; the SDK independently
+    /// reads that identity back. A selected missing side can plan deletions.
+    pub async fn resolve_conflict(
+        self,
+        id: &LocalSyncJobId,
+        preview: &LocalSyncPreviewId,
+        resolution: &LocalSyncConflictResolution,
+    ) -> Result<LocalSyncPreview> {
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        if &self.preview(id).await?.id != preview {
+            return Err(invalid(
+                "Local Sync preview changed before conflict resolution",
+            ));
+        }
+        let operation = "resolve exact native Local Sync conflicts";
+        let ack: LocalSyncPreview = self
+            .0
+            .local_sync_json(
+                operation,
+                reqwest::Method::POST,
+                &[
+                    "jobs",
+                    id.as_str(),
+                    "previews",
+                    preview.as_str(),
+                    "resolve-conflicts",
+                ],
+                &[],
+                Some(&value(resolution)?),
+                true,
+            )
+            .await?;
+        if &ack.job_id != id {
+            return Err(unknown(
+                operation,
+                invalid("native conflict resolution selects another job"),
+            ));
+        }
+        let observed = self.preview(id).await.map_err(|e| unknown(operation, e))?;
+        if observed.id != ack.id {
+            return Err(unknown(
+                operation,
+                invalid("native resolved preview changed before readback"),
+            ));
+        }
+        Ok(observed)
+    }
+
+    /// Execute only the explicit ranges in one still-current preview. The SDK
+    /// rejects out-of-range/empty selections and scan issues before native POST;
+    /// expiry, native dependencies and races remain authoritative on the core.
+    /// No automatic action expansion, conflict resolution, retry or rollback.
+    pub async fn run_preview(
+        self,
+        id: &LocalSyncJobId,
+        preview: &LocalSyncPreviewId,
+        selection: &LocalSyncSelection,
+    ) -> Result<LocalSyncRun> {
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        let current = self.preview(id).await?;
+        if &current.id != preview || current.scan_issue_count != 0 {
+            return Err(invalid(
+                "Local Sync preview changed or has unresolved scan issues",
+            ));
+        }
+        if selection.selected_count(current.count)? == 0 {
+            return Err(invalid(
+                "Local Sync execution requires a nonempty exact selection",
+            ));
+        }
+        let operation = "run exact Local Sync preview selection";
+        let run: LocalSyncRun = self
+            .0
+            .local_sync_json(
+                operation,
+                reqwest::Method::POST,
+                &["jobs", id.as_str(), "run"],
+                &[],
+                Some(&serde_json::json!({"previewId":preview,"selection":selection})),
+                true,
+            )
+            .await?;
+        if &run.job_id != id {
+            return Err(unknown(
+                operation,
+                invalid("native run acknowledgement selects a different job"),
+            ));
+        }
+        Ok(run)
+    }
+
+    /// Read the current run snapshot; compare the exact run ID with its start
+    /// receipt before interpreting its finish timestamp, summary or results.
+    pub async fn run(self, id: &LocalSyncJobId) -> Result<LocalSyncRun> {
+        self.0.local_sync_run_in_generation(id, None).await
+    }
+
+    /// Page the exact native execution results. Failed action details remain
+    /// private metadata; an HTTP success is not an all-actions-success claim.
+    pub async fn run_results(
+        self,
+        id: &LocalSyncJobId,
+        run: &LocalSyncRunId,
+        offset: u64,
+        limit: u16,
+    ) -> Result<Vec<LocalSyncActionResult>> {
+        self.0
+            .local_sync_run_results_in_generation(id, run, offset, limit, None)
+            .await
+    }
+
+    /// Read a bounded history page, optionally for one explicit job. Native
+    /// history rows are operation records, not file-version archives.
+    pub async fn history(
+        self,
+        id: Option<&LocalSyncJobId>,
+        page: u64,
+        limit: u16,
+    ) -> Result<LocalSyncHistory> {
+        page_limit(limit)?;
+        if page == 0 {
+            return Err(invalid("Local Sync history pages start at one"));
+        }
+        let page = page.to_string();
+        let limit = limit.to_string();
+        let mut query = vec![("page", page.as_str()), ("limit", limit.as_str())];
+        if let Some(id) = id {
+            query.push(("jobId", id.as_str()));
+        }
+        self.0
+            .local_sync_read("read Local Sync operation history", &["history"], &query)
+            .await
     }
 }
 

@@ -28,6 +28,7 @@ pub enum LocalSyncRegistrationChange<'a> {
 /// A Local Sync registration change and separately observed current state.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct LocalSyncRegistrationChangeReport {
     /// Original PUT or DELETE dispatch facts.
     pub write: ManagementWriteEvidence,
@@ -107,6 +108,7 @@ pub enum LocalSyncRepairReply {
 /// Original repair response and current observations for the reviewed job.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct LocalSyncRepairReport {
     /// Dispatch and response evidence for the original repair.
     pub write: ManagementWriteEvidence,
@@ -171,6 +173,7 @@ pub enum LocalSyncRunControlOutcome {
 /// One Local Sync control request and evidence from the exact, selected run.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct LocalSyncRunControlReport {
     /// Selected job identifier.
     pub job: crate::LocalSyncJobId,
@@ -230,6 +233,7 @@ impl LocalSyncRunControlReport {
 /// The original conflict-resolution reply and the replacement plan's state.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct LocalSyncConflictReport {
     /// One explicit plan change, when needed.
     pub write: ManagementWriteEvidence,
@@ -373,6 +377,7 @@ impl ReceiptSelection {
 /// to submit another run. A later observer uses an independently selected client.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+#[must_use]
 pub struct LocalSyncRunReceipt {
     pub(crate) schema: u16,
     pub(crate) device: DeviceId,
@@ -481,6 +486,7 @@ impl fmt::Debug for LocalSyncRunReceipt {
 /// Original response and observed effects of one exact Local Sync execution.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct LocalSyncRunReport {
     /// The available terminal classification.
     pub outcome: LocalSyncRunOutcome,
@@ -662,6 +668,7 @@ impl fmt::Display for LocalSyncRunReport {
 /// One preview operation, its proven identity and its inspected action pages.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct LocalSyncPreviewReport {
     /// Dispatch and completeness of the single preview request.
     pub write: ManagementWriteEvidence,
@@ -714,6 +721,7 @@ pub enum LocalSyncRegistrationOutcome {
 /// independently once their settings are saved.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct LocalSyncRegistrationReport {
     /// What the SDK verified about the selected job.
     pub outcome: LocalSyncRegistrationOutcome,

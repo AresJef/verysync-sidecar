@@ -281,6 +281,7 @@ pub enum EventStreamItem {
 /// Resource and recovery policy for one explicitly started event subscription.
 #[derive(Clone, Debug)]
 pub struct EventOptions {
+    source: EventSource,
     cursor: Option<EventCursor>,
     queue_capacity: usize,
     batch_limit: usize,
@@ -291,6 +292,7 @@ pub struct EventOptions {
 impl Default for EventOptions {
     fn default() -> Self {
         Self {
+            source: EventSource::Standard,
             cursor: None,
             queue_capacity: 32,
             batch_limit: 256,
@@ -301,6 +303,14 @@ impl Default for EventOptions {
     }
 }
 impl EventOptions {
+    /// Choose the management event buffer. Local index buffers require a Local API connection.
+    pub fn source(mut self, source: EventSource) -> Result<Self> {
+        if matches!(source, EventSource::LocalIndex(_)) {
+            return Err(invalid_options());
+        }
+        self.source = source;
+        Ok(self)
+    }
     /// Resume this cursor. Identity is checked before subscription network reads.
     pub fn resume_from(mut self, cursor: EventCursor) -> Result<Self> {
         if cursor.last_id >= i64::MAX as u64
@@ -491,42 +501,12 @@ impl Client {
     /// task is started if initial validation/reads fail. Polls use a newest-event
     /// snapshot before requesting a known available tail; this avoids the fixed
     /// engine's broken response observed for a cursor ahead of its current ID.
+    ///
+    /// Select disk or filtered buffers with [EventOptions::source]. A new
+    /// empty buffer may interrupt the initial response on v2.33.2. No initial
+    /// read is retried. Cursors must match the selected source.
     pub async fn subscribe_events(&self, options: EventOptions) -> Result<EventSubscription> {
-        self.subscribe_event_source(EventSource::Standard, options)
-            .await
-    }
-
-    /// Observe the fixed native disk-change buffer using a caller-owned stream.
-    ///
-    /// Uses the same bounded queue, continuity checks and finite read recovery
-    /// as [`Self::subscribe_events`]. Disk and ordinary cursors are rejected when
-    /// supplied to the other source, before network reads. No configuration or
-    /// file mutation is performed to manufacture an event.
-    ///
-    /// In v2.33.2 a newly created, empty disk buffer can interrupt its response.
-    /// Initial errors are returned without starting a task or retrying. That
-    /// first request registers the native disk subscription; after an actual
-    /// change, callers can explicitly try again. A successful initial read
-    /// excludes earlier changes unless a disk cursor is supplied.
-    pub async fn subscribe_disk_events(&self, options: EventOptions) -> Result<EventSubscription> {
-        self.subscribe_event_source(EventSource::Disk, options)
-            .await
-    }
-
-    /// Observe an explicit native name selection using its own source-bound cursor.
-    ///
-    /// Names are sent as one `events` query value per `GET /rest/events`. The native
-    /// engine maintains buffers by their resolved mask; a new selection begins
-    /// observing only after registration and can have the same empty-buffer
-    /// interruption described in [`Self::subscribe_disk_events`]. No event is
-    /// manufactured, no initial read is retried and history is not reconstructed.
-    /// Unknown names are passed explicitly, without claiming native recognition.
-    pub async fn subscribe_filtered_events(
-        &self,
-        filter: EventFilter,
-        options: EventOptions,
-    ) -> Result<EventSubscription> {
-        self.subscribe_event_source(EventSource::Filtered(filter), options)
+        self.subscribe_event_source(options.source.clone(), options)
             .await
     }
 

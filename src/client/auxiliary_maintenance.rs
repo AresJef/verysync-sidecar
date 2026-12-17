@@ -1,12 +1,12 @@
 //! Explicit target-side paths and native temporary-file maintenance.
-use super::{mutation_error, Client};
+use super::mutation_error;
 use crate::{
     Error, FolderId, FolderTemporaryCleanup, NativeSystemPaths, ResponseDiagnostic, Result,
     TargetPath,
 };
 use std::collections::BTreeMap;
 
-impl Client {
+impl crate::admin::AdminClient<'_> {
     /// Explicitly ask the target to open a registered folder or its trash
     /// location using the target's desktop opener. Nothing opens on the
     /// controller. The SDK neither builds target filesystem paths nor launches
@@ -18,24 +18,25 @@ impl Client {
     /// implicit. Identity and configured-folder checks precede the state-changing
     /// GET under the mutation lock; failed receipts retain unknown outcomes.
     pub async fn request_native_folder_open(
-        &self,
+        self,
         folder: &FolderId,
         location: crate::NativeFolderOpenLocation,
     ) -> Result<crate::NativeFolderOpenReceipt> {
         let operation = "request native target folder open";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.folder(folder).await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.0.folders().get(folder).await?;
         let category = match location {
             crate::NativeFolderOpenLocation::Folder => "normal",
             crate::NativeFolderOpenLocation::Trash => "trash",
         };
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection.management_url(
+                self.0.connection.management_url(
                     "rest/svc/folder/openFolder",
                     &[("folder", folder.as_str()), ("category", category)],
                 )?,
@@ -62,16 +63,17 @@ impl Client {
     /// Read the target program's actual configuration/data locations. Known
     /// filesystem locations use target path syntax without controller I/O.
     /// Other native values retain special markers and filename templates.
-    pub async fn native_system_paths(&self) -> Result<NativeSystemPaths> {
+    pub async fn native_system_paths(self) -> Result<NativeSystemPaths> {
         let operation = "read native system paths";
-        self.system_status().await?;
-        let style = self.folder_path_style()?;
+        self.0.system_status().await?;
+        let style = self.0.folder_path_style()?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection.management_url("rest/system/paths", &[])?,
+                self.0.connection.management_url("rest/system/paths", &[])?,
                 None,
                 false,
             )
@@ -111,7 +113,7 @@ impl Client {
     /// Verify required file effects independently. Cancellation/uncertain
     /// responses remain unknown outcomes, with no implicit rollback or rescan.
     pub async fn request_folder_temporary_cleanup(
-        &self,
+        self,
         folder: &FolderId,
     ) -> Result<FolderTemporaryCleanup> {
         #[derive(serde::Deserialize)]
@@ -121,15 +123,16 @@ impl Client {
             extra: BTreeMap<String, serde_json::Value>,
         }
         let operation = "request native folder temporary cleanup";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.folder(folder).await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.0.folders().get(folder).await?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection.management_url(
+                self.0.connection.management_url(
                     "rest/svc/folder/cleantempfiles",
                     &[("folder", folder.as_str())],
                 )?,

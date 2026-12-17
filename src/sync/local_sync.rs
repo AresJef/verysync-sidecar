@@ -681,9 +681,9 @@ impl CreateLocalSyncJob {
     ///     StorageEndpoint::local(source)?, StorageEndpoint::local(target)?,
     ///     LocalSyncMode::MirrorAToB,
     /// )?;
-    /// let job = client.create_local_sync_job(&options).await?;
+    /// let job = client.local_sync().create_job(&options).await?;
     /// // Analysis is explicit and does not execute the resulting actions.
-    /// let operation = client.start_local_sync_preview(&job.job_id).await?;
+    /// let operation = client.local_sync().start_preview(&job.job_id).await?;
     /// # Ok(operation)
     /// # }
     /// ```
@@ -1054,6 +1054,7 @@ pub enum LocalSyncOperationControl {
 }
 /// A known native control acknowledgement and a separately read status snapshot.
 #[derive(Debug)]
+#[must_use]
 pub struct LocalSyncControlReceipt {
     /// Exact target registration.
     pub job_id: LocalSyncJobId,

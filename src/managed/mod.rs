@@ -52,7 +52,7 @@ mod restart;
 pub use restart::{ManagedRestartReport, ProgramTransition};
 mod shutdown;
 pub use shutdown::ManagedLifecycleEffect;
-pub use shutdown::{ManagedShutdownReport, ShutdownRequestEvidence};
+pub use shutdown::ManagedShutdownReport;
 pub(crate) use shutdown::{ShutdownAdmission, ShutdownRequestTracking};
 mod state;
 mod transfer_staging;
@@ -71,7 +71,8 @@ pub use upgrade_installation::{
 };
 pub(crate) use upgrade_observation::UpgradeObservationScope;
 pub use upgrade_observation::{
-    UpgradeProgramMatch, UpgradeProgramObservation, UpgradeProgramUncertainty,
+    observe_current_upgrade_program, UpgradeProgramMatch, UpgradeProgramObservation,
+    UpgradeProgramUncertainty,
 };
 
 const PROGRAM_CACHE_MARKER: &str = ".verysync-sidecar-cache-v1";
@@ -332,3 +333,23 @@ impl ManagedOptions {
 fn io_error(operation: &'static str, source: std::io::Error) -> Error {
     Error::LocalIo { operation, source }
 }
+
+pub use crate::engine_source::EngineSource;
+pub use crate::engine_source::ProgramInfo;
+pub use crate::error::ManagedStateLock;
+pub use crate::error::ProcessDiagnostic;
+pub use crate::upgrade_receipt::UpgradeAction;
+pub use crate::upgrade_receipt::UpgradeCheckpoint;
+pub use crate::upgrade_receipt::UpgradeCheckpointStage;
+pub use crate::upgrade_receipt::UpgradeDispatch;
+pub use crate::upgrade_receipt::UpgradeOperationResult;
+pub use crate::upgrade_receipt::UpgradeOutcome;
+pub use crate::upgrade_receipt::UpgradeReceipt;
+pub use crate::upgrade_receipt::UpgradeRequestEvidence;
+pub use crate::upgrades::FailedUpgradeRead;
+pub use crate::upgrades::KernelUpgradeCheck;
+pub use crate::upgrades::UpgradeQueryReport;
+
+/// Borrowed upgrades operations sharing the connection and mutation lock.
+#[derive(Clone, Copy)]
+pub struct UpgradesClient<'a>(pub(crate) &'a crate::Client);

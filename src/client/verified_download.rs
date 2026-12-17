@@ -38,172 +38,6 @@ struct StagedBytes {
 }
 
 impl Client {
-    /// Download one file into a new absolute path and verify it before publication.
-    ///
-    /// The fixed engine must provide an authenticated SHA-256 for the regular
-    /// source file. The SDK verifies the complete local bytes against that
-    /// version, and publishes without replacing an existing path. Use trusted
-    /// management transport and an existing destination directory that you control.
-    ///
-    /// With explicit `resume_once`, a partial transport failure can lead to
-    /// one exact suffix request. The source version and private local prefix
-    /// must still match. The ordinary streaming and archive APIs retain their
-    /// original behavior. If a failure leaves staged data, inspect its private
-    /// path through the returned report before choosing what to do with it.
-    pub async fn download_file_and_verify(
-        &self,
-        path: &ResourcePath,
-        destination: &Path,
-        options: VerifiedDownloadOptions,
-    ) -> Result<VerifiedDownloadReport> {
-        if !destination.is_absolute() || destination.file_name().is_none() || options.max_bytes == 0
-        {
-            return Err(rejected(
-                "a verified download requires an absolute output filename and positive byte bound",
-            ));
-        }
-        if self.instance().version.version != BASELINE_ENGINE_VERSION {
-            return Err(rejected(
-                "the selected engine version has no verified single-file download contract",
-            ));
-        }
-        let context = options.operation.start()?;
-        let mut report = VerifiedDownloadReport {
-            completed: None,
-            staged_bytes: 0,
-            data_requests: 0,
-            source_sha256: None,
-            resumed_range: None,
-            initial_error: None,
-            error: None,
-            cleanup_error: None,
-            partial: None,
-            publication_entered: false,
-            destination_check_failed: false,
-        };
-        let mut staged = StagedBytes::default();
-        let mut registration = None;
-        let result = context.wait(context.deadline, DOWNLOAD, async {
-            context.phase(OperationPhase::Checking);
-            match tokio::fs::symlink_metadata(destination).await {
-                Ok(_) => {
-                    report.destination_check_failed = true;
-                    return Err(rejected("the selected output already exists"));
-                }
-                Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => return Err(local("inspect the selected download destination", source)),
-            }
-            let version = self.verified_source_version(path).await?;
-            if version.bytes > options.max_bytes {
-                return Err(rejected("the selected file exceeds the explicit download byte bound"));
-            }
-            report.source_sha256 = Some(version.sha256);
-            if options.expected_sha256.is_some_and(|expected| expected != version.sha256) {
-                return Err(rejected("the source SHA-256 differs from the expected version"));
-            }
-            let (staging, file) = prepare_staging(&context, windows_sharing_retry_delay, || {
-                let output_path = destination.to_path_buf();
-                async move {
-                    tokio::task::spawn_blocking(move || DownloadStaging::allocate(&output_path))
-                        .await
-                        .map_err(|source| local("join the private staging setup", io::Error::other(source)))?
-                }
-            }).await?;
-            let staging = registration.insert(staging);
-            let writer = Arc::new(file);
-            let read_handle = writer.try_clone()
-                .map_err(|source| local("duplicate the staged download handle", source))?;
-            let mut output = tokio::fs::File::from_std(read_handle);
-            let mut response = self.open_verified_stream(path, version, None, &mut report, &context).await?;
-            let media_type = response.headers().get("content-type")
-                .and_then(|value| value.to_str().ok()).map(str::to_owned);
-            let first = stream_into_file(&mut response, &writer, staging, &mut staged, version.bytes).await;
-            if let Err(source) = first {
-                if !options.resume || !matches!(source, Error::Transport { .. } | Error::Timeout { .. })
-                    || staged.bytes == 0 || staged.bytes >= version.bytes
-                {
-                    return Err(source);
-                }
-                report.initial_error = Some(source);
-                self.require_same_file_version(path, version).await?;
-                verify_staged_bytes(&mut output, staged.bytes, staged.hash.clone().finalize().into())
-                    .await.inspect_err(|_| report.destination_check_failed = true)?;
-                let range = ResourceByteRange::new(staged.bytes, version.bytes - 1)?;
-                let mut suffix = self.open_verified_stream(path, version, Some(range), &mut report, &context).await?;
-                stream_into_file(&mut suffix, &writer, staging, &mut staged, version.bytes).await?;
-            }
-            context.phase(OperationPhase::Verifying);
-            if staged.bytes != version.bytes || <[u8; 32]>::from(staged.hash.clone().finalize()) != version.sha256 {
-                return Err(rejected("the received file does not match the selected source SHA-256"));
-            }
-            self.require_same_file_version(path, version).await?;
-            let before_read = output.try_clone().await.map_err(|source| local("duplicate the staged file handle", source))?.into_std().await;
-            let stamp = staging.file_stamp(&before_read, version.bytes)
-                .inspect_err(|_| report.destination_check_failed = true)?;
-            verify_staged_bytes(&mut output, version.bytes, version.sha256)
-                .await.inspect_err(|_| report.destination_check_failed = true)?;
-            output.sync_all().await.map_err(|source| local("sync the verified local file", source))?;
-            let file = output.into_std().await;
-            drop(before_read);
-            staging.verify_file_handle(&file, &stamp)
-                .inspect_err(|_| report.destination_check_failed = true)?;
-            staging.prepare_to_publish()?;
-            let mut retries = 0;
-            loop {
-                if tokio::time::Instant::now() >= context.deadline {
-                    return Err(Error::Timeout { operation: PUBLISH });
-                }
-                if context.cancelled_on().is_some_and(|cancel| *cancel.borrow()) {
-                    return Err(Error::OperationWaitCancelled { operation: PUBLISH });
-                }
-                report.publication_entered = true;
-                let Err(source) = staging.publish(destination) else {
-                    break;
-                };
-                if matches!(&source, Error::LocalIo { source, .. } if source.kind() == io::ErrorKind::AlreadyExists) {
-                    report.publication_entered = false;
-                }
-                let Some(delay) = windows_sharing_retry_delay(&source, retries) else {
-                    return Err(source);
-                };
-                if tokio::time::Instant::now() + delay >= context.deadline {
-                    return Err(source);
-                }
-                // Windows rejected this local link attempt. Keep the lease
-                // and verified file open. Recheck the staged pathname
-                // and identity before trying the same no-replacement link.
-                report.publication_entered = false;
-                retries += 1;
-                tokio::time::sleep(delay).await;
-                staging.verify_file_handle(&file, &stamp)
-                    .inspect_err(|_| report.destination_check_failed = true)?;
-            }
-            drop(file);
-            drop(writer);
-            report.completed = Some(ResourceDownload {
-                bytes: version.bytes, sha256: version.sha256, media_type, content_range: None,
-            });
-            Ok(())
-        }).await;
-        if let Some(staging) = registration {
-            if report.completed.is_some() {
-                report.cleanup_error = staging
-                    .remove_file()
-                    .and_then(|()| staging.remove_directory())
-                    .err();
-            } else {
-                match staging.handoff() {
-                    Ok(()) => report.partial = Some(staging.path.clone()),
-                    Err(source) => report.cleanup_error = Some(source),
-                }
-            }
-        }
-        report.staged_bytes = staged.bytes;
-        report.error = result.err();
-        context.phase(OperationPhase::Finished);
-        Ok(report)
-    }
-
     async fn verified_source_version(&self, path: &ResourcePath) -> Result<SourceVersion> {
         let algorithm = ResourceChecksum::Sha256;
         let (metadata, status, body) = self.read_resource_metadata(path, Some(algorithm)).await?;
@@ -305,6 +139,173 @@ impl Client {
             ));
         }
         Ok(response)
+    }
+}
+impl crate::files::FilesClient<'_> {
+    /// Download one file into a new absolute path and verify it before publication.
+    ///
+    /// The fixed engine must provide an authenticated SHA-256 for the regular
+    /// source file. The SDK verifies the complete local bytes against that
+    /// version, and publishes without replacing an existing path. Use trusted
+    /// management transport and an existing destination directory that you control.
+    ///
+    /// With explicit `resume_once`, a partial transport failure can lead to
+    /// one exact suffix request. The source version and private local prefix
+    /// must still match. The ordinary streaming and archive APIs retain their
+    /// original behavior. If a failure leaves staged data, inspect its private
+    /// path through the returned report before choosing what to do with it.
+    pub async fn download_file_and_verify(
+        self,
+        path: &ResourcePath,
+        destination: &Path,
+        options: VerifiedDownloadOptions,
+    ) -> Result<VerifiedDownloadReport> {
+        if !destination.is_absolute() || destination.file_name().is_none() || options.max_bytes == 0
+        {
+            return Err(rejected(
+                "a verified download requires an absolute output filename and positive byte bound",
+            ));
+        }
+        if self.0.instance().version.version != BASELINE_ENGINE_VERSION {
+            return Err(rejected(
+                "the selected engine version has no verified single-file download contract",
+            ));
+        }
+        let context = options.operation.start()?;
+        let mut report = VerifiedDownloadReport {
+            completed: None,
+            staged_bytes: 0,
+            data_requests: 0,
+            source_sha256: None,
+            resumed_range: None,
+            initial_error: None,
+            error: None,
+            cleanup_error: None,
+            partial: None,
+            publication_entered: false,
+            destination_check_failed: false,
+        };
+        let mut staged = StagedBytes::default();
+        let mut registration = None;
+        let result = context.wait(context.deadline, DOWNLOAD, async {
+            context.phase(OperationPhase::Checking);
+            match tokio::fs::symlink_metadata(destination).await {
+                Ok(_) => {
+                    report.destination_check_failed = true;
+                    return Err(rejected("the selected output already exists"));
+                }
+                Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+                Err(source) => return Err(local("inspect the selected download destination", source)),
+            }
+            let version = self.0.verified_source_version(path).await?;
+            if version.bytes > options.max_bytes {
+                return Err(rejected("the selected file exceeds the explicit download byte bound"));
+            }
+            report.source_sha256 = Some(version.sha256);
+            if options.expected_sha256.is_some_and(|expected| expected != version.sha256) {
+                return Err(rejected("the source SHA-256 differs from the expected version"));
+            }
+            let (staging, file) = prepare_staging(&context, windows_sharing_retry_delay, || {
+                let output_path = destination.to_path_buf();
+                async move {
+                    tokio::task::spawn_blocking(move || DownloadStaging::allocate(&output_path))
+                        .await
+                        .map_err(|source| local("join the private staging setup", io::Error::other(source)))?
+                }
+            }).await?;
+            let staging = registration.insert(staging);
+            let writer = Arc::new(file);
+            let read_handle = writer.try_clone()
+                .map_err(|source| local("duplicate the staged download handle", source))?;
+            let mut output = tokio::fs::File::from_std(read_handle);
+            let mut response = self.0.open_verified_stream(path, version, None, &mut report, &context).await?;
+            let media_type = response.headers().get("content-type")
+                .and_then(|value| value.to_str().ok()).map(str::to_owned);
+            let first = stream_into_file(&mut response, &writer, staging, &mut staged, version.bytes).await;
+            if let Err(source) = first {
+                if !options.resume || !matches!(source, Error::Transport { .. } | Error::Timeout { .. })
+                    || staged.bytes == 0 || staged.bytes >= version.bytes
+                {
+                    return Err(source);
+                }
+                report.initial_error = Some(source);
+                self.0.require_same_file_version(path, version).await?;
+                verify_staged_bytes(&mut output, staged.bytes, staged.hash.clone().finalize().into())
+                    .await.inspect_err(|_| report.destination_check_failed = true)?;
+                let range = ResourceByteRange::new(staged.bytes, version.bytes - 1)?;
+                let mut suffix = self.0.open_verified_stream(path, version, Some(range), &mut report, &context).await?;
+                stream_into_file(&mut suffix, &writer, staging, &mut staged, version.bytes).await?;
+            }
+            context.phase(OperationPhase::Verifying);
+            if staged.bytes != version.bytes || <[u8; 32]>::from(staged.hash.clone().finalize()) != version.sha256 {
+                return Err(rejected("the received file does not match the selected source SHA-256"));
+            }
+            self.0.require_same_file_version(path, version).await?;
+            let before_read = output.try_clone().await.map_err(|source| local("duplicate the staged file handle", source))?.into_std().await;
+            let stamp = staging.file_stamp(&before_read, version.bytes)
+                .inspect_err(|_| report.destination_check_failed = true)?;
+            verify_staged_bytes(&mut output, version.bytes, version.sha256)
+                .await.inspect_err(|_| report.destination_check_failed = true)?;
+            output.sync_all().await.map_err(|source| local("sync the verified local file", source))?;
+            let file = output.into_std().await;
+            drop(before_read);
+            staging.verify_file_handle(&file, &stamp)
+                .inspect_err(|_| report.destination_check_failed = true)?;
+            staging.prepare_to_publish()?;
+            let mut retries = 0;
+            loop {
+                if tokio::time::Instant::now() >= context.deadline {
+                    return Err(Error::Timeout { operation: PUBLISH });
+                }
+                if context.cancelled_on().is_some_and(|cancel| *cancel.borrow()) {
+                    return Err(Error::OperationWaitCancelled { operation: PUBLISH });
+                }
+                report.publication_entered = true;
+                let Err(source) = staging.publish(destination) else {
+                    break;
+                };
+                if matches!(&source, Error::LocalIo { source, .. } if source.kind() == io::ErrorKind::AlreadyExists) {
+                    report.publication_entered = false;
+                }
+                let Some(delay) = windows_sharing_retry_delay(&source, retries) else {
+                    return Err(source);
+                };
+                if tokio::time::Instant::now() + delay >= context.deadline {
+                    return Err(source);
+                }
+                // Windows rejected this local link attempt. Keep the lease
+                // and verified file open. Recheck the staged pathname
+                // and identity before trying the same no-replacement link.
+                report.publication_entered = false;
+                retries += 1;
+                tokio::time::sleep(delay).await;
+                staging.verify_file_handle(&file, &stamp)
+                    .inspect_err(|_| report.destination_check_failed = true)?;
+            }
+            drop(file);
+            drop(writer);
+            report.completed = Some(ResourceDownload {
+                bytes: version.bytes, sha256: version.sha256, media_type, content_range: None,
+            });
+            Ok(())
+        }).await;
+        if let Some(staging) = registration {
+            if report.completed.is_some() {
+                report.cleanup_error = staging
+                    .remove_file()
+                    .and_then(|()| staging.remove_directory())
+                    .err();
+            } else {
+                match staging.handoff() {
+                    Ok(()) => report.partial = Some(staging.path.clone()),
+                    Err(source) => report.cleanup_error = Some(source),
+                }
+            }
+        }
+        report.staged_bytes = staged.bytes;
+        report.error = result.err();
+        context.phase(OperationPhase::Finished);
+        Ok(report)
     }
 }
 

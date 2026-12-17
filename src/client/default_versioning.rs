@@ -6,43 +6,11 @@ use crate::{
 };
 
 impl Client {
-    /// Read the versioner inherited by future folders after checking identity.
-    /// Existing folders and archived bytes are not changed.
-    pub async fn folder_default_versioning(&self) -> Result<FolderVersioningConfiguration> {
-        self.system_status().await?;
-        self.read_default_versioning().await
-    }
     async fn read_default_versioning(&self) -> Result<FolderVersioningConfiguration> {
-        self.folder_defaults().await?.versioning_configuration()
-    }
-    /// Select a future-folder version policy, retaining archive location and
-    /// unknown/inactive parameters. Existing folders remain independent. No
-    /// cleanup, command, migration, restart, rollback or retry is run by the SDK.
-    /// An external policy can execute its explicit command on future native archives.
-    pub async fn set_folder_default_versioning(
-        &self,
-        policy: FolderVersioningPolicy,
-    ) -> Result<FolderVersioningUpdate> {
-        policy.validate()?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let mut expected = self.read_default_versioning().await?;
-        policy.apply(&mut expected)?;
-        self.write_default_versioning(expected).await
-    }
-    /// Select a target archive location inherited by future folders. Existing
-    /// archives are not moved or deleted. The SDK does not open target paths.
-    pub async fn set_folder_default_archive_location(
-        &self,
-        location: &VersionArchiveLocation,
-    ) -> Result<FolderVersioningUpdate> {
-        let path = location.protocol(self.folder_path_style()?)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let mut expected = self.read_default_versioning().await?;
-        expected.filesystem_path = path.to_owned();
-        expected.filesystem_type = "basic".into();
-        self.write_default_versioning(expected).await
+        self.admin()
+            .folder_defaults()
+            .await?
+            .versioning_configuration()
     }
     async fn write_default_versioning(
         &self,
@@ -70,5 +38,44 @@ impl Client {
             requested_fields_match: configuration == expected,
             configuration,
         })
+    }
+}
+impl crate::folders::FoldersClient<'_> {
+    /// Read the versioner inherited by future folders after checking identity.
+    /// Existing folders and archived bytes are not changed.
+    pub async fn default_versioning(self) -> Result<FolderVersioningConfiguration> {
+        self.0.system_status().await?;
+        self.0.read_default_versioning().await
+    }
+
+    /// Select a future-folder version policy, retaining archive location and
+    /// unknown/inactive parameters. Existing folders remain independent. No
+    /// cleanup, command, migration, restart, rollback or retry is run by the SDK.
+    /// An external policy can execute its explicit command on future native archives.
+    pub async fn set_default_versioning(
+        self,
+        policy: FolderVersioningPolicy,
+    ) -> Result<FolderVersioningUpdate> {
+        policy.validate()?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let mut expected = self.0.read_default_versioning().await?;
+        policy.apply(&mut expected)?;
+        self.0.write_default_versioning(expected).await
+    }
+
+    /// Select a target archive location inherited by future folders. Existing
+    /// archives are not moved or deleted. The SDK does not open target paths.
+    pub async fn set_default_archive_location(
+        self,
+        location: &VersionArchiveLocation,
+    ) -> Result<FolderVersioningUpdate> {
+        let path = location.protocol(self.0.folder_path_style()?)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let mut expected = self.0.read_default_versioning().await?;
+        expected.filesystem_path = path.to_owned();
+        expected.filesystem_type = "basic".into();
+        self.0.write_default_versioning(expected).await
     }
 }

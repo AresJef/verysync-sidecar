@@ -1,5 +1,5 @@
 pub(crate) mod auth;
-pub(crate) mod capabilities;
+pub mod capabilities;
 pub(crate) mod control_observation;
 pub(crate) mod control_operation;
 pub(crate) mod endpoint;
@@ -10,5 +10,5 @@ pub(crate) mod operation_options;
 pub(crate) mod operation_summary;
 pub(crate) mod operations;
 pub(crate) mod path;
-pub(crate) mod raw;
+pub mod raw;
 pub(crate) mod status;

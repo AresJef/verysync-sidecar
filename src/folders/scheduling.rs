@@ -78,6 +78,7 @@ pub enum FilePriorityState {
 /// The original priority request, if dispatched, and a separate need read.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct FilePriorityReport {
     /// Dispatch and response evidence for the optional priority request.
     pub write: crate::ManagementWriteEvidence,
@@ -195,13 +196,6 @@ impl BandwidthPatch {
         }
         Ok(())
     }
-    pub(crate) fn matches(&self, v: &GlobalBandwidthConfig) -> bool {
-        self.send.is_none_or(|x| x == v.max_send_kib_per_second)
-            && self
-                .receive
-                .is_none_or(|x| x == v.max_receive_kib_per_second)
-            && self.lan.is_none_or(|x| x == v.limit_in_lan)
-    }
 }
 pub(crate) fn validate_rate(value: u32) -> Result<()> {
     if value > i32::MAX as u32 {
@@ -210,12 +204,4 @@ pub(crate) fn validate_rate(value: u32) -> Result<()> {
         });
     }
     Ok(())
-}
-/// Settings readback, separate from observed enforcement or transfer completion.
-#[derive(Clone, Debug)]
-pub struct BandwidthUpdate {
-    /// Actual current global settings.
-    pub configuration: GlobalBandwidthConfig,
-    /// Whether all explicitly requested fields match readback.
-    pub requested_fields_match: bool,
 }

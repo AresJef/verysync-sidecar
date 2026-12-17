@@ -15,6 +15,113 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 impl Client {
+    fn directory_request(&self, target: &DirectoryTarget<'_>) -> Result<(Url, Option<Value>)> {
+        Ok(match target {
+            DirectoryTarget::FileManager(path) => {
+                if path.components.is_empty() {
+                    return Err(Error::InvalidPath {
+                        reason: "select a directory below the file-manager volume root",
+                    });
+                }
+                (
+                    resource_directory_url(self.resource_url("rest/f/api/resources", path)?),
+                    None,
+                )
+            }
+            DirectoryTarget::NativePicker(path) => {
+                if path.style() != self.folder_path_style()? {
+                    return Err(Error::InvalidPath {
+                        reason: "path syntax differs from the connected engine",
+                    });
+                }
+                (
+                    self.connection.management_url("rest/system/adddir", &[])?,
+                    Some(serde_json::json!({"path": path.to_protocol()?})),
+                )
+            }
+            DirectoryTarget::LocalSync {
+                endpoint,
+                parent,
+                name,
+            } => {
+                crate::local_sync::logical_subpath(parent)?;
+                crate::local_sync::logical_subpath(name)?;
+                if name.is_empty() || name.contains('/') {
+                    return Err(Error::InvalidPath {
+                        reason: "select one nonempty storage directory name",
+                    });
+                }
+                endpoint.validate_target(self.folder_path_style()?)?;
+                (
+                    self.local_sync_url(&["mkdir"], &[])?,
+                    Some(serde_json::json!({"side": endpoint, "parent": parent, "name": name})),
+                )
+            }
+        })
+    }
+
+    async fn directory_exists(
+        &self,
+        target: &DirectoryTarget<'_>,
+        mount: Option<&ResourcePath>,
+    ) -> Result<bool> {
+        match target {
+            DirectoryTarget::FileManager(path) => self.resource_directory_exists(path).await,
+            DirectoryTarget::NativePicker(path) => {
+                let actual = self.local_file_manager_base(path).await?;
+                if !mount.is_some_and(|selected| same_resource(selected, &actual)) {
+                    return Err(Error::ConfigurationChanged);
+                }
+                let exists = self.resource_directory_exists(&actual).await?;
+                if exists {
+                    self.admin().target_directories(path).await?;
+                }
+                Ok(exists)
+            }
+            DirectoryTarget::LocalSync {
+                endpoint,
+                parent,
+                name,
+            } => {
+                let listing = self
+                    .local_sync()
+                    .browse_storage_endpoint(endpoint, parent)
+                    .await?;
+                if listing.path != *parent {
+                    return Err(Error::InvalidConfiguration {
+                        reason: "the storage backend returned a different directory listing",
+                    });
+                }
+                let expected = storage_path(parent, name);
+                let mut found = listing
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.path == expected);
+                let first = found.next();
+                if found.next().is_some() {
+                    return Err(Error::InvalidConfiguration {
+                        reason: "the storage backend returned duplicate directory entries",
+                    });
+                }
+                match first {
+                    Some(entry) if entry.directory => Ok(true),
+                    Some(_) => Err(Error::ResourceAlreadyExists),
+                    None => Ok(false),
+                }
+            }
+        }
+    }
+
+    async fn resource_directory_exists(&self, path: &ResourcePath) -> Result<bool> {
+        match self.files().resource_info(path).await {
+            Ok(info) if info.is_dir && info.mode & (1 << 27) == 0 => Ok(true),
+            Ok(_) => Err(Error::ResourceAlreadyExists),
+            Err(Error::Http { response }) if response.status() == 404 => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl crate::files::FilesClient<'_> {
     /// Create a directory in the selected namespace, then read its exact location.
     /// An existing directory requires no write. An existing file is kept intact.
     /// Native handlers can also create parents. The report covers the exact
@@ -22,35 +129,33 @@ impl Client {
     /// Native picker verification requires read access to its local volume so
     /// a missing path can be distinguished from a refused picker directory.
     pub async fn create_directory_and_verify(
-        &self,
+        self,
         target: DirectoryTarget<'_>,
         options: OperationOptions,
     ) -> Result<DirectoryCreationReport> {
         const CREATE: &str = "create the selected directory";
         const VERIFY: &str = "check the selected directory";
-        let (url, body) = self.directory_request(&target)?;
+        let (url, body) = self.0.directory_request(&target)?;
         let context = options.start()?;
         let mut guard = None;
         let mut write = Default::default();
         let mut selected = None;
         let mut existed_before = None;
         let result = context
-            .dispatch_write(self, &mut guard, CREATE, async {
-                let generation =
-                    self.system_status()
-                        .await?
-                        .start_time
-                        .ok_or(Error::InvalidConfiguration {
-                            reason: "the selected engine did not report its start time",
-                        })?;
+            .dispatch_write(self.0, &mut guard, CREATE, async {
+                let generation = self.0.system_status().await?.start_time.ok_or(
+                    Error::InvalidConfiguration {
+                        reason: "the selected engine did not report its start time",
+                    },
+                )?;
                 let mount = match &target {
                     DirectoryTarget::NativePicker(path) => {
-                        Some(self.local_file_manager_base(path).await?)
+                        Some(self.0.local_file_manager_base(path).await?)
                     }
                     _ => None,
                 };
-                let exists = self.directory_exists(&target, mount.as_ref()).await?;
-                self.require_configuration_generation(&generation).await?;
+                let exists = self.0.directory_exists(&target, mount.as_ref()).await?;
+                self.0.require_configuration_generation(&generation).await?;
                 existed_before = Some(exists);
                 if exists {
                     return Ok(None);
@@ -59,10 +164,12 @@ impl Client {
                     return Err(Error::Timeout { operation: CREATE });
                 }
                 selected = Some((generation, mount));
-                let request = self
-                    .connection
-                    .authorized_request(Method::POST, url, body.as_ref());
+                let request =
+                    self.0
+                        .connection
+                        .authorized_request(Method::POST, url, body.as_ref());
                 let reply = self
+                    .0
                     .connection
                     .send_workflow_write(CREATE, request, &context, &mut write)
                     .await?;
@@ -132,9 +239,9 @@ impl Client {
         if let Some((generation, mount)) = selected.filter(|_| write.dispatched && !refused) {
             let verified = context
                 .verify_write(VERIFY, async {
-                    self.require_configuration_generation(&generation).await?;
-                    let found = self.directory_exists(&target, mount.as_ref()).await?;
-                    self.require_configuration_generation(&generation).await?;
+                    self.0.require_configuration_generation(&generation).await?;
+                    let found = self.0.directory_exists(&target, mount.as_ref()).await?;
+                    self.0.require_configuration_generation(&generation).await?;
                     Ok(found)
                 })
                 .await;
@@ -146,109 +253,6 @@ impl Client {
         drop(guard);
         context.phase(OperationPhase::Finished);
         Ok(report)
-    }
-
-    fn directory_request(&self, target: &DirectoryTarget<'_>) -> Result<(Url, Option<Value>)> {
-        Ok(match target {
-            DirectoryTarget::FileManager(path) => {
-                if path.components.is_empty() {
-                    return Err(Error::InvalidPath {
-                        reason: "select a directory below the file-manager volume root",
-                    });
-                }
-                (
-                    resource_directory_url(self.resource_url("rest/f/api/resources", path)?),
-                    None,
-                )
-            }
-            DirectoryTarget::NativePicker(path) => {
-                if path.style() != self.folder_path_style()? {
-                    return Err(Error::InvalidPath {
-                        reason: "path syntax differs from the connected engine",
-                    });
-                }
-                (
-                    self.connection.management_url("rest/system/adddir", &[])?,
-                    Some(serde_json::json!({"path": path.to_protocol()?})),
-                )
-            }
-            DirectoryTarget::LocalSync {
-                endpoint,
-                parent,
-                name,
-            } => {
-                crate::local_sync::logical_subpath(parent)?;
-                crate::local_sync::logical_subpath(name)?;
-                if name.is_empty() || name.contains('/') {
-                    return Err(Error::InvalidPath {
-                        reason: "select one nonempty storage directory name",
-                    });
-                }
-                endpoint.validate_target(self.folder_path_style()?)?;
-                (
-                    self.local_sync_url(&["mkdir"], &[])?,
-                    Some(serde_json::json!({"side": endpoint, "parent": parent, "name": name})),
-                )
-            }
-        })
-    }
-
-    async fn directory_exists(
-        &self,
-        target: &DirectoryTarget<'_>,
-        mount: Option<&ResourcePath>,
-    ) -> Result<bool> {
-        match target {
-            DirectoryTarget::FileManager(path) => self.resource_directory_exists(path).await,
-            DirectoryTarget::NativePicker(path) => {
-                let actual = self.local_file_manager_base(path).await?;
-                if !mount.is_some_and(|selected| same_resource(selected, &actual)) {
-                    return Err(Error::ConfigurationChanged);
-                }
-                let exists = self.resource_directory_exists(&actual).await?;
-                if exists {
-                    self.target_directories(path).await?;
-                }
-                Ok(exists)
-            }
-            DirectoryTarget::LocalSync {
-                endpoint,
-                parent,
-                name,
-            } => {
-                let listing = self.browse_storage_endpoint(endpoint, parent).await?;
-                if listing.path != *parent {
-                    return Err(Error::InvalidConfiguration {
-                        reason: "the storage backend returned a different directory listing",
-                    });
-                }
-                let expected = storage_path(parent, name);
-                let mut found = listing
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.path == expected);
-                let first = found.next();
-                if found.next().is_some() {
-                    return Err(Error::InvalidConfiguration {
-                        reason: "the storage backend returned duplicate directory entries",
-                    });
-                }
-                match first {
-                    Some(entry) if entry.directory => Ok(true),
-                    Some(_) => Err(Error::ResourceAlreadyExists),
-                    None => Ok(false),
-                }
-            }
-        }
-    }
-
-    async fn resource_directory_exists(&self, path: &ResourcePath) -> Result<bool> {
-        match self.resource_info(path).await {
-            Ok(info) if info.is_dir && info.mode & (1 << 27) == 0 => Ok(true),
-            Ok(_) => Err(Error::ResourceAlreadyExists),
-            Err(Error::Http { response }) if response.status() == 404 => Ok(false),
-            Err(error) => Err(error),
-        }
     }
 }
 

@@ -15,6 +15,52 @@ pub(crate) fn try_lock_shared(file: &File) -> Result<(), TryLockError> {
 pub(crate) fn unlock(file: &File) -> io::Result<()> {
     file.unlock()
 }
+/// A fork or dup can keep the open file description alive after close.
+/// Only the acquiring process may release its lock explicitly.
+pub(crate) struct LockedFile {
+    file: File,
+    owner_process: u32,
+}
+
+impl LockedFile {
+    pub(crate) fn exclusive(file: File) -> Result<Self, TryLockError> {
+        try_lock_exclusive(&file)?;
+        Ok(Self::from_locked(file))
+    }
+
+    pub(crate) fn shared(file: File) -> Result<Self, TryLockError> {
+        try_lock_shared(&file)?;
+        Ok(Self::from_locked(file))
+    }
+
+    pub(crate) fn from_locked(file: File) -> Self {
+        Self {
+            file,
+            owner_process: std::process::id(),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn simulate_inherited_copy(&mut self) {
+        self.owner_process = std::process::id().wrapping_add(1);
+    }
+}
+
+impl std::ops::Deref for LockedFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        if self.owner_process == std::process::id() {
+            let _ = unlock(&self.file);
+        }
+    }
+}
+
 pub(crate) fn windows_sharing_retry_delay(error: &Error, retries: usize) -> Option<Duration> {
     #[cfg(windows)]
     {

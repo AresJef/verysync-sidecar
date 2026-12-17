@@ -15,8 +15,54 @@ const SCAN: &str = "request the specified scan";
 const WATCH: &str = "observe the specified scan";
 
 impl Client {
+    pub(super) fn scan_subpath_query<'a>(
+        &self,
+        folder: &'a FolderId,
+        paths: &'a [TargetPath],
+    ) -> Result<Vec<(&'static str, &'a str)>> {
+        if paths.is_empty() || paths.len() > 256 {
+            return Err(Error::InvalidPath {
+                reason: "subpath scan requires 1 through 256 explicit subpaths",
+            });
+        }
+        let style = self.folder_path_style()?;
+        let mut query = vec![("folder", folder.as_str())];
+        for path in paths {
+            query.push(("sub", crate::scans::validate_subpath(path, style)?));
+        }
+        Ok(query)
+    }
+
+    async fn scan_configurations(
+        &self,
+        scope: &ScanScope,
+    ) -> Result<BTreeMap<FolderId, FolderConfig>> {
+        if let ScanScope::Folder(id) | ScanScope::Subpaths { folder: id, .. } = scope {
+            return Ok(BTreeMap::from([(
+                id.clone(),
+                self.folders().get(id).await?,
+            )]));
+        }
+        let mut folders = BTreeMap::new();
+        for folder in self.folders().list().await? {
+            if folders.insert(folder.id.clone(), folder).is_some() {
+                return Err(Error::ScanObservationLost);
+            }
+        }
+        Ok(folders)
+    }
+
+    async fn check_scan_generation(&self, expected: &str) -> Result<()> {
+        self.observe_control_identity().await?;
+        if self.system_status().await?.start_time.as_deref() != Some(expected) {
+            return Err(Error::EventGenerationChanged);
+        }
+        Ok(())
+    }
+}
+impl crate::sync::SyncClient<'_> {
     /// Read actual scan scheduling settings for an existing folder.
-    pub async fn folder_scan_configuration(&self, folder: &FolderId) -> Result<FolderScanConfig> {
+    pub async fn folder_scan_configuration(self, folder: &FolderId) -> Result<FolderScanConfig> {
         #[derive(Deserialize)]
         struct Entry {
             id: FolderId,
@@ -27,8 +73,9 @@ impl Client {
         struct Config {
             folders: Vec<Entry>,
         }
-        self.system_status().await?;
+        self.0.system_status().await?;
         let config: Config = self
+            .0
             .connection
             .get_json("read folder scan configuration", "rest/config")
             .await?;
@@ -39,22 +86,24 @@ impl Client {
             .map(|x| x.scan)
             .ok_or_else(|| Error::FolderNotFound { id: folder.clone() })
     }
+
     /// Patch selected scan settings once, without retry or automatic restart.
     /// Readback is distinct from a watcher readiness or scan completion receipt.
-    pub async fn update_folder_scan_configuration(
-        &self,
+    pub async fn update_scan_configuration(
+        self,
         folder: &FolderId,
         patch: &FolderScanPatch,
     ) -> Result<FolderScanUpdate> {
         patch.validate()?;
-        let url = self.connection.folder_url(folder)?;
+        let url = self.0.connection.folder_url(folder)?;
         let body = serde_json::to_value(patch).map_err(|_| Error::InvalidConfiguration {
             reason: "scan settings cannot be encoded",
         })?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.folder(folder).await?;
-        self.connection
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.0.folders().get(folder).await?;
+        self.0
+            .connection
             .request_bytes(
                 "update folder scan configuration",
                 reqwest::Method::PATCH,
@@ -75,21 +124,23 @@ impl Client {
             configuration,
         })
     }
+
     /// Request a scan of 1..=256 relative target subpaths. This acknowledgement
     /// does not correlate an observed cycle with this particular request.
     pub async fn request_scan_subpaths(
-        &self,
+        self,
         folder: &FolderId,
         subpaths: &[TargetPath],
     ) -> Result<()> {
-        let query = self.scan_subpath_query(folder, subpaths)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        if self.folder(folder).await?.paused {
+        let query = self.0.scan_subpath_query(folder, subpaths)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        if self.0.folders().get(folder).await?.paused {
             return Err(Error::ScanNotIdle);
         }
-        let url = self.connection.management_url("rest/db/scan", &query)?;
-        self.connection
+        let url = self.0.connection.management_url("rest/db/scan", &query)?;
+        self.0
+            .connection
             .request_bytes(
                 "request subpath scan",
                 reqwest::Method::POST,
@@ -101,30 +152,14 @@ impl Client {
             .map(|_| ())
     }
 
-    pub(super) fn scan_subpath_query<'a>(
-        &self,
-        folder: &'a FolderId,
-        paths: &'a [TargetPath],
-    ) -> Result<Vec<(&'static str, &'a str)>> {
-        if paths.is_empty() || paths.len() > 256 {
-            return Err(Error::InvalidPath {
-                reason: "subpath scan requires 1 through 256 explicit subpaths",
-            });
-        }
-        let style = self.folder_path_style()?;
-        let mut query = vec![("folder", folder.as_str())];
-        for path in paths {
-            query.push(("sub", crate::scans::validate_subpath(path, style)?));
-        }
-        Ok(query)
-    }
     /// Request scans for all folders handled by the engine. Paused folders are
     /// governed by the engine. This does not resume folders or await completion.
-    pub async fn request_all_scans(&self) -> Result<()> {
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let url = self.connection.management_url("rest/db/scan", &[])?;
-        self.connection
+    pub async fn request_all_scans(self) -> Result<()> {
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let url = self.0.connection.management_url("rest/db/scan", &[])?;
+        self.0
+            .connection
             .request_bytes(
                 "request all folder scans",
                 reqwest::Method::POST,
@@ -141,16 +176,16 @@ impl Client {
     /// request. If an unpaused folder is busy, the report refuses dispatch.
     /// Cancel and timeout end SDK waiting without stopping or resubmitting scans.
     pub async fn scan_and_observe(
-        &self,
+        self,
         scope: ScanScope,
         options: OperationOptions,
     ) -> Result<ScanWorkflowReport> {
         let query = match &scope {
             ScanScope::Folder(folder) => vec![("folder", folder.as_str())],
-            ScanScope::Subpaths { folder, paths } => self.scan_subpath_query(folder, paths)?,
+            ScanScope::Subpaths { folder, paths } => self.0.scan_subpath_query(folder, paths)?,
             ScanScope::All => Vec::new(),
         };
-        let url = self.connection.management_url("rest/db/scan", &query)?;
+        let url = self.0.connection.management_url("rest/db/scan", &query)?;
         let context = options.start()?;
         let mut stream = None;
         let mut event_start = None;
@@ -160,14 +195,15 @@ impl Client {
         let submission = context
             .wait(context.dispatch_deadline(), SCAN, async {
                 context.phase(OperationPhase::Checking);
-                let _guard = self.connection.mutation_lock.lock().await;
-                self.observe_control_identity().await?;
+                let _guard = self.0.connection.mutation_lock.lock().await;
+                self.0.observe_control_identity().await?;
                 let generation = self
+                    .0
                     .system_status()
                     .await?
                     .start_time
                     .ok_or(Error::ScanObservationLost)?;
-                let initial = self.scan_configurations(&scope).await?;
+                let initial = self.0.scan_configurations(&scope).await?;
                 for (id, entry) in &initial {
                     if entry.paused {
                         folders.insert(id.clone(), ScanFolderObservation::Paused);
@@ -180,6 +216,7 @@ impl Client {
                     return Err(Error::ScanNotIdle);
                 }
                 let events = self
+                    .0
                     .subscribe_events(EventOptions::default().reconnect_attempts(0)?)
                     .await?;
                 let start = events.cursor().clone();
@@ -192,7 +229,7 @@ impl Client {
                     if entry.paused {
                         continue;
                     }
-                    let state = self.folder_status(id).await?.state;
+                    let state = self.0.folders().status(id).await?.state;
                     if state != Some(FolderState::Idle) {
                         folders.insert(
                             id.clone(),
@@ -210,7 +247,7 @@ impl Client {
                     );
                     pending.insert(id.clone(), (entry.path.clone(), ScanCycle::new()));
                 }
-                let current = self.scan_configurations(&scope).await?;
+                let current = self.0.scan_configurations(&scope).await?;
                 if initial.len() != current.len()
                     || initial.iter().any(|(id, entry)| {
                         current
@@ -220,9 +257,13 @@ impl Client {
                 {
                     return Err(Error::ConfigurationChanged);
                 }
-                self.check_scan_generation(&generation).await?;
-                let request = self.connection.authorized_request(Method::POST, url, None);
-                self.connection
+                self.0.check_scan_generation(&generation).await?;
+                let request = self
+                    .0
+                    .connection
+                    .authorized_request(Method::POST, url, None);
+                self.0
+                    .connection
                     .send_workflow_write(SCAN, request, &context, &mut write)
                     .await
                     .map(|_| ())
@@ -276,15 +317,15 @@ impl Client {
                             let observed = match cycle.accept(event) {
                                 Err(source) => ScanFolderObservation::Unavailable { source },
                                 Ok(_) if cycle.has_ended() => {
-                                    self.check_scan_generation(generation).await?;
+                                    self.0.check_scan_generation(generation).await?;
                                     let snapshot = async {
-                                        if self.folder(&id).await?.path != *path {
+                                        if self.0.folders().get(&id).await?.path != *path {
                                             return Err(Error::ConfigurationChanged);
                                         }
-                                        self.folder_status(&id).await
+                                        self.0.folders().status(&id).await
                                     }
                                     .await;
-                                    self.check_scan_generation(generation).await?;
+                                    self.0.check_scan_generation(generation).await?;
                                     match snapshot.and_then(|value| cycle.finish(id.clone(), value))
                                     {
                                         Ok(value) => {
@@ -319,29 +360,5 @@ impl Client {
         }
         context.phase(OperationPhase::Finished);
         Ok(report)
-    }
-
-    async fn scan_configurations(
-        &self,
-        scope: &ScanScope,
-    ) -> Result<BTreeMap<FolderId, FolderConfig>> {
-        if let ScanScope::Folder(id) | ScanScope::Subpaths { folder: id, .. } = scope {
-            return Ok(BTreeMap::from([(id.clone(), self.folder(id).await?)]));
-        }
-        let mut folders = BTreeMap::new();
-        for folder in self.folders().await? {
-            if folders.insert(folder.id.clone(), folder).is_some() {
-                return Err(Error::ScanObservationLost);
-            }
-        }
-        Ok(folders)
-    }
-
-    async fn check_scan_generation(&self, expected: &str) -> Result<()> {
-        self.observe_control_identity().await?;
-        if self.system_status().await?.start_time.as_deref() != Some(expected) {
-            return Err(Error::EventGenerationChanged);
-        }
-        Ok(())
     }
 }

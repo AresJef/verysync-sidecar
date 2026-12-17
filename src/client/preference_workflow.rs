@@ -64,18 +64,51 @@ impl Section {
 }
 
 impl Client {
+    async fn read_preference_runtime(&self, section: Section) -> Option<Result<PreferenceRuntime>> {
+        match section {
+            Section::Network => {
+                let (listeners, discovery) = tokio::join!(
+                    self.network().listener_status(),
+                    self.network().discovery_cache()
+                );
+                Some(Ok(PreferenceRuntime::Network {
+                    listeners,
+                    discovery,
+                }))
+            }
+            Section::Transport | Section::Bandwidth => {
+                let (status, connections) = tokio::join!(
+                    self.network().transport_status(),
+                    self.network().connections()
+                );
+                Some(Ok(PreferenceRuntime::Transport {
+                    status,
+                    connections,
+                }))
+            }
+            Section::RelayServer => Some(
+                self.network()
+                    .relay_server_status()
+                    .await
+                    .map(PreferenceRuntime::RelayServer),
+            ),
+            _ => None,
+        }
+    }
+}
+impl crate::admin::AdminClient<'_> {
     /// Update one typed preference scope and read back its selected fields.
     /// If the fields already match, skip the PATCH. Keep the original reply,
     /// observed state and any live status separate. Requests never replay a
     /// preference edit, restart a service, probe a network or log in to LDAP.
-    pub async fn change_preferences_and_verify(
-        &self,
+    pub async fn change_preferences(
+        self,
         change: PreferenceChange<'_>,
         options: OperationOptions,
     ) -> Result<PreferenceReport> {
         const WRITE: &str = "change selected native preferences";
         const READ: &str = "verify the selected preferences";
-        let style = self.folder_path_style()?;
+        let style = self.0.folder_path_style()?;
         let (section, body) = encode_change(change, style)?;
         let fields =
             body.as_object()
@@ -84,7 +117,7 @@ impl Client {
                     reason: "select at least one preference to change",
                 })?;
         let route = section.route();
-        let url = self.connection.management_url(route, &[])?;
+        let url = self.0.connection.management_url(route, &[])?;
         let matching = |value: &Value| {
             fields
                 .iter()
@@ -96,37 +129,38 @@ impl Client {
         let mut write = Default::default();
         let mut chosen = None;
         let mut unchanged = None;
-        let attempted =
-            context
-                .dispatch_write(self, &mut guard, WRITE, async {
-                    let generation = self.system_status().await?.start_time.ok_or(
-                        Error::InvalidConfiguration {
-                            reason: "the selected instance did not report its start time",
-                        },
-                    )?;
-                    let current: Value = self.connection.get_json(READ, route).await?;
-                    let matched = matching(&current);
-                    let current = section.decode(current, style)?;
-                    self.require_configuration_generation(&generation).await?;
-                    if matched == fields.len() {
-                        chosen = Some(generation);
-                        unchanged = Some(current);
-                        return Ok(None);
-                    }
-                    if Instant::now() >= context.dispatch_deadline() {
-                        return Err(Error::Timeout { operation: WRITE });
-                    }
+        let attempted = context
+            .dispatch_write(self.0, &mut guard, WRITE, async {
+                let generation = self.0.system_status().await?.start_time.ok_or(
+                    Error::InvalidConfiguration {
+                        reason: "the selected instance did not report its start time",
+                    },
+                )?;
+                let current: Value = self.0.connection.get_json(READ, route).await?;
+                let matched = matching(&current);
+                let current = section.decode(current, style)?;
+                self.0.require_configuration_generation(&generation).await?;
+                if matched == fields.len() {
                     chosen = Some(generation);
-                    let request =
-                        self.connection
-                            .authorized_request(Method::PATCH, url, Some(&body));
-                    let reply = self
-                        .connection
-                        .send_workflow_write(WRITE, request, &context, &mut write)
-                        .await?;
-                    Ok(Some(ResponseDiagnostic::new(reply.status, reply.body)))
-                })
-                .await;
+                    unchanged = Some(current);
+                    return Ok(None);
+                }
+                if Instant::now() >= context.dispatch_deadline() {
+                    return Err(Error::Timeout { operation: WRITE });
+                }
+                chosen = Some(generation);
+                let request = self
+                    .0
+                    .connection
+                    .authorized_request(Method::PATCH, url, Some(&body));
+                let reply = self
+                    .0
+                    .connection
+                    .send_workflow_write(WRITE, request, &context, &mut write)
+                    .await?;
+                Ok(Some(ResponseDiagnostic::new(reply.status, reply.body)))
+            })
+            .await;
         let original = workflow_write_result(WRITE, write, attempted);
         let refused = write.response_complete
             && matches!(
@@ -134,6 +168,7 @@ impl Client {
                 Err(Error::Authentication { .. } | Error::AccessDenied { .. })
             );
         let mut report = PreferenceReport {
+            client: None,
             write,
             original,
             selected_fields: fields.len(),
@@ -148,11 +183,30 @@ impl Client {
             if write.dispatched {
                 let verified = context
                     .wait(context.deadline, READ, async {
-                        self.require_configuration_generation(&generation).await?;
-                        let value: Value = self.connection.get_json(READ, route).await?;
+                        if matches!(section, Section::Gui) {
+                            loop {
+                                match self
+                                    .reconnect_with_api_key(self.0.connection.key.clone())
+                                    .await
+                                {
+                                    Ok(fresh) => {
+                                        report.client = Some(fresh);
+                                        break;
+                                    }
+                                    Err(error) if super::management_auth::retry_read(&error) => {
+                                        tokio::time::sleep(std::time::Duration::from_millis(50))
+                                            .await
+                                    }
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                        }
+                        let reader = report.client.as_ref().unwrap_or(self.0);
+                        reader.require_configuration_generation(&generation).await?;
+                        let value: Value = reader.connection.get_json(READ, route).await?;
                         let count = matching(&value);
                         let current = section.decode(value, style)?;
-                        self.require_configuration_generation(&generation).await?;
+                        reader.require_configuration_generation(&generation).await?;
                         Ok((current, count))
                     })
                     .await;
@@ -165,17 +219,18 @@ impl Client {
                 }
             }
             if report.current.is_some() {
+                let reader = report.client.as_ref().unwrap_or(self.0);
                 let verified = context
                     .wait(
                         context.deadline,
                         "observe current native preference effects",
                         async {
-                            self.require_configuration_generation(&generation).await?;
+                            reader.require_configuration_generation(&generation).await?;
                             let (application, runtime) = tokio::join!(
-                                self.configuration_sync_state(),
-                                self.read_preference_runtime(section),
+                                reader.admin().configuration_sync_state(),
+                                reader.read_preference_runtime(section),
                             );
-                            self.require_configuration_generation(&generation).await?;
+                            reader.require_configuration_generation(&generation).await?;
                             Ok((application, runtime))
                         },
                     )
@@ -192,33 +247,6 @@ impl Client {
         drop(guard);
         context.phase(OperationPhase::Finished);
         Ok(report)
-    }
-
-    async fn read_preference_runtime(&self, section: Section) -> Option<Result<PreferenceRuntime>> {
-        match section {
-            Section::Network => {
-                let (listeners, discovery) =
-                    tokio::join!(self.listener_status(), self.discovery_cache());
-                Some(Ok(PreferenceRuntime::Network {
-                    listeners,
-                    discovery,
-                }))
-            }
-            Section::Transport | Section::Bandwidth => {
-                let (status, connections) =
-                    tokio::join!(self.transport_status(), self.connections());
-                Some(Ok(PreferenceRuntime::Transport {
-                    status,
-                    connections,
-                }))
-            }
-            Section::RelayServer => Some(
-                self.relay_server_status()
-                    .await
-                    .map(PreferenceRuntime::RelayServer),
-            ),
-            _ => None,
-        }
     }
 }
 

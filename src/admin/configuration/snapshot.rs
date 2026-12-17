@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::fmt;
 
 /// Complete native configuration, retaining unknown fields and private values.
-/// Obtain it through [`crate::Client::configuration`]. Typed edits retain the
+/// Obtain it through [`crate::admin::AdminClient::configuration`]. Typed edits retain the
 /// original document for a stale-snapshot check. It cannot be deserialized from
 /// arbitrary JSON or rebound to another instance. Debug omits document values.
 #[derive(Clone)]
@@ -299,6 +299,7 @@ pub enum ConfigurationScope {
 /// The request and separately observed document and application state.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct ConfigurationSaveReport {
     /// Native scope selected by the caller.
     pub scope: ConfigurationScope,

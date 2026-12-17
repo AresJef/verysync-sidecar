@@ -128,11 +128,86 @@ pub(super) fn prepare(
     prepare_bound(options, cancel, deadline, None)
 }
 
+pub(super) struct PendingStartAttempt {
+    generation: super::state::Generation,
+    program: [u8; 32],
+    path: std::path::PathBuf,
+    spawning: bool,
+}
+
+pub(super) struct CliProgram {
+    pub(super) path: std::path::PathBuf,
+    pub(super) digest: [u8; 32],
+}
+
 pub(super) struct RestartOrigin {
+    pub(super) pending: std::sync::Arc<std::sync::Mutex<Option<PendingStartAttempt>>>,
+    pub(super) cli_program: std::sync::Arc<std::sync::Mutex<Option<CliProgram>>>,
     pub(super) generation: super::state::Generation,
     pub(super) program_sha256: [u8; 32],
     pub(super) device_id: DeviceId,
     pub(super) clean_stop_required: bool,
+}
+
+impl RestartOrigin {
+    fn require_identity(&self, expected_id: &Path) -> Result<()> {
+        let actual = read_persisted_identity(expected_id)?;
+        if actual != self.device_id {
+            return Err(Error::IdentityMismatch {
+                expected: self.device_id.clone(),
+                actual,
+            });
+        }
+        Ok(())
+    }
+    fn begin_attempt(
+        &self,
+        lease: &StateLease,
+        selected: &Path,
+        sha256: [u8; 32],
+    ) -> Result<super::state::Generation> {
+        lease.begin_attempt(|generation| {
+            *self.pending.lock().map_err(|_| Error::UnmanagedState)? = Some(PendingStartAttempt {
+                generation,
+                program: sha256,
+                path: selected.to_owned(),
+                spawning: false,
+            });
+            Ok(())
+        })
+    }
+
+    pub(super) fn mark_spawning(&self) -> Result<()> {
+        let mut pending = self.pending.lock().map_err(|_| Error::UnmanagedState)?;
+        pending.as_mut().ok_or(Error::UnmanagedState)?.spawning = true;
+        Ok(())
+    }
+
+    fn require_origin(&self, lease: &StateLease, selected: &Path) -> Result<Option<[u8; 32]>> {
+        let pending = self.pending.lock().map_err(|_| Error::UnmanagedState)?;
+        if let Some(attempt) = pending.as_ref() {
+            if selected != attempt.path {
+                return Err(Error::UnmanagedState);
+            }
+            if attempt.spawning {
+                lease.require_stopped_generation(attempt.generation, attempt.program, false)?;
+            } else {
+                lease.require_unspawned(attempt.generation)?;
+            }
+            return Ok(Some(attempt.program));
+        }
+        let cli = self.cli_program.lock().map_err(|_| Error::UnmanagedState)?;
+        let cli = cli.as_ref();
+        if cli.is_some_and(|program| program.path != selected) {
+            return Err(Error::UnmanagedState);
+        }
+        lease.require_stopped_generation(
+            self.generation,
+            cli.map_or(self.program_sha256, |program| program.digest),
+            self.clean_stop_required && cli.is_none(),
+        )?;
+        Ok(cli.map(|program| program.digest))
+    }
 }
 
 pub(super) fn prepare_bound(
@@ -142,18 +217,14 @@ pub(super) fn prepare_bound(
     origin: Option<&RestartOrigin>,
 ) -> Result<Prepared> {
     check_active(cancel, deadline)?;
-    let (lease, generation) = if let Some(origin) = origin {
+    let (lease, generation, required_digest) = if let Some(origin) = origin {
         let lease = StateLease::acquire_for_restart(&options.state)?;
-        lease.require_stopped_generation(
-            origin.generation,
-            origin.program_sha256,
-            origin.clean_stop_required,
-        )?;
-        (lease, None)
+        let digest = origin.require_origin(&lease, options.program.path())?;
+        (lease, None, digest)
     } else {
         let lease = StateLease::acquire(&options.state)?;
         let generation = lease.begin_generation()?;
-        (lease, Some(generation))
+        (lease, Some(generation), None)
     };
     let state = lease.path();
     let key_exists = persisted_file(state, "key.pem")?;
@@ -182,13 +253,7 @@ pub(super) fn prepare_bound(
         if fresh || !configured_exists || !identity_exists {
             return Err(Error::UnmanagedState);
         }
-        let actual = read_persisted_identity(&expected_id)?;
-        if actual != origin.device_id {
-            return Err(Error::IdentityMismatch {
-                expected: origin.device_id.clone(),
-                actual,
-            });
-        }
+        origin.require_identity(&expected_id)?;
     }
     for name in ["tmp", "roaming", "local", "profile"] {
         let path = state.join(name);
@@ -223,6 +288,11 @@ pub(super) fn prepare_bound(
         digest.update(&buffer[..count]);
     }
     let sha256: [u8; 32] = digest.finalize().into();
+    if required_digest.is_some_and(|expected| expected != sha256) {
+        return Err(Error::ProgramRejected {
+            reason: "selected executable differs from the reconciled restart program",
+        });
+    }
     if options
         .program
         .expected_sha256
@@ -312,7 +382,10 @@ pub(super) fn prepare_bound(
     }
     let generation = match generation {
         Some(generation) => generation,
-        None => lease.begin_generation()?,
+        None => {
+            let origin = origin.ok_or(Error::UnmanagedState)?;
+            origin.begin_attempt(&lease, options.program.path(), sha256)?
+        }
     };
     let ready = state.join(".verysync-sidecar-configured");
     let first_configuration = !configured_exists;
@@ -747,6 +820,92 @@ fn native_outbound_proxy(root: &Value) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restart_matches_only_the_ready_or_own_reaped_attempt() -> Result<()> {
+        let root = tempfile::tempdir().map_err(|e| io_error("create restart fixture", e))?;
+        let path = root.path().join("state");
+        let selected = root.path().join("new-program");
+        let lease = StateLease::acquire(&path)?;
+        let generation = lease.begin_generation()?;
+        lease.record_stop(generation, [1; 32], true)?;
+        drop(lease);
+        let origin = RestartOrigin {
+            generation,
+            program_sha256: [1; 32],
+            device_id: DeviceId::parse(
+                "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA",
+            )?,
+            pending: Default::default(),
+            cli_program: Default::default(),
+            clean_stop_required: true,
+        };
+        let lease = StateLease::acquire_for_restart(&path)?;
+        assert_eq!(origin.require_origin(&lease, &selected)?, None);
+        let attempt = origin.begin_attempt(&lease, &selected, [2; 32])?;
+        assert!(StateLease::acquire_for_restart(&path).is_err());
+        drop(lease);
+        let lease = StateLease::acquire_for_restart(&path)?;
+        assert_eq!(origin.require_origin(&lease, &selected)?, Some([2; 32]));
+        assert!(origin.require_origin(&lease, root.path()).is_err());
+        origin.mark_spawning()?;
+        assert!(origin.require_origin(&lease, &selected).is_err());
+        lease.record_stop(attempt, [2; 32], false)?;
+        assert_eq!(origin.require_origin(&lease, &selected)?, Some([2; 32]));
+        assert!(lease
+            .require_stopped_generation(attempt, [2; 32], true)
+            .is_err());
+        let external = lease.begin_generation()?;
+        lease.record_stop(external, [2; 32], true)?;
+        assert!(origin.require_origin(&lease, &selected).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cli_restart_requires_reconciled_digest_path_generation_and_identity() -> Result<()> {
+        let root = tempfile::tempdir().map_err(|e| io_error("create CLI fixture", e))?;
+        let path = root.path().join("state");
+        let selected = root.path().join("program");
+        let lease = StateLease::acquire(&path)?;
+        let generation = lease.begin_generation()?;
+        let device_id =
+            DeviceId::parse("AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA")?;
+        let identity = path.join(".verysync-sidecar-identity");
+        native::create_private(&identity)
+            .and_then(|mut file| file.write_all(device_id.as_str().as_bytes()))
+            .map_err(|e| io_error("write fixture identity", e))?;
+        let mut origin = RestartOrigin {
+            generation,
+            program_sha256: [1; 32],
+            device_id,
+            pending: Default::default(),
+            cli_program: Default::default(),
+            clean_stop_required: true,
+        };
+        lease.record_stop(generation, [2; 32], false)?;
+        drop(lease);
+        let lease = StateLease::acquire_for_restart(&path)?;
+        assert!(origin.require_origin(&lease, &selected).is_err());
+        *origin.cli_program.lock().unwrap() = Some(CliProgram {
+            path: selected.clone(),
+            digest: [2; 32],
+        });
+        assert_eq!(origin.require_origin(&lease, &selected)?, Some([2; 32]));
+        origin.require_identity(&identity)?;
+        origin.device_id =
+            DeviceId::parse("BAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA")?;
+        assert!(matches!(
+            origin.require_identity(&identity),
+            Err(Error::IdentityMismatch { .. })
+        ));
+        assert!(origin.require_origin(&lease, root.path()).is_err());
+        lease.record_stop(generation, [3; 32], false)?;
+        assert!(origin.require_origin(&lease, &selected).is_err());
+        let external = lease.begin_generation()?;
+        lease.record_stop(external, [2; 32], true)?;
+        assert!(origin.require_origin(&lease, &selected).is_err());
+        Ok(())
+    }
+
     #[test]
     fn local_api_app_settings_migrate_only_known_files_and_preserve_custom_bytes() -> Result<()> {
         let root = tempfile::tempdir().map_err(|e| io_error("create test root", e))?;

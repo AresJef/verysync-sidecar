@@ -54,6 +54,7 @@ pub enum ScanFolderObservation {
 /// request. Checking whether specific files were indexed is a separate read.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct ScanWorkflowReport {
     /// The exact scope sent if dispatch occurred.
     pub scope: ScanScope,
@@ -306,22 +307,24 @@ impl fmt::Debug for ScanObservation {
             .finish_non_exhaustive()
     }
 }
-impl Client {
+
+impl crate::sync::SyncClient<'_> {
     /// Observe the next complete scan cycle after the current event position.
     ///
     /// This sends no scan command and returns no invented server job ID. The
     /// folder must be idle at admission. Subscribe before request_scan and
     /// coordinate other initiators; a cycle cannot be tied to one POST by ID.
-    pub async fn observe_next_scan(&self, folder: &FolderId) -> Result<ScanObservation> {
+    pub async fn observe_next_scan(self, folder: &FolderId) -> Result<ScanObservation> {
         let events = self
+            .0
             .subscribe_events(EventOptions::default().reconnect_attempts(0)?)
             .await?;
-        if self.folder_status(folder).await?.state != Some(FolderState::Idle) {
+        if self.0.folders().status(folder).await?.state != Some(FolderState::Idle) {
             events.close().await?;
             return Err(Error::ScanNotIdle);
         }
         Ok(ScanObservation {
-            client: self.clone(),
+            client: self.0.clone(),
             folder: folder.clone(),
             events: Some(events),
             cycle: ScanCycle::new(),
@@ -329,6 +332,7 @@ impl Client {
         })
     }
 }
+
 impl ScanObservation {
     /// Folder being observed; not an operation ID.
     pub fn folder_id(&self) -> &FolderId {
@@ -363,7 +367,7 @@ impl ScanObservation {
             if self.cycle.has_ended() {
                 // Retain pending_end before this await: cancellation cannot lose
                 // the terminal event while a fresh snapshot request is pending.
-                let snapshot = self.client.folder_status(&self.folder).await?;
+                let snapshot = self.client.folders().status(&self.folder).await?;
                 self.completion = Some(self.cycle.finish(self.folder.clone(), snapshot)?);
                 self.close_events().await?;
                 return Ok(self.update());

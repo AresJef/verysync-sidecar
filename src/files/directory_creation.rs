@@ -26,6 +26,7 @@ pub enum DirectoryTarget<'a> {
 /// Original directory creation response and a separate directory check.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct DirectoryCreationReport {
     /// Dispatch and response evidence for the optional creation request.
     pub write: ManagementWriteEvidence,

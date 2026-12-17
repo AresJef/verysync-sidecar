@@ -26,6 +26,7 @@ impl fmt::Debug for MarkerRepairResult {
 /// The original marker repair reply and independently observed marker state.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct MarkerRepairReport {
     /// Dispatch and response evidence for the optional repair.
     pub write: crate::ManagementWriteEvidence,
@@ -133,6 +134,7 @@ impl RecoveryReadback {
 /// Original native recovery request and current facts for the selected files.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct FolderRecoveryReport {
     /// Original dispatch and response facts.
     pub write: crate::ManagementWriteEvidence,

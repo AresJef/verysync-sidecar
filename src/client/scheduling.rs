@@ -1,65 +1,66 @@
 //! Explicit scheduling mutations and independent rate-setting readback.
 use super::{workflow_write_result, Client};
 use crate::{
-    BandwidthPatch, BandwidthUpdate, Error, FilePriorityReport, FilePriorityState, FolderId,
-    FolderPullOrder, FolderSchedulingConfig, FolderSchedulingUpdate, GlobalBandwidthConfig,
-    ListPage, NeedPage, OperationOptions, OperationPhase, ResponseDiagnostic, Result, SyncFileKind,
-    TargetPath,
+    Error, FilePriorityReport, FilePriorityState, FolderId, FolderPullOrder,
+    FolderSchedulingConfig, FolderSchedulingUpdate, GlobalBandwidthConfig, ListPage, NeedPage,
+    OperationOptions, OperationPhase, ResponseDiagnostic, Result, SyncFileKind, TargetPath,
 };
 use reqwest::{Method, Url};
 use serde::Deserialize;
 use std::time::Duration;
 use tokio::time::Instant;
 impl Client {
+    async fn verify_priority_scope(
+        &self,
+        folder: &FolderId,
+        path: &TargetPath,
+        generation: &str,
+    ) -> Result<()> {
+        let current = self.folders().get(folder).await?;
+        if current.paused
+            || &current.path != path
+            || self.system_status().await?.start_time.as_deref() != Some(generation)
+        {
+            return Err(Error::ConfigurationChanged);
+        }
+        Ok(())
+    }
+
+    fn priority_url(&self, folder: &FolderId, file: &str, page: ListPage) -> Result<Url> {
+        let number = page.number().to_string();
+        let limit = page.per_page().to_string();
+        self.connection.management_url(
+            "rest/db/prio",
+            &[
+                ("folder", folder.as_str()),
+                ("file", file),
+                ("page", &number),
+                ("perpage", &limit),
+            ],
+        )
+    }
+}
+impl crate::network::NetworkClient<'_> {
     /// Read actual global byte-rate settings, without starting a transfer.
-    pub async fn bandwidth_configuration(&self) -> Result<GlobalBandwidthConfig> {
+    pub async fn bandwidth_configuration(self) -> Result<GlobalBandwidthConfig> {
         #[derive(Deserialize)]
         struct Config {
             options: GlobalBandwidthConfig,
         }
-        self.system_status().await?;
+        self.0.system_status().await?;
         let config: Config = self
+            .0
             .connection
             .get_json("read global bandwidth configuration", "rest/config")
             .await?;
         Ok(config.options)
     }
-    /// Partially update global limits once; zero removes only the selected
-    /// limiter. Device limits and other bottlenecks remain independent.
-    pub async fn update_bandwidth_configuration(
-        &self,
-        patch: &BandwidthPatch,
-    ) -> Result<BandwidthUpdate> {
-        patch.validate()?;
-        let body = serde_json::to_value(patch).map_err(|_| Error::InvalidConfiguration {
-            reason: "bandwidth settings cannot be encoded",
-        })?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let url = self.connection.management_url("rest/config/options", &[])?;
-        self.connection
-            .request_bytes(
-                "update global bandwidth configuration",
-                reqwest::Method::PATCH,
-                url,
-                Some(&body),
-                true,
-            )
-            .await?;
-        let configuration = self.bandwidth_configuration().await.map_err(|source| {
-            Error::MutationOutcomeUnknown {
-                operation: "read back changed global bandwidth configuration",
-                source: Box::new(source),
-            }
-        })?;
-        Ok(BandwidthUpdate {
-            requested_fields_match: patch.matches(&configuration),
-            configuration,
-        })
-    }
+}
+
+impl crate::folders::FoldersClient<'_> {
     /// Read the configured file pull order for an exact existing folder.
-    pub async fn folder_scheduling_configuration(
-        &self,
+    pub async fn scheduling_configuration(
+        self,
         folder: &FolderId,
     ) -> Result<FolderSchedulingConfig> {
         #[derive(Deserialize)]
@@ -72,8 +73,9 @@ impl Client {
         struct Config {
             folders: Vec<Entry>,
         }
-        self.system_status().await?;
+        self.0.system_status().await?;
         let config: Config = self
+            .0
             .connection
             .get_json("read folder scheduling configuration", "rest/config")
             .await?;
@@ -84,10 +86,11 @@ impl Client {
             .map(|x| x.scheduling)
             .ok_or_else(|| Error::FolderNotFound { id: folder.clone() })
     }
+
     /// Change one known file-order value without altering block order or
     /// cancelling an already active file. Readback is not queue execution.
-    pub async fn set_folder_pull_order(
-        &self,
+    pub async fn set_pull_order(
+        self,
         folder: &FolderId,
         order: &FolderPullOrder,
     ) -> Result<FolderSchedulingUpdate> {
@@ -96,11 +99,12 @@ impl Client {
                 reason: "unknown folder pull order cannot be submitted",
             });
         }
-        let url = self.connection.folder_url(folder)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.folder(folder).await?;
-        self.connection
+        let url = self.0.connection.folder_url(folder)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.get(folder).await?;
+        self.0
+            .connection
             .request_bytes(
                 "set folder file pull order",
                 reqwest::Method::PATCH,
@@ -109,18 +113,19 @@ impl Client {
                 true,
             )
             .await?;
-        let configuration =
-            self.folder_scheduling_configuration(folder)
-                .await
-                .map_err(|source| Error::MutationOutcomeUnknown {
-                    operation: "read back changed folder pull order",
-                    source: Box::new(source),
-                })?;
+        let configuration = self
+            .scheduling_configuration(folder)
+            .await
+            .map_err(|source| Error::MutationOutcomeUnknown {
+                operation: "read back changed folder pull order",
+                source: Box::new(source),
+            })?;
         Ok(FolderSchedulingUpdate {
             requested_order_match: configuration.pull_order == *order,
             configuration,
         })
     }
+
     /// Prioritize one visible waiting file once and independently read its
     /// current queue position. Use page one with a limit that includes that
     /// file. An active or first-queued file requires no write. After a
@@ -128,7 +133,7 @@ impl Client {
     /// deadline while the selected file is still waiting. If it leaves the
     /// page, check its contents separately.
     pub async fn prioritize_file_and_verify(
-        &self,
+        self,
         folder: &FolderId,
         file: &TargetPath,
         page: ListPage,
@@ -141,47 +146,51 @@ impl Client {
                 reason: "file priority verification requires the first need page",
             });
         }
-        let relative = crate::scans::validate_subpath(file, self.folder_path_style()?)?;
-        let url = self.priority_url(folder, relative, page)?;
+        let relative = crate::scans::validate_subpath(file, self.0.folder_path_style()?)?;
+        let url = self.0.priority_url(folder, relative, page)?;
         let context = options.start()?;
         let mut write = Default::default();
         let mut guard = None;
         let mut selected = None;
         let mut before = None;
         let mut no_write = None;
-        let original =
-            context
-                .dispatch_write(self, &mut guard, WRITE, async {
-                    let generation = self.system_status().await?.start_time.ok_or(
-                        Error::InvalidConfiguration {
-                            reason: "the selected instance did not report its start time",
-                        },
-                    )?;
-                    let config = self.folder(folder).await?;
-                    if config.paused {
-                        return Err(Error::FolderPaused { id: folder.clone() });
-                    }
-                    let need = self.folder_need(folder, page).await?;
-                    let state = file_priority(&need, relative, page)?;
-                    self.verify_priority_scope(folder, &config.path, &generation)
-                        .await?;
-                    before = Some(state);
-                    if state != FilePriorityState::Waiting {
-                        no_write = Some((state, need));
-                        return Ok(None);
-                    }
-                    if Instant::now() >= context.dispatch_deadline() {
-                        return Err(Error::Timeout { operation: WRITE });
-                    }
-                    selected = Some((config.path, generation));
-                    let request = self.connection.authorized_request(Method::POST, url, None);
-                    let reply = self
-                        .connection
-                        .send_workflow_write(WRITE, request, &context, &mut write)
-                        .await?;
-                    decode_priority_page(reply.status, reply.body).map(Some)
-                })
-                .await;
+        let original = context
+            .dispatch_write(self.0, &mut guard, WRITE, async {
+                let generation = self.0.system_status().await?.start_time.ok_or(
+                    Error::InvalidConfiguration {
+                        reason: "the selected instance did not report its start time",
+                    },
+                )?;
+                let config = self.get(folder).await?;
+                if config.paused {
+                    return Err(Error::FolderPaused { id: folder.clone() });
+                }
+                let need = self.0.sync().folder_need(folder, page).await?;
+                let state = file_priority(&need, relative, page)?;
+                self.0
+                    .verify_priority_scope(folder, &config.path, &generation)
+                    .await?;
+                before = Some(state);
+                if state != FilePriorityState::Waiting {
+                    no_write = Some((state, need));
+                    return Ok(None);
+                }
+                if Instant::now() >= context.dispatch_deadline() {
+                    return Err(Error::Timeout { operation: WRITE });
+                }
+                selected = Some((config.path, generation));
+                let request = self
+                    .0
+                    .connection
+                    .authorized_request(Method::POST, url, None);
+                let reply = self
+                    .0
+                    .connection
+                    .send_workflow_write(WRITE, request, &context, &mut write)
+                    .await?;
+                decode_priority_page(reply.status, reply.body).map(Some)
+            })
+            .await;
         drop(guard);
         let original = workflow_write_result(WRITE, write, original);
         let later_reads = if matches!(original, Ok(Some(_))) {
@@ -218,11 +227,13 @@ impl Client {
                     let interval = Duration::from_millis(250);
                     let mut remaining_reads = later_reads;
                     loop {
-                        self.verify_priority_scope(folder, &path, &generation)
+                        self.0
+                            .verify_priority_scope(folder, &path, &generation)
                             .await?;
-                        let need = self.folder_need(folder, page).await?;
+                        let need = self.0.sync().folder_need(folder, page).await?;
                         let state = file_priority(&need, relative, page)?;
-                        self.verify_priority_scope(folder, &path, &generation)
+                        self.0
+                            .verify_priority_scope(folder, &path, &generation)
                             .await?;
                         remaining_reads -= 1;
                         if state != FilePriorityState::Waiting
@@ -247,38 +258,23 @@ impl Client {
         Ok(report)
     }
 
-    async fn verify_priority_scope(
-        &self,
-        folder: &FolderId,
-        path: &TargetPath,
-        generation: &str,
-    ) -> Result<()> {
-        let current = self.folder(folder).await?;
-        if current.paused
-            || &current.path != path
-            || self.system_status().await?.start_time.as_deref() != Some(generation)
-        {
-            return Err(Error::ConfigurationChanged);
-        }
-        Ok(())
-    }
-
     /// Ask the engine to prioritize a relative file and return its actual need
     /// page. An active file is not preempted; absence from this page is unknown.
     pub async fn prioritize_file(
-        &self,
+        self,
         folder: &FolderId,
         file: &TargetPath,
         page: ListPage,
     ) -> Result<NeedPage> {
-        let file = crate::scans::validate_subpath(file, self.folder_path_style()?)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        if self.folder(folder).await?.paused {
+        let file = crate::scans::validate_subpath(file, self.0.folder_path_style()?)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        if self.get(folder).await?.paused {
             return Err(Error::FolderPaused { id: folder.clone() });
         }
-        let url = self.priority_url(folder, file, page)?;
+        let url = self.0.priority_url(folder, file, page)?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 "prioritize folder file",
@@ -289,20 +285,6 @@ impl Client {
             )
             .await?;
         decode_priority_page(status, bytes)
-    }
-
-    fn priority_url(&self, folder: &FolderId, file: &str, page: ListPage) -> Result<Url> {
-        let number = page.number().to_string();
-        let limit = page.per_page().to_string();
-        self.connection.management_url(
-            "rest/db/prio",
-            &[
-                ("folder", folder.as_str()),
-                ("file", file),
-                ("page", &number),
-                ("perpage", &limit),
-            ],
-        )
     }
 }
 

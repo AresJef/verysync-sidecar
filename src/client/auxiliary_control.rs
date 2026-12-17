@@ -8,6 +8,16 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 
 impl Client {
+    fn auxiliary_path<'a>(&self, path: &'a TargetPath) -> Result<&'a str> {
+        if path.style() != self.folder_path_style()? {
+            return Err(Error::InvalidPath {
+                reason: "path syntax differs from the connected engine",
+            });
+        }
+        path.to_protocol()
+    }
+}
+impl crate::admin::AdminClient<'_> {
     /// Explicitly invoke the target's native path-writeability probe once.
     /// Checking ancestors sends attempt=true; false omits the query. Native
     /// code can search at most ten parents after a missing-path error.
@@ -21,24 +31,26 @@ impl Client {
     /// This GET therefore uses the mutation lock, fresh identity verification
     /// and unknown-outcome errors. No retry, SDK chmod or creation occurs.
     pub async fn probe_target_path_writeability(
-        &self,
+        self,
         path: &TargetPath,
         check_ancestors: bool,
     ) -> Result<crate::NativePathWriteability> {
-        let value = self.auxiliary_path(path)?;
+        let value = self.0.auxiliary_path(path)?;
         let operation = "probe native target path writeability";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
         let mut query = vec![("path", value)];
         if check_ancestors {
             query.push(("attempt", "true"));
         }
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection
+                self.0
+                    .connection
                     .management_url("rest/fs/path/writeable", &query)?,
                 None,
                 true,
@@ -66,7 +78,7 @@ impl Client {
         }
         let mut probe: Probe = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         let native_error = probe.extra.remove("error").ok_or_else(invalid)?;
-        let style = self.folder_path_style()?;
+        let style = self.0.folder_path_style()?;
         Ok(crate::NativePathWriteability {
             path: TargetPath::remote(style, probe.path).map_err(|_| invalid())?,
             last_path: TargetPath::remote(style, probe.last_path).map_err(|_| invalid())?,
@@ -84,7 +96,7 @@ impl Client {
     /// Native empty output can mean no matching directory, an unavailable path
     /// or an unsupported backend; it does not prove existence or support.
     pub async fn browse_target_paths(
-        &self,
+        self,
         options: &crate::TargetPathBrowseOptions,
     ) -> Result<crate::TargetPathCompletions> {
         if options.filesystem.as_ref().is_some_and(|name| {
@@ -95,7 +107,7 @@ impl Client {
                     "native browse filesystem selector must be nonempty, bounded and control-free",
             });
         }
-        let style = self.folder_path_style()?;
+        let style = self.0.folder_path_style()?;
         let current = options
             .current
             .as_ref()
@@ -108,7 +120,7 @@ impl Client {
                 path.to_protocol()
             })
             .transpose()?;
-        self.system_status().await?;
+        self.0.system_status().await?;
         let mut query = Vec::new();
         if let Some(current) = current {
             query.push(("current", current));
@@ -118,11 +130,13 @@ impl Client {
         }
         let operation = "browse native target path completions";
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection
+                self.0
+                    .connection
                     .management_url("rest/system/browse", &query)?,
                 None,
                 false,
@@ -139,10 +153,11 @@ impl Client {
             .collect::<Result<_>>()?;
         Ok(crate::TargetPathCompletions { paths })
     }
+
     /// Read native directory-picker starting locations (`system/storeages`,
     /// retaining the engine's spelling). This reads no controller directories.
     /// Titles can be localized; paths use the connected target's syntax.
-    pub async fn target_directory_locations(&self) -> Result<Vec<TargetDirectoryLocation>> {
+    pub async fn target_directory_locations(self) -> Result<Vec<TargetDirectoryLocation>> {
         #[derive(Deserialize)]
         struct Location {
             path: String,
@@ -151,14 +166,16 @@ impl Client {
             extra: BTreeMap<String, serde_json::Value>,
         }
         let operation = "read target directory locations";
-        self.system_status().await?;
-        let style = self.folder_path_style()?;
+        self.0.system_status().await?;
+        let style = self.0.folder_path_style()?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection
+                self.0
+                    .connection
                     .management_url("rest/system/storeages", &[])?,
                 None,
                 false,
@@ -185,16 +202,18 @@ impl Client {
     /// File-manager resources are a separate namespace. A missing/unreadable
     /// path or native error status is an error, never a successful empty list.
     /// The engine interprets target paths; the SDK does no local filesystem I/O.
-    pub async fn target_directories(&self, path: &TargetPath) -> Result<Vec<TargetDirectoryEntry>> {
-        let value = self.auxiliary_path(path)?;
+    pub async fn target_directories(self, path: &TargetPath) -> Result<Vec<TargetDirectoryEntry>> {
+        let value = self.0.auxiliary_path(path)?;
         let operation = "list target directories";
-        self.system_status().await?;
+        self.0.system_status().await?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection
+                self.0
+                    .connection
                     .management_url("rest/system/getdir", &[("current", value), ("filter", "d")])?,
                 None,
                 false,
@@ -234,37 +253,36 @@ impl Client {
     /// readback after the POST is an unknown outcome: inspect the target before
     /// retrying, since native directory creation can have partial effects.
     pub async fn create_target_directory(
-        &self,
+        self,
         path: &TargetPath,
     ) -> Result<TargetDirectoryCreation> {
-        let value = self.auxiliary_path(path)?;
+        let value = self.0.auxiliary_path(path)?;
         let operation = "create target directory";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::POST,
-                self.connection.management_url("rest/system/adddir", &[])?,
+                self.0
+                    .connection
+                    .management_url("rest/system/adddir", &[])?,
                 Some(&serde_json::json!({"path": value})),
                 true,
             )
             .await?;
-        let receipt =
-            decode_target_directory_creation(operation, status, bytes, self.folder_path_style()?)?;
+        let receipt = decode_target_directory_creation(
+            operation,
+            status,
+            bytes,
+            self.0.folder_path_style()?,
+        )?;
         self.target_directories(path)
             .await
             .map_err(|e| mutation_error(operation, true, e))?;
         Ok(receipt)
-    }
-    fn auxiliary_path<'a>(&self, path: &'a TargetPath) -> Result<&'a str> {
-        if path.style() != self.folder_path_style()? {
-            return Err(Error::InvalidPath {
-                reason: "path syntax differs from the connected engine",
-            });
-        }
-        path.to_protocol()
     }
 }
 

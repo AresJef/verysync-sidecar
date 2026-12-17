@@ -24,19 +24,17 @@ use crate::{
 
 const SHUTDOWN: &str = crate::error::GRACEFUL_SHUTDOWN_OPERATION;
 
-/// Transport facts from the shutdown request made by one owning call.
-pub type ShutdownRequestEvidence = crate::ManagementWriteEvidence;
-
 /// The normal shutdown result and any later observation of the same owner.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct ManagedShutdownReport {
     /// The exact original owned generation.
     pub generation: ManagedControlGeneration,
     /// The time allocated to the first shutdown wait.
     pub initial_limit: Duration,
     /// The request and response facts available when the operation returned.
-    pub request: ShutdownRequestEvidence,
+    pub request: crate::ManagementWriteEvidence,
     /// The first result, retaining the actual timeout or request cause.
     pub original: Result<ManagedExit>,
     /// A later, read-only observation when the first result was uncertain.
@@ -152,7 +150,7 @@ impl fmt::Display for ManagedShutdownReport {
 
 #[derive(Clone)]
 pub(crate) struct ShutdownRequestTracking {
-    wire: Arc<EvidenceMutex<ShutdownRequestEvidence>>,
+    wire: Arc<EvidenceMutex<crate::ManagementWriteEvidence>>,
     cancel: Option<watch::Receiver<bool>>,
     progress: Option<mpsc::Sender<OperationPhase>>,
     diagnostics: Option<DiagnosticRun>,
@@ -172,7 +170,7 @@ impl ShutdownRequestTracking {
         self.cancel.as_ref().is_some_and(|signal| *signal.borrow())
     }
 
-    fn update(&self, action: impl FnOnce(&mut ShutdownRequestEvidence)) {
+    fn update(&self, action: impl FnOnce(&mut crate::ManagementWriteEvidence)) {
         let mut evidence = self.wire.lock().unwrap_or_else(|error| error.into_inner());
         action(&mut evidence);
     }
@@ -202,7 +200,7 @@ impl ShutdownRequestTracking {
         }
     }
 
-    fn evidence(&self) -> ShutdownRequestEvidence {
+    fn evidence(&self) -> crate::ManagementWriteEvidence {
         *self.wire.lock().unwrap_or_else(|error| error.into_inner())
     }
 }
@@ -254,27 +252,6 @@ pub(super) fn deadline(timeout: Duration) -> Result<tokio::time::Instant> {
 }
 
 impl ManagedInstance {
-    /// Request normal API shutdown and wait for this exact process tree to exit.
-    ///
-    /// The total deadline covers fresh identity checking, the single typed API
-    /// request and actual exit/state-lease release. HTTP acknowledgement alone
-    /// never completes this method. An already observed exit is returned without
-    /// another request; inspect its actual code/signal and forced flag.
-    ///
-    /// Errors use the normal typed authentication/business/unknown-write model.
-    /// An admitted request can continue if a caller drops this future before
-    /// its deadline. After a timeout, check whether the original owner is still
-    /// running before sending another command. Dropping the owner still follows
-    /// its configured lifetime policy.
-    pub async fn shutdown(&mut self, timeout: Duration) -> Result<ManagedExit> {
-        let deadline = deadline(timeout)?;
-        tokio::time::timeout_at(deadline, self.graceful_shutdown(deadline, None))
-            .await
-            .map_err(|_| Error::Timeout {
-                operation: "gracefully stop owned program",
-            })?
-    }
-
     async fn graceful_shutdown(
         &self,
         deadline: tokio::time::Instant,
@@ -299,10 +276,7 @@ impl ManagedInstance {
     /// whichever is shorter. If its result is uncertain, the remaining time
     /// goes to passive observation of this same owner. The report distinguishes
     /// the request, actual exit, and release of the private state.
-    pub async fn shutdown_and_verify(
-        &mut self,
-        options: OperationOptions,
-    ) -> Result<ManagedShutdownReport> {
+    pub async fn shutdown(&mut self, options: OperationOptions) -> Result<ManagedShutdownReport> {
         let context = options.start()?;
         let report = self.shutdown_before(&context, context.deadline).await;
         context.finish_diagnostics(report.operation_summary().completion);

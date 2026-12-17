@@ -15,25 +15,6 @@ use std::{
 };
 
 impl Client {
-    /// Read the running engine's available release and keep the request evidence.
-    ///
-    /// A handle configured with [Client::with_transient_read_retries] can make
-    /// one extra read after an eligible timeout or connection interruption.
-    /// The first attempt uses up to four fifths of the total time when enabled.
-    /// Each attempt checks the selected version and device before querying the
-    /// release provider. The query does not install a release.
-    pub async fn query_kernel_upgrade(
-        &self,
-        options: OperationOptions,
-    ) -> Result<UpgradeQueryReport> {
-        let context = options.start()?;
-        let result = self
-            .query_kernel_upgrade_in(&context, context.deadline)
-            .await;
-        context.phase(OperationPhase::Finished);
-        result
-    }
-
     async fn query_kernel_upgrade_in(
         &self,
         context: &OperationContext,
@@ -114,30 +95,7 @@ impl Client {
             .map_err(super::control_identity::recovery_read_error)
     }
 
-    /// Check the kernel's own release provider once. Managed instances disable
-    /// this by default; explicitly select ManagedUpgradeChecks::Manual to allow
-    /// checks while keeping periodic upgrade checks off. A 501 is retained as
-    /// an HTTP error rather than interpreted as a license requirement.
-    pub async fn check_kernel_upgrade(&self) -> Result<KernelUpgradeCheck> {
-        self.check_kernel_upgrade_inner(None).await
-    }
-
-    /// Check once within a caller-supplied deadline and return the query receipt.
-    /// A provider answer does not authorize or initiate an installation.
-    pub async fn check_kernel_upgrade_with_receipt(
-        &self,
-        timeout: Duration,
-    ) -> Result<UpgradeOperationResult<KernelUpgradeCheck>> {
-        self.upgrade_with_receipt(
-            UpgradeAction::ManagementCheck,
-            "check kernel upgrade",
-            timeout,
-            |progress| self.check_kernel_upgrade_inner(Some(progress)),
-        )
-        .await
-    }
-
-    async fn check_kernel_upgrade_inner(
+    pub(super) async fn check_kernel_upgrade_inner(
         &self,
         progress: Option<UpgradeProgress>,
     ) -> Result<KernelUpgradeCheck> {
@@ -173,32 +131,6 @@ impl Client {
         Ok(value)
     }
 
-    /// Ask the kernel to install the release chosen by its own provider once.
-    /// This can overwrite its executable and stop the process. It is NOT a
-    /// version-pinned SDK download: a previous check cannot prevent a changing
-    /// provider feed. Explicitly coordinate release policy/network access.
-    /// Ok only acknowledges the kernel's restarting response; independently verify
-    /// executable identity, owned-process exit and readiness after restarting.
-    /// Cancellation or a transport error can leave an unknown mutation outcome.
-    pub async fn request_server_selected_upgrade(&self) -> Result<()> {
-        self.request_server_selected_upgrade_inner(None).await
-    }
-
-    /// Make one provider-selected installation request with a total deadline.
-    /// Keep the receipt when no complete acknowledgement reaches the caller.
-    pub async fn request_server_selected_upgrade_with_receipt(
-        &self,
-        timeout: Duration,
-    ) -> Result<UpgradeOperationResult<()>> {
-        self.upgrade_with_receipt(
-            UpgradeAction::ManagementProvider,
-            "request server-selected upgrade",
-            timeout,
-            |progress| self.request_server_selected_upgrade_inner(Some(progress)),
-        )
-        .await
-    }
-
     async fn request_server_selected_upgrade_inner(
         &self,
         progress: Option<UpgradeProgress>,
@@ -216,43 +148,6 @@ impl Client {
             .await
             .map_err(classify_release_unavailable)?;
         acknowledge(operation, status, body)
-    }
-
-    /// Upload one complete, locally supplied fixed official archive. Check its
-    /// full catalog size and SHA-256 before the modifying request, then stream
-    /// from that same open regular file with bounded buffering. No download or
-    /// extraction occurs. Keep the input immutable until this future ends;
-    /// an open handle does not prevent another writer changing its contents.
-    ///
-    /// The kernel checks target compatibility. Ok is an acknowledgement, not
-    /// installation/readiness. Never retry an unknown outcome automatically.
-    /// Dropping this future stops the request; read-only hash preparation may
-    /// finish in the runtime's blocking pool after cancellation.
-    pub async fn upload_kernel_upgrade(
-        &self,
-        archive: impl Into<PathBuf>,
-        program: &OfficialProgram,
-    ) -> Result<()> {
-        self.upload_kernel_upgrade_inner(archive.into(), program, None)
-            .await
-    }
-
-    /// Verify and upload a fixed archive within a total deadline and return
-    /// the receipt. The acknowledgement alone does not establish installation.
-    pub async fn upload_kernel_upgrade_with_receipt(
-        &self,
-        archive: impl Into<PathBuf>,
-        program: &OfficialProgram,
-        timeout: Duration,
-    ) -> Result<UpgradeOperationResult<()>> {
-        let attempt = UpgradeAttempt::new(
-            UpgradeAction::ManagementArchive,
-            self.instance().device_id.clone(),
-            timeout,
-        )?;
-        Ok(self
-            .upload_kernel_upgrade_attempt(archive.into(), program, attempt)
-            .await)
     }
 
     pub(crate) async fn upload_kernel_upgrade_attempt(
@@ -427,6 +322,78 @@ impl Client {
                 UpgradeOutcome::Acknowledged
             }
         })
+    }
+}
+impl crate::managed::UpgradesClient<'_> {
+    /// Read the running engine's available release and keep the request evidence.
+    ///
+    /// A handle configured with [Client::with_transient_read_retries] can make
+    /// one extra read after an eligible timeout or connection interruption.
+    /// The first attempt uses up to four fifths of the total time when enabled.
+    /// Each attempt checks the selected version and device before querying the
+    /// release provider. The query does not install a release.
+    /// **Compatibility only.** The v2.33.2 hardcoded feed can serve plaintext HTTP assets and lacks Windows ARM64 packages. No automatic fallback.
+    pub async fn query_provider(self, options: OperationOptions) -> Result<UpgradeQueryReport> {
+        let context = options.start()?;
+        let result = self
+            .0
+            .query_kernel_upgrade_in(&context, context.deadline)
+            .await;
+        context.phase(OperationPhase::Finished);
+        result
+    }
+
+    /// Check once within a caller-supplied deadline and return the query receipt.
+    /// A provider answer does not authorize or initiate an installation.
+    /// **Compatibility only.** The v2.33.2 hardcoded feed can serve plaintext HTTP assets and lacks Windows ARM64 packages. No automatic fallback.
+    pub async fn query_provider_once(
+        self,
+        timeout: Duration,
+    ) -> Result<UpgradeOperationResult<KernelUpgradeCheck>> {
+        self.0
+            .upgrade_with_receipt(
+                UpgradeAction::ManagementCheck,
+                "check kernel upgrade",
+                timeout,
+                |progress| self.0.check_kernel_upgrade_inner(Some(progress)),
+            )
+            .await
+    }
+
+    /// Make one provider-selected installation request with a total deadline.
+    /// Keep the receipt when no complete acknowledgement reaches the caller.
+    /// **Compatibility only.** The v2.33.2 hardcoded feed can serve plaintext HTTP assets and lacks Windows ARM64 packages. No automatic fallback.
+    pub async fn request_provider_upgrade(
+        self,
+        timeout: Duration,
+    ) -> Result<UpgradeOperationResult<()>> {
+        self.0
+            .upgrade_with_receipt(
+                UpgradeAction::ManagementProvider,
+                "request server-selected upgrade",
+                timeout,
+                |progress| self.0.request_server_selected_upgrade_inner(Some(progress)),
+            )
+            .await
+    }
+
+    /// Verify and upload a fixed archive within a total deadline and return
+    /// the receipt. The acknowledgement alone does not establish installation.
+    pub async fn upload_archive(
+        self,
+        archive: impl Into<PathBuf>,
+        program: &OfficialProgram,
+        timeout: Duration,
+    ) -> Result<UpgradeOperationResult<()>> {
+        let attempt = UpgradeAttempt::new(
+            UpgradeAction::ManagementArchive,
+            self.0.instance().device_id.clone(),
+            timeout,
+        )?;
+        Ok(self
+            .0
+            .upload_kernel_upgrade_attempt(archive.into(), program, attempt)
+            .await)
     }
 }
 

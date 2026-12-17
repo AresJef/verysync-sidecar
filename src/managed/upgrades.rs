@@ -17,6 +17,7 @@ pub struct FailedUpgradeRead {
 /// The result of a running engine's release query.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct UpgradeQueryReport {
     /// The initial failure if the operation entered its bounded retry phase.
     pub first_failed_attempt: Option<FailedUpgradeRead>,

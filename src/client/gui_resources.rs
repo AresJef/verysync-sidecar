@@ -1,8 +1,7 @@
 //! Selected native GUI resources, without implementing or evaluating the GUI.
-use super::Client;
 use crate::{Error, NativeGuiMetadata, NativeQrCode, ResponseDiagnostic, Result};
 
-impl Client {
+impl crate::admin::AdminClient<'_> {
     /// Explicitly retrieve the native wallpaper resource. The target contacts
     /// Bing; the SDK contacts only the authenticated management endpoint.
     /// This never sets a system wallpaper, saves an image, opens a desktop
@@ -13,7 +12,7 @@ impl Client {
     /// before it can return HTTP 304. Native image bytes and all headers remain
     /// opaque, private and untrusted; media headers do not prove image validity.
     pub async fn native_wallpaper(
-        &self,
+        self,
         if_none_match: Option<&str>,
     ) -> Result<crate::NativeWallpaperResponse> {
         let invalid_header = || Error::InvalidConfiguration {
@@ -30,17 +29,23 @@ impl Client {
                 Ok(header)
             })
             .transpose()?;
-        self.system_status().await?;
+        self.0.system_status().await?;
         let operation = "read native wallpaper resource";
         let mut outgoing = self
+            .0
             .connection
             .http
-            .get(self.connection.management_url("verysync/wallpaper", &[])?)
-            .header("X-API-Key", self.connection.key.header());
+            .get(
+                self.0
+                    .connection
+                    .management_url("verysync/wallpaper", &[])?,
+            )
+            .header("X-API-Key", self.0.connection.key.header());
         if let Some(header) = header {
             outgoing = outgoing.header("If-None-Match", header);
         }
         let response = self
+            .0
             .connection
             .receive_response(operation, outgoing, false)
             .await?;
@@ -83,7 +88,7 @@ impl Client {
     /// header. This is request-header negotiation, not changing the engine or
     /// a browser's selected language. Native order, casing and empty entries
     /// remain intact; no host locale or browser storage is inspected.
-    pub async fn native_preferred_languages(&self, accept_language: &str) -> Result<Vec<String>> {
+    pub async fn native_preferred_languages(self, accept_language: &str) -> Result<Vec<String>> {
         let invalid = || Error::InvalidConfiguration {
             reason: "language header must be bounded and free of controls",
         };
@@ -93,14 +98,16 @@ impl Client {
         let header =
             reqwest::header::HeaderValue::from_str(accept_language).map_err(|_| invalid())?;
         let operation = "read native language preferences";
-        self.system_status().await?;
+        self.0.system_status().await?;
         let outgoing = self
+            .0
             .connection
             .http
-            .get(self.connection.management_url("rest/svc/lang", &[])?)
-            .header("X-API-Key", self.connection.key.header())
+            .get(self.0.connection.management_url("rest/svc/lang", &[])?)
+            .header("X-API-Key", self.0.connection.key.header())
             .header("Accept-Language", header);
         let r = self
+            .0
             .connection
             .request_prepared_response(operation, outgoing, false)
             .await?;
@@ -113,15 +120,16 @@ impl Client {
     /// Read the fixed `var metadata = <JSON>;` resource without executing code.
     /// Unexpected wrappers, schema or identity are errors. The same authenticated
     /// connection, prefix, response bound and deadline apply to this root resource.
-    pub async fn native_gui_metadata(&self) -> Result<NativeGuiMetadata> {
+    pub async fn native_gui_metadata(self) -> Result<NativeGuiMetadata> {
         let operation = "read native GUI metadata";
-        self.system_status().await?;
+        self.0.system_status().await?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection.management_url("meta.js", &[])?,
+                self.0.connection.management_url("meta.js", &[])?,
                 None,
                 false,
             )
@@ -136,9 +144,9 @@ impl Client {
             .and_then(|s| s.strip_suffix(';'))
             .ok_or_else(invalid)?;
         let metadata: NativeGuiMetadata = serde_json::from_str(json).map_err(|_| invalid())?;
-        if metadata.device_id != self.instance.device_id {
+        if metadata.device_id != self.0.instance.device_id {
             return Err(Error::IdentityMismatch {
-                expected: self.instance.device_id.clone(),
+                expected: self.0.instance.device_id.clone(),
                 actual: metadata.device_id,
             });
         }
@@ -154,20 +162,22 @@ impl Client {
     /// exactly once. Text over 4096 bytes is refused before I/O; the native QR
     /// capacity can be lower and native rejection is retained. Nothing is saved,
     /// decoded, opened or registered on the caller's behalf.
-    pub async fn native_qr_code(&self, text: &str) -> Result<NativeQrCode> {
+    pub async fn native_qr_code(self, text: &str) -> Result<NativeQrCode> {
         if text.len() > 4096 {
             return Err(Error::InvalidConfiguration {
                 reason: "native QR text exceeds the bounded request size",
             });
         }
         let operation = "read native QR code";
-        self.system_status().await?;
+        self.0.system_status().await?;
         let outgoing = self
+            .0
             .connection
             .http
-            .get(self.connection.management_url("qr/", &[("text", text)])?)
-            .header("X-API-Key", self.connection.key.header());
+            .get(self.0.connection.management_url("qr/", &[("text", text)])?)
+            .header("X-API-Key", self.0.connection.key.header());
         let r = self
+            .0
             .connection
             .request_prepared_response(operation, outgoing, false)
             .await?;

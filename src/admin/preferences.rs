@@ -91,7 +91,10 @@ pub enum PreferenceRuntime {
 /// Native preference change, later readback and available live facts.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct PreferenceReport {
+    /// Fresh, identity-checked connection after a GUI preference reload.
+    pub client: Option<crate::Client>,
     /// Dispatch and response evidence for the optional native PATCH.
     pub write: ManagementWriteEvidence,
     /// Original result. A success containing no reply means zero writes.

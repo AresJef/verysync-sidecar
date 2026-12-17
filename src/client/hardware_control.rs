@@ -7,59 +7,6 @@ use crate::{
 use serde::de::DeserializeOwned;
 
 impl Client {
-    /// Read native CPU packages/cores without changing scheduling or measuring performance.
-    /// Native null records and private unknown fields are retained.
-    pub async fn native_cpu_hardware(&self) -> Result<NativeCpuHardware> {
-        self.read_native_hardware(
-            "read native CPU hardware",
-            "rest/hardware/cpu",
-            &["total_cores", "total_threads", "processors"],
-        )
-        .await
-    }
-    /// Read native memory inventory. A native unsupported/permission error is an
-    /// error, including HTTP 200 error envelopes; it is never an empty success.
-    pub async fn native_memory_hardware(&self) -> Result<NativeMemoryHardware> {
-        self.read_native_hardware(
-            "read native memory hardware",
-            "rest/hardware/memory",
-            &[
-                "total_physical_bytes",
-                "total_usable_bytes",
-                "supported_page_sizes",
-                "modules",
-            ],
-        )
-        .await
-    }
-    /// Read native disk/partition inventory, not filesystem free space or unique
-    /// physical capacity. Mount text uses the connected target's path rules.
-    pub async fn native_block_hardware(&self) -> Result<NativeBlockHardware> {
-        let mut result: NativeBlockHardware = self
-            .read_native_hardware(
-                "read native block hardware",
-                "rest/hardware/blockstorage",
-                &["total_size_bytes", "disks"],
-            )
-            .await?;
-        let style = self.folder_path_style()?;
-        for disk in result.disks.iter_mut().flatten().flatten() {
-            for partition in disk.partitions.iter_mut().flatten().flatten() {
-                partition.path_style = Some(style);
-            }
-        }
-        Ok(result)
-    }
-    /// Read native NIC inventory/capabilities. This changes no network setting,
-    /// contacts no peer, and does not interpret link labels as measured throughput.
-    pub async fn native_network_hardware(&self) -> Result<NativeNetworkHardware> {
-        self.read_native_hardware(
-            "read native network hardware",
-            "rest/hardware/network",
-            &["nics"],
-        )
-        .await
-    }
     async fn read_native_hardware<T: DeserializeOwned>(
         &self,
         operation: &'static str,
@@ -96,5 +43,67 @@ impl Client {
             return Err(invalid());
         }
         serde_json::from_value(value).map_err(|_| invalid())
+    }
+}
+impl crate::admin::AdminClient<'_> {
+    /// Read native CPU packages/cores without changing scheduling or measuring performance.
+    /// Native null records and private unknown fields are retained.
+    pub async fn native_cpu_hardware(self) -> Result<NativeCpuHardware> {
+        self.0
+            .read_native_hardware(
+                "read native CPU hardware",
+                "rest/hardware/cpu",
+                &["total_cores", "total_threads", "processors"],
+            )
+            .await
+    }
+
+    /// Read native memory inventory. A native unsupported/permission error is an
+    /// error, including HTTP 200 error envelopes; it is never an empty success.
+    pub async fn native_memory_hardware(self) -> Result<NativeMemoryHardware> {
+        self.0
+            .read_native_hardware(
+                "read native memory hardware",
+                "rest/hardware/memory",
+                &[
+                    "total_physical_bytes",
+                    "total_usable_bytes",
+                    "supported_page_sizes",
+                    "modules",
+                ],
+            )
+            .await
+    }
+
+    /// Read native disk/partition inventory, not filesystem free space or unique
+    /// physical capacity. Mount text uses the connected target's path rules.
+    pub async fn native_block_hardware(self) -> Result<NativeBlockHardware> {
+        let mut result: NativeBlockHardware = self
+            .0
+            .read_native_hardware(
+                "read native block hardware",
+                "rest/hardware/blockstorage",
+                &["total_size_bytes", "disks"],
+            )
+            .await?;
+        let style = self.0.folder_path_style()?;
+        for disk in result.disks.iter_mut().flatten().flatten() {
+            for partition in disk.partitions.iter_mut().flatten().flatten() {
+                partition.path_style = Some(style);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Read native NIC inventory/capabilities. This changes no network setting,
+    /// contacts no peer, and does not interpret link labels as measured throughput.
+    pub async fn native_network_hardware(self) -> Result<NativeNetworkHardware> {
+        self.0
+            .read_native_hardware(
+                "read native network hardware",
+                "rest/hardware/network",
+                &["nics"],
+            )
+            .await
     }
 }

@@ -545,6 +545,7 @@ impl fmt::Debug for TargetSnapshot {
 
 /// Snapshot report; obtaining it sends no request or commercial-feature probe.
 #[derive(Clone, Debug)]
+#[must_use]
 pub struct CapabilityReport {
     /// This crate's version, independent of the engine version.
     pub library_version: &'static str,
@@ -830,6 +831,7 @@ fn upstream_limits(instance: &InstanceInfo) -> Vec<KnownUpstreamLimit> {
 
 /// Operation-specific evidence, kept separate from permission to submit a change.
 #[non_exhaustive]
+#[must_use]
 pub struct OperationPreflightReport {
     /// Recorded risks and any facts explicitly checked by this preflight.
     pub advisories: Vec<KnownUpstreamLimit>,

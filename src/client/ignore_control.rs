@@ -8,12 +8,52 @@ use reqwest::Method;
 use tokio::time::Instant;
 
 impl Client {
+    async fn verify_ignore_scope(
+        &self,
+        folder: Option<&FolderId>,
+        path: Option<&crate::TargetPath>,
+        generation: &str,
+    ) -> Result<()> {
+        if let Some(folder) = folder {
+            if Some(&self.folders().get(folder).await?.path) != path {
+                return Err(Error::ConfigurationChanged);
+            }
+        }
+        if self.system_status().await?.start_time.as_deref() != Some(generation) {
+            return Err(Error::ConfigurationChanged);
+        }
+        Ok(())
+    }
+
+    async fn change_ignore_file(
+        &self,
+        folder: &FolderId,
+        route: &'static str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<()> {
+        let url = self
+            .connection
+            .management_url(route, &[("folder", folder.as_str())])?;
+        let (status, bytes) = self
+            .connection
+            .request_bytes(
+                "change folder ignore patterns",
+                reqwest::Method::POST,
+                url,
+                body,
+                true,
+            )
+            .await?;
+        decode_ignore_reply(status, &bytes).map(|_| ())
+    }
+}
+impl crate::folders::FoldersClient<'_> {
     /// Apply one change to the selected folder or default template. Replacing
     /// already matching rules requires no write. A folder parser failure can
     /// leave invalid text stored. The report retains the original error and
     /// any current readback. File and indexing effects have separate evidence.
     pub async fn change_ignore_patterns_and_verify(
-        &self,
+        self,
         change: IgnoreChange<'_>,
         options: OperationOptions,
     ) -> Result<IgnoreWorkflowReport> {
@@ -27,7 +67,7 @@ impl Client {
             IgnoreChange::DefaultTemplate(_) => (None, "rest/config/defaults/ignores", Method::PUT),
         };
         let query = folder.map(|id| [("folder", id.as_str())]);
-        let url = self.connection.management_url(
+        let url = self.0.connection.management_url(
             route,
             query.as_ref().map_or(&[], |values| values.as_slice()),
         )?;
@@ -38,70 +78,72 @@ impl Client {
         let mut matched = None;
         let mut expected_template = None;
         let mut native_reset = None;
-        let result =
-            context
-                .dispatch_write(self, &mut guard, CHANGE, async {
-                    let generation = self.system_status().await?.start_time.ok_or(
-                        Error::InvalidConfiguration {
-                            reason: "the selected instance did not report its start time",
-                        },
-                    )?;
-                    let path = match folder {
-                        Some(id) => Some(self.folder(id).await?.path),
-                        None => None,
-                    };
-                    let body = match change {
-                        IgnoreChange::Folder { folder, patterns } => {
-                            let current = self.ignore_patterns(folder).await?;
-                            if usable_rules(&current)
-                                && current.patterns.as_deref().unwrap_or_default()
-                                    == patterns.patterns()
-                            {
-                                matched = Some(IgnoreReadback::Folder(current));
+        let result = context
+            .dispatch_write(self.0, &mut guard, CHANGE, async {
+                let generation = self.0.system_status().await?.start_time.ok_or(
+                    Error::InvalidConfiguration {
+                        reason: "the selected instance did not report its start time",
+                    },
+                )?;
+                let path = match folder {
+                    Some(id) => Some(self.get(id).await?.path),
+                    None => None,
+                };
+                let body = match change {
+                    IgnoreChange::Folder { folder, patterns } => {
+                        let current = self.ignore_patterns(folder).await?;
+                        if usable_rules(&current)
+                            && current.patterns.as_deref().unwrap_or_default()
+                                == patterns.patterns()
+                        {
+                            matched = Some(IgnoreReadback::Folder(current));
+                        }
+                        Some(serde_json::json!({"ignore": patterns.patterns()}))
+                    }
+                    IgnoreChange::RestoreFolderDefaults(_) => None,
+                    IgnoreChange::DefaultTemplate(patterns) => {
+                        let mut current = self.default_ignore_patterns().await?;
+                        if current.lines == patterns.patterns() {
+                            matched = Some(IgnoreReadback::DefaultTemplate(current.clone()));
+                        }
+                        current.lines = patterns.patterns().to_owned();
+                        let body = serde_json::to_value(&current).map_err(|_| {
+                            Error::InvalidConfiguration {
+                                reason: "the default ignore template cannot be encoded",
                             }
-                            Some(serde_json::json!({"ignore": patterns.patterns()}))
-                        }
-                        IgnoreChange::RestoreFolderDefaults(_) => None,
-                        IgnoreChange::DefaultTemplate(patterns) => {
-                            let mut current = self.default_ignore_patterns().await?;
-                            if current.lines == patterns.patterns() {
-                                matched = Some(IgnoreReadback::DefaultTemplate(current.clone()));
-                            }
-                            current.lines = patterns.patterns().to_owned();
-                            let body = serde_json::to_value(&current).map_err(|_| {
-                                Error::InvalidConfiguration {
-                                    reason: "the default ignore template cannot be encoded",
-                                }
-                            })?;
-                            expected_template = Some(current);
-                            Some(body)
-                        }
-                    };
-                    self.verify_ignore_scope(folder, path.as_ref(), &generation)
-                        .await?;
-                    if matched.is_some() {
-                        return Ok(None);
+                        })?;
+                        expected_template = Some(current);
+                        Some(body)
                     }
-                    if Instant::now() >= context.dispatch_deadline() {
-                        return Err(Error::Timeout { operation: CHANGE });
+                };
+                self.0
+                    .verify_ignore_scope(folder, path.as_ref(), &generation)
+                    .await?;
+                if matched.is_some() {
+                    return Ok(None);
+                }
+                if Instant::now() >= context.dispatch_deadline() {
+                    return Err(Error::Timeout { operation: CHANGE });
+                }
+                scope = Some((generation, path));
+                let request = self
+                    .0
+                    .connection
+                    .authorized_request(method, url, body.as_ref());
+                let reply = self
+                    .0
+                    .connection
+                    .send_workflow_write(CHANGE, request, &context, &mut write)
+                    .await?;
+                if folder.is_some() {
+                    let parsed = decode_ignore_reply(reply.status, &reply.body)?;
+                    if matches!(change, IgnoreChange::RestoreFolderDefaults(_)) {
+                        native_reset = Some(parsed);
                     }
-                    scope = Some((generation, path));
-                    let request = self
-                        .connection
-                        .authorized_request(method, url, body.as_ref());
-                    let reply = self
-                        .connection
-                        .send_workflow_write(CHANGE, request, &context, &mut write)
-                        .await?;
-                    if folder.is_some() {
-                        let parsed = decode_ignore_reply(reply.status, &reply.body)?;
-                        if matches!(change, IgnoreChange::RestoreFolderDefaults(_)) {
-                            native_reset = Some(parsed);
-                        }
-                    }
-                    Ok(Some(ResponseDiagnostic::new(reply.status, reply.body)))
-                })
-                .await;
+                }
+                Ok(Some(ResponseDiagnostic::new(reply.status, reply.body)))
+            })
+            .await;
         let original = workflow_write_result(CHANGE, write, result);
         let refused = write.response_complete
             && matches!(
@@ -121,7 +163,8 @@ impl Client {
         if let Some((generation, path)) = scope.filter(|_| write.dispatched && !refused) {
             let observed = context
                 .verify_write(READ, async {
-                    self.verify_ignore_scope(folder, path.as_ref(), &generation)
+                    self.0
+                        .verify_ignore_scope(folder, path.as_ref(), &generation)
                         .await?;
                     let (current, matches) = match change {
                         IgnoreChange::Folder { folder, patterns } => {
@@ -151,7 +194,8 @@ impl Client {
                             (IgnoreReadback::DefaultTemplate(current), Some(matched))
                         }
                     };
-                    self.verify_ignore_scope(folder, path.as_ref(), &generation)
+                    self.0
+                        .verify_ignore_scope(folder, path.as_ref(), &generation)
                         .await?;
                     Ok((current, matches))
                 })
@@ -169,27 +213,11 @@ impl Client {
         Ok(report)
     }
 
-    async fn verify_ignore_scope(
-        &self,
-        folder: Option<&FolderId>,
-        path: Option<&crate::TargetPath>,
-        generation: &str,
-    ) -> Result<()> {
-        if let Some(folder) = folder {
-            if Some(&self.folder(folder).await?.path) != path {
-                return Err(Error::ConfigurationChanged);
-            }
-        }
-        if self.system_status().await?.start_time.as_deref() != Some(generation) {
-            return Err(Error::ConfigurationChanged);
-        }
-        Ok(())
-    }
-
     /// Read the global default template without reading or changing ignore files.
-    pub async fn default_ignore_patterns(&self) -> Result<crate::IgnoreDefaults> {
-        self.system_status().await?;
-        self.connection
+    pub async fn default_ignore_patterns(self) -> Result<crate::IgnoreDefaults> {
+        self.0.system_status().await?;
+        self.0
+            .connection
             .get_json(
                 "read default ignore patterns",
                 "rest/config/defaults/ignores",
@@ -202,19 +230,21 @@ impl Client {
     /// This does not parse rules, alter existing ignore files or retry a write.
     /// Independent writers are not coordinated by the shared Client clone lock.
     pub async fn set_default_ignore_patterns(
-        &self,
+        self,
         patterns: &IgnorePatterns,
     ) -> Result<crate::ConfigurationSectionUpdate<crate::IgnoreDefaults>> {
-        let _guard = self.connection.mutation_lock.lock().await;
+        let _guard = self.0.connection.mutation_lock.lock().await;
         let mut desired = self.default_ignore_patterns().await?;
         desired.lines = patterns.patterns().to_owned();
         let body = serde_json::to_value(&desired).map_err(|_| Error::InvalidConfiguration {
             reason: "default ignore template cannot be encoded",
         })?;
         let url = self
+            .0
             .connection
             .management_url("rest/config/defaults/ignores", &[])?;
-        self.connection
+        self.0
+            .connection
             .request_bytes(
                 "replace default ignore patterns",
                 reqwest::Method::PUT,
@@ -237,10 +267,11 @@ impl Client {
 
     /// Read current rules and parser diagnostics without changing the file.
     /// A malformed stored file is an observable snapshot with parse_error set.
-    pub async fn ignore_patterns(&self, folder: &FolderId) -> Result<IgnoreSnapshot> {
-        self.system_status().await?;
-        self.folder(folder).await?;
-        self.connection
+    pub async fn ignore_patterns(self, folder: &FolderId) -> Result<IgnoreSnapshot> {
+        self.0.system_status().await?;
+        self.get(folder).await?;
+        self.0
+            .connection
             .get_json_with_query(
                 "read folder ignore patterns",
                 "rest/db/ignores",
@@ -248,22 +279,24 @@ impl Client {
             )
             .await
     }
+
     /// Replace exact ordered rules once. The engine may store invalid syntax
     /// while returning HTTP 200; this is IgnorePatternsRejected, never success.
     pub async fn set_ignore_patterns(
-        &self,
+        self,
         folder: &FolderId,
         patterns: &IgnorePatterns,
     ) -> Result<IgnoreUpdate> {
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.folder(folder).await?;
-        self.change_ignore_file(
-            folder,
-            "rest/db/ignores",
-            Some(&serde_json::json!({"ignore":patterns.patterns()})),
-        )
-        .await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.get(folder).await?;
+        self.0
+            .change_ignore_file(
+                folder,
+                "rest/db/ignores",
+                Some(&serde_json::json!({"ignore":patterns.patterns()})),
+            )
+            .await?;
         let snapshot =
             self.ignore_patterns(folder)
                 .await
@@ -277,13 +310,15 @@ impl Client {
             snapshot,
         })
     }
+
     /// Restore this engine's built-in default ignore list, rather than clearing
     /// it. The library does not embed or reconstruct the vendor's default text.
-    pub async fn reset_ignore_patterns(&self, folder: &FolderId) -> Result<IgnoreSnapshot> {
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.folder(folder).await?;
-        self.change_ignore_file(folder, "rest/db/resetIgnores", None)
+    pub async fn reset_ignore_patterns(self, folder: &FolderId) -> Result<IgnoreSnapshot> {
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.get(folder).await?;
+        self.0
+            .change_ignore_file(folder, "rest/db/resetIgnores", None)
             .await?;
         let snapshot =
             self.ignore_patterns(folder)
@@ -293,27 +328,6 @@ impl Client {
                     source: Box::new(source),
                 })?;
         reject_parse_error(snapshot)
-    }
-    async fn change_ignore_file(
-        &self,
-        folder: &FolderId,
-        route: &'static str,
-        body: Option<&serde_json::Value>,
-    ) -> Result<()> {
-        let url = self
-            .connection
-            .management_url(route, &[("folder", folder.as_str())])?;
-        let (status, bytes) = self
-            .connection
-            .request_bytes(
-                "change folder ignore patterns",
-                reqwest::Method::POST,
-                url,
-                body,
-                true,
-            )
-            .await?;
-        decode_ignore_reply(status, &bytes).map(|_| ())
     }
 }
 

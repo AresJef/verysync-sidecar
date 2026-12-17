@@ -1,5 +1,5 @@
 //! Native GUI preferences, independent of listener and credential replacement.
-use crate::{Client, Error, GuiAuthenticationConfig, Result};
+use crate::{Error, GuiAuthenticationConfig, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
@@ -159,16 +159,4 @@ impl fmt::Debug for GuiPreferencesPatch {
             .field("changes_cookie_path", &self.session_cookie_path.is_some())
             .finish_non_exhaustive()
     }
-}
-/// Actual GUI readback after one PATCH and bounded fresh reauthentication.
-#[derive(Clone, Debug)]
-pub struct GuiPreferencesUpdate {
-    /// Fresh same-endpoint connection with the original key and exact identity.
-    pub client: Client,
-    /// Actual native preference values, separate from observed HTTP/UI effects.
-    pub configuration: GuiPreferences,
-    /// Every explicitly submitted field matches native readback.
-    pub requested_fields_match: bool,
-    /// Whether the write response was acknowledged before read-only reconciliation.
-    pub write_acknowledged: bool,
 }

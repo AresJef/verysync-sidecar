@@ -148,6 +148,7 @@ impl fmt::Debug for DeliveryBatch {
 /// not authenticate the person or service that produced it.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+#[must_use]
 pub struct DeliveryReceipt {
     pub(crate) schema: u16,
     pub(crate) batch: [u8; 32],
@@ -279,6 +280,7 @@ pub enum DeliveryFileOutcome {
 /// Giving progress or evidence for a file does not prove arrival at other peers.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct DeliveryFileReport {
     /// Position in the selected manifest.
     pub file_index: usize,
@@ -293,6 +295,7 @@ pub struct DeliveryFileReport {
 /// Evidence for one selected receiving device.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct DeliveryRecipientReport {
     /// Sender-side model progress, when available. It does not prove file bytes.
     pub source_progress: Option<CompletionSnapshot>,
@@ -306,6 +309,7 @@ pub struct DeliveryRecipientReport {
 /// scan, issue a second transfer, or claim that it caused a pre-existing match.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct DeliveryReport {
     /// The selected batch identity.
     pub batch_fingerprint: [u8; 32],
@@ -331,6 +335,7 @@ pub enum DeliveryVerification {
 /// One source scan request and the receiving evidence that was available.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct DeliveryScanReport {
     /// Policy selected for missing recipient access.
     pub verification: DeliveryVerification,

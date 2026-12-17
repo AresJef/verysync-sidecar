@@ -2,10 +2,9 @@
 use super::{workflow_write_result, Client};
 use crate::{
     ConfigurationSaveReport, ConfigurationScope, ConfigurationSectionUpdate, ConfigurationSnapshot,
-    ConfigurationSyncState, DeviceDefaults, DevicePatch, Error, FolderDefaults,
-    FolderDefaultsPatch, OperationOptions, OperationPhase, ResponseDiagnostic, Result,
+    ConfigurationSyncState, Error, FolderDefaults, OperationOptions, OperationPhase,
+    ResponseDiagnostic, Result,
 };
-use serde::{de::DeserializeOwned, Serialize};
 use tokio::time::Instant;
 
 const SAVE: &str = "save selected VerySync configuration";
@@ -21,15 +20,39 @@ impl Client {
             .await
     }
 
+    pub(super) async fn require_configuration_generation(&self, generation: &str) -> Result<()> {
+        if self.system_status().await?.start_time.as_deref() != Some(generation) {
+            return Err(Error::ConfigurationChanged);
+        }
+        Ok(())
+    }
+
+    fn require_snapshot_scope(&self, desired: &crate::ConfigurationSnapshot) -> Result<()> {
+        if desired.identity != self.instance.device_id {
+            return Err(Error::IdentityMismatch {
+                expected: self.instance.device_id.clone(),
+                actual: desired.identity.clone(),
+            });
+        }
+        if desired.style != self.folder_path_style()? {
+            return Err(Error::InvalidPath {
+                reason: "configuration snapshot belongs to different target path syntax",
+            });
+        }
+        Ok(())
+    }
+}
+impl crate::folders::FoldersClient<'_> {
     /// Read the dedicated configured-folder collection without fetching the
     /// complete configuration document and its unrelated credentials.
     ///
     /// This returns the same folder model as `folders()`, with target-side path
     /// syntax and retained unknown fields. It opens no controller files, retries
     /// no request, and does not establish sync readiness or current identity.
-    pub async fn folder_configurations(&self) -> Result<Vec<crate::FolderConfig>> {
-        let style = self.folder_path_style()?;
+    pub async fn configurations(self) -> Result<Vec<crate::FolderConfig>> {
+        let style = self.0.folder_path_style()?;
         let folders: Vec<crate::folders::WireFolder> = self
+            .0
             .connection
             .get_json(
                 "read folder configuration collection",
@@ -41,68 +64,40 @@ impl Client {
             .map(|folder| folder.into_config(style))
             .collect()
     }
+}
 
+impl crate::admin::AdminClient<'_> {
     /// Read event-log, thumbnail and proxy selections using target path syntax.
-    pub async fn system_preferences(&self) -> Result<crate::SystemPreferences> {
+    pub async fn system_preferences(self) -> Result<crate::SystemPreferences> {
         let wire: crate::system_preferences::WireSystemPreferences = self
+            .0
             .connection
             .get_json("read system preferences", "rest/config/options")
             .await?;
-        wire.into_public(self.folder_path_style()?)
-    }
-    /// PATCH explicit selections and read actual values. The official program may
-    /// create event logs/cache data or use a proxy; this is not a connection/preview
-    /// receipt. The SDK does not open target paths, retry or restart the core.
-    pub async fn update_system_preferences(
-        &self,
-        patch: &crate::SystemPreferencesPatch,
-    ) -> Result<ConfigurationSectionUpdate<crate::SystemPreferences>> {
-        let style = self.folder_path_style()?;
-        let body = patch.body(style)?;
-        let update: ConfigurationSectionUpdate<crate::system_preferences::WireSystemPreferences> =
-            self.patch_configuration_section("rest/config/options", &body)
-                .await?;
-        let configuration = update
-            .configuration
-            .into_public(style)
-            .map_err(section_unknown)?;
-        Ok(ConfigurationSectionUpdate {
-            configuration,
-            requested_fields_match: update.requested_fields_match,
-        })
+        wire.into_public(self.0.folder_path_style()?)
     }
 
     /// Read native diagnostic preferences. Fixed legacy usage values do not
     /// establish consent, mutability or actual report transmission.
-    pub async fn diagnostics_options(&self) -> Result<crate::DiagnosticsOptions> {
-        self.connection
+    pub async fn diagnostics_options(self) -> Result<crate::DiagnosticsOptions> {
+        self.0
+            .connection
             .get_json("read diagnostic options", "rest/config/options")
-            .await
-    }
-
-    /// PATCH only explicit crash-report settings and return actual readback.
-    /// Does not crash, upload, retry, restart or accept terms. Enabling can affect
-    /// future native network activity; URL validation does not authenticate a collector.
-    pub async fn update_crash_reporting(
-        &self,
-        patch: &crate::CrashReportingPatch,
-    ) -> Result<ConfigurationSectionUpdate<crate::DiagnosticsOptions>> {
-        patch.validate()?;
-        self.patch_configuration_section("rest/config/options", patch)
             .await
     }
 
     /// Read the complete native configuration after checking authenticated identity.
     /// Unknown values and target paths are retained; Debug omits private values.
-    pub async fn configuration(&self) -> Result<crate::ConfigurationSnapshot> {
-        self.system_status().await?;
+    pub async fn configuration(self) -> Result<crate::ConfigurationSnapshot> {
+        self.0.system_status().await?;
         let document = self
+            .0
             .connection
             .get_json("read full configuration", "rest/config")
             .await?;
         crate::ConfigurationSnapshot::from_native(
-            self.instance.device_id.clone(),
-            self.folder_path_style()?,
+            self.0.instance.device_id.clone(),
+            self.0.folder_path_style()?,
             document,
         )
     }
@@ -118,12 +113,12 @@ impl Client {
     /// the dedicated listener or API-key workflow when switching credentials
     /// or management addresses.
     pub async fn save_configuration_and_verify(
-        &self,
+        self,
         desired: &ConfigurationSnapshot,
         scope: ConfigurationScope,
         options: OperationOptions,
     ) -> Result<ConfigurationSaveReport> {
-        self.require_snapshot_scope(desired)?;
+        self.0.require_snapshot_scope(desired)?;
         let context = options.start()?;
         let body = scoped_document(scope, &desired.document)?;
         let original_document = scoped_document(scope, &desired.original)?;
@@ -139,47 +134,48 @@ impl Client {
             ConfigurationScope::Options => "rest/config/options",
             ConfigurationScope::Gui => "rest/config/gui",
         };
-        let url = self.connection.management_url(route, &[])?;
+        let url = self.0.connection.management_url(route, &[])?;
         let mut write = Default::default();
         let mut guard = None;
         let mut original_generation = None;
         let mut configuration = None;
-        let result =
-            context
-                .dispatch_write(self, &mut guard, SAVE, async {
-                    let generation = self.system_status().await?.start_time.ok_or(
-                        Error::InvalidConfiguration {
-                            reason: "the selected instance did not report its start time",
-                        },
-                    )?;
-                    let fresh = self.configuration().await?;
-                    let observed = scoped_document(scope, &fresh.document)?;
-                    self.require_configuration_generation(&generation).await?;
-                    if observed == body {
-                        configuration = Some(fresh);
-                        original_generation = Some(generation);
-                        return Ok(None);
-                    }
-                    if observed != original_document {
-                        return Err(Error::ConfigurationChanged);
-                    }
-                    if Instant::now() >= context.dispatch_deadline() {
-                        return Err(Error::Timeout { operation: SAVE });
-                    }
+        let result = context
+            .dispatch_write(self.0, &mut guard, SAVE, async {
+                let generation = self.0.system_status().await?.start_time.ok_or(
+                    Error::InvalidConfiguration {
+                        reason: "the selected instance did not report its start time",
+                    },
+                )?;
+                let fresh = self.configuration().await?;
+                let observed = scoped_document(scope, &fresh.document)?;
+                self.0.require_configuration_generation(&generation).await?;
+                if observed == body {
+                    configuration = Some(fresh);
                     original_generation = Some(generation);
-                    let request =
-                        self.connection
-                            .authorized_request(reqwest::Method::PUT, url, Some(body));
-                    let response = self
+                    return Ok(None);
+                }
+                if observed != original_document {
+                    return Err(Error::ConfigurationChanged);
+                }
+                if Instant::now() >= context.dispatch_deadline() {
+                    return Err(Error::Timeout { operation: SAVE });
+                }
+                original_generation = Some(generation);
+                let request =
+                    self.0
                         .connection
-                        .send_workflow_write(SAVE, request, &context, &mut write)
-                        .await?;
-                    Ok(Some(ResponseDiagnostic::new(
-                        response.status,
-                        response.body,
-                    )))
-                })
-                .await;
+                        .authorized_request(reqwest::Method::PUT, url, Some(body));
+                let response = self
+                    .0
+                    .connection
+                    .send_workflow_write(SAVE, request, &context, &mut write)
+                    .await?;
+                Ok(Some(ResponseDiagnostic::new(
+                    response.status,
+                    response.body,
+                )))
+            })
+            .await;
         let original = workflow_write_result(SAVE, write, result);
         let refused = write.response_complete
             && matches!(
@@ -201,9 +197,9 @@ impl Client {
             if write.dispatched {
                 let observed = context
                     .wait(context.deadline, READ, async {
-                        self.require_configuration_generation(&generation).await?;
+                        self.0.require_configuration_generation(&generation).await?;
                         let current = self.configuration().await?;
-                        self.require_configuration_generation(&generation).await?;
+                        self.0.require_configuration_generation(&generation).await?;
                         let matches = scoped_document(scope, &current.document)? == body;
                         Ok((current, matches))
                     })
@@ -224,7 +220,7 @@ impl Client {
                         "read the selected instance's configuration application state",
                         async {
                             let state = self.configuration_sync_state().await?;
-                            self.require_configuration_generation(&generation).await?;
+                            self.0.require_configuration_generation(&generation).await?;
                             Ok(state)
                         },
                     )
@@ -240,13 +236,6 @@ impl Client {
         Ok(report)
     }
 
-    pub(super) async fn require_configuration_generation(&self, generation: &str) -> Result<()> {
-        if self.system_status().await?.start_time.as_deref() != Some(generation) {
-            return Err(Error::ConfigurationChanged);
-        }
-        Ok(())
-    }
-
     /// PUT a complete, identity-bound snapshot after explicit typed edits.
     ///
     /// A fresh read must equal the original document; otherwise
@@ -259,17 +248,18 @@ impl Client {
     /// proves stable-storage durability. After cancellation or an unknown
     /// outcome, read a new configuration before considering another save.
     pub async fn replace_configuration(
-        &self,
+        self,
         desired: &crate::ConfigurationSnapshot,
     ) -> Result<crate::ConfigurationUpdate> {
-        self.require_snapshot_scope(desired)?;
-        let _guard = self.connection.mutation_lock.lock().await;
+        self.0.require_snapshot_scope(desired)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
         let fresh = self.configuration().await?;
         if fresh.document != desired.original {
             return Err(Error::ConfigurationChanged);
         }
-        let url = self.connection.management_url("rest/config", &[])?;
-        self.connection
+        let url = self.0.connection.management_url("rest/config", &[])?;
+        self.0
+            .connection
             .request_bytes(
                 "replace full configuration",
                 reqwest::Method::PUT,
@@ -299,10 +289,10 @@ impl Client {
     /// this is not server-side compare-and-swap. Only one PUT is sent. Actual
     /// complete readback is returned; application and durability remain separate.
     pub async fn replace_options_configuration(
-        &self,
+        self,
         desired: &crate::ConfigurationSnapshot,
     ) -> Result<ConfigurationSectionUpdate<crate::GeneralOptions>> {
-        self.require_snapshot_scope(desired)?;
+        self.0.require_snapshot_scope(desired)?;
         let body = desired
             .document
             .get("options")
@@ -310,16 +300,19 @@ impl Client {
             .ok_or(Error::InvalidConfiguration {
                 reason: "complete options section is absent",
             })?;
-        let _guard = self.connection.mutation_lock.lock().await;
+        let _guard = self.0.connection.mutation_lock.lock().await;
         let fresh = self.configuration().await?;
         if fresh.document.get("options") != desired.original.get("options") {
             return Err(Error::ConfigurationChanged);
         }
-        self.connection
+        self.0
+            .connection
             .request_bytes(
                 "replace complete options configuration",
                 reqwest::Method::PUT,
-                self.connection.management_url("rest/config/options", &[])?,
+                self.0
+                    .connection
+                    .management_url("rest/config/options", &[])?,
                 Some(body),
                 true,
             )
@@ -341,10 +334,10 @@ impl Client {
     /// endpoint to reconcile configuration and actual effects. An acknowledgement
     /// alone proves neither them nor a reliable GUI hot-disable.
     pub async fn replace_gui_configuration(
-        &self,
+        self,
         desired: &crate::ConfigurationSnapshot,
     ) -> Result<crate::GuiConfigurationReplacement> {
-        self.require_snapshot_scope(desired)?;
+        self.0.require_snapshot_scope(desired)?;
         let body = desired
             .document
             .get("gui")
@@ -356,7 +349,7 @@ impl Client {
             serde_json::from_value(body.clone()).map_err(|_| Error::InvalidConfiguration {
                 reason: "complete GUI section does not match the required native schema",
             })?;
-        let _guard = self.connection.mutation_lock.lock().await;
+        let _guard = self.0.connection.mutation_lock.lock().await;
         let fresh = self.configuration().await?;
         if fresh.document.get("gui") != desired.original.get("gui") {
             return Err(Error::ConfigurationChanged);
@@ -366,11 +359,12 @@ impl Client {
                 reason: "current GUI section does not match the required native schema",
             })?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 "replace complete GUI configuration",
                 reqwest::Method::PUT,
-                self.connection.management_url("rest/config/gui", &[])?,
+                self.0.connection.management_url("rest/config/gui", &[])?,
                 Some(body),
                 true,
             )
@@ -381,131 +375,32 @@ impl Client {
         })
     }
 
-    fn require_snapshot_scope(&self, desired: &crate::ConfigurationSnapshot) -> Result<()> {
-        if desired.identity != self.instance.device_id {
-            return Err(Error::IdentityMismatch {
-                expected: self.instance.device_id.clone(),
-                actual: desired.identity.clone(),
-            });
-        }
-        if desired.style != self.folder_path_style()? {
-            return Err(Error::InvalidPath {
-                reason: "configuration snapshot belongs to different target path syntax",
-            });
-        }
-        Ok(())
-    }
-
     /// Read general options without changing settings or resource policy.
-    pub async fn general_options(&self) -> Result<crate::GeneralOptions> {
-        self.connection
+    pub async fn general_options(self) -> Result<crate::GeneralOptions> {
+        self.0
+            .connection
             .get_json("read general options", "rest/config/options")
             .await
     }
 
-    /// PATCH only explicit general options, then return the actual section.
-    /// Readback does not prove scheduling, throughput or power-management effects.
-    /// No mutation is retried or implicitly restarted.
-    pub async fn update_general_options(
-        &self,
-        patch: &crate::GeneralOptionsPatch,
-    ) -> Result<ConfigurationSectionUpdate<crate::GeneralOptions>> {
-        patch.validate()?;
-        self.patch_configuration_section("rest/config/options", patch)
-            .await
-    }
-
     /// Read the actual folder creation template without interpreting an empty path.
-    pub async fn folder_defaults(&self) -> Result<FolderDefaults> {
-        self.connection
+    pub async fn folder_defaults(self) -> Result<FolderDefaults> {
+        self.0
+            .connection
             .get_json("read folder defaults", "rest/config/defaults/folder")
             .await
     }
 
-    /// PATCH explicit template fields. Existing folders are not updated.
-    ///
-    /// Clones serialize writes and identity is rechecked. External writers must
-    /// coordinate. No mutation is retried; after an unknown outcome or
-    /// cancellation, read the template before considering another write.
-    pub async fn update_folder_defaults(
-        &self,
-        patch: &FolderDefaultsPatch,
-    ) -> Result<ConfigurationSectionUpdate<FolderDefaults>> {
-        patch.validate()?;
-        self.patch_configuration_section("rest/config/defaults/folder", patch)
-            .await
-    }
-
-    /// PATCH explicit device template fields. Existing devices are not updated.
-    /// The validation and unknown-outcome rules match `update_device`.
-    pub async fn update_device_defaults(
-        &self,
-        patch: &DevicePatch,
-    ) -> Result<ConfigurationSectionUpdate<DeviceDefaults>> {
-        patch.validate(true)?;
-        let update: ConfigurationSectionUpdate<DeviceDefaults> = self
-            .patch_configuration_section("rest/config/defaults/device", patch)
-            .await?;
-        patch
-            .validate_advanced_readback(&update.configuration.extra)
-            .map_err(section_unknown)?;
-        Ok(update)
-    }
-
     /// Read the native application flag. This does not save, restart or prove
     /// persistence. Use explicit owned-instance shutdown/restart when required.
-    pub async fn configuration_sync_state(&self) -> Result<ConfigurationSyncState> {
-        self.connection
+    pub async fn configuration_sync_state(self) -> Result<ConfigurationSyncState> {
+        self.0
+            .connection
             .get_json(
                 "read configuration application state",
                 "rest/system/config/insync",
             )
             .await
-    }
-
-    pub(super) async fn patch_configuration_section<T: DeserializeOwned>(
-        &self,
-        route: &'static str,
-        patch: &impl Serialize,
-    ) -> Result<ConfigurationSectionUpdate<T>> {
-        let body = serde_json::to_value(patch).map_err(|_| Error::InvalidConfiguration {
-            reason: "configuration section patch cannot be encoded",
-        })?;
-        let fields =
-            body.as_object()
-                .filter(|m| !m.is_empty())
-                .ok_or(Error::InvalidConfiguration {
-                    reason: "configuration section patch must contain at least one field",
-                })?;
-        let url = self.connection.management_url(route, &[])?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.connection
-            .request_bytes(
-                "update configuration section",
-                reqwest::Method::PATCH,
-                url,
-                Some(&body),
-                true,
-            )
-            .await?;
-        let value: serde_json::Value = self
-            .connection
-            .get_json("read back configuration section", route)
-            .await
-            .map_err(section_unknown)?;
-        let requested_fields_match = fields
-            .iter()
-            .all(|(key, expected)| value.get(key) == Some(expected));
-        let configuration = serde_json::from_value(value).map_err(|_| {
-            section_unknown(Error::InvalidConfiguration {
-                reason: "configuration section readback does not match its required schema",
-            })
-        })?;
-        Ok(ConfigurationSectionUpdate {
-            configuration,
-            requested_fields_match,
-        })
     }
 }
 

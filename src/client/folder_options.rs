@@ -1,35 +1,32 @@
 //! Scoped advanced folder configuration, separate from filesystem effects.
-use super::Client;
 use crate::{
     ConfigurationSectionUpdate, Error, FolderAdvancedConfig, FolderAdvancedPatch, FolderId, Result,
 };
 
-impl Client {
+impl crate::folders::FoldersClient<'_> {
     /// Read actual advanced selections after rechecking the authenticated identity.
     /// Missing fields remain absent; the SDK does not inspect local files.
-    pub async fn folder_advanced_configuration(
-        &self,
-        folder: &FolderId,
-    ) -> Result<FolderAdvancedConfig> {
-        self.system_status().await?;
-        self.folder(folder).await?.advanced_configuration()
+    pub async fn advanced_configuration(self, folder: &FolderId) -> Result<FolderAdvancedConfig> {
+        self.0.system_status().await?;
+        self.get(folder).await?.advanced_configuration()
     }
 
     /// PATCH explicit advanced settings for one existing folder, once.
     /// A matching readback establishes configuration only. Native changes may
     /// affect subsequent writes, deletes, metadata and durability. No restart,
     /// rollback, file operation or mutation retry is performed implicitly.
-    pub async fn update_folder_advanced_configuration(
-        &self,
+    pub async fn update_advanced_configuration(
+        self,
         folder: &FolderId,
         patch: &FolderAdvancedPatch,
     ) -> Result<ConfigurationSectionUpdate<FolderAdvancedConfig>> {
         let body = patch.body()?;
-        let url = self.connection.folder_url(folder)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        patch.validate_existing(&self.folder(folder).await?)?;
-        self.connection
+        let url = self.0.connection.folder_url(folder)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        patch.validate_existing(&self.get(folder).await?)?;
+        self.0
+            .connection
             .request_bytes(
                 "update advanced folder configuration",
                 reqwest::Method::PATCH,
@@ -39,7 +36,7 @@ impl Client {
             )
             .await?;
         let observed = async {
-            let configuration = self.folder(folder).await?;
+            let configuration = self.get(folder).await?;
             let requested_fields_match = body.as_object().is_some_and(|fields| {
                 fields
                     .iter()

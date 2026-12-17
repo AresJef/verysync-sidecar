@@ -299,6 +299,7 @@ pub enum VersioningTarget<'a> {
 /// Original versioner change and independently observed configuration.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct VersioningChangeReport {
     /// Dispatch and response facts for the optional configuration PATCH.
     pub write: crate::ManagementWriteEvidence,
@@ -413,6 +414,7 @@ impl fmt::Debug for FileVersionRestore {
 /// not proof that any file changed or that peers accepted the restored data.
 #[derive(Clone, Deserialize)]
 #[serde(transparent)]
+#[must_use]
 pub struct FileVersionRestoreReport(pub BTreeMap<String, Option<String>>);
 
 /// An explicit configured-folder root or one relative directory whose archived
@@ -491,6 +493,7 @@ pub struct RestoreFileObservation {
 /// The original native restore response and independent reads of selected files.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct VerifiedRestoreReport {
     /// Dispatch and response evidence for the optional native restore.
     pub write: crate::ManagementWriteEvidence,
@@ -687,6 +690,7 @@ pub enum AuditHistoryResetOutcome {
 /// The original reset request and separate audit snapshots.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct AuditHistoryResetReport {
     /// Classification of the currently observed history.
     pub outcome: AuditHistoryResetOutcome,

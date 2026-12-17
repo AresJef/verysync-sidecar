@@ -16,6 +16,7 @@ mod macos_acl;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 unsafe extern "C" {
+    fn notify_is_valid_token(token: libc::c_int) -> bool;
     // Darwin exports this reentrant function, but libc 0.2.191 does not declare it.
     fn ptsname_r(fd: libc::c_int, buffer: *mut libc::c_char, length: libc::size_t) -> libc::c_int;
 }
@@ -159,6 +160,15 @@ pub(in crate::managed) fn spawn(
 
 #[allow(unsafe_code)]
 fn configure_session(command: &mut Command, terminal: Option<libc::c_int>) {
+    // Darwin's _notify_fork_child accesses the libnotify globals before
+    // pre_exec. Forking during their first initialization can strand the
+    // child in _os_once_gate_corruption_abort. Complete it in the parent.
+    #[cfg(target_os = "macos")]
+    // SAFETY: This read-only token lookup takes an integer, registers
+    // nothing and needs no valid token. Only initialization matters here.
+    unsafe {
+        notify_is_valid_token(-1);
+    }
     // SAFETY: The closure executes only in the newly forked child. It calls
     // async-signal-safe native functions, allocates no memory, takes no locks,
     // resets child-only HUP/mask and never alters the parent's global signals.
@@ -422,7 +432,7 @@ pub(in crate::managed) fn open_download_removal(path: &Path) -> io::Result<File>
 pub(in crate::managed) fn remove_download_entry(
     directory: &File,
     path: &Path,
-    expected: File,
+    expected: &File,
 ) -> io::Result<()> {
     use std::{ffi::CString, os::fd::AsRawFd, os::unix::ffi::OsStrExt};
     let leaf = path
@@ -444,7 +454,7 @@ pub(in crate::managed) fn remove_download_entry(
     // SAFETY: A successful openat returned a uniquely owned descriptor.
     let opened = unsafe { File::from_raw_fd(opened) };
     check_private_control(&opened)?;
-    if observed_file_stamp(&opened)? != observed_file_stamp(&expected)? {
+    if observed_file_stamp(&opened)? != observed_file_stamp(expected)? {
         return Err(io::Error::other("download entry changed before removal"));
     }
     // SAFETY: Same pinned private directory and leaf, under the download's
@@ -745,7 +755,7 @@ mod preparation {
             expected: FileIdentity,
         ) -> io::Result<()> {
             let file = self.checked_file(path, expected)?;
-            remove_download_entry(&self.file, path, file)
+            remove_download_entry(&self.file, path, &file)
         }
 
         #[allow(unsafe_code)]

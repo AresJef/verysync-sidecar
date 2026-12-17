@@ -279,6 +279,7 @@ pub enum SelectivePathOutcome {
 /// One selective request and a read of the selected path's index flags.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct SelectivePathReport {
     /// Which path flag was observed.
     pub outcome: SelectivePathOutcome,

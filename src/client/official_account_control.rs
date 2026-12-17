@@ -21,87 +21,6 @@ enum AccountRequest<'a> {
 }
 
 impl Client {
-    /// Read the actual official-account object and verify the handshake identity.
-    /// Missing/null/malformed account data is an error, not an empty logged-out
-    /// state. No cloud request, login, license refresh or GUI change is made.
-    pub async fn official_account_status(&self) -> Result<OfficialAccountStatus> {
-        let wire: AccountStatusWire = self
-            .connection
-            .get_json("read official account status", "rest/system/status")
-            .await?;
-        if wire.device_id != self.instance.device_id {
-            return Err(Error::IdentityMismatch {
-                expected: self.instance.device_id.clone(),
-                actual: wire.device_id,
-            });
-        }
-        Ok(wire.account)
-    }
-
-    /// Submit explicit official credentials once to this core. The core can
-    /// contact its cloud service and persist a session. This does not register
-    /// an account, accept terms, consume a trial or change GUI credentials.
-    /// Inspect both the acknowledgement and observed state; unknown outcomes
-    /// are never retried, rolled back or turned into authentication success.
-    pub async fn login_official_account(
-        &self,
-        credentials: &OfficialAccountCredentials,
-    ) -> Result<OfficialAccountChange> {
-        let body = serde_json::to_value(credentials).map_err(|_| Error::InvalidConfiguration {
-            reason: "cannot encode official account credentials",
-        })?;
-        self.change_official_account(
-            reqwest::Method::POST,
-            "rest/account/login",
-            Some(&body),
-            OfficialAccountState::LoggedIn,
-            "log in to native official account",
-        )
-        .await
-    }
-
-    /// Explicitly request official-account logout once. The native GET changes
-    /// account state and is serialized as a mutation. It does not log out the
-    /// local GUI, rotate its API key, stop the core or revoke every cloud token.
-    pub async fn logout_official_account(&self) -> Result<OfficialAccountChange> {
-        self.change_official_account(
-            reqwest::Method::GET,
-            "rest/account/logout",
-            None,
-            OfficialAccountState::LoggedOut,
-            "log out of native official account",
-        )
-        .await
-    }
-
-    /// Sign in once and check the resulting account on the selected device.
-    ///
-    /// Supply a known positive native UID to verify the intended account even
-    /// if the reply is lost. A matching existing UID needs no new login.
-    /// Checking the SDK's local account report does not contact the provider or
-    /// confirm cloud-token revocation or entitlement.
-    pub async fn login_official_account_and_verify(
-        &self,
-        credentials: &OfficialAccountCredentials,
-        expected_uid: Option<i64>,
-        options: OperationOptions,
-    ) -> Result<OfficialAccountWorkflowReport> {
-        self.official_account_workflow(AccountRequest::Login(credentials), expected_uid, options)
-            .await
-    }
-
-    /// Sign out once, then check the selected device's current account state.
-    /// An already signed-out device needs no new request. When an expected UID
-    /// is supplied, the SDK refuses to sign out a different account.
-    pub async fn logout_official_account_and_verify(
-        &self,
-        expected_uid: Option<i64>,
-        options: OperationOptions,
-    ) -> Result<OfficialAccountWorkflowReport> {
-        self.official_account_workflow(AccountRequest::Logout, expected_uid, options)
-            .await
-    }
-
     async fn official_account_workflow(
         &self,
         request: AccountRequest<'_>,
@@ -152,7 +71,7 @@ impl Client {
             .wait(dispatch, operation, async {
                 context.phase(OperationPhase::Checking);
                 guard = Some(self.connection.mutation_lock.lock().await);
-                let before = self.official_account_status().await?;
+                let before = self.admin().official_account_status().await?;
                 let state = before.state();
                 let exact_uid = expected_uid.is_some_and(|uid| before.user_id() == Some(uid));
                 let already = state == desired && (desired == LoggedOut || exact_uid);
@@ -204,7 +123,7 @@ impl Client {
                         .wait(
                             context.deadline,
                             "check the current official account",
-                            self.official_account_status(),
+                            self.admin().official_account_status(),
                         )
                         .await
                     {
@@ -256,6 +175,7 @@ impl Client {
             .await?;
         let acknowledgement = account_acknowledgement(operation, status, bytes)?;
         let observed = self
+            .admin()
             .official_account_status()
             .await
             .map_err(|error| mutation_error(operation, true, error))?;
@@ -264,6 +184,93 @@ impl Client {
             status: observed,
             acknowledgement,
         })
+    }
+}
+impl crate::admin::AdminClient<'_> {
+    /// Read the actual official-account object and verify the handshake identity.
+    /// Missing/null/malformed account data is an error, not an empty logged-out
+    /// state. No cloud request, login, license refresh or GUI change is made.
+    pub async fn official_account_status(self) -> Result<OfficialAccountStatus> {
+        let wire: AccountStatusWire = self
+            .0
+            .connection
+            .get_json("read official account status", "rest/system/status")
+            .await?;
+        if wire.device_id != self.0.instance.device_id {
+            return Err(Error::IdentityMismatch {
+                expected: self.0.instance.device_id.clone(),
+                actual: wire.device_id,
+            });
+        }
+        Ok(wire.account)
+    }
+
+    /// Submit explicit official credentials once to this core. The core can
+    /// contact its cloud service and persist a session. This does not register
+    /// an account, accept terms, consume a trial or change GUI credentials.
+    /// Inspect both the acknowledgement and observed state; unknown outcomes
+    /// are never retried, rolled back or turned into authentication success.
+    pub async fn login_official_account(
+        self,
+        credentials: &OfficialAccountCredentials,
+    ) -> Result<OfficialAccountChange> {
+        let body = serde_json::to_value(credentials).map_err(|_| Error::InvalidConfiguration {
+            reason: "cannot encode official account credentials",
+        })?;
+        self.0
+            .change_official_account(
+                reqwest::Method::POST,
+                "rest/account/login",
+                Some(&body),
+                OfficialAccountState::LoggedIn,
+                "log in to native official account",
+            )
+            .await
+    }
+
+    /// Explicitly request official-account logout once. The native GET changes
+    /// account state and is serialized as a mutation. It does not log out the
+    /// local GUI, rotate its API key, stop the core or revoke every cloud token.
+    pub async fn logout_official_account(self) -> Result<OfficialAccountChange> {
+        self.0
+            .change_official_account(
+                reqwest::Method::GET,
+                "rest/account/logout",
+                None,
+                OfficialAccountState::LoggedOut,
+                "log out of native official account",
+            )
+            .await
+    }
+
+    /// Sign in once and check the resulting account on the selected device.
+    ///
+    /// Supply a known positive native UID to verify the intended account even
+    /// if the reply is lost. A matching existing UID needs no new login.
+    /// Checking the SDK's local account report does not contact the provider or
+    /// confirm cloud-token revocation or entitlement.
+    pub async fn login_official_account_and_verify(
+        self,
+        credentials: &OfficialAccountCredentials,
+        expected_uid: Option<i64>,
+        options: OperationOptions,
+    ) -> Result<OfficialAccountWorkflowReport> {
+        self.0
+            .official_account_workflow(AccountRequest::Login(credentials), expected_uid, options)
+            .await
+    }
+
+    /// Sign out once, then check the selected device's current account state.
+    /// An already signed-out device needs no new request. When an expected UID
+    /// is supplied, the SDK refuses to sign out a different account.
+    pub async fn logout_official_account_and_verify(
+        self,
+        expected_uid: Option<i64>,
+        options: OperationOptions,
+    ) -> Result<OfficialAccountWorkflowReport> {
+        self.0
+            .official_account_workflow(AccountRequest::Logout, expected_uid, options)
+            .await
     }
 }
 

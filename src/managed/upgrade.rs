@@ -12,11 +12,14 @@ use url::Url;
 #[derive(Clone)]
 pub enum KernelUpgradeCommand {
     /// Run only the kernel provider availability check.
+    /// **Compatibility only.** The v2.33.2 hardcoded feed may use plaintext HTTP assets and lacks Windows ARM64 packages. No automatic fallback.
     Check,
     /// Perform the upgrade selected by the kernel's current provider.
+    /// **Compatibility only.** The v2.33.2 hardcoded feed may use plaintext HTTP assets and lacks Windows ARM64 packages. No automatic fallback.
     Provider,
     /// Force the explicitly supplied HTTP(S) archive URL. The kernel handles
     /// transport/extraction; this is not an SDK SHA-256 validation guarantee.
+    /// **Compatibility only.** The v2.33.2 hardcoded feed may use plaintext HTTP assets and lacks Windows ARM64 packages. No automatic fallback.
     FromUrl(Url),
 }
 impl fmt::Debug for KernelUpgradeCommand {
@@ -54,26 +57,6 @@ impl ManagedInstance {
     /// retains locks until cleanup ends. A mutation may already have occurred.
     /// This invalidates the old clean-generation backup claim even for checks;
     /// successfully start and normally stop again before taking a new snapshot.
-    pub async fn run_cli_upgrade(
-        &mut self,
-        command: KernelUpgradeCommand,
-        timeout: Duration,
-    ) -> Result<KernelUpgradeExit> {
-        self.run_cli_upgrade_inner(command, timeout, None).await
-    }
-
-    /// Run one stopped-state CLI operation and return evidence of actual spawn,
-    /// exit and cleanup observations together with the original result.
-    /// A CLI acknowledgement alone does not establish program replacement.
-    pub async fn run_cli_upgrade_with_receipt(
-        &mut self,
-        command: KernelUpgradeCommand,
-        timeout: Duration,
-    ) -> Result<UpgradeOperationResult<KernelUpgradeExit>> {
-        self.run_cli_upgrade_receipt_inner(command, timeout, None)
-            .await
-    }
-
     /// Record a stopped CLI attempt and bind a trusted target executable
     /// before it can modify the caller's dedicated program copy.
     ///
@@ -81,28 +64,34 @@ impl ManagedInstance {
     /// [ManagedInstance::observe_upgrade_program] after an uncertain result.
     /// The target identifies a program for later comparison. It does not
     /// control which archive the explicit CLI command obtains.
-    pub async fn run_cli_upgrade_with_target_receipt(
+    pub async fn run_cli_upgrade(
         &mut self,
         command: KernelUpgradeCommand,
-        target: &OfficialProgram,
+        target: Option<&OfficialProgram>,
         timeout: Duration,
     ) -> Result<UpgradeOperationResult<KernelUpgradeExit>> {
-        self.run_cli_upgrade_receipt_inner(command, timeout, Some(target))
+        self.run_cli_upgrade_receipt_inner(command, timeout, target)
             .await
     }
 
+    /// Submit once without waiting for installation or readiness. A configured
+    /// checkpoint sink must persist the pre-upload intent before dispatch.
+    /// Keep the returned receipt for subsequent observation.
+    ///
     /// Upload the selected fixed archive to this running owner and bind its
     /// trusted executable digest to the same attempt. Use a dedicated, writable
     /// local executable that no other application manages.
     ///
     /// After an uncertain result, use [ManagedInstance::observe_upgrade_program]
     /// when the original tree and its state lease have finished naturally.
-    pub async fn upload_kernel_upgrade_with_target_receipt(
+    pub async fn upload_kernel_upgrade(
         &self,
         archive: impl Into<PathBuf>,
         target: &OfficialProgram,
-        timeout: Duration,
+        options: crate::OperationOptions,
     ) -> Result<UpgradeOperationResult<()>> {
+        let context = options.start()?;
+        let timeout = context.deadline.duration_since(context.started);
         let generation = self.control_generation();
         let mut attempt = UpgradeAttempt::new(
             UpgradeAction::ManagementArchive,
@@ -111,23 +100,39 @@ impl ManagedInstance {
         )?;
         attempt.set_owner_generation(self.generation);
         attempt.set_archive(target.archive_sha256());
-        let binding = async {
-            self.require_control_generation(&generation)?;
-            let scope = self
-                .bind_upgrade_observation(target, attempt.deadline)
-                .await?;
-            self.require_control_generation(&generation)?;
-            Ok(scope)
-        }
-        .await;
-        match binding {
-            Ok(scope) => attempt.bind_observation(self.generation, scope),
-            Err(source) => return Ok(attempt.finish(Err(source), |_| UpgradeOutcome::Acknowledged)),
-        }
-        Ok(self
-            .client()
-            .upload_kernel_upgrade_attempt(archive.into(), target, attempt)
-            .await)
+        let client = self.client();
+        const UPLOAD: &str = "upload fixed kernel upgrade";
+        let result = context
+            .wait(context.deadline, UPLOAD, async {
+                self.require_control_generation(&generation)?;
+                let scope = self
+                    .bind_upgrade_observation(target, attempt.deadline)
+                    .await?;
+                attempt.bind_observation(self.generation, scope.clone());
+                let file = crate::Client::prepare_kernel_archive(archive.into(), target).await?;
+                let _guard = client.lock_for_kernel_upgrade().await;
+                self.require_control_generation(&generation)?;
+                client.system_status().await?;
+                context
+                    .save_upgrade(context.deadline, || attempt.before_upload())
+                    .await?;
+                scope
+                    .verify_before_upload(context.deadline.into_std())
+                    .await?;
+                self.require_control_generation(&generation)?;
+                client
+                    .upload_prepared_kernel_archive(
+                        file,
+                        target,
+                        Some(&attempt.progress),
+                        Some(&context),
+                    )
+                    .await
+            })
+            .await
+            .map_err(|source| attempt.upload_error(source));
+        context.phase(crate::OperationPhase::Finished);
+        Ok(attempt.finish(result, |_| UpgradeOutcome::Acknowledged))
     }
 
     async fn run_cli_upgrade_receipt_inner(

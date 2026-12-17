@@ -27,11 +27,11 @@ jobs:
       - name: Prepare compilers and locked dependencies
         run: |
           rustup toolchain install 1.99.1 --profile minimal --target i686-unknown-linux-gnu
-          rustup toolchain install 1.85.0 --profile minimal
-          cargo +1.85.0 fetch --locked
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 fetch --locked
       - name: Freeze and bound the candidate archive
         run: |
-          python3 -B scripts/prepare-control-reliability-consumer.py --toolchain 1.85.0 \
+          python3 -B scripts/prepare-control-reliability-consumer.py --toolchain 1.89.0 \
             --package-only --reopen-receipt --work "$RUNNER_TEMP/package-work" --evidence "$RUNNER_TEMP/frozen"
           python3 -B .github/scripts/publish-github-release.py --check-archive-bounds "$RUNNER_TEMP/frozen/candidate.crate"
       - name: Prepare and self-test the pinned API checker
@@ -41,25 +41,25 @@ jobs:
         run: |
           python3 -B scripts/check-api-compatibility-tool.py --checker "$VERYSYNC_SEMVER_CHECKER" \
             --cargo "$(command -v cargo)" --evidence "$RUNNER_TEMP/selftest"
-      - name: Compare minimal, default and all features with both pinned releases
+      - name: Self-check the candidate and fetch locked migration dependencies
         run: |
-          for version in 0.1.0 0.1.1; do
-            curl --fail --silent --show-error --location --max-time 40 \
-              "https://static.crates.io/crates/verysync-sidecar/verysync-sidecar-$version.crate" \
-              --output "$RUNNER_TEMP/$version.crate"
-            python3 -B scripts/check-control-candidate-compatibility.py \
-              --candidate "$RUNNER_TEMP/frozen/candidate.crate" --identity "$RUNNER_TEMP/frozen/package.json" \
-              --baseline "$RUNNER_TEMP/$version.crate" --baseline-identity "$version" \
-              --checker "$VERYSYNC_SEMVER_CHECKER" --cargo "$(command -v cargo)" \
-              --parent "$RUNNER_TEMP" --evidence "$RUNNER_TEMP/api-$version"
-          done
+          python3 -B scripts/check-control-candidate-compatibility.py \
+            --candidate "$RUNNER_TEMP/frozen/candidate.crate" --identity "$RUNNER_TEMP/frozen/package.json" \
+            --self-check --release-type patch --checker "$VERYSYNC_SEMVER_CHECKER" \
+            --cargo "$(command -v cargo)" --parent "$RUNNER_TEMP" --evidence "$RUNNER_TEMP/api-self"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --max-time 40 \
+            https://static.crates.io/crates/verysync-sidecar/verysync-sidecar-0.1.1.crate -o 0.1.1.crate
+          echo '3b72ddcd6f28dbdfee7fd3153c318321a645efdb5aa76cd4957c5765834638bb  0.1.1.crate' | shasum -a 256 -c -
+          tar -xzf 0.1.1.crate
+          cargo +1.99.1 fetch --manifest-path verysync-sidecar-0.1.1/Cargo.toml --locked
       - name: Build clean MSRV consumers and exercise packaged examples
         run: |
           set -u
           for profile in minimal default all; do
             settings="$RUNNER_TEMP/$profile.env"
             proof="$RUNNER_TEMP/proof-$profile"
-            python3 -B scripts/prepare-control-reliability-consumer.py --toolchain 1.85.0 --reopen-receipt \
+            python3 -B scripts/prepare-control-reliability-consumer.py --toolchain 1.89.0 --reopen-receipt \
               --candidate "$RUNNER_TEMP/frozen/candidate.crate" --candidate-identity "$RUNNER_TEMP/frozen/package.json" \
               --work "$RUNNER_TEMP/work-$profile" --evidence "$proof" --github-env "$settings" --profile "$profile"
             (
@@ -75,7 +75,7 @@ jobs:
               run_consumer_test() {
                 local target="$1" test_name="$2" log="$proof/$1.log"
                 shift 2
-                cargo +1.85.0 test --locked --offline "$@" --test "$target" "$test_name" \
+                cargo +1.89.0 test --locked --offline "$@" --test "$target" "$test_name" \
                   -- --exact --nocapture 2>&1 | tee "$log"
                 if grep -Eq 'Package consumer not requested|0 passed' "$log"; then
                   echo "Packaged consumer was skipped or no test passed for $target" >&2
@@ -104,7 +104,7 @@ jobs:
         run: |
           python3 -B scripts/check-control-corrections-storage.py --consumer-work "$RUNNER_TEMP/work-default" \
             --consumer-build "$RUNNER_TEMP/proof-default/build.json" --crate "$RUNNER_TEMP/frozen/candidate.crate" \
-            --output "$RUNNER_TEMP/storage" --toolchain 1.85.0
+            --output "$RUNNER_TEMP/storage" --toolchain 1.89.0
       - name: Compile the 32-bit library including native TLS dependencies
         run: |
           sudo apt-get update

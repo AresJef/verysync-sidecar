@@ -16,49 +16,6 @@ const READ: &str = "check the selected peer configuration";
 const PEER: &str = "observe the selected peer connection";
 
 impl Client {
-    /// Register one new remote peer and verify the requested fields. An ID
-    /// already present before the request never counts as a new registration.
-    pub async fn create_device_and_verify(
-        &self,
-        input: &CreateDeviceOptions,
-        options: OperationOptions,
-    ) -> Result<DeviceWorkflowReport> {
-        self.device_workflow(&input.id, &input.patch, Some(input), None, options)
-            .await
-    }
-
-    /// Apply a peer patch once, skipping a write if its fields already match.
-    /// The original reply and current authenticated snapshot remain separate.
-    pub async fn update_device_and_verify(
-        &self,
-        device: &DeviceId,
-        patch: &DevicePatch,
-        options: OperationOptions,
-    ) -> Result<DeviceWorkflowReport> {
-        self.device_workflow(device, patch, None, None, options)
-            .await
-    }
-
-    /// Set the peer's pause flag and optionally wait for its live connected
-    /// value. The two observations are reported independently. An absent
-    /// connection entry is insufficient to confirm disconnection.
-    pub async fn set_device_pause_and_verify(
-        &self,
-        device: &DeviceId,
-        paused: bool,
-        expected_connected: Option<bool>,
-        options: OperationOptions,
-    ) -> Result<DeviceWorkflowReport> {
-        self.device_workflow(
-            device,
-            &DevicePatch::default().paused(paused),
-            None,
-            expected_connected,
-            options,
-        )
-        .await
-    }
-
     async fn device_workflow(
         &self,
         device: &DeviceId,
@@ -95,7 +52,7 @@ impl Client {
                 let body = if let Some(create) = create {
                     self.prepare_device_creation(create).await?
                 } else {
-                    let current = self.device(device).await?;
+                    let current = self.devices().get(device).await?;
                     patch.validate_advanced_readback(&current.extra)?;
                     if patch.matches(&current) {
                         self.system_status().await?;
@@ -136,7 +93,7 @@ impl Client {
                 let observed = context
                     .verify_write(READ, async {
                         self.observe_control_identity().await?;
-                        let current = match self.device(device).await {
+                        let current = match self.devices().get(device).await {
                             Ok(current) => {
                                 patch.validate_advanced_readback(&current.extra)?;
                                 Some(current)
@@ -179,8 +136,8 @@ impl Client {
                 .verify_write(PEER, async {
                     loop {
                         self.system_status().await?;
-                        let mut snapshot = self.connections().await?;
-                        let current = self.device(device).await?;
+                        let mut snapshot = self.network().connections().await?;
+                        let current = self.devices().get(device).await?;
                         self.system_status().await?;
                         patch.validate_advanced_readback(&current.extra)?;
                         if !patch.matches(&current) {
@@ -206,5 +163,52 @@ impl Client {
         }
         context.phase(OperationPhase::Finished);
         Ok(report)
+    }
+}
+impl crate::devices::DevicesClient<'_> {
+    /// Register one new remote peer and verify the requested fields. An ID
+    /// already present before the request never counts as a new registration.
+    pub async fn create_and_verify(
+        self,
+        input: &CreateDeviceOptions,
+        options: OperationOptions,
+    ) -> Result<DeviceWorkflowReport> {
+        self.0
+            .device_workflow(&input.id, &input.patch, Some(input), None, options)
+            .await
+    }
+
+    /// Apply a peer patch once, skipping a write if its fields already match.
+    /// The original reply and current authenticated snapshot remain separate.
+    pub async fn update_and_verify(
+        self,
+        device: &DeviceId,
+        patch: &DevicePatch,
+        options: OperationOptions,
+    ) -> Result<DeviceWorkflowReport> {
+        self.0
+            .device_workflow(device, patch, None, None, options)
+            .await
+    }
+
+    /// Set the peer's pause flag and optionally wait for its live connected
+    /// value. The two observations are reported independently. An absent
+    /// connection entry is insufficient to confirm disconnection.
+    pub async fn set_paused_and_verify(
+        self,
+        device: &DeviceId,
+        paused: bool,
+        expected_connected: Option<bool>,
+        options: OperationOptions,
+    ) -> Result<DeviceWorkflowReport> {
+        self.0
+            .device_workflow(
+                device,
+                &DevicePatch::default().paused(paused),
+                None,
+                expected_connected,
+                options,
+            )
+            .await
     }
 }

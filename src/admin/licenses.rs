@@ -221,6 +221,7 @@ impl fmt::Display for ProLicenseObservation {
 /// Original reply and independent native license snapshots for one request.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct LicenseWorkflowReport {
     /// Requested native operation. A trial request is distinct from a refresh.
     pub request: LicenseRequestKind,

@@ -1,8 +1,6 @@
 //! Durable device removal with separate read-only verification.
 use std::{
     fmt,
-    future::Future,
-    io,
     time::{Duration, Instant},
 };
 
@@ -161,23 +159,6 @@ impl ControlOperationResult<DeviceRemoval> {
 }
 
 impl Client {
-    /// Prepare one removal of this exact remote registration, without sending a request.
-    pub fn prepare_device_removal(&self, peer: &DeviceId) -> Result<PreparedControlOperation> {
-        self.prepare_peer_removal(peer, None)
-    }
-
-    /// Prepare a removal that first observes a disconnected registration.
-    ///
-    /// A peer that is still configured to run may be paused once. The deadline
-    /// covers the lock, caller-owned saves, reads and writes.
-    pub fn prepare_device_disconnect_and_remove(
-        &self,
-        peer: &DeviceId,
-        timeout: Duration,
-    ) -> Result<PreparedControlOperation> {
-        self.prepare_peer_removal(peer, Some(timeout))
-    }
-
     fn prepare_peer_removal(
         &self,
         peer: &DeviceId,
@@ -195,101 +176,22 @@ impl Client {
         })
     }
 
-    /// Execute a prepared removal and return its private in-memory receipt.
-    pub async fn execute_device_removal(
-        &self,
-        operation: PreparedControlOperation,
-    ) -> ControlOperationResult<DeviceRemoval> {
-        self.execute_device_removal_persisted(operation, |_| std::future::ready(Ok(())))
-            .await
-    }
-
-    /// Execute a prepared removal with a caller-owned durable checkpoint.
-    ///
-    /// Save the intent and then a conservative checkpoint before each write.
-    /// An unsuccessful save prevents the next write. An earlier pause can
-    /// still take effect. Save the returned receipt separately. The later
-    /// saves hold the shared lock, so the callback must not start another
-    /// mutation through this client or its clones.
-    ///
-    /// If the DELETE reply is lost, reopen the receipt and inspect the device
-    /// before deciding whether any further action is needed.
-    pub async fn execute_device_removal_persisted<Save, Saved>(
-        &self,
-        operation: PreparedControlOperation,
-        mut save: Save,
-    ) -> ControlOperationResult<DeviceRemoval>
-    where
-        Save: FnMut(ControlOperationReceipt) -> Saved,
-        Saved: Future<Output = io::Result<()>>,
-    {
-        let started = Instant::now();
-        let PreparedControlOperation {
-            endpoint,
-            mut receipt,
-        } = operation;
-        let staged = receipt
-            .device_removal_intent()
-            .is_ok_and(|(_, timeout)| timeout.is_some());
-        let mut responses = RemovalResponses::default();
-        let result = match self.require_prepared_control_target(&endpoint, &receipt) {
-            Ok(()) => {
-                self.run_device_removal(&mut receipt, &mut save, started, &mut responses)
-                    .await
-            }
-            Err(error) => Err(error),
-        };
-        let delete = match receipt.submission() {
-            ControlSubmission::Prepared => ControlSubmission::NotSubmitted,
-            state => state,
-        };
-        receipt.note_submission(delete, responses.delete, started.elapsed());
-        if let Some(mut progress) = receipt.device_removal_progress() {
-            if progress.pause_request == Some(ControlSubmission::Prepared) {
-                progress.pause_request = Some(ControlSubmission::NotSubmitted);
-            }
-            progress.pause_response_status = responses.pause;
-            receipt.note_device_removal_progress(progress);
-        }
-        let pause_may_have_applied = receipt.device_removal_progress().is_some_and(|progress| {
-            matches!(
-                progress.pause_request,
-                Some(ControlSubmission::PossiblySubmitted | ControlSubmission::Acknowledged { .. })
-            )
-        });
-        let result = result.map_err(|error| {
-            if staged
-                && (delete != ControlSubmission::NotSubmitted || pause_may_have_applied)
-                && !matches!(error, Error::MutationOutcomeUnknown { .. })
-            {
-                uncertain("complete device removal", error)
-            } else {
-                error
-            }
-        });
-        ControlOperationResult { receipt, result }
-    }
-
-    async fn run_device_removal<Save, Saved>(
+    async fn run_device_removal(
         &self,
         receipt: &mut ControlOperationReceipt,
-        save: &mut Save,
+        save: &mut Option<crate::CheckpointSink<'_>>,
         started: Instant,
         responses: &mut RemovalResponses,
-    ) -> Result<DeviceRemoval>
-    where
-        Save: FnMut(ControlOperationReceipt) -> Saved,
-        Saved: Future<Output = io::Result<()>>,
-    {
+    ) -> Result<DeviceRemoval> {
         let (peer, timeout) = receipt.device_removal_intent()?;
         let peer = peer.clone();
         let deadline = timeout.map(removal_deadline).transpose()?;
         let run = async {
-            save(receipt.clone()).await.map_err(save_error)?;
+            super::save_checkpoint(save, receipt.clone()).await?;
             let _guard = self.connection.mutation_lock.lock().await;
             require_removal_time(deadline)?;
             self.observe_control_identity().await?;
-            let previous = self.device(&peer).await?;
+            let previous = self.devices().get(&peer).await?;
             if let Some(deadline) = deadline {
                 self.pause_for_recorded_removal(
                     &peer,
@@ -308,7 +210,7 @@ impl Client {
                 None,
                 started.elapsed(),
             );
-            save(checkpoint).await.map_err(save_error)?;
+            super::save_checkpoint(save, checkpoint).await?;
             self.observe_control_identity().await?;
             if deadline.is_some() && !self.peer_disconnected(&peer).await? {
                 return Err(Error::ConfigurationChanged);
@@ -346,19 +248,15 @@ impl Client {
         }
     }
 
-    async fn pause_for_recorded_removal<Save, Saved>(
+    async fn pause_for_recorded_removal(
         &self,
         peer: &DeviceId,
         already_paused: bool,
         receipt: &mut ControlOperationReceipt,
-        save: &mut Save,
+        save: &mut Option<crate::CheckpointSink<'_>>,
         deadline: tokio::time::Instant,
         pause_status: &mut Option<u16>,
-    ) -> Result<()>
-    where
-        Save: FnMut(ControlOperationReceipt) -> Saved,
-        Saved: Future<Output = io::Result<()>>,
-    {
+    ) -> Result<()> {
         let mut progress =
             receipt
                 .device_removal_progress()
@@ -371,7 +269,7 @@ impl Client {
             let mut checkpoint = receipt.clone();
             progress.pause_request = Some(ControlSubmission::PossiblySubmitted);
             checkpoint.note_device_removal_progress(progress);
-            save(checkpoint).await.map_err(save_error)?;
+            super::save_checkpoint(save, checkpoint).await?;
             self.observe_control_identity().await?;
             require_removal_time(Some(deadline))?;
             receipt.note_device_removal_progress(progress);
@@ -379,7 +277,7 @@ impl Client {
             progress.pause_request = Some(ControlSubmission::Acknowledged { status });
             progress.pause_response_status = *pause_status;
             receipt.note_device_removal_progress(progress);
-            if !self.device(peer).await?.paused {
+            if !self.devices().get(peer).await?.paused {
                 return Err(Error::ManagedFailure {
                     reason: "peer pause was not observed before removal",
                 });
@@ -398,11 +296,126 @@ impl Client {
 
     async fn peer_disconnected(&self, peer: &DeviceId) -> Result<bool> {
         Ok(self
+            .network()
             .connections()
             .await?
             .connections
             .get(peer)
             .is_some_and(|entry| !entry.connected))
+    }
+}
+impl crate::devices::DevicesClient<'_> {
+    /// Prepare one removal of this exact remote registration, without sending a request.
+    pub fn prepare_removal(
+        self,
+        peer: &DeviceId,
+        mode: crate::DeviceRemovalMode,
+    ) -> Result<PreparedControlOperation> {
+        self.0.prepare_peer_removal(
+            peer,
+            match mode {
+                crate::DeviceRemovalMode::Direct => None,
+                crate::DeviceRemovalMode::DisconnectFirst { timeout } => Some(timeout),
+            },
+        )
+    }
+
+    /// Remove this registration once. Only disconnect-first mode can pause
+    /// the peer. A peer retaining valid keys can register again.
+    pub async fn remove(
+        self,
+        peer: &DeviceId,
+        mode: crate::DeviceRemovalMode,
+        options: crate::OperationOptions,
+    ) -> Result<DeviceRemoval> {
+        let context = options.start()?;
+        let operation = self.prepare_removal(peer, mode)?;
+        self.execute_removal_in(operation, None, Some(&context))
+            .await
+            .result
+    }
+
+    /// Execute a prepared removal with an optional caller-owned durable checkpoint.
+    ///
+    /// Save the intent and then a conservative checkpoint before each write.
+    /// An unsuccessful save prevents the next write. An earlier pause can
+    /// still take effect. Save the returned receipt separately. The later
+    /// saves hold the shared lock, so the callback must not start another
+    /// mutation through this client or its clones.
+    ///
+    /// If the DELETE reply is lost, reopen the receipt and inspect the device
+    /// before deciding whether any further action is needed.
+    pub async fn execute_removal(
+        self,
+        operation: PreparedControlOperation,
+        checkpoint: Option<crate::CheckpointSink<'_>>,
+    ) -> ControlOperationResult<DeviceRemoval> {
+        self.execute_removal_in(operation, checkpoint, None).await
+    }
+
+    async fn execute_removal_in(
+        self,
+        operation: PreparedControlOperation,
+        mut checkpoint: Option<crate::CheckpointSink<'_>>,
+        context: Option<&crate::operation_options::OperationContext>,
+    ) -> ControlOperationResult<DeviceRemoval> {
+        let started = Instant::now();
+        let PreparedControlOperation {
+            endpoint,
+            mut receipt,
+        } = operation;
+        let staged = receipt
+            .device_removal_intent()
+            .is_ok_and(|(_, timeout)| timeout.is_some());
+        let mut responses = RemovalResponses::default();
+        let result = match self.0.require_prepared_control_target(&endpoint, &receipt) {
+            Ok(()) => {
+                let removal = self.0.run_device_removal(
+                    &mut receipt,
+                    &mut checkpoint,
+                    started,
+                    &mut responses,
+                );
+                match context {
+                    Some(context) => context.wait(context.deadline, "remove peer", removal).await,
+                    None => removal.await,
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let delete = match receipt.submission() {
+            ControlSubmission::Prepared => ControlSubmission::NotSubmitted,
+            state => state,
+        };
+        receipt.note_submission(delete, responses.delete, started.elapsed());
+        if let Some(mut progress) = receipt.device_removal_progress() {
+            if progress.pause_request == Some(ControlSubmission::Prepared) {
+                progress.pause_request = Some(ControlSubmission::NotSubmitted);
+            }
+            progress.pause_response_status = responses.pause;
+            receipt.note_device_removal_progress(progress);
+        }
+        let pause_may_have_applied = receipt.device_removal_progress().is_some_and(|progress| {
+            matches!(
+                progress.pause_request,
+                Some(ControlSubmission::PossiblySubmitted | ControlSubmission::Acknowledged { .. })
+            )
+        });
+        let result = result.map_err(|error| {
+            if (staged
+                || matches!(
+                    error,
+                    Error::Timeout { .. } | Error::OperationWaitCancelled { .. }
+                ))
+                && (delete != ControlSubmission::NotSubmitted || pause_may_have_applied)
+                && !matches!(error, Error::MutationOutcomeUnknown { .. })
+            {
+                uncertain("complete device removal", error)
+            } else {
+                error
+            }
+        });
+        ControlOperationResult { receipt, result }
     }
 }
 
@@ -428,12 +441,5 @@ fn require_removal_time(deadline: Option<tokio::time::Instant>) -> Result<()> {
 fn removal_timeout() -> Error {
     Error::Timeout {
         operation: EXPLICIT_REMOVAL,
-    }
-}
-
-fn save_error(source: io::Error) -> Error {
-    Error::LocalIo {
-        operation: "save private control operation checkpoint",
-        source,
     }
 }

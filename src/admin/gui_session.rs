@@ -226,6 +226,11 @@ impl fmt::Debug for GuiLoginError {
     }
 }
 
+impl From<GuiLoginError> for Error {
+    fn from(error: GuiLoginError) -> Self {
+        error.legacy
+    }
+}
 impl std::error::Error for GuiLoginError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.cause())
@@ -249,6 +254,7 @@ pub struct GuiCredentialUpdate {
 /// One native GUI credential change and a separately verified login.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct GuiCredentialWorkflowReport {
     /// Dispatch and response evidence for the original credential PATCH.
     pub write: ManagementWriteEvidence,
@@ -433,22 +439,11 @@ impl GuiSession {
     /// Perform one native local/LDAP login, without an API key. Four bounded
     /// requests establish CSRF, login, version and full identity. Login is never
     /// retried. Passwords are not retained in the returned session.
-    /// Use [Self::login_with_outcome] when failure handling needs the login phase.
-    pub async fn login(options: GuiLoginOptions) -> Result<Self> {
-        Self::login_with_outcome(options)
-            .await
-            .map_err(|error| error.legacy)
-    }
-
-    /// Perform one GUI login with a typed phase on failure.
-    ///
     /// Only a successful version and identity check yields a session. On
     /// failure, inspect [GuiLoginError::session_may_have_been_issued] before
     /// any explicit retry. This method never automatically logs in again or
     /// logs out an unverified session.
-    pub async fn login_with_outcome(
-        options: GuiLoginOptions,
-    ) -> std::result::Result<Self, GuiLoginError> {
+    pub async fn login(options: GuiLoginOptions) -> std::result::Result<Self, GuiLoginError> {
         Self::login_recording(options, None).await
     }
 
@@ -864,6 +859,7 @@ impl fmt::Debug for GuiSession {
 
 /// Native logout observation, independently of an API-key connection.
 #[derive(Clone, Debug)]
+#[must_use]
 pub struct GuiLogoutReceipt {
     /// Whether the single logout POST was acknowledged.
     pub write_acknowledged: bool,
@@ -892,6 +888,7 @@ pub enum GuiLogoutOutcome {
 /// The original logout and the fresh access result for that cookie.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct GuiLogoutReport {
     /// What could be established about the selected GUI session.
     pub outcome: GuiLogoutOutcome,

@@ -184,38 +184,6 @@ impl RelayServerPatch {
         }
         Ok(())
     }
-    pub(crate) fn matches(&self, v: &RelayServerConfig) -> bool {
-        self.enabled.is_none_or(|x| x == v.enabled)
-            && self.listen.as_ref().is_none_or(|x| *x == v.listen)
-            && self
-                .status_addr
-                .as_ref()
-                .is_none_or(|x| *x == v.status_addr)
-            && self.public.is_none_or(|x| x == v.public)
-            && self.pool_addrs.as_ref().is_none_or(|x| *x == v.pool_addrs)
-            && self.nat_enabled.is_none_or(|x| x == v.nat_enabled)
-            && self.auth_enabled.is_none_or(|x| x == v.auth_enabled)
-            && self.token.as_ref().is_none_or(|x| *x == v.token)
-            && self
-                .provided_by
-                .as_ref()
-                .is_none_or(|x| *x == v.provided_by)
-            && self
-                .session_limit_bps
-                .is_none_or(|x| x == v.session_limit_bps)
-            && self
-                .global_limit_bps
-                .is_none_or(|x| x == v.global_limit_bps)
-            && self
-                .network_timeout_seconds
-                .is_none_or(|x| x == v.network_timeout_seconds)
-            && self
-                .ping_interval_seconds
-                .is_none_or(|x| x == v.ping_interval_seconds)
-            && self
-                .message_timeout_seconds
-                .is_none_or(|x| x == v.message_timeout_seconds)
-    }
     /// Choose a whole-second network timeout. Zero selects the engine default.
     pub fn network_timeout_seconds(mut self, value: u64) -> Self {
         self.network_timeout_seconds = Some(value);
@@ -240,14 +208,6 @@ impl fmt::Debug for RelayServerPatch {
             .field("authentication", &self.auth_enabled)
             .finish_non_exhaustive()
     }
-}
-/// Actual relay configuration readback after one partial write.
-#[derive(Clone, Debug)]
-pub struct RelayServerUpdate {
-    /// Actual configuration; sensitive values are omitted by Debug.
-    pub configuration: RelayServerConfig,
-    /// Whether all requested fields match, without inferring their runtime effect.
-    pub requested_fields_match: bool,
 }
 /// Engine-reported relay runtime. Disabled responses omit runtime statistics.
 #[derive(Clone, Deserialize)]

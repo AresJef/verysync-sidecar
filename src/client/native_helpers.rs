@@ -1,5 +1,5 @@
 //! Explicit native helpers, without local UI or automatic link handling.
-use super::{mutation_error, Client};
+use super::mutation_error;
 use crate::{
     DeviceId, Error, NativeHealth, NativeHealthStatus, NativeMigrationProgress, NativeRandomString,
     NativeUsageReport, PendingNativeLink, ResponseDiagnostic, Result, TargetIpLocation,
@@ -7,7 +7,7 @@ use crate::{
 use serde::Deserialize;
 use std::{collections::BTreeMap, net::IpAddr};
 
-impl Client {
+impl crate::admin::AdminClient<'_> {
     /// Explicitly request one native random string. `None` omits the native
     /// length query; `Some(0)` explicitly selects its 32-character default.
     /// Positive lengths through `u16::MAX` request that exact byte count.
@@ -16,10 +16,10 @@ impl Client {
     /// promised; use `ApiKey::generate` for secure management credentials.
     /// Generation serializes with mutations and is never retried. A lost or
     /// malformed acknowledgement leaves an explicitly unknown outcome.
-    pub async fn native_random_string(&self, length: Option<u16>) -> Result<NativeRandomString> {
+    pub async fn native_random_string(self, length: Option<u16>) -> Result<NativeRandomString> {
         let operation = "generate native random string";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
         let length_text = length.map(|n| n.to_string());
         let query: Vec<_> = length_text
             .as_deref()
@@ -27,11 +27,13 @@ impl Client {
             .into_iter()
             .collect();
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection
+                self.0
+                    .connection
                     .management_url("rest/svc/random/string", &query)?,
                 None,
                 true,
@@ -74,9 +76,10 @@ impl Client {
     /// Read global native migration progress after checking the selected target
     /// identity. This neither starts a migration nor associates the snapshot
     /// with a caller's task. `finished` and task error text are independent.
-    pub async fn native_migration_progress(&self) -> Result<NativeMigrationProgress> {
-        self.system_status().await?;
-        self.connection
+    pub async fn native_migration_progress(self) -> Result<NativeMigrationProgress> {
+        self.0.system_status().await?;
+        self.0
+            .connection
             .get_json("read native migration progress", "rest/migrate/progress")
             .await
     }
@@ -85,7 +88,7 @@ impl Client {
     /// itself is unauthenticated; this method uses the existing authenticated
     /// connection and checks its expected identity before the read. It is not a
     /// pre-authentication port probe or proof that synchronization has completed.
-    pub async fn native_health(&self) -> Result<NativeHealth> {
+    pub async fn native_health(self) -> Result<NativeHealth> {
         #[derive(Deserialize)]
         struct Reply {
             status: Option<String>,
@@ -95,13 +98,16 @@ impl Client {
             extra: BTreeMap<String, serde_json::Value>,
         }
         let operation = "read native health";
-        self.system_status().await?;
+        self.0.system_status().await?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection.management_url("rest/noauth/health", &[])?,
+                self.0
+                    .connection
+                    .management_url("rest/noauth/health", &[])?,
                 None,
                 false,
             )
@@ -135,51 +141,27 @@ impl Client {
         })
     }
 
-    /// Normalize/validate a device ID using the target's native service. This
-    /// accepts native forms such as lowercase or ungrouped text, unlike the
-    /// local layout-only `DeviceId::parse`. It neither adds a device nor verifies
-    /// possession of a remote certificate. Native rejection remains an error.
-    pub async fn normalize_device_id(&self, value: &str) -> Result<DeviceId> {
-        if value.is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
-            return Err(Error::InvalidIdentity {
-                reason: "native device ID input must be nonempty, bounded and free of controls",
-            });
-        }
-        #[derive(Deserialize)]
-        struct Reply {
-            id: DeviceId,
-        }
-        self.system_status().await?;
-        let reply: Reply = self
-            .connection
-            .get_json_with_query(
-                "normalize native device ID",
-                "rest/svc/deviceid",
-                &[("id", value)],
-            )
-            .await?;
-        Ok(reply.id)
-    }
-
     /// Explicitly generate one native decimal random number. No cryptographic
     /// strength, uniqueness or suitability for credentials is promised. Use
     /// `ApiKey::generate` for a secure management key instead. This GET is
     /// treated as a mutation because native random state can advance; it is
     /// never retried, including after a malformed acknowledgement.
-    pub async fn native_random_number(&self) -> Result<u64> {
+    pub async fn native_random_number(self) -> Result<u64> {
         #[derive(Deserialize)]
         struct Reply {
             random: String,
         }
         let operation = "generate native random number";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection
+                self.0
+                    .connection
                     .management_url("rest/svc/random/number", &[])?,
                 None,
                 true,
@@ -205,7 +187,7 @@ impl Client {
     /// Request target-side lookup for one explicit IP. This can use native
     /// network/data services; it is not a controller-side lookup. The echoed IP
     /// must match. Empty native location strings are preserved as valid data.
-    pub async fn lookup_target_ip(&self, ip: IpAddr) -> Result<TargetIpLocation> {
+    pub async fn lookup_target_ip(self, ip: IpAddr) -> Result<TargetIpLocation> {
         #[derive(Deserialize)]
         struct Reply {
             ip: IpAddr,
@@ -216,14 +198,16 @@ impl Client {
             extra: BTreeMap<String, serde_json::Value>,
         }
         let operation = "look up target IP location";
-        self.system_status().await?;
+        self.0.system_status().await?;
         let value = ip.to_string();
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection
+                self.0
+                    .connection
                     .management_url("rest/svc/ip/lookup", &[("ip", &value)])?,
                 None,
                 false,
@@ -250,16 +234,17 @@ impl Client {
     /// usage reporting nor uploads this response. Collection can affect native
     /// diagnostic state, so it serializes with mutations and is never retried.
     /// Counters and benchmark-like fields remain native observations only.
-    pub async fn collect_native_usage_report(&self) -> Result<NativeUsageReport> {
+    pub async fn collect_native_usage_report(self) -> Result<NativeUsageReport> {
         let operation = "collect native usage report";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection.management_url("rest/svc/report", &[])?,
+                self.0.connection.management_url("rest/svc/report", &[])?,
                 None,
                 true,
             )
@@ -286,7 +271,7 @@ impl Client {
     /// parsed as a sharing key or automatically registered. Treat it as private,
     /// untrusted data. The call conservatively uses mutation semantics because
     /// native link delivery may consume state; uncertain results are not retried.
-    pub async fn pending_native_link(&self) -> Result<PendingNativeLink> {
+    pub async fn pending_native_link(self) -> Result<PendingNativeLink> {
         #[derive(Deserialize)]
         struct Reply {
             link: String,
@@ -294,14 +279,17 @@ impl Client {
             extra: BTreeMap<String, serde_json::Value>,
         }
         let operation = "retrieve native pending link";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(
                 operation,
                 reqwest::Method::GET,
-                self.connection.management_url("rest/svc/link/await", &[])?,
+                self.0
+                    .connection
+                    .management_url("rest/svc/link/await", &[])?,
                 None,
                 true,
             )
@@ -324,5 +312,34 @@ impl Client {
             },
             extra: reply.extra,
         })
+    }
+}
+
+impl crate::devices::DevicesClient<'_> {
+    /// Normalize/validate a device ID using the target's native service. This
+    /// accepts native forms such as lowercase or ungrouped text, unlike the
+    /// local layout-only `DeviceId::parse`. It neither adds a device nor verifies
+    /// possession of a remote certificate. Native rejection remains an error.
+    pub async fn normalize_device_id(self, value: &str) -> Result<DeviceId> {
+        if value.is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
+            return Err(Error::InvalidIdentity {
+                reason: "native device ID input must be nonempty, bounded and free of controls",
+            });
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            id: DeviceId,
+        }
+        self.0.system_status().await?;
+        let reply: Reply = self
+            .0
+            .connection
+            .get_json_with_query(
+                "normalize native device ID",
+                "rest/svc/deviceid",
+                &[("id", value)],
+            )
+            .await?;
+        Ok(reply.id)
     }
 }

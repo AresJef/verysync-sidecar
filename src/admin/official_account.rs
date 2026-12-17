@@ -145,6 +145,7 @@ pub enum OfficialAccountWorkflowOutcome {
 /// current official account. The report contains no credentials or replay authority.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct OfficialAccountWorkflowReport {
     /// Local account state requested by the application.
     pub expected_state: OfficialAccountState,

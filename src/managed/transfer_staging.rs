@@ -112,7 +112,7 @@ pub(crate) struct DownloadStaging {
     pub(crate) path: PathBuf,
     directory: PathBuf,
     directory_handle: File,
-    lease: Arc<File>,
+    lease: Arc<fs_safe::LockedFile>,
     registration: Registration,
     token: DownloadStagingToken,
 }
@@ -151,26 +151,36 @@ impl UnsealedStaging {
             (PART, self.payload, links),
             (FILE_ANCHOR, self.payload.filter(|_| self.anchor), links),
         ];
+        let mut registration = None;
         let mut owned = Vec::new();
         for (name, identity, links) in expected {
             if let Some(identity) = identity {
                 let leaf = path.join(name);
                 let file = native::open_download_removal(&leaf)?;
-                if name == REGISTRATION {
-                    fs_safe::try_lock_exclusive(&file)?;
-                }
-                let seen = native::observed_file_stamp(&file)?;
+                let seen = if name == REGISTRATION {
+                    let lock = fs_safe::LockedFile::exclusive(file)?;
+                    let seen = native::observed_file_stamp(&lock)?;
+                    registration = Some((leaf, lock));
+                    seen
+                } else {
+                    let seen = native::observed_file_stamp(&file)?;
+                    owned.push((leaf, file));
+                    seen
+                };
                 if seen.identity != identity || seen.links != links {
                     return Err(io::Error::other("the unsealed download entry changed"));
                 }
-                owned.push((leaf, file));
             }
         }
         // Establish ownership of every current leaf before removing any. No
         // recursive removal is needed and there has been no body request.
         for entry in fs::read_dir(path)? {
             let entry = entry?;
-            if !owned.iter().any(|(leaf, _)| *leaf == entry.path()) {
+            if !owned.iter().any(|(leaf, _)| *leaf == entry.path())
+                && !registration
+                    .as_ref()
+                    .is_some_and(|(leaf, _)| *leaf == entry.path())
+            {
                 return Err(io::Error::other(
                     "the unsealed download has an unknown entry",
                 ));
@@ -178,7 +188,10 @@ impl UnsealedStaging {
         }
         // The registration lock is acquired first and dropped last.
         for (leaf, file) in owned.into_iter().rev() {
-            native::remove_download_entry(&self.directory, &leaf, file)?;
+            native::remove_download_entry(&self.directory, &leaf, &file)?;
+        }
+        if let Some((leaf, lease)) = registration {
+            native::remove_download_entry(&self.directory, &leaf, &lease)?;
         }
         drop(check_staging_directory(path, &self.directory)?);
         drop(reopened);
@@ -279,7 +292,7 @@ impl DownloadStaging {
         id: DownloadStagingId,
         output: &OsStr,
         owned: &mut UnsealedStaging,
-    ) -> io::Result<(File, File, Registration)> {
+    ) -> io::Result<(fs_safe::LockedFile, File, Registration)> {
         let parent = directory
             .parent()
             .ok_or_else(|| io::Error::other("missing parent"))?;
@@ -288,9 +301,9 @@ impl DownloadStaging {
         #[cfg(windows)]
         let parent_handle = native::open_observed_resource(&dunce::canonicalize(parent)?, true)?;
         let path = directory.join(PART);
-        let mut lease = native::create_private(&directory.join(REGISTRATION))?;
+        let lease = native::create_private(&directory.join(REGISTRATION))?;
         owned.marker = Some(native::observed_file_stamp(&lease)?.identity);
-        fs_safe::try_lock_exclusive(&lease)?;
+        let lease = fs_safe::LockedFile::exclusive(lease)?;
         let file = native::create_private(&path)?;
         let payload = native::observed_file_stamp(&file)?.identity;
         owned.payload = Some(payload);
@@ -307,8 +320,8 @@ impl DownloadStaging {
             output_name: encode_filename(output),
         };
         file.sync_all()?;
-        lease.write_all(&[WRITING])?;
-        serde_json::to_writer(&mut lease, &registration)?;
+        (&*lease).write_all(&[WRITING])?;
+        serde_json::to_writer(&*lease, &registration)?;
         lease.sync_all()?;
         #[cfg(unix)]
         {
@@ -318,7 +331,7 @@ impl DownloadStaging {
         Ok((lease, file, registration))
     }
 
-    pub(crate) fn write_lease(&self) -> Arc<File> {
+    pub(crate) fn write_lease(&self) -> Arc<fs_safe::LockedFile> {
         self.lease.clone()
     }
 
@@ -327,7 +340,7 @@ impl DownloadStaging {
     }
 
     fn mark(&self, phase: u8) -> Result<()> {
-        let mut lease = &*self.lease;
+        let mut lease: &File = &self.lease;
         lease
             .rewind()
             .and_then(|()| lease.write_all(&[phase]))
@@ -465,7 +478,7 @@ enum Admission {
 
 struct OwnedStaging {
     directory: File,
-    lease: File,
+    lease: fs_safe::LockedFile,
     part: Option<File>,
     anchor: Option<File>,
     bytes: u64,
@@ -474,13 +487,14 @@ struct OwnedStaging {
 impl OwnedStaging {
     fn remove(self, path: &Path) -> io::Result<()> {
         if let Some(part) = self.part {
-            native::remove_download_entry(&self.directory, &path.join(PART), part)?;
+            native::remove_download_entry(&self.directory, &path.join(PART), &part)?;
         }
         if let Some(anchor) = self.anchor {
-            native::remove_download_entry(&self.directory, &path.join(FILE_ANCHOR), anchor)?;
+            native::remove_download_entry(&self.directory, &path.join(FILE_ANCHOR), &anchor)?;
         }
         let reopened = check_staging_directory(path, &self.directory)?;
-        native::remove_download_entry(&self.directory, &path.join(REGISTRATION), self.lease)?;
+        native::remove_download_entry(&self.directory, &path.join(REGISTRATION), &self.lease)?;
+        drop(self.lease);
         drop(reopened);
         drop(self.directory);
         fs::remove_dir(path)
@@ -506,19 +520,22 @@ fn checked_admission(parent: &Path, path: &Path, for_removal: bool) -> io::Resul
     } else {
         native::open_existing_private_writable(&registration_path)?
     };
-    if let Err(source) = fs_safe::try_lock_exclusive(&lease) {
-        if matches!(source, std::fs::TryLockError::WouldBlock) {
-            return Ok(Admission::Preserve(DownloadStagingState::Active, None));
+    let lease = match fs_safe::LockedFile::exclusive(lease) {
+        Ok(lease) => lease,
+        Err(source) => {
+            if matches!(source, std::fs::TryLockError::WouldBlock) {
+                return Ok(Admission::Preserve(DownloadStagingState::Active, None));
+            }
+            return Err(source.into());
         }
-        return Err(source.into());
-    }
+    };
     let control = native::observed_file_stamp(&lease)?;
     if control.links != 1 || control.bytes > MAX_REGISTRATION {
         return Err(io::Error::other(
             "invalid download registration length or link count",
         ));
     }
-    let mut read = (&lease).take(MAX_REGISTRATION);
+    let mut read = (&*lease).take(MAX_REGISTRATION);
     let mut phase = [0];
     read.read_exact(&mut phase)?;
     let registered: Registration = serde_json::from_reader(read)?;
@@ -753,7 +770,19 @@ mod tests {
         file.write_all(b"published sample").unwrap();
         staging.prepare_to_publish()?;
         staging.publish(&target)?;
+        // Keep both open file descriptions alive as a concurrent fork would.
+        #[cfg(unix)]
+        let _writer_copy = staging.lease.try_clone().unwrap();
+        #[cfg(unix)]
+        let directory = staging.directory.clone();
         drop((file, staging));
+        #[cfg(unix)]
+        let _probe_copy = {
+            let Admission::Ready(probe) = admission(root.path(), &directory, false) else {
+                panic!("writer did not release the registration");
+            };
+            probe.lease.try_clone().unwrap()
+        };
         let inventory = inspect_download_staging(root.path())?;
         assert_eq!(inventory[0].state, DownloadStagingState::Abandoned);
         assert_eq!(

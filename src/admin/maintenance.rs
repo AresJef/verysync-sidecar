@@ -389,6 +389,7 @@ impl CoreLogObservation {
 /// The original native logging request and independent current observations.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct CoreLogChangeReport {
     /// Dispatch and response evidence for the optional change.
     pub write: crate::ManagementWriteEvidence,

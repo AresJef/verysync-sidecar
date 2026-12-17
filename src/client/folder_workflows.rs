@@ -27,30 +27,6 @@ enum Registration<'a> {
 }
 
 impl Client {
-    /// Create a new explicit registration once and read back its requested
-    /// fields within the same deadline. A previously registered ID cannot
-    /// serve as proof of a new creation. File activity and peer acceptance
-    /// require additional observations.
-    pub async fn create_folder_and_verify(
-        &self,
-        options: &CreateFolderOptions,
-        operation: OperationOptions,
-    ) -> Result<FolderConfigurationReport> {
-        self.register_folder_workflow(Registration::Create(options), operation)
-            .await
-    }
-
-    /// Register a previously validated share once and check the exact ID,
-    /// path, requested settings and share keys on this same device.
-    pub async fn join_folder_and_verify(
-        &self,
-        options: &JoinFolderOptions,
-        operation: OperationOptions,
-    ) -> Result<FolderConfigurationReport> {
-        self.register_folder_workflow(Registration::Join(options), operation)
-            .await
-    }
-
     async fn register_folder_workflow(
         &self,
         inputs: Registration<'_>,
@@ -158,38 +134,6 @@ impl Client {
         Ok(report)
     }
 
-    /// Apply the selected fields once and check the current configuration on
-    /// the original device. If the fields already match, the SDK skips writing.
-    /// A later matching snapshot can coexist with an unknown original response.
-    pub async fn update_folder_and_verify(
-        &self,
-        folder: &FolderId,
-        patch: &FolderPatch,
-        options: OperationOptions,
-    ) -> Result<FolderConfigurationReport> {
-        self.change_folder(folder, patch, None, options).await
-    }
-
-    /// Set the folder pause flag and optionally observe a specific runtime
-    /// state within the same timeout. The pause configuration and the last
-    /// reported state are separate facts. A folder state alone cannot verify
-    /// a file delivery, drained connections, or another device's activity.
-    pub async fn set_folder_pause_and_verify(
-        &self,
-        folder: &FolderId,
-        paused: bool,
-        expected_runtime: Option<FolderState>,
-        options: OperationOptions,
-    ) -> Result<FolderConfigurationReport> {
-        self.change_folder(
-            folder,
-            &FolderPatch::default().paused(paused),
-            expected_runtime,
-            options,
-        )
-        .await
-    }
-
     async fn change_folder(
         &self,
         folder: &FolderId,
@@ -218,7 +162,7 @@ impl Client {
         let mut mutation_guard = None;
         let attempt = context
             .dispatch_write(self, &mut mutation_guard, CHANGE, async {
-                let current = self.folder(folder).await?;
+                let current = self.folders().get(folder).await?;
                 self.system_status().await?;
                 if patch.matches(&current) {
                     return Ok(Some(current));
@@ -286,7 +230,7 @@ impl Client {
             .wait(context.deadline, VERIFY, async {
                 context.phase(OperationPhase::Verifying);
                 self.observe_control_identity().await?;
-                let current = self.folder(folder).await?;
+                let current = self.folders().get(folder).await?;
                 self.system_status().await?;
                 if current.path != before.path {
                     return Err(Error::ConfigurationChanged);
@@ -322,8 +266,8 @@ impl Client {
             .wait(context.deadline, ACTIVITY, async {
                 loop {
                     self.system_status().await?;
-                    let status = self.folder_status(folder).await?;
-                    let current = self.folder(folder).await?;
+                    let status = self.folders().status(folder).await?;
+                    let current = self.folders().get(folder).await?;
                     self.system_status().await?;
                     if current.path != selected.path || current.paused != selected.paused {
                         return Err(Error::ConfigurationChanged);
@@ -345,18 +289,90 @@ impl Client {
         }
     }
 
+    async fn current_registration(&self, folder: &FolderId) -> Result<Option<FolderConfig>> {
+        self.observe_control_identity().await?;
+        let selected = self
+            .folders()
+            .list()
+            .await?
+            .into_iter()
+            .find(|config| config.id == *folder);
+        self.system_status().await?;
+        Ok(selected)
+    }
+}
+impl crate::folders::FoldersClient<'_> {
+    /// Create a new explicit registration once and read back its requested
+    /// fields within the same deadline. A previously registered ID cannot
+    /// serve as proof of a new creation. File activity and peer acceptance
+    /// require additional observations.
+    pub async fn create_and_verify(
+        self,
+        options: &CreateFolderOptions,
+        operation: OperationOptions,
+    ) -> Result<FolderConfigurationReport> {
+        self.0
+            .register_folder_workflow(Registration::Create(options), operation)
+            .await
+    }
+
+    /// Register a previously validated share once and check the exact ID,
+    /// path, requested settings and share keys on this same device.
+    pub async fn join_and_verify(
+        self,
+        options: &JoinFolderOptions,
+        operation: OperationOptions,
+    ) -> Result<FolderConfigurationReport> {
+        self.0
+            .register_folder_workflow(Registration::Join(options), operation)
+            .await
+    }
+
+    /// Apply the selected fields once and check the current configuration on
+    /// the original device. If the fields already match, the SDK skips writing.
+    /// A later matching snapshot can coexist with an unknown original response.
+    pub async fn update_and_verify(
+        self,
+        folder: &FolderId,
+        patch: &FolderPatch,
+        options: OperationOptions,
+    ) -> Result<FolderConfigurationReport> {
+        self.0.change_folder(folder, patch, None, options).await
+    }
+
+    /// Set the folder pause flag and optionally observe a specific runtime
+    /// state within the same timeout. The pause configuration and the last
+    /// reported state are separate facts. A folder state alone cannot verify
+    /// a file delivery, drained connections, or another device's activity.
+    pub async fn set_paused_and_verify(
+        self,
+        folder: &FolderId,
+        paused: bool,
+        expected_runtime: Option<FolderState>,
+        options: OperationOptions,
+    ) -> Result<FolderConfigurationReport> {
+        self.0
+            .change_folder(
+                folder,
+                &FolderPatch::default().paused(paused),
+                expected_runtime,
+                options,
+            )
+            .await
+    }
+
     /// Unregister the exact folder ID and check its current registration.
     ///
     /// The SDK sends at most one configuration DELETE with no file arguments.
     /// If the ID is already absent, it skips the request. The original response
     /// and the later registration snapshot are reported separately. Inspect file
     /// contents on the device if you also need independent retention evidence.
-    pub async fn unregister_folder_and_verify(
-        &self,
+    pub async fn unregister_and_verify(
+        self,
         folder: &FolderId,
         options: OperationOptions,
     ) -> Result<FolderUnregistrationReport> {
-        let url = self.connection.folder_url(folder)?;
+        let url = self.0.connection.folder_url(folder)?;
         let context = options.start()?;
         let mut report = FolderUnregistrationReport {
             outcome: FolderUnregistrationOutcome::NotSubmitted,
@@ -371,8 +387,8 @@ impl Client {
         let attempt = context
             .wait(write_deadline, UNREGISTER, async {
                 context.phase(OperationPhase::Checking);
-                mutation_guard = Some(self.connection.mutation_lock.lock().await);
-                let current = self.current_registration(folder).await?;
+                mutation_guard = Some(self.0.connection.mutation_lock.lock().await);
+                let current = self.0.current_registration(folder).await?;
                 let Some(current) = current else {
                     return Ok(false);
                 };
@@ -383,9 +399,11 @@ impl Client {
                     });
                 }
                 let request = self
+                    .0
                     .connection
                     .authorized_request(Method::DELETE, url, None);
-                self.connection
+                self.0
+                    .connection
                     .send_workflow_write(UNREGISTER, request, &context, &mut report.write)
                     .await?;
                 Ok(true)
@@ -407,7 +425,7 @@ impl Client {
                     .wait(
                         context.deadline,
                         CHECK_UNREGISTERED,
-                        self.current_registration(folder),
+                        self.0.current_registration(folder),
                     )
                     .await
                 {
@@ -429,17 +447,6 @@ impl Client {
         drop(mutation_guard);
         context.phase(OperationPhase::Finished);
         Ok(report)
-    }
-
-    async fn current_registration(&self, folder: &FolderId) -> Result<Option<FolderConfig>> {
-        self.observe_control_identity().await?;
-        let selected = self
-            .folders()
-            .await?
-            .into_iter()
-            .find(|config| config.id == *folder);
-        self.system_status().await?;
-        Ok(selected)
     }
 }
 

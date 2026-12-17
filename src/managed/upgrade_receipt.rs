@@ -109,6 +109,7 @@ pub enum UpgradeOutcome {
 /// URLs, local paths, or authority to run another upgrade. The serialized
 /// record is suitable for private storage as evidence.
 #[derive(Clone, Serialize)]
+#[must_use]
 pub struct UpgradeReceipt {
     #[serde(flatten)]
     data: UpgradeReceiptData,
@@ -268,6 +269,7 @@ fn invalid_receipt() -> Error {
 
 /// The receipt and the original result of the same call.
 #[derive(Debug)]
+#[must_use]
 pub struct UpgradeOperationResult<T> {
     /// Evidence from the initiating operation.
     pub receipt: UpgradeReceipt,
@@ -428,6 +430,21 @@ impl UpgradeAttempt {
         self.receipt.operation_id()
     }
 
+    pub(crate) fn upload_error(&self, source: Error) -> Error {
+        if matches!(self.dispatch(), UpgradeDispatch::Http { .. })
+            && matches!(
+                source,
+                Error::Timeout { .. } | Error::OperationWaitCancelled { .. }
+            )
+        {
+            Error::MutationOutcomeUnknown {
+                operation: "upload fixed kernel upgrade",
+                source: Box::new(source),
+            }
+        } else {
+            source
+        }
+    }
     pub(crate) fn before_upload(&self) -> UpgradeCheckpoint {
         let mut receipt = self.receipt.clone();
         receipt.observation_scope = None;

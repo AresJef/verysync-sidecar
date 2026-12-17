@@ -284,3 +284,51 @@ impl fmt::Debug for ResourcePreview {
             .finish_non_exhaustive()
     }
 }
+
+pub use crate::directory_creation::DirectoryCreationReport;
+pub use crate::directory_creation::DirectoryTarget;
+pub use crate::file_history::ArchivedFileVersion;
+pub use crate::file_history::AuditHistoryPage;
+pub use crate::file_history::AuditHistoryResetOutcome;
+pub use crate::file_history::AuditHistoryResetReport;
+pub use crate::file_history::AuditHistoryRetention;
+pub use crate::file_history::AuditHistorySettings;
+pub use crate::file_history::AuditHistoryUpdate;
+pub use crate::file_history::DirectoryVersionOrder;
+pub use crate::file_history::ExternalVersioningCommand;
+pub use crate::file_history::FileVersionRestore;
+pub use crate::file_history::FileVersionRestoreReport;
+pub use crate::file_history::FolderVersionHistory;
+pub use crate::file_history::FolderVersioningConfiguration;
+pub use crate::file_history::FolderVersioningPolicy;
+pub use crate::file_history::FolderVersioningUpdate;
+pub use crate::file_history::RestoreFileExpectation;
+pub use crate::file_history::RestoreFileObservation;
+pub use crate::file_history::VerifiedRestoreReport;
+pub use crate::file_history::VerifiedRestoreSelection;
+pub use crate::file_history::VersionArchiveLocation;
+pub use crate::file_history::VersionedDirectory;
+pub use crate::file_history::VersioningChangeReport;
+pub use crate::file_history::VersioningTarget;
+pub use crate::file_mutations::ResourceConflictPolicy;
+pub use crate::file_mutations::ResourceDeleteScope;
+pub use crate::file_mutations::ResourceMutation;
+pub use crate::file_mutations::ResourceRelocationOutcome;
+pub use crate::file_mutations::ResourceRelocationReport;
+pub use crate::file_mutations::ResourceRemoval;
+pub use crate::file_mutations::ResourceRemovalOutcome;
+pub use crate::file_mutations::ResourceRemovalReport;
+pub use crate::file_transfers::ResourceArchiveFormat;
+pub use crate::file_transfers::ResourceByteRange;
+pub use crate::file_transfers::ResourceDownload;
+pub use crate::file_transfers::ResourceTransferOptions;
+pub use crate::file_transfers::ResourceUpload;
+pub use crate::file_transfers::ResourceUploadConflict;
+pub use crate::file_transfers::VerifiedDownloadOptions;
+pub use crate::file_transfers::VerifiedDownloadReport;
+pub use crate::file_transfers::VerifiedUploadOutcome;
+pub use crate::file_transfers::VerifiedUploadReport;
+
+/// Borrowed files operations sharing the connection and mutation lock.
+#[derive(Clone, Copy)]
+pub struct FilesClient<'a>(pub(crate) &'a crate::Client);

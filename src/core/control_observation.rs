@@ -134,38 +134,6 @@ pub struct FolderObservation {
 }
 
 impl Client {
-    /// Begin at the current standard event position, then read the selected folder.
-    ///
-    /// The subscription anchors before the snapshot, so new events can queue
-    /// while the reads are in flight. The event stream and the native snapshots
-    /// cannot be read atomically. No file is opened or operation requested.
-    /// To resume a saved observation, use [Self::resume_folder_observation].
-    pub async fn observe_folder(
-        &self,
-        folder: &FolderId,
-        peer: Option<&DeviceId>,
-        events: EventOptions,
-    ) -> Result<FolderObservation> {
-        reject_unscoped_cursor(&events)?;
-        self.open_folder_observation(folder.clone(), peer.cloned(), events)
-            .await
-    }
-
-    /// Continue watching the folder and optional peer in a saved position.
-    ///
-    /// Pass an ordinary event policy without another resume cursor. The stream
-    /// reports that continuity across the saved position is uncertain.
-    pub async fn resume_folder_observation(
-        &self,
-        position: FolderObservationPosition,
-        events: EventOptions,
-    ) -> Result<FolderObservation> {
-        reject_unscoped_cursor(&events)?;
-        let events = events.resume_from(position.cursor)?;
-        self.open_folder_observation(position.folder, position.peer, events)
-            .await
-    }
-
     async fn open_folder_observation(
         &self,
         folder: FolderId,
@@ -190,6 +158,41 @@ impl Client {
             snapshot,
             last_gap: resumed.then_some(EventGapReason::ResumedContinuityUnverified),
         })
+    }
+}
+impl crate::folders::FoldersClient<'_> {
+    /// Begin at the current standard event position, then read the selected folder.
+    ///
+    /// The subscription anchors before the snapshot, so new events can queue
+    /// while the reads are in flight. The event stream and the native snapshots
+    /// cannot be read atomically. No file is opened or operation requested.
+    /// To resume a saved observation, use [Self::resume_observation].
+    pub async fn observe(
+        self,
+        folder: &FolderId,
+        peer: Option<&DeviceId>,
+        events: EventOptions,
+    ) -> Result<FolderObservation> {
+        reject_unscoped_cursor(&events)?;
+        self.0
+            .open_folder_observation(folder.clone(), peer.cloned(), events)
+            .await
+    }
+
+    /// Continue watching the folder and optional peer in a saved position.
+    ///
+    /// Pass an ordinary event policy without another resume cursor. The stream
+    /// reports that continuity across the saved position is uncertain.
+    pub async fn resume_observation(
+        self,
+        position: FolderObservationPosition,
+        events: EventOptions,
+    ) -> Result<FolderObservation> {
+        reject_unscoped_cursor(&events)?;
+        let events = events.resume_from(position.cursor)?;
+        self.0
+            .open_folder_observation(position.folder, position.peer, events)
+            .await
     }
 }
 
@@ -309,7 +312,7 @@ async fn read_folder_snapshot(
     if before.start_time != cursor.engine_started_at {
         return Err(Error::EventGenerationChanged);
     }
-    let status = client.folder_status(&position.folder).await?;
+    let status = client.folders().status(&position.folder).await?;
     let peer_completion = match &position.peer {
         Some(peer) => Some(
             client

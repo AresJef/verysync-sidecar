@@ -1,5 +1,16 @@
 //! Explicit peer configuration, independent of connection and transfer state.
 pub(crate) mod device_options;
+/// Select whether to wait for disconnection before deleting the registration.
+#[derive(Debug, Clone, Copy)]
+pub enum DeviceRemovalMode {
+    /// Delete directly, without pausing the peer.
+    Direct,
+    /// Pause if necessary and confirm disconnection before deleting.
+    DisconnectFirst {
+        /// Total removal deadline including checkpoint persistence.
+        timeout: std::time::Duration,
+    },
+}
 
 use crate::{DeviceId, DeviceTransport, Error, FolderId, Result};
 use serde::{Deserialize, Serialize};
@@ -414,6 +425,7 @@ pub enum DeviceWorkflowOutcome {
 /// Original device write and separately verified configuration and connectivity.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct DeviceWorkflowReport {
     /// State of the selected peer's requested configuration.
     pub outcome: DeviceWorkflowOutcome,
@@ -482,3 +494,13 @@ pub struct DeviceRemoval {
     /// An empty list observes detachment, not synchronization or file deletion.
     pub remaining_folder_associations: Vec<FolderId>,
 }
+
+pub use crate::client::DeviceRemovalEffect;
+pub use crate::client::DeviceRemovalRecovery;
+pub use crate::device_options::DeviceAdvancedConfig;
+pub use crate::device_options::DeviceAdvancedPatch;
+pub use crate::device_options::IntroductionSource;
+
+/// Borrowed devices operations sharing the connection and mutation lock.
+#[derive(Clone, Copy)]
+pub struct DevicesClient<'a>(pub(crate) &'a crate::Client);

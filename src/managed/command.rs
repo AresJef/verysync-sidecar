@@ -58,8 +58,10 @@ impl ManagedInstance {
         };
         let progress = attempt.map(|attempt| attempt.progress.clone());
         let source = self.selected_program().path().to_owned();
+        let selected = source.clone();
         let expected = self.program_info().sha256;
         let generation = self.generation;
+        let cli_program = self.cli_program.clone();
         let state = self.state_directory().to_owned();
         let management_socket = self
             .options
@@ -97,29 +99,7 @@ impl ManagedInstance {
                         )?;
                     }
                     let (source, mut file) = bootstrap::open_selected_program(&source)?;
-                    if file
-                        .metadata()
-                        .map_err(|e| io_error("inspect selected CLI program", e))?
-                        .len()
-                        > 256 * 1024 * 1024
-                    {
-                        return Err(Error::ProgramRejected {
-                            reason: "the stopped-state CLI executable exceeds 256 MiB",
-                        });
-                    }
-                    let mut hash = Sha256::new();
-                    let mut buffer = [0; 65536];
-                    loop {
-                        bootstrap::check_active(&cancelled, deadline)?;
-                        let n = file
-                            .read(&mut buffer)
-                            .map_err(|e| io_error("verify selected CLI program", e))?;
-                        if n == 0 {
-                            break;
-                        }
-                        hash.update(&buffer[..n]);
-                    }
-                    if <[u8; 32]>::from(hash.finalize()) != expected {
+                    if cli_digest(&mut file, &cancelled, deadline)? != expected {
                         return Err(Error::ProgramRejected {
                             reason: "CLI program differs from the last ready generation",
                         });
@@ -163,6 +143,18 @@ impl ManagedInstance {
                             }
                         }
                     })?;
+                    if plan.may_modify && plan.arguments.first().is_some_and(|arg| arg == "upgrade")
+                    {
+                        lease.confirm_engine_released(deadline)?;
+                        let (_, mut file) = bootstrap::open_selected_program(&source)?;
+                        let digest = cli_digest(&mut file, &cancelled, deadline)?;
+                        lease.record_stop(generation, digest, false)?;
+                        *cli_program.lock().map_err(|_| Error::UnmanagedState)? =
+                            Some(bootstrap::CliProgram {
+                                path: selected,
+                                digest,
+                            });
+                    }
                     Ok(CliExit {
                         code: status.code(),
                         tree_stopped: true,
@@ -235,4 +227,34 @@ fn verify_stopped_state(
         }
     }
     Ok(())
+}
+
+fn cli_digest(
+    file: &mut std::fs::File,
+    cancelled: &mpsc::Receiver<()>,
+    deadline: Instant,
+) -> Result<[u8; 32]> {
+    if file
+        .metadata()
+        .map_err(|e| io_error("inspect selected CLI program", e))?
+        .len()
+        > 256 * 1024 * 1024
+    {
+        return Err(Error::ProgramRejected {
+            reason: "the stopped-state CLI executable exceeds 256 MiB",
+        });
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        bootstrap::check_active(cancelled, deadline)?;
+        let n = file
+            .read(&mut buffer)
+            .map_err(|e| io_error("verify selected CLI program", e))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hash.finalize().into())
 }

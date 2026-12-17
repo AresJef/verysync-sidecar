@@ -136,7 +136,9 @@ impl ManagedInstance {
         timeout: Duration,
     ) -> Result<ManagedExit> {
         self.require_control_generation(expected)?;
-        self.shutdown(timeout).await
+        self.shutdown(crate::OperationOptions::new(timeout))
+            .await?
+            .original
     }
 }
 

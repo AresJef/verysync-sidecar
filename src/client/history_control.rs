@@ -81,28 +81,6 @@ fn archive_components(value: &str, style: crate::PathStyle) -> Result<Vec<String
 }
 
 impl Client {
-    /// Read the versioner's whole-folder inventory once through the distinct
-    /// native route. This differs from prefix archive browsing. Fresh identity
-    /// and folder checks precede the read; paused/unavailable versioners retain
-    /// native errors. Empty maps are valid; null/malformed maps are errors.
-    /// Existing response/deadline bounds apply. No recursive requests, restore,
-    /// scan, timestamp rewriting or controller filesystem access occurs.
-    pub async fn folder_version_inventory(
-        &self,
-        folder: &FolderId,
-    ) -> Result<FolderVersionHistory> {
-        self.system_status().await?;
-        self.folder(folder).await?;
-        let records: std::collections::BTreeMap<String, Vec<crate::ArchivedFileVersion>> = self
-            .connection
-            .get_json_with_query(
-                "read whole folder version inventory",
-                "rest/folder/versions",
-                &[("folder", folder.as_str())],
-            )
-            .await?;
-        Ok(FolderVersionHistory(records))
-    }
     async fn require_past_archive_second(
         &self,
         latest: i64,
@@ -145,7 +123,10 @@ impl Client {
         let mut count = 0usize;
         let mut logical_bytes = 0usize;
         while let Some((prefix, parent)) = stack.pop() {
-            let listing = self.folder_versions(folder, prefix.as_ref()).await?;
+            let listing = self
+                .files()
+                .folder_versions(folder, prefix.as_ref())
+                .await?;
             for (name, versions) in listing.0 {
                 let components = archive_components(&name, style)?;
                 if !components.starts_with(&parent) || components.len() != parent.len() + 1 {
@@ -205,6 +186,116 @@ impl Client {
         })?;
         Ok((latest, files))
     }
+
+    async fn verify_restore_scope(
+        &self,
+        folder: &FolderId,
+        path: &TargetPath,
+        base: &ResourcePath,
+        generation: &str,
+    ) -> Result<()> {
+        let current = self.folders().get(folder).await?;
+        if current.paused
+            || &current.path != path
+            || !same_resource(base, &self.local_file_manager_base(&current.path).await?)
+            || self.system_status().await?.start_time.as_deref() != Some(generation)
+        {
+            return Err(Error::ConfigurationChanged);
+        }
+        Ok(())
+    }
+
+    async fn read_audit_history_for_reset(&self) -> Result<AuditHistoryPage> {
+        const PAGE_SIZE: u16 = 20;
+        let page = self.files().audit_history(1, PAGE_SIZE).await?;
+        let count = page.records.as_ref().map_or(0, Vec::len) as u64;
+        if page
+            .error
+            .as_deref()
+            .is_some_and(|reason| !reason.is_empty())
+            || count != page.total.min(u64::from(PAGE_SIZE))
+        {
+            return Err(Error::InvalidConfiguration {
+                reason: "the selected audit history page did not account for the reported records",
+            });
+        }
+        Ok(page)
+    }
+    async fn read_folder_versioning(
+        &self,
+        folder: &FolderId,
+    ) -> Result<FolderVersioningConfiguration> {
+        versioner_from_folder(&self.folders().get(folder).await?)
+    }
+
+    async fn read_versioning_scope(
+        &self,
+        target: VersioningTarget<'_>,
+    ) -> Result<(Option<TargetPath>, FolderVersioningConfiguration)> {
+        match target {
+            VersioningTarget::Folder(folder) => {
+                let config = self.folders().get(folder).await?;
+                let versioning = versioner_from_folder(&config)?;
+                Ok((Some(config.path), versioning))
+            }
+            VersioningTarget::FutureFolders => Ok((
+                None,
+                self.admin()
+                    .folder_defaults()
+                    .await?
+                    .versioning_configuration()?,
+            )),
+        }
+    }
+
+    async fn write_folder_versioning(
+        &self,
+        folder: &FolderId,
+        expected: FolderVersioningConfiguration,
+        operation: &'static str,
+    ) -> Result<FolderVersioningUpdate> {
+        let url = self.connection.folder_url(folder)?;
+        self.connection
+            .request_bytes(
+                operation,
+                reqwest::Method::PATCH,
+                url,
+                Some(&serde_json::json!({"versioning":expected})),
+                true,
+            )
+            .await?;
+        let configuration = self
+            .read_folder_versioning(folder)
+            .await
+            .map_err(|e| mutation_error(operation, true, e))?;
+        Ok(FolderVersioningUpdate {
+            requested_fields_match: configuration == expected,
+            configuration,
+        })
+    }
+}
+impl crate::files::FilesClient<'_> {
+    /// Read the versioner's whole-folder inventory once through the distinct
+    /// native route. This differs from prefix archive browsing. Fresh identity
+    /// and folder checks precede the read; paused/unavailable versioners retain
+    /// native errors. Empty maps are valid; null/malformed maps are errors.
+    /// Existing response/deadline bounds apply. No recursive requests, restore,
+    /// scan, timestamp rewriting or controller filesystem access occurs.
+    pub async fn folder_version_inventory(self, folder: &FolderId) -> Result<FolderVersionHistory> {
+        self.0.system_status().await?;
+        self.0.folders().get(folder).await?;
+        let records: std::collections::BTreeMap<String, Vec<crate::ArchivedFileVersion>> = self
+            .0
+            .connection
+            .get_json_with_query(
+                "read whole folder version inventory",
+                "rest/folder/versions",
+                &[("folder", folder.as_str())],
+            )
+            .await?;
+        Ok(FolderVersionHistory(records))
+    }
+
     /// Request the native directory version restore planner for one explicit
     /// root/directory scope. Current files can be overwritten and errors can be
     /// partial. The SDK does not traverse controller files, pause peers, retry,
@@ -223,35 +314,37 @@ impl Client {
     /// archive records must precede the fresh target clock; no controller clock,
     /// implicit waiting, partial inventory or unsafe fallback is used.
     pub async fn restore_directory_versions(
-        &self,
+        self,
         folder: &FolderId,
         scope: &VersionedDirectory,
         order: DirectoryVersionOrder,
     ) -> Result<FileVersionRestoreReport> {
-        let body = directory_restore_body(self.folder_path_style()?, scope, order)?;
+        let body = directory_restore_body(self.0.folder_path_style()?, scope, order)?;
         let operation = "restore archived directory versions";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        if self.folder(folder).await?.paused {
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        if self.0.folders().get(folder).await?.paused {
             return Err(Error::FolderPaused { id: folder.clone() });
         }
         let (latest, _) = tokio::time::timeout(
             Duration::from_secs(30),
-            self.directory_restore_inventory(folder, scope),
+            self.0.directory_restore_inventory(folder, scope),
         )
         .await
         .map_err(|_| Error::Timeout { operation })??;
-        self.require_past_archive_second(latest, None).await?;
-        let url = self.connection.management_url(
+        self.0.require_past_archive_second(latest, None).await?;
+        let url = self.0.connection.management_url(
             "rest/folder/versions/restore",
             &[("folder", folder.as_str())],
         )?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(operation, reqwest::Method::POST, url, Some(&body), true)
             .await?;
         decode_restore_reply(operation, status, bytes)
     }
+
     /// Restore an exact historical selection once and verify the bytes on the
     /// original instance. Supply full length and SHA-256 evidence for every
     /// selected file, including the complete inventory for a directory.
@@ -259,14 +352,14 @@ impl Client {
     /// other writers and peers. A known-good current selection needs no write.
     /// After an uncertain reply the SDK only reads the same instance and paths.
     pub async fn restore_versions_and_verify(
-        &self,
+        self,
         folder: &FolderId,
         selection: VerifiedRestoreSelection<'_>,
         options: OperationOptions,
     ) -> Result<VerifiedRestoreReport> {
         const WRITE: &str = "restore the selected historical files";
         const CHECK: &str = "verify the selected restored files";
-        let style = self.folder_path_style()?;
+        let style = self.0.folder_path_style()?;
         let (route, body, expected, files, directory) = match selection {
             VerifiedRestoreSelection::Files { versions, expected } => {
                 let (body, latest) = file_restore_body(style, versions)?;
@@ -317,6 +410,7 @@ impl Client {
             paths.push(components);
         }
         let url = self
+            .0
             .connection
             .management_url(route, &[("folder", folder.as_str())])?;
         let context = options.start()?;
@@ -325,18 +419,18 @@ impl Client {
         let mut chosen = None;
         let mut observations = Vec::new();
         let attempted = context
-            .dispatch_write(self, &mut guard, WRITE, async {
-                let generation = self.system_status().await?.start_time.ok_or_else(|| {
+            .dispatch_write(self.0, &mut guard, WRITE, async {
+                let generation = self.0.system_status().await?.start_time.ok_or_else(|| {
                     restore_precondition("the selected instance did not report its start time")
                 })?;
-                let config = self.folder(folder).await?;
+                let config = self.0.folders().get(folder).await?;
                 if config.paused {
                     return Err(Error::FolderPaused { id: folder.clone() });
                 }
                 let (latest, inventory) = if let Some(scope) = directory {
                     tokio::time::timeout(
                         Duration::from_secs(30),
-                        self.directory_restore_inventory(folder, scope),
+                        self.0.directory_restore_inventory(folder, scope),
                     )
                     .await
                     .map_err(|_| Error::Timeout { operation: WRITE })??
@@ -348,7 +442,7 @@ impl Client {
                         "expected checksums do not cover exactly the selected historical files",
                     ));
                 }
-                let base = self.local_file_manager_base(&config.path).await?;
+                let base = self.0.local_file_manager_base(&config.path).await?;
                 let resources = paths
                     .iter()
                     .map(|components| {
@@ -373,9 +467,11 @@ impl Client {
                             }),
                     );
                 }
-                self.verify_restore_scope(folder, &config.path, &base, &generation)
+                self.0
+                    .verify_restore_scope(folder, &config.path, &base, &generation)
                     .await?;
-                self.require_past_archive_second(latest, Some(&generation))
+                self.0
+                    .require_past_archive_second(latest, Some(&generation))
                     .await?;
                 let already = matched.iter().all(|entry| *entry);
                 observations = matched
@@ -394,9 +490,11 @@ impl Client {
                 }
                 chosen = Some((config.path, base, generation, resources));
                 let request = self
+                    .0
                     .connection
                     .authorized_request(Method::POST, url, Some(&body));
                 let reply = self
+                    .0
                     .connection
                     .send_workflow_write(WRITE, request, &context, &mut write)
                     .await?;
@@ -420,7 +518,8 @@ impl Client {
         {
             let observed = context
                 .verify_write(CHECK, async {
-                    self.verify_restore_scope(folder, &path, &base, &generation)
+                    self.0
+                        .verify_restore_scope(folder, &path, &base, &generation)
                         .await?;
                     let mut observed = Vec::with_capacity(resources.len());
                     for (path, file) in resources.iter().zip(expected) {
@@ -432,7 +531,8 @@ impl Client {
                                 })
                         }));
                     }
-                    self.verify_restore_scope(folder, &path, &base, &generation)
+                    self.0
+                        .verify_restore_scope(folder, &path, &base, &generation)
                         .await?;
                     Ok(observed)
                 })
@@ -454,37 +554,21 @@ impl Client {
         Ok(report)
     }
 
-    async fn verify_restore_scope(
-        &self,
-        folder: &FolderId,
-        path: &TargetPath,
-        base: &ResourcePath,
-        generation: &str,
-    ) -> Result<()> {
-        let current = self.folder(folder).await?;
-        if current.paused
-            || &current.path != path
-            || !same_resource(base, &self.local_file_manager_base(&current.path).await?)
-            || self.system_status().await?.start_time.as_deref() != Some(generation)
-        {
-            return Err(Error::ConfigurationChanged);
-        }
-        Ok(())
-    }
-
     /// Read native audit-log settings, without inferring actual entitlement or
     /// successful recording from an enabled flag alone.
-    pub async fn audit_history_settings(&self) -> Result<AuditHistorySettings> {
-        self.system_status().await?;
-        self.connection
+    pub async fn audit_history_settings(self) -> Result<AuditHistorySettings> {
+        self.0.system_status().await?;
+        self.0
+            .connection
             .get_json("read global file audit settings", "rest/config/options")
             .await
     }
+
     /// Attempt explicit audit recording/retention settings once, then read back
     /// actual values. The SDK does not enable a license or bypass Pro checks.
     /// A zero maximum_records explicitly requests unlimited native retention.
     pub async fn set_audit_history_settings(
-        &self,
+        self,
         settings: AuditHistorySettings,
     ) -> Result<AuditHistoryUpdate> {
         if settings.maximum_records > i32::MAX as u32 {
@@ -493,11 +577,15 @@ impl Client {
             });
         }
         let operation = "set global file audit settings";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let url = self.connection.management_url("rest/config/options", &[])?;
-        self.connection.request_bytes(operation,reqwest::Method::PATCH,url,Some(&serde_json::json!({"folderHistoryEnabled":settings.enabled,"folderHistoryMaxRecords":settings.maximum_records})),true).await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let url = self
+            .0
+            .connection
+            .management_url("rest/config/options", &[])?;
+        self.0.connection.request_bytes(operation,reqwest::Method::PATCH,url,Some(&serde_json::json!({"folderHistoryEnabled":settings.enabled,"folderHistoryMaxRecords":settings.maximum_records})),true).await?;
         let configuration: AuditHistorySettings = self
+            .0
             .connection
             .get_json(operation, "rest/config/options")
             .await
@@ -507,17 +595,19 @@ impl Client {
             configuration,
         })
     }
+
     /// Read one explicit global audit-log page. Page numbers start at one and
     /// requested page sizes are bounded to 1..=1000. There is no automatic
     /// pagination, filtering, licensing inference or controller file access.
-    pub async fn audit_history(&self, page: u32, per_page: u16) -> Result<AuditHistoryPage> {
+    pub async fn audit_history(self, page: u32, per_page: u16) -> Result<AuditHistoryPage> {
         if page == 0 || !(1..=1000).contains(&per_page) {
             return Err(Error::InvalidConfiguration {
                 reason: "audit page must be positive and page size between one and 1000",
             });
         }
-        self.system_status().await?;
-        self.connection
+        self.0.system_status().await?;
+        self.0
+            .connection
             .get_json_with_query(
                 "read global file audit page",
                 "rest/history/list",
@@ -528,17 +618,22 @@ impl Client {
             )
             .await
     }
+
     /// Request global audit-log reset once. The native GET modifies data and is
     /// deliberately treated as a mutation, with identity checking and no retry.
     /// Ok acknowledges the native error-free response. Verify reported totals
     /// separately; resetting an already empty free-instance log does not prove
     /// licensed recording or removal of real history records.
-    pub async fn reset_audit_history(&self) -> Result<()> {
+    pub async fn reset_audit_history(self) -> Result<()> {
         let operation = "reset global file audit history";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let url = self.connection.management_url("rest/history/reset", &[])?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let url = self
+            .0
+            .connection
+            .management_url("rest/history/reset", &[])?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(operation, reqwest::Method::GET, url, None, true)
             .await?;
@@ -550,7 +645,7 @@ impl Client {
     /// submitted. New records after the request can come from later activity.
     /// History recording and licensed data effects are separate observations.
     pub async fn reset_audit_history_and_verify(
-        &self,
+        self,
         options: OperationOptions,
     ) -> Result<AuditHistoryResetReport> {
         const RESET: &str = "reset the selected device's audit history";
@@ -570,22 +665,27 @@ impl Client {
         let attempt = context
             .wait(dispatch, RESET, async {
                 context.phase(OperationPhase::Checking);
-                guard = Some(self.connection.mutation_lock.lock().await);
-                let before = self.read_audit_history_for_reset().await?;
+                guard = Some(self.0.connection.mutation_lock.lock().await);
+                let before = self.0.read_audit_history_for_reset().await?;
                 let empty = before.total == 0;
                 report.before = Some(before);
                 if empty {
                     return Ok(false);
                 }
-                self.system_status().await?;
-                let url = self.connection.management_url("rest/history/reset", &[])?;
+                self.0.system_status().await?;
+                let url = self
+                    .0
+                    .connection
+                    .management_url("rest/history/reset", &[])?;
                 if tokio::time::Instant::now() >= dispatch {
                     return Err(Error::Timeout { operation: RESET });
                 }
                 let request = self
+                    .0
                     .connection
                     .authorized_request(reqwest::Method::GET, url, None);
                 let response = self
+                    .0
                     .connection
                     .send_workflow_write(RESET, request, &context, &mut report.write)
                     .await?;
@@ -613,7 +713,11 @@ impl Client {
             } else if report.write.dispatched {
                 context.phase(OperationPhase::Verifying);
                 match context
-                    .wait(context.deadline, READ, self.read_audit_history_for_reset())
+                    .wait(
+                        context.deadline,
+                        READ,
+                        self.0.read_audit_history_for_reset(),
+                    )
                     .await
                 {
                     Ok(current) => {
@@ -636,36 +740,14 @@ impl Client {
         Ok(report)
     }
 
-    async fn read_audit_history_for_reset(&self) -> Result<AuditHistoryPage> {
-        const PAGE_SIZE: u16 = 20;
-        let page = self.audit_history(1, PAGE_SIZE).await?;
-        let count = page.records.as_ref().map_or(0, Vec::len) as u64;
-        if page
-            .error
-            .as_deref()
-            .is_some_and(|reason| !reason.is_empty())
-            || count != page.total.min(u64::from(PAGE_SIZE))
-        {
-            return Err(Error::InvalidConfiguration {
-                reason: "the selected audit history page did not account for the reported records",
-            });
-        }
-        Ok(page)
-    }
     /// Read the actual versioner policy and archive location. This is not proof
     /// that historical files exist or that a custom backend is usable.
     pub async fn folder_versioning(
-        &self,
+        self,
         folder: &FolderId,
     ) -> Result<FolderVersioningConfiguration> {
-        self.system_status().await?;
-        self.read_folder_versioning(folder).await
-    }
-    async fn read_folder_versioning(
-        &self,
-        folder: &FolderId,
-    ) -> Result<FolderVersioningConfiguration> {
-        versioner_from_folder(&self.folder(folder).await?)
+        self.0.system_status().await?;
+        self.0.read_folder_versioning(folder).await
     }
 
     /// Change the selected versioner policy or archive location in one request.
@@ -675,7 +757,7 @@ impl Client {
     /// Native retention or external commands can affect future archives. Keep
     /// any earlier archives you need before switching location or policy.
     pub async fn change_versioning_and_verify(
-        &self,
+        self,
         target: VersioningTarget<'_>,
         policy: Option<&FolderVersioningPolicy>,
         location: Option<&VersionArchiveLocation>,
@@ -691,13 +773,14 @@ impl Client {
         if let Some(policy) = policy {
             policy.validate()?;
         }
-        let style = self.folder_path_style()?;
+        let style = self.0.folder_path_style()?;
         let location = location
             .map(|location| Ok::<_, Error>((location.protocol(style)?, location.filesystem_type())))
             .transpose()?;
         let url = match target {
-            VersioningTarget::Folder(folder) => self.connection.folder_url(folder)?,
+            VersioningTarget::Folder(folder) => self.0.connection.folder_url(folder)?,
             VersioningTarget::FutureFolders => self
+                .0
                 .connection
                 .management_url("rest/config/defaults/folder", &[])?,
         };
@@ -706,45 +789,46 @@ impl Client {
         let mut write = Default::default();
         let mut selected = None;
         let mut unchanged = None;
-        let attempted =
-            context
-                .dispatch_write(self, &mut guard, CHANGE, async {
-                    let generation = self.system_status().await?.start_time.ok_or(
-                        Error::InvalidConfiguration {
-                            reason: "the selected engine did not report its start time",
-                        },
-                    )?;
-                    let (path, current) = self.read_versioning_scope(target).await?;
-                    let mut expected = current.clone();
-                    if let Some(policy) = policy {
-                        policy.apply(&mut expected)?;
-                    }
-                    if let Some((archive, backend)) = location {
-                        expected.filesystem_path = archive.to_owned();
-                        expected.filesystem_type = backend.to_owned();
-                    }
-                    self.require_configuration_generation(&generation).await?;
-                    let no_change = expected == current;
-                    let body = serde_json::json!({"versioning":expected});
-                    if no_change {
-                        unchanged = Some(current);
-                        selected = Some((generation, path, expected));
-                        return Ok(None);
-                    }
-                    if Instant::now() >= context.dispatch_deadline() {
-                        return Err(Error::Timeout { operation: CHANGE });
-                    }
+        let attempted = context
+            .dispatch_write(self.0, &mut guard, CHANGE, async {
+                let generation = self.0.system_status().await?.start_time.ok_or(
+                    Error::InvalidConfiguration {
+                        reason: "the selected engine did not report its start time",
+                    },
+                )?;
+                let (path, current) = self.0.read_versioning_scope(target).await?;
+                let mut expected = current.clone();
+                if let Some(policy) = policy {
+                    policy.apply(&mut expected)?;
+                }
+                if let Some((archive, backend)) = location {
+                    expected.filesystem_path = archive.to_owned();
+                    expected.filesystem_type = backend.to_owned();
+                }
+                self.0.require_configuration_generation(&generation).await?;
+                let no_change = expected == current;
+                let body = serde_json::json!({"versioning":expected});
+                if no_change {
+                    unchanged = Some(current);
                     selected = Some((generation, path, expected));
-                    let request =
-                        self.connection
-                            .authorized_request(Method::PATCH, url, Some(&body));
-                    let reply = self
-                        .connection
-                        .send_workflow_write(CHANGE, request, &context, &mut write)
-                        .await?;
-                    Ok(Some(ResponseDiagnostic::new(reply.status, reply.body)))
-                })
-                .await;
+                    return Ok(None);
+                }
+                if Instant::now() >= context.dispatch_deadline() {
+                    return Err(Error::Timeout { operation: CHANGE });
+                }
+                selected = Some((generation, path, expected));
+                let request = self
+                    .0
+                    .connection
+                    .authorized_request(Method::PATCH, url, Some(&body));
+                let reply = self
+                    .0
+                    .connection
+                    .send_workflow_write(CHANGE, request, &context, &mut write)
+                    .await?;
+                Ok(Some(ResponseDiagnostic::new(reply.status, reply.body)))
+            })
+            .await;
         let original = workflow_write_result(CHANGE, write, attempted);
         let refused = write.response_complete
             && matches!(
@@ -764,13 +848,13 @@ impl Client {
             if write.dispatched {
                 let verified = context
                     .wait(context.deadline, READ, async {
-                        self.require_configuration_generation(&generation).await?;
+                        self.0.require_configuration_generation(&generation).await?;
                         let (current_path, configuration) =
-                            self.read_versioning_scope(target).await?;
+                            self.0.read_versioning_scope(target).await?;
                         if path != current_path {
                             return Err(Error::ConfigurationChanged);
                         }
-                        self.require_configuration_generation(&generation).await?;
+                        self.0.require_configuration_generation(&generation).await?;
                         Ok(configuration)
                     })
                     .await;
@@ -796,11 +880,11 @@ impl Client {
                                 async {
                                     let archive = self.folder_version_inventory(folder).await?;
                                     let (current_path, configuration) =
-                                        self.read_versioning_scope(target).await?;
+                                        self.0.read_versioning_scope(target).await?;
                                     if path != current_path || &configuration != current {
                                         return Err(Error::ConfigurationChanged);
                                     }
-                                    self.require_configuration_generation(&generation).await?;
+                                    self.0.require_configuration_generation(&generation).await?;
                                     Ok(archive)
                                 },
                             )
@@ -814,23 +898,6 @@ impl Client {
         Ok(report)
     }
 
-    async fn read_versioning_scope(
-        &self,
-        target: VersioningTarget<'_>,
-    ) -> Result<(Option<TargetPath>, FolderVersioningConfiguration)> {
-        match target {
-            VersioningTarget::Folder(folder) => {
-                let config = self.folder(folder).await?;
-                let versioning = versioner_from_folder(&config)?;
-                Ok((Some(config.path), versioning))
-            }
-            VersioningTarget::FutureFolders => Ok((
-                None,
-                self.folder_defaults().await?.versioning_configuration()?,
-            )),
-        }
-    }
-
     /// Change only the native policy, preserving the actual archive location
     /// and unknown/inactive parameters. Native PATCH merges parameter maps;
     /// disabling a policy therefore retains its unused parameter values.
@@ -840,17 +907,18 @@ impl Client {
     /// External explicitly selects a caller-supplied command for execution by
     /// the target core when archiving; it is not run by the controller SDK.
     pub async fn set_folder_versioning(
-        &self,
+        self,
         folder: &FolderId,
         policy: FolderVersioningPolicy,
     ) -> Result<FolderVersioningUpdate> {
         policy.validate()?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let mut expected = self.read_folder_versioning(folder).await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let mut expected = self.0.read_folder_versioning(folder).await?;
         policy.apply(&mut expected)?;
         let operation = "set folder versioning policy";
-        self.write_folder_versioning(folder, expected, operation)
+        self.0
+            .write_folder_versioning(folder, expected, operation)
             .await
     }
 
@@ -867,72 +935,49 @@ impl Client {
     /// ```rust,no_run
     /// # async fn select(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
     /// use verysync_sidecar::VersionArchiveLocation;
-    /// let update = client.set_version_archive_location(
+    /// let update = client.files().set_version_archive_location(
     ///     folder, &VersionArchiveLocation::FolderDefault,
     /// ).await?;
     /// assert!(update.requested_fields_match);
     /// # Ok(()) }
     /// ```
     pub async fn set_version_archive_location(
-        &self,
+        self,
         folder: &FolderId,
         location: &VersionArchiveLocation,
     ) -> Result<FolderVersioningUpdate> {
-        let path = location.protocol(self.folder_path_style()?)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let mut expected = self.read_folder_versioning(folder).await?;
+        let path = location.protocol(self.0.folder_path_style()?)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let mut expected = self.0.read_folder_versioning(folder).await?;
         expected.filesystem_path = path.to_owned();
         expected.filesystem_type = location.filesystem_type().to_owned();
-        self.write_folder_versioning(folder, expected, "set native version archive location")
+        self.0
+            .write_folder_versioning(folder, expected, "set native version archive location")
             .await
     }
 
-    async fn write_folder_versioning(
-        &self,
-        folder: &FolderId,
-        expected: FolderVersioningConfiguration,
-        operation: &'static str,
-    ) -> Result<FolderVersioningUpdate> {
-        let url = self.connection.folder_url(folder)?;
-        self.connection
-            .request_bytes(
-                operation,
-                reqwest::Method::PATCH,
-                url,
-                Some(&serde_json::json!({"versioning":expected})),
-                true,
-            )
-            .await?;
-        let configuration = self
-            .read_folder_versioning(folder)
-            .await
-            .map_err(|e| mutation_error(operation, true, e))?;
-        Ok(FolderVersioningUpdate {
-            requested_fields_match: configuration == expected,
-            configuration,
-        })
-    }
     /// Browse archived versions at the root (None) or one explicit relative
     /// prefix. The management byte limit bounds the single response; there is
     /// no automatic recursive traversal or controller filesystem access. A
     /// native null denotes an observed empty prefix listing. Prefix browsing
     /// lists descendants; a file used as prefix can therefore return no entries.
     pub async fn folder_versions(
-        &self,
+        self,
         folder: &FolderId,
         prefix: Option<&TargetPath>,
     ) -> Result<FolderVersionHistory> {
         let prefix = prefix
-            .map(|p| crate::scans::validate_subpath(p, self.folder_path_style()?))
+            .map(|p| crate::scans::validate_subpath(p, self.0.folder_path_style()?))
             .transpose()?;
-        self.system_status().await?;
-        self.folder(folder).await?;
+        self.0.system_status().await?;
+        self.0.folders().get(folder).await?;
         let mut query = vec![("folder", folder.as_str())];
         if let Some(prefix) = prefix {
             query.push(("prefix", prefix));
         }
-        self.connection
+        self.0
+            .connection
             .get_json_with_query(
                 "browse folder versions",
                 "rest/folder/versions/browse",
@@ -940,6 +985,7 @@ impl Client {
             )
             .await
     }
+
     /// Restore 1..=1024 exact file versions through the verified native map
     /// endpoint. Current data can be overwritten. Peer activity can subsequently
     /// change it again; coordinate writers explicitly. The SDK does not pause
@@ -955,23 +1001,25 @@ impl Client {
     /// whole second. Missing/unknown clocks and same-second/future selections
     /// return ArchiveRestorePrecondition before POST, without an implicit wait.
     pub async fn restore_file_versions(
-        &self,
+        self,
         folder: &FolderId,
         items: &[FileVersionRestore],
     ) -> Result<FileVersionRestoreReport> {
-        let (body, latest) = file_restore_body(self.folder_path_style()?, items)?;
+        let (body, latest) = file_restore_body(self.0.folder_path_style()?, items)?;
         let operation = "restore explicit file versions";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let config = self.folder(folder).await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let config = self.0.folders().get(folder).await?;
         if config.paused {
             return Err(Error::FolderPaused { id: folder.clone() });
         }
-        self.require_past_archive_second(latest, None).await?;
+        self.0.require_past_archive_second(latest, None).await?;
         let url = self
+            .0
             .connection
             .management_url("rest/folder/versions", &[("folder", folder.as_str())])?;
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(operation, reqwest::Method::POST, url, Some(&body), true)
             .await?;

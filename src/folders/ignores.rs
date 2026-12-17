@@ -131,6 +131,7 @@ pub enum IgnoreReadback {
 /// Original reply and separate readback of a change to ignore rules.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct IgnoreWorkflowReport {
     /// Transport evidence for the optional change.
     pub write: crate::ManagementWriteEvidence,

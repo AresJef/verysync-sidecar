@@ -30,7 +30,7 @@ mod invitation_control;
 mod ldap_control;
 mod license_control;
 #[path = "../local_api/mod.rs"]
-mod local_api;
+pub mod local_api;
 mod local_sync_control;
 mod local_sync_workflows;
 mod maintenance_control;
@@ -75,12 +75,6 @@ pub use control_preview::{
 };
 pub use control_recovery::GuiListenerRecovery;
 pub use device_recovery::{DeviceRemovalEffect, DeviceRemovalRecovery};
-pub use local_api::{
-    LocalApiClient, LocalApiConnectOptions, LocalApiExitAcknowledgement, LocalApiExitAction,
-    LocalApiFolder, LocalApiFolderCollectionUpdate, LocalApiHardware, LocalApiHistoryFilter,
-    LocalApiHistoryPage, LocalApiHistoryRecord, LocalApiPeer, LocalApiScanAcknowledgement,
-    LocalApiUpgradeAcknowledgement,
-};
 
 /// The policy applied to an engine version during connection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -279,71 +273,6 @@ impl Client {
     pub fn endpoint(&self) -> &ManagementEndpoint {
         &self.connection.endpoint
     }
-    /// Explicitly ask this engine to generate a fresh read/write and read-only pair.
-    /// Generation registers no folder; these credentials are not management keys.
-    pub async fn generate_share(&self) -> Result<crate::GeneratedShare> {
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let (status, bytes) = self
-            .connection
-            .request_bytes(
-                "generate sharing keys",
-                reqwest::Method::GET,
-                self.connection
-                    .management_url("rest/svc/folder/secret", &[])?,
-                None,
-                true,
-            )
-            .await?;
-        crate::sharing::generated(status, bytes)
-    }
-
-    /// Validate a sharing key on this authenticated target and prepare its local ID.
-    /// No key-format permission guess, cross-node ID equality or folder registration.
-    pub async fn validate_share_key(&self, key: &crate::ShareKey) -> Result<crate::ValidatedShare> {
-        self.system_status().await?;
-        let (status, bytes) = self
-            .connection
-            .request_bytes(
-                "validate sharing key",
-                reqwest::Method::GET,
-                self.connection.management_url(
-                    "rest/svc/folder/secret_validate",
-                    &[("key", key.expose_secret())],
-                )?,
-                None,
-                false,
-            )
-            .await?;
-        crate::sharing::validated(self.instance.device_id.clone(), key.clone(), status, bytes)
-    }
-
-    /// Register an engine-validated sharing key, then read the actual local configuration.
-    ///
-    /// Use preparation from this same target. The key establishes group membership;
-    /// no directory ID is manually copied from another node. Readback does not
-    /// establish peer association, remote acceptance or file synchronization.
-    /// A proposed dot-segment ID is rejected before the registration POST.
-    /// Reconcile folder_id after cancellation/unknown outcome before retrying.
-    pub async fn join_folder(
-        &self,
-        options: &crate::JoinFolderOptions,
-    ) -> Result<crate::JoinFolderResult> {
-        let path = self.join_folder_path(options)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        let body = self.prepare_folder_join(options, path).await?;
-        self.connection
-            .post_json("register sharing key", "rest/config/folders", &body)
-            .await?;
-        let configuration =
-            self.folder(&options.share.registration_id)
-                .await
-                .map_err(|source| Error::MutationOutcomeUnknown {
-                    operation: "read back sharing registration",
-                    source: Box::new(source),
-                })?;
-        Ok(Self::joined_folder_result(options, configuration))
-    }
 
     fn join_folder_path<'a>(&self, options: &'a crate::JoinFolderOptions) -> Result<&'a str> {
         use crate::SharePermission;
@@ -375,7 +304,7 @@ impl Client {
     ) -> Result<serde_json::Value> {
         let share = &options.share;
         self.system_status().await?;
-        let configured = self.folders().await?;
+        let configured = self.folders().list().await?;
         for folder in &configured {
             if folder.id == share.registration_id {
                 return Err(Error::FolderAlreadyExists {
@@ -465,31 +394,6 @@ impl Client {
         }
     }
 
-    /// Request one whole-folder scan, with fresh identity/existence checks.
-    ///
-    /// This response alone is not a scan-completion receipt. Establish
-    /// observe_next_scan first to observe an actual cycle. A failed modifying
-    /// response can be an unknown outcome and is never automatically retried.
-    pub async fn request_scan(&self, folder: &FolderId) -> Result<()> {
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        if self.folder(folder).await?.paused {
-            return Err(Error::ScanNotIdle);
-        }
-        let url = self
-            .connection
-            .management_url("rest/db/scan", &[("folder", folder.as_str())])?;
-        self.connection
-            .request_bytes(
-                "request folder scan",
-                reqwest::Method::POST,
-                url,
-                None,
-                true,
-            )
-            .await
-            .map(|_| ())
-    }
     pub(crate) async fn event_wire(
         &self,
         source: &crate::EventSource,
@@ -533,17 +437,6 @@ impl Client {
         }
         Ok(events)
     }
-    /// Request normal engine shutdown once, after a fresh identity check.
-    ///
-    /// A successful reply acknowledges the request. Use
-    /// [crate::ManagedInstance::shutdown] to observe exit for an owned process.
-    /// If the outcome is unknown, check whether the selected instance is still
-    /// running before sending another request. The client attempts shutdown once.
-    pub async fn request_shutdown(&self) -> Result<()> {
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.send_shutdown(None).await
-    }
 
     pub(crate) async fn request_owned_shutdown(
         &self,
@@ -585,7 +478,7 @@ impl Client {
         })?
     }
 
-    #[cfg(all(test, feature = "engine-tests"))]
+    #[cfg(test)]
     pub(crate) async fn test_hold_write_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.connection.mutation_lock.clone().lock_owned().await
     }
@@ -631,46 +524,6 @@ impl Client {
         .await?;
         tracking.response(response.status, true);
         checked_response(operation, response, true).map(|_| ())
-    }
-
-    /// Request the native restart action once after checking the current identity.
-    ///
-    /// Success acknowledges the command, without waiting for another program
-    /// generation. A monitor may relaunch an externally managed program. The
-    /// library's owned inner program instead exits with the native restart code;
-    /// use [`crate::ManagedInstance::restart`] for explicit owned stop/start.
-    /// An uncertain write or invalid acknowledgement is never retried. Observe
-    /// a fresh identity and changed start time separately when reconciling it.
-    pub async fn request_restart(&self) -> Result<()> {
-        #[derive(Deserialize)]
-        struct Acknowledgement {
-            ok: String,
-        }
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let (status, bytes) = self
-            .connection
-            .request_bytes(
-                "request native restart",
-                reqwest::Method::POST,
-                self.connection.management_url("rest/system/restart", &[])?,
-                None,
-                true,
-            )
-            .await?;
-        let uncertain = || Error::MutationOutcomeUnknown {
-            operation: "validate native restart acknowledgement",
-            source: Box::new(Error::InvalidResponse {
-                operation: "request native restart",
-                response: ResponseDiagnostic::new(status, bytes.clone()),
-            }),
-        };
-        let acknowledgement: Acknowledgement =
-            serde_json::from_slice(&bytes).map_err(|_| uncertain())?;
-        if acknowledgement.ok != "restarting" {
-            return Err(uncertain());
-        }
-        Ok(())
     }
 
     /// Authenticate, apply the version policy, and read/optionally compare ID.
@@ -776,20 +629,6 @@ impl Client {
         Ok(status)
     }
 
-    /// Read current synchronization state for one configured folder.
-    ///
-    /// The opaque identifier is encoded as one query value. Activity and
-    /// counters are a snapshot, not a transfer or business-batch guarantee.
-    pub async fn folder_status(&self, folder: &FolderId) -> Result<FolderStatus> {
-        self.connection
-            .get_json_with_query(
-                "read folder status",
-                "rest/db/status",
-                &[("folder", folder.as_str())],
-            )
-            .await
-    }
-
     fn folder_path_style(&self) -> Result<PathStyle> {
         match self.instance.version.os.as_str() {
             "windows" => Ok(PathStyle::Windows),
@@ -798,69 +637,6 @@ impl Client {
                 reason: "engine path syntax is unknown; no host-based guess is made",
             }),
         }
-    }
-
-    /// Read configured folders while retaining their target paths and extra fields.
-    ///
-    /// This reads the configuration snapshot and extracts its folders. It does
-    /// not expose other configuration values or access the caller's filesystem.
-    pub async fn folders(&self) -> Result<Vec<FolderConfig>> {
-        let style = self.folder_path_style()?;
-        let wire: crate::folders::WireFolderIndex = self
-            .connection
-            .get_json("read configured folders", "rest/config")
-            .await?;
-        wire.folders
-            .into_iter()
-            .map(|folder| folder.into_config(style))
-            .collect()
-    }
-
-    /// Find one exact opaque ID in the current folder configuration snapshot.
-    pub async fn folder(&self, id: &FolderId) -> Result<FolderConfig> {
-        self.folders()
-            .await?
-            .into_iter()
-            .find(|folder| folder.id == *id)
-            .ok_or_else(|| Error::FolderNotFound { id: id.clone() })
-    }
-
-    /// Register a new folder from upstream defaults, then read its configuration.
-    ///
-    /// Existing IDs and, by default, identical path strings are rejected before
-    /// POST. Dot-segment IDs cannot be registered through this method.
-    /// Clones of this Client serialize creation. The upstream POST is an
-    /// upsert and ignores the tested If-Match condition: independent clients or
-    /// other writers must coordinate; this is not an atomic create-if-absent.
-    ///
-    /// Success means configuration was accepted and read back. Directory setup,
-    /// scanning and synchronization can continue afterward; inspect folder status.
-    /// After cancellation or MutationOutcomeUnknown, read the ID before retrying.
-    pub async fn create_folder(&self, options: &CreateFolderOptions) -> Result<FolderConfig> {
-        let (path, advanced) = self.created_folder_inputs(options)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        let body = self
-            .prepare_folder_creation(options, path, advanced.as_ref())
-            .await?;
-        self.connection
-            .post_json("create folder", "rest/config/folders", &body)
-            .await?;
-        let configuration =
-            self.folder(&options.id)
-                .await
-                .map_err(|source| Error::MutationOutcomeUnknown {
-                    operation: "read back created folder",
-                    source: Box::new(source),
-                })?;
-        if options.advanced.is_some() {
-            configuration.advanced_configuration().map_err(|source| {
-                Error::MutationOutcomeUnknown {
-                    operation: "read back created folder",
-                    source: Box::new(source),
-                }
-            })?;
-        }
-        Ok(configuration)
     }
 
     fn created_folder_inputs<'a>(
@@ -889,7 +665,7 @@ impl Client {
         advanced: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
         self.system_status().await?;
-        let configured = self.folders().await?;
+        let configured = self.folders().list().await?;
         if configured.iter().any(|folder| folder.id == options.id) {
             return Err(Error::FolderAlreadyExists {
                 id: options.id.clone(),
@@ -931,40 +707,6 @@ impl Client {
         Ok(serde_json::Value::Object(defaults))
     }
 
-    /// Change only the requested fields, then return actual configuration readback.
-    ///
-    /// Check `requested_fields_match`; a successful HTTP acknowledgment is not
-    /// treated as proof that every requested value is already visible. Runtime
-    /// activity remains a separate observation through [`Self::folder_status`].
-    /// Clones serialize modifications and recheck identity before writing, but
-    /// independent writers still need coordination. No mutation is retried.
-    /// Empty patches and literal dot-segment IDs are rejected before requests;
-    /// the latter cannot be addressed without URL path normalization.
-    pub async fn update_folder(&self, id: &FolderId, patch: &FolderPatch) -> Result<FolderUpdate> {
-        if patch.is_empty() {
-            return Err(Error::InvalidConfiguration {
-                reason: "folder patch must contain at least one field",
-            });
-        }
-        let url = self.connection.folder_url(id)?;
-        let body = Self::folder_patch_body(patch)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.folder(id).await?;
-        self.submit_folder_patch(url, &body).await?;
-        let configuration =
-            self.folder(id)
-                .await
-                .map_err(|source| Error::MutationOutcomeUnknown {
-                    operation: "read back updated folder",
-                    source: Box::new(source),
-                })?;
-        Ok(FolderUpdate {
-            requested_fields_match: patch.matches(&configuration),
-            configuration,
-        })
-    }
-
     fn folder_patch_body(patch: &FolderPatch) -> Result<serde_json::Value> {
         serde_json::to_value(patch).map_err(|_| Error::InvalidConfiguration {
             reason: "folder patch cannot be encoded",
@@ -983,66 +725,6 @@ impl Client {
             )
             .await?;
         Ok(status)
-    }
-
-    /// Request folder-level pause and return configuration readback.
-    ///
-    /// This does not pause the instance or its devices. Runtime shutdown of
-    /// folder activity can follow configuration application asynchronously.
-    pub async fn pause_folder(&self, id: &FolderId) -> Result<FolderUpdate> {
-        self.update_folder(id, &FolderPatch::default().paused(true))
-            .await
-    }
-
-    /// Clear this folder's pause setting and return configuration readback.
-    ///
-    /// Other pause layers or errors may still prevent synchronization. Inspect
-    /// the returned configuration and current activity rather than assuming it.
-    pub async fn resume_folder(&self, id: &FolderId) -> Result<FolderUpdate> {
-        self.update_folder(id, &FolderPatch::default().paused(false))
-            .await
-    }
-
-    /// Unregister one exact folder ID without requesting deletion of its files.
-    ///
-    /// Only the configuration DELETE is sent, with no file-deletion parameter
-    /// or body. The target and identity must still exist before the write.
-    /// Inspect `configuration_absent` on the returned snapshot. Identity checks
-    /// on each side of the read can detect a changed endpoint. Each check uses
-    /// a separate request, so deployments that replace instances must coordinate
-    /// the change with callers. The controller leaves local paths untouched.
-    /// If readback fails, check the folder list on the intended instance before
-    /// removing another registration. The client sends DELETE once.
-    pub async fn remove_folder_keep_files(&self, id: &FolderId) -> Result<FolderRemoval> {
-        let url = self.connection.folder_url(id)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let previous_configuration = self.folder(id).await?;
-        self.connection
-            .request_bytes(
-                "unregister folder",
-                reqwest::Method::DELETE,
-                url,
-                None,
-                true,
-            )
-            .await?;
-        let readback = async {
-            self.system_status().await?;
-            let configured = self.folders().await?;
-            self.system_status().await?;
-            Ok::<_, Error>(configured)
-        };
-        let configured = readback
-            .await
-            .map_err(|source| Error::MutationOutcomeUnknown {
-                operation: "read back unregistered folder",
-                source: Box::new(source),
-            })?;
-        Ok(FolderRemoval {
-            previous_configuration,
-            configuration_absent: !configured.iter().any(|folder| folder.id == *id),
-        })
     }
 
     /// Send an explicit raw request only through this management connection.
@@ -1116,6 +798,331 @@ impl Client {
     /// Borrow the authenticated identity/version snapshot captured on connect.
     pub fn instance(&self) -> &InstanceInfo {
         &self.instance
+    }
+}
+impl crate::folders::FoldersClient<'_> {
+    /// Explicitly ask this engine to generate a fresh read/write and read-only pair.
+    /// Generation registers no folder; these credentials are not management keys.
+    pub async fn generate_share(self) -> Result<crate::GeneratedShare> {
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let (status, bytes) = self
+            .0
+            .connection
+            .request_bytes(
+                "generate sharing keys",
+                reqwest::Method::GET,
+                self.0
+                    .connection
+                    .management_url("rest/svc/folder/secret", &[])?,
+                None,
+                true,
+            )
+            .await?;
+        crate::sharing::generated(status, bytes)
+    }
+
+    /// Validate a sharing key on this authenticated target and prepare its local ID.
+    /// No key-format permission guess, cross-node ID equality or folder registration.
+    pub async fn validate_share_key(self, key: &crate::ShareKey) -> Result<crate::ValidatedShare> {
+        self.0.system_status().await?;
+        let (status, bytes) = self
+            .0
+            .connection
+            .request_bytes(
+                "validate sharing key",
+                reqwest::Method::GET,
+                self.0.connection.management_url(
+                    "rest/svc/folder/secret_validate",
+                    &[("key", key.expose_secret())],
+                )?,
+                None,
+                false,
+            )
+            .await?;
+        crate::sharing::validated(
+            self.0.instance.device_id.clone(),
+            key.clone(),
+            status,
+            bytes,
+        )
+    }
+
+    /// Register an engine-validated sharing key, then read the actual local configuration.
+    ///
+    /// Use preparation from this same target. The key establishes group membership;
+    /// no directory ID is manually copied from another node. Readback does not
+    /// establish peer association, remote acceptance or file synchronization.
+    /// A proposed dot-segment ID is rejected before the registration POST.
+    /// Reconcile folder_id after cancellation/unknown outcome before retrying.
+    pub async fn join(self, options: &crate::JoinFolderOptions) -> Result<crate::JoinFolderResult> {
+        let path = self.0.join_folder_path(options)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        let body = self.0.prepare_folder_join(options, path).await?;
+        self.0
+            .connection
+            .post_json("register sharing key", "rest/config/folders", &body)
+            .await?;
+        let configuration = self
+            .get(&options.share.registration_id)
+            .await
+            .map_err(|source| Error::MutationOutcomeUnknown {
+                operation: "read back sharing registration",
+                source: Box::new(source),
+            })?;
+        Ok(Client::joined_folder_result(options, configuration))
+    }
+
+    /// Request one whole-folder scan, with fresh identity/existence checks.
+    ///
+    /// This response alone is not a scan-completion receipt. Establish
+    /// observe_next_scan first to observe an actual cycle. A failed modifying
+    /// response can be an unknown outcome and is never automatically retried.
+    pub async fn request_scan(self, folder: &FolderId) -> Result<()> {
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        if self.get(folder).await?.paused {
+            return Err(Error::ScanNotIdle);
+        }
+        let url = self
+            .0
+            .connection
+            .management_url("rest/db/scan", &[("folder", folder.as_str())])?;
+        self.0
+            .connection
+            .request_bytes(
+                "request folder scan",
+                reqwest::Method::POST,
+                url,
+                None,
+                true,
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// Read current synchronization state for one configured folder.
+    ///
+    /// The opaque identifier is encoded as one query value. Activity and
+    /// counters are a snapshot, not a transfer or business-batch guarantee.
+    pub async fn status(self, folder: &FolderId) -> Result<FolderStatus> {
+        self.0
+            .connection
+            .get_json_with_query(
+                "read folder status",
+                "rest/db/status",
+                &[("folder", folder.as_str())],
+            )
+            .await
+    }
+
+    /// Read configured folders while retaining their target paths and extra fields.
+    ///
+    /// This reads the configuration snapshot and extracts its folders. It does
+    /// not expose other configuration values or access the caller's filesystem.
+    pub async fn list(self) -> Result<Vec<FolderConfig>> {
+        let style = self.0.folder_path_style()?;
+        let wire: crate::folders::WireFolderIndex = self
+            .0
+            .connection
+            .get_json("read configured folders", "rest/config")
+            .await?;
+        wire.folders
+            .into_iter()
+            .map(|folder| folder.into_config(style))
+            .collect()
+    }
+
+    /// Find one exact opaque ID in the current folder configuration snapshot.
+    pub async fn get(self, id: &FolderId) -> Result<FolderConfig> {
+        self.list()
+            .await?
+            .into_iter()
+            .find(|folder| folder.id == *id)
+            .ok_or_else(|| Error::FolderNotFound { id: id.clone() })
+    }
+
+    /// Register a new folder from upstream defaults, then read its configuration.
+    ///
+    /// Existing IDs and, by default, identical path strings are rejected before
+    /// POST. Dot-segment IDs cannot be registered through this method.
+    /// Clones of this Client serialize creation. The upstream POST is an
+    /// upsert and ignores the tested If-Match condition: independent clients or
+    /// other writers must coordinate; this is not an atomic create-if-absent.
+    ///
+    /// Success means configuration was accepted and read back. Directory setup,
+    /// scanning and synchronization can continue afterward; inspect folder status.
+    /// After cancellation or MutationOutcomeUnknown, read the ID before retrying.
+    pub async fn create(self, options: &CreateFolderOptions) -> Result<FolderConfig> {
+        let (path, advanced) = self.0.created_folder_inputs(options)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        let body = self
+            .0
+            .prepare_folder_creation(options, path, advanced.as_ref())
+            .await?;
+        self.0
+            .connection
+            .post_json("create folder", "rest/config/folders", &body)
+            .await?;
+        let configuration =
+            self.get(&options.id)
+                .await
+                .map_err(|source| Error::MutationOutcomeUnknown {
+                    operation: "read back created folder",
+                    source: Box::new(source),
+                })?;
+        if options.advanced.is_some() {
+            configuration.advanced_configuration().map_err(|source| {
+                Error::MutationOutcomeUnknown {
+                    operation: "read back created folder",
+                    source: Box::new(source),
+                }
+            })?;
+        }
+        Ok(configuration)
+    }
+
+    /// Change only the requested fields, then return actual configuration readback.
+    ///
+    /// Check `requested_fields_match`; a successful HTTP acknowledgment is not
+    /// treated as proof that every requested value is already visible. Runtime
+    /// activity remains a separate observation through [`Self::status`].
+    /// Clones serialize modifications and recheck identity before writing, but
+    /// independent writers still need coordination. No mutation is retried.
+    /// Empty patches and literal dot-segment IDs are rejected before requests;
+    /// the latter cannot be addressed without URL path normalization.
+    pub async fn update(self, id: &FolderId, patch: &FolderPatch) -> Result<FolderUpdate> {
+        if patch.is_empty() {
+            return Err(Error::InvalidConfiguration {
+                reason: "folder patch must contain at least one field",
+            });
+        }
+        let url = self.0.connection.folder_url(id)?;
+        let body = Client::folder_patch_body(patch)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.get(id).await?;
+        self.0.submit_folder_patch(url, &body).await?;
+        let configuration = self
+            .get(id)
+            .await
+            .map_err(|source| Error::MutationOutcomeUnknown {
+                operation: "read back updated folder",
+                source: Box::new(source),
+            })?;
+        Ok(FolderUpdate {
+            requested_fields_match: patch.matches(&configuration),
+            configuration,
+        })
+    }
+
+    /// Request folder-level pause and return configuration readback.
+    ///
+    /// This does not pause the instance or its devices. Runtime shutdown of
+    /// folder activity can follow configuration application asynchronously.
+    pub async fn set_paused(self, id: &FolderId, paused: bool) -> Result<FolderUpdate> {
+        self.update(id, &FolderPatch::default().paused(paused))
+            .await
+    }
+
+    /// Unregister one exact folder ID without requesting deletion of its files.
+    ///
+    /// Only the configuration DELETE is sent, with no file-deletion parameter
+    /// or body. The target and identity must still exist before the write.
+    /// Inspect `configuration_absent` on the returned snapshot. Identity checks
+    /// on each side of the read can detect a changed endpoint. Each check uses
+    /// a separate request, so deployments that replace instances must coordinate
+    /// the change with callers. The controller leaves local paths untouched.
+    /// If readback fails, check the folder list on the intended instance before
+    /// removing another registration. The client sends DELETE once.
+    pub async fn remove_keep_files(self, id: &FolderId) -> Result<FolderRemoval> {
+        let url = self.0.connection.folder_url(id)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let previous_configuration = self.get(id).await?;
+        self.0
+            .connection
+            .request_bytes(
+                "unregister folder",
+                reqwest::Method::DELETE,
+                url,
+                None,
+                true,
+            )
+            .await?;
+        let readback = async {
+            self.0.system_status().await?;
+            let configured = self.list().await?;
+            self.0.system_status().await?;
+            Ok::<_, Error>(configured)
+        };
+        let configured = readback
+            .await
+            .map_err(|source| Error::MutationOutcomeUnknown {
+                operation: "read back unregistered folder",
+                source: Box::new(source),
+            })?;
+        Ok(FolderRemoval {
+            previous_configuration,
+            configuration_absent: !configured.iter().any(|folder| folder.id == *id),
+        })
+    }
+}
+
+impl crate::admin::AdminClient<'_> {
+    /// Request normal engine shutdown once, after a fresh identity check.
+    ///
+    /// A successful reply acknowledges the request. Use
+    /// [crate::ManagedInstance::shutdown] to observe exit for an owned process.
+    /// If the outcome is unknown, check whether the selected instance is still
+    /// running before sending another request. The client attempts shutdown once.
+    pub async fn request_shutdown(self) -> Result<()> {
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.0.send_shutdown(None).await
+    }
+
+    /// Request the native restart action once after checking the current identity.
+    ///
+    /// Success acknowledges the command, without waiting for another program
+    /// generation. A monitor may relaunch an externally managed program. The
+    /// library's owned inner program instead exits with the native restart code;
+    /// use [`crate::ManagedInstance::restart`] for explicit owned stop/start.
+    /// An uncertain write or invalid acknowledgement is never retried. Observe
+    /// a fresh identity and changed start time separately when reconciling it.
+    pub async fn request_restart(self) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Acknowledgement {
+            ok: String,
+        }
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let (status, bytes) = self
+            .0
+            .connection
+            .request_bytes(
+                "request native restart",
+                reqwest::Method::POST,
+                self.0
+                    .connection
+                    .management_url("rest/system/restart", &[])?,
+                None,
+                true,
+            )
+            .await?;
+        let uncertain = || Error::MutationOutcomeUnknown {
+            operation: "validate native restart acknowledgement",
+            source: Box::new(Error::InvalidResponse {
+                operation: "request native restart",
+                response: ResponseDiagnostic::new(status, bytes.clone()),
+            }),
+        };
+        let acknowledgement: Acknowledgement =
+            serde_json::from_slice(&bytes).map_err(|_| uncertain())?;
+        if acknowledgement.ok != "restarting" {
+            return Err(uncertain());
+        }
+        Ok(())
     }
 }
 
@@ -1392,4 +1399,58 @@ fn device_identity<'de, D: Deserializer<'de>>(
 ) -> std::result::Result<DeviceId, D::Error> {
     let value = String::deserialize(deserializer)?;
     DeviceId::parse(&value).map_err(|_| serde::de::Error::custom("invalid engine identity layout"))
+}
+impl Client {
+    /// Borrow the folders operations on this connection.
+    pub fn folders(&self) -> crate::folders::FoldersClient<'_> {
+        crate::folders::FoldersClient(self)
+    }
+
+    /// Borrow the devices operations on this connection.
+    pub fn devices(&self) -> crate::devices::DevicesClient<'_> {
+        crate::devices::DevicesClient(self)
+    }
+
+    /// Borrow the files operations on this connection.
+    pub fn files(&self) -> crate::files::FilesClient<'_> {
+        crate::files::FilesClient(self)
+    }
+
+    /// Borrow the sync operations on this connection.
+    pub fn sync(&self) -> crate::sync::SyncClient<'_> {
+        crate::sync::SyncClient(self)
+    }
+
+    /// Borrow the local sync operations on this connection.
+    pub fn local_sync(&self) -> crate::sync::LocalSyncClient<'_> {
+        crate::sync::LocalSyncClient(self)
+    }
+
+    /// Borrow the network operations on this connection.
+    pub fn network(&self) -> crate::network::NetworkClient<'_> {
+        crate::network::NetworkClient(self)
+    }
+
+    /// Borrow the admin operations on this connection.
+    pub fn admin(&self) -> crate::admin::AdminClient<'_> {
+        crate::admin::AdminClient(self)
+    }
+
+    /// Borrow the upgrades operations on this connection.
+    pub fn upgrades(&self) -> crate::managed::UpgradesClient<'_> {
+        crate::managed::UpgradesClient(self)
+    }
+}
+
+async fn save_checkpoint(
+    sink: &mut Option<crate::CheckpointSink<'_>>,
+    receipt: crate::ControlOperationReceipt,
+) -> Result<()> {
+    if let Some(save) = sink {
+        save(receipt).await.map_err(|source| Error::LocalIo {
+            operation: "save private control operation checkpoint",
+            source,
+        })?;
+    }
+    Ok(())
 }

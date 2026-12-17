@@ -13,107 +13,6 @@ use tokio::time::Instant;
 const VERIFY_FILE: &str = "verify the current source and destination of the selected file";
 
 impl Client {
-    /// Create a directory at a non-root resource path. Refuse a currently
-    /// existing resource before POST and read back an actual directory. The
-    /// native operation also creates missing parents. No retry/rollback occurs;
-    /// preflights do not lock against external writers.
-    pub async fn create_resource_directory(&self, path: &ResourcePath) -> Result<ResourceInfo> {
-        nonroot(path)?;
-        let operation = "create resource directory";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        if self.optional_resource(path).await?.is_some() {
-            return Err(Error::ResourceAlreadyExists);
-        }
-        let url = resource_directory_url(self.resource_url("rest/f/api/resources", path)?);
-        let request = self
-            .connection
-            .http
-            .post(url)
-            .header("X-API-Key", self.connection.key.header());
-        self.resource_mutation_ack(operation, request).await?;
-        let info = self
-            .resource_info(path)
-            .await
-            .map_err(|e| unknown(operation, e))?;
-        if !info.is_dir {
-            return Err(unknown(
-                operation,
-                rejected("created resource is not a directory"),
-            ));
-        }
-        Ok(info)
-    }
-
-    /// Copy one explicit resource. OverwriteAndMerge overwrites matching files
-    /// and preserves destination-only directory children; it is not whole-tree
-    /// replacement. KeepBoth reconciles a unique new entry in the destination
-    /// parent, otherwise returns an unknown outcome for caller reconciliation.
-    /// Metadata readback is separate from recursive content verification.
-    ///
-    /// ```no_run
-    /// use verysync_sidecar::{Client, Error, ResourceConflictPolicy, ResourcePath};
-    /// # async fn copy_selected(client: &Client, source: &ResourcePath,
-    /// # destination: &ResourcePath) -> Result<(), Error> {
-    /// let copied = client.copy_resource(
-    ///     source, destination, ResourceConflictPolicy::RejectExisting,
-    /// ).await?;
-    /// let observed_destination = copied.destination;
-    /// # let _ = observed_destination;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn copy_resource(
-        &self,
-        source: &ResourcePath,
-        destination: &ResourcePath,
-        conflict: ResourceConflictPolicy,
-    ) -> Result<ResourceMutation> {
-        self.relocate_resource(source, destination, conflict, false)
-            .await
-    }
-    /// Move/rename one explicit resource, verifying the old logical source is
-    /// absent afterwards. Directory overwrite merges, retaining destination-only
-    /// children. Distinct logical volume IDs are refused before requests. Within
-    /// one mount, native backend behavior applies without an SDK promise of
-    /// cross-filesystem atomicity, backend compatibility or rollback.
-    pub async fn move_resource(
-        &self,
-        source: &ResourcePath,
-        destination: &ResourcePath,
-        conflict: ResourceConflictPolicy,
-    ) -> Result<ResourceMutation> {
-        self.relocate_resource(source, destination, conflict, true)
-            .await
-    }
-
-    /// Copy one regular file in a native volume and verify whole-file contents
-    /// at the destination and the original source. If acknowledgements are
-    /// lost, the SDK reads the same paths without sending another copy.
-    pub async fn copy_file_and_verify(
-        &self,
-        source: &ResourcePath,
-        destination: &ResourcePath,
-        conflict: ResourceConflictPolicy,
-        options: OperationOptions,
-    ) -> Result<ResourceRelocationReport> {
-        self.relocate_file_and_verify(source, destination, conflict, false, options)
-            .await
-    }
-
-    /// Move one regular file and verify the resulting bytes and absence at
-    /// the original path. Coordinate other writers when using KeepBoth.
-    pub async fn move_file_and_verify(
-        &self,
-        source: &ResourcePath,
-        destination: &ResourcePath,
-        conflict: ResourceConflictPolicy,
-        options: OperationOptions,
-    ) -> Result<ResourceRelocationReport> {
-        self.relocate_file_and_verify(source, destination, conflict, true, options)
-            .await
-    }
-
     async fn relocate_file_and_verify(
         &self,
         source: &ResourcePath,
@@ -145,14 +44,14 @@ impl Client {
                     .await?
                     .start_time
                     .ok_or_else(|| rejected("VerySync did not report its start time"))?;
-                let file = self.resource_file_state(source).await?;
+                let file = self.files().resource_file_state(source).await?;
                 before = Some(file);
                 match file {
                     File::Present { .. } => {}
                     File::Missing => return Err(Error::ResourceNotFound),
                     File::OtherKind => return Err(rejected("the source is not a regular file")),
                 }
-                let target = self.resource_file_state(destination).await?;
+                let target = self.files().resource_file_state(destination).await?;
                 if conflict == ResourceConflictPolicy::RejectExisting && target != File::Missing {
                     return Err(Error::ResourceAlreadyExists);
                 }
@@ -210,19 +109,19 @@ impl Client {
             report.observation_error = context
                 .wait(context.deadline, VERIFY_FILE, async {
                     self.check_resource_generation(&generation).await?;
-                    let origin = self.resource_file_state(source).await;
+                    let origin = self.files().resource_file_state(source).await;
                     let actual = self
                         .resource_relocation_destination(destination, &parent, names.as_ref())
                         .await;
                     let (actual, observed) = match actual {
                         Ok(path) => {
-                            let evidence = self.resource_file_state(&path).await;
+                            let evidence = self.files().resource_file_state(&path).await;
                             (Some(path), evidence)
                         }
                         Err(error) => (None, Err(error)),
                     };
                     let kept = if preserve.is_some() {
-                        Some(self.resource_file_state(destination).await)
+                        Some(self.files().resource_file_state(destination).await)
                     } else {
                         None
                     };
@@ -318,6 +217,7 @@ impl Client {
             .await
             .map_err(|error| unknown(operation, error))?;
         let metadata = self
+            .files()
             .resource_info(&actual)
             .await
             .map_err(|e| unknown(operation, e))?;
@@ -422,20 +322,165 @@ impl Client {
         parent.clone().child(name.clone())
     }
 
+    async fn optional_resource(&self, path: &ResourcePath) -> Result<Option<ResourceInfo>> {
+        match self.files().resource_info(path).await {
+            Ok(info) => Ok(Some(info)),
+            Err(Error::Http { response }) if response.status() == 404 => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    async fn resource_child_names(&self, path: &ResourcePath) -> Result<BTreeSet<String>> {
+        let info = self.files().resource_info(path).await?;
+        if !info.is_dir {
+            return Err(rejected("destination parent is not a directory"));
+        }
+        let items = info.items.ok_or_else(|| {
+            rejected("parent listing is absent rather than an observed empty directory")
+        })?;
+        let mut names = BTreeSet::new();
+        for item in items {
+            path.clone().child(item.name.clone())?;
+            if !names.insert(item.name) {
+                return Err(rejected("parent listing contains duplicate names"));
+            }
+        }
+        Ok(names)
+    }
+    async fn resource_mutation_ack(
+        &self,
+        operation: &'static str,
+        request: reqwest::RequestBuilder,
+    ) -> Result<()> {
+        let (status, body) = self
+            .connection
+            .request_prepared(operation, request, true)
+            .await?;
+        verify_mutation_ack(operation, status, body)
+    }
+}
+impl crate::files::FilesClient<'_> {
+    /// Create a directory at a non-root resource path. Refuse a currently
+    /// existing resource before POST and read back an actual directory. The
+    /// native operation also creates missing parents. No retry/rollback occurs;
+    /// preflights do not lock against external writers.
+    pub async fn create_resource_directory(self, path: &ResourcePath) -> Result<ResourceInfo> {
+        nonroot(path)?;
+        let operation = "create resource directory";
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        if self.0.optional_resource(path).await?.is_some() {
+            return Err(Error::ResourceAlreadyExists);
+        }
+        let url = resource_directory_url(self.0.resource_url("rest/f/api/resources", path)?);
+        let request = self
+            .0
+            .connection
+            .http
+            .post(url)
+            .header("X-API-Key", self.0.connection.key.header());
+        self.0.resource_mutation_ack(operation, request).await?;
+        let info = self
+            .resource_info(path)
+            .await
+            .map_err(|e| unknown(operation, e))?;
+        if !info.is_dir {
+            return Err(unknown(
+                operation,
+                rejected("created resource is not a directory"),
+            ));
+        }
+        Ok(info)
+    }
+
+    /// Copy one explicit resource. OverwriteAndMerge overwrites matching files
+    /// and preserves destination-only directory children; it is not whole-tree
+    /// replacement. KeepBoth reconciles a unique new entry in the destination
+    /// parent, otherwise returns an unknown outcome for caller reconciliation.
+    /// Metadata readback is separate from recursive content verification.
+    ///
+    /// ```no_run
+    /// use verysync_sidecar::{Client, Error, ResourceConflictPolicy, ResourcePath};
+    /// # async fn copy_selected(client: &Client, source: &ResourcePath,
+    /// # destination: &ResourcePath) -> Result<(), Error> {
+    /// let copied = client.files().copy_resource(
+    ///     source, destination, ResourceConflictPolicy::RejectExisting,
+    /// ).await?;
+    /// let observed_destination = copied.destination;
+    /// # let _ = observed_destination;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn copy_resource(
+        self,
+        source: &ResourcePath,
+        destination: &ResourcePath,
+        conflict: ResourceConflictPolicy,
+    ) -> Result<ResourceMutation> {
+        self.0
+            .relocate_resource(source, destination, conflict, false)
+            .await
+    }
+
+    /// Move/rename one explicit resource, verifying the old logical source is
+    /// absent afterwards. Directory overwrite merges, retaining destination-only
+    /// children. Distinct logical volume IDs are refused before requests. Within
+    /// one mount, native backend behavior applies without an SDK promise of
+    /// cross-filesystem atomicity, backend compatibility or rollback.
+    pub async fn move_resource(
+        self,
+        source: &ResourcePath,
+        destination: &ResourcePath,
+        conflict: ResourceConflictPolicy,
+    ) -> Result<ResourceMutation> {
+        self.0
+            .relocate_resource(source, destination, conflict, true)
+            .await
+    }
+
+    /// Copy one regular file in a native volume and verify whole-file contents
+    /// at the destination and the original source. If acknowledgements are
+    /// lost, the SDK reads the same paths without sending another copy.
+    pub async fn copy_file_and_verify(
+        self,
+        source: &ResourcePath,
+        destination: &ResourcePath,
+        conflict: ResourceConflictPolicy,
+        options: OperationOptions,
+    ) -> Result<ResourceRelocationReport> {
+        self.0
+            .relocate_file_and_verify(source, destination, conflict, false, options)
+            .await
+    }
+
+    /// Move one regular file and verify the resulting bytes and absence at
+    /// the original path. Coordinate other writers when using KeepBoth.
+    pub async fn move_file_and_verify(
+        self,
+        source: &ResourcePath,
+        destination: &ResourcePath,
+        conflict: ResourceConflictPolicy,
+        options: OperationOptions,
+    ) -> Result<ResourceRelocationReport> {
+        self.0
+            .relocate_file_and_verify(source, destination, conflict, true, options)
+            .await
+    }
+
     /// Delete an explicit file or explicitly recursive directory, then observe
     /// absence. This removes filesystem data; it is not a sync detach or trash
     /// request. The SDK creates no backup and retries/rolls back nothing.
     /// A failure/cancel after DELETE can leave partial irreversible effects.
     pub async fn delete_resource(
-        &self,
+        self,
         path: &ResourcePath,
         scope: ResourceDeleteScope,
     ) -> Result<ResourceRemoval> {
         nonroot(path)?;
         let operation = "delete resource";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
         let previous = self
+            .0
             .optional_resource(path)
             .await?
             .ok_or(Error::ResourceNotFound)?;
@@ -445,12 +490,14 @@ impl Client {
             ));
         }
         let request = self
+            .0
             .connection
             .http
-            .delete(self.resource_url("rest/f/api/resources", path)?)
-            .header("X-API-Key", self.connection.key.header());
-        self.resource_mutation_ack(operation, request).await?;
+            .delete(self.0.resource_url("rest/f/api/resources", path)?)
+            .header("X-API-Key", self.0.connection.key.header());
+        self.0.resource_mutation_ack(operation, request).await?;
         if self
+            .0
             .optional_resource(path)
             .await
             .map_err(|e| unknown(operation, e))?
@@ -469,7 +516,7 @@ impl Client {
     /// DELETE. After an unanswered request, observe the same path without
     /// deleting again. A remaining folder can have lost some of its children.
     pub async fn delete_resource_and_verify(
-        &self,
+        self,
         path: &ResourcePath,
         scope: ResourceDeleteScope,
         options: OperationOptions,
@@ -479,7 +526,7 @@ impl Client {
         const VERIFY: &str = "check the selected path after deletion";
         nonroot(path)?;
         let context = options.start()?;
-        let url = self.resource_url("rest/f/api/resources", path)?;
+        let url = self.0.resource_url("rest/f/api/resources", path)?;
         let mut report = ResourceRemovalReport {
             outcome: Outcome::NotSubmitted,
             write: Default::default(),
@@ -492,14 +539,15 @@ impl Client {
         let mut generation = None;
         let mut guard = None;
         let attempted = context
-            .dispatch_write(self, &mut guard, DELETE, async {
+            .dispatch_write(self.0, &mut guard, DELETE, async {
                 let start = self
+                    .0
                     .system_status()
                     .await?
                     .start_time
                     .ok_or_else(|| rejected("VerySync did not report its start time"))?;
-                report.before = self.optional_resource(path).await?;
-                self.check_resource_generation(&start).await?;
+                report.before = self.0.optional_resource(path).await?;
+                self.0.check_resource_generation(&start).await?;
                 let Some(current) = &report.before else {
                     report.outcome = Outcome::AlreadyAbsent;
                     return Ok(());
@@ -513,10 +561,12 @@ impl Client {
                     return Err(Error::Timeout { operation: DELETE });
                 }
                 let request =
-                    self.connection
+                    self.0
+                        .connection
                         .authorized_request(reqwest::Method::DELETE, url, None);
                 generation = Some(start);
                 let response = self
+                    .0
                     .connection
                     .send_workflow_write(DELETE, request, &context, &mut report.write)
                     .await?;
@@ -542,9 +592,9 @@ impl Client {
         if let Some(generation) = generation.filter(|_| report.outcome == Outcome::Unconfirmed) {
             let observed = context
                 .verify_write(VERIFY, async {
-                    self.check_resource_generation(&generation).await?;
-                    let remaining = self.optional_resource(path).await?;
-                    self.check_resource_generation(&generation).await?;
+                    self.0.check_resource_generation(&generation).await?;
+                    let remaining = self.0.optional_resource(path).await?;
+                    self.0.check_resource_generation(&generation).await?;
                     Ok(remaining)
                 })
                 .await;
@@ -578,7 +628,7 @@ impl Client {
     /// size and native SHA-256 readback. Cancellation can truncate or remove the
     /// previous file; no backup, retry, transaction or rollback is implied.
     pub async fn write_resource_text(
-        &self,
+        self,
         path: &ResourcePath,
         text: &str,
     ) -> Result<ResourceInfo> {
@@ -587,9 +637,10 @@ impl Client {
             return Err(rejected("text edit exceeds the explicit 16 MiB bound"));
         }
         let operation = "write existing resource text";
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
         let before = self
+            .0
             .optional_resource(path)
             .await?
             .ok_or(Error::ResourceNotFound)?;
@@ -597,13 +648,14 @@ impl Client {
             return Err(rejected("text editing requires an existing file"));
         }
         let request = self
+            .0
             .connection
             .http
-            .put(self.resource_url("rest/f/api/resources", path)?)
-            .header("X-API-Key", self.connection.key.header())
+            .put(self.0.resource_url("rest/f/api/resources", path)?)
+            .header("X-API-Key", self.0.connection.key.header())
             .header("Content-Type", "text/plain; charset=utf-8")
             .body(text.to_owned());
-        self.resource_mutation_ack(operation, request).await?;
+        self.0.resource_mutation_ack(operation, request).await?;
         let info = self
             .resource_info(path)
             .await
@@ -622,41 +674,6 @@ impl Client {
             ));
         }
         Ok(info)
-    }
-    async fn optional_resource(&self, path: &ResourcePath) -> Result<Option<ResourceInfo>> {
-        match self.resource_info(path).await {
-            Ok(info) => Ok(Some(info)),
-            Err(Error::Http { response }) if response.status() == 404 => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-    async fn resource_child_names(&self, path: &ResourcePath) -> Result<BTreeSet<String>> {
-        let info = self.resource_info(path).await?;
-        if !info.is_dir {
-            return Err(rejected("destination parent is not a directory"));
-        }
-        let items = info.items.ok_or_else(|| {
-            rejected("parent listing is absent rather than an observed empty directory")
-        })?;
-        let mut names = BTreeSet::new();
-        for item in items {
-            path.clone().child(item.name.clone())?;
-            if !names.insert(item.name) {
-                return Err(rejected("parent listing contains duplicate names"));
-            }
-        }
-        Ok(names)
-    }
-    async fn resource_mutation_ack(
-        &self,
-        operation: &'static str,
-        request: reqwest::RequestBuilder,
-    ) -> Result<()> {
-        let (status, body) = self
-            .connection
-            .request_prepared(operation, request, true)
-            .await?;
-        verify_mutation_ack(operation, status, body)
     }
 }
 

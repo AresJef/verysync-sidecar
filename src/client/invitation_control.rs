@@ -14,30 +14,173 @@ use std::collections::BTreeMap;
 use tokio::time::Instant;
 
 impl Client {
-    /// Read the current introduction of an exact third device to one folder.
-    /// Compare this with a prior observation to distinguish addition, retention
-    /// and withdrawal. Current connections are separate from configuration.
-    /// This never changes a trust flag, redials a peer or sends files.
-    pub async fn observe_folder_introduction(
+    async fn read_folder_introduction(
         &self,
         folder: &FolderId,
         introducer: &DeviceId,
         peer: &DeviceId,
-        options: OperationOptions,
-    ) -> Result<FolderIntroductionReport> {
-        self.observe_folder_introduction_detailed(folder, introducer, peer, options)
-            .await
-            .map_err(FolderIntroductionObservationError::into_legacy_error)
+    ) -> Result<(crate::TargetPath, FolderIntroductionReport)> {
+        let devices = self.devices().list().await?;
+        let unique = |id: &DeviceId| {
+            let mut matches = devices.iter().filter(|device| device.device_id == *id);
+            let found = matches.next();
+            if matches.next().is_some() {
+                return Err(Error::InvalidConfiguration {
+                    reason: "the device list repeats an introduction identity",
+                });
+            }
+            found
+                .map(|entry| entry.advanced_configuration())
+                .transpose()
+        };
+        let introducer_settings = unique(introducer)?.ok_or_else(|| Error::DeviceNotFound {
+            id: introducer.clone(),
+        })?;
+        let third = unique(peer)?;
+        let config = self.folders().get(folder).await?;
+        let members = folder_peers(&config)?;
+        let associated = match folder_peer_index(&members, peer) {
+            Ok(_) => true,
+            Err(Error::FolderPeerNotAssociated) => false,
+            Err(error) => return Err(error),
+        };
+        let source = third
+            .as_ref()
+            .and_then(|device| device.introduced_by.as_ref());
+        Ok((
+            config.path,
+            FolderIntroductionReport {
+                introducer_trusted: introducer_settings.introducer,
+                keep_withdrawn_introductions: introducer_settings.skip_introduction_removals,
+                device_registered: third.is_some(),
+                device_origin_matches: source.map(
+                    |value| matches!(value, IntroductionSource::Device(id) if id == introducer),
+                ),
+                folder_associated: associated,
+                introducer_connected: None,
+                peer_connected: None,
+            },
+        ))
     }
 
-    /// Check the same exact folder introduction with typed read-only diagnostics.
+    async fn check_folder_peer_generation(&self, expected: &str) -> Result<()> {
+        if self.system_status().await?.start_time.as_deref() != Some(expected) {
+            return Err(Error::ConfigurationChanged);
+        }
+        Ok(())
+    }
+
+    async fn require_folder_offer(
+        &self,
+        folder: &FolderId,
+        device: &DeviceId,
+    ) -> Result<BTreeMap<FolderId, PendingFolderOffers>> {
+        let records = self.folders().pending_folders(Some(device)).await?;
+        if !has_offer(&records, folder, device) {
+            return Err(Error::PendingOfferNotFound);
+        }
+        Ok(records)
+    }
+    async fn write_ignored_folders(
+        &self,
+        folder: &FolderId,
+        device: &DeviceId,
+        ignored: &[IgnoredFolder],
+    ) -> Result<IgnoredFolderUpdate> {
+        let url = self.device_url(device)?;
+        let body = json!({"ignoredFolders":ignored});
+        self.connection
+            .request_bytes(
+                "change ignored folder",
+                reqwest::Method::PATCH,
+                url,
+                Some(&body),
+                true,
+            )
+            .await?;
+        let readback = self
+            .folders()
+            .ignored_folders(device)
+            .await
+            .map_err(|e| uncertain("read back ignored folders", e))?;
+        let pending = self
+            .folders()
+            .pending_folders(Some(device))
+            .await
+            .map_err(|e| uncertain("read back ignored folder offers", e))?;
+        Ok(IgnoredFolderUpdate {
+            is_ignored: readback.iter().any(|v| v.id == *folder),
+            pending_offer_absent: !has_offer(&pending, folder, device),
+        })
+    }
+    async fn change_folder_peer(
+        &self,
+        folder: &FolderId,
+        device: &DeviceId,
+        present: bool,
+    ) -> Result<FolderPeerUpdate> {
+        self.require_remote_device(device)?;
+        let _guard = self.connection.mutation_lock.lock().await;
+        self.system_status().await?;
+        self.devices().get(device).await?;
+        let previous = self.folders().get(folder).await?;
+        let mut peers = folder_peers(&previous)?;
+        if present {
+            if !peers.iter().any(|v| v.device_id == *device) {
+                peers.push(FolderPeer {
+                    device_id: device.clone(),
+                    extra: BTreeMap::new(),
+                });
+            }
+        } else {
+            peers.retain(|v| v.device_id != *device);
+        }
+        self.write_folder_peers(folder, &peers, "change folder peer association")
+            .await?;
+        let configuration = self
+            .folders()
+            .get(folder)
+            .await
+            .map_err(|e| uncertain("read back folder peer association", e))?;
+        let observed = folder_peers(&configuration)
+            .map_err(|e| uncertain("decode changed folder peer association", e))?;
+        Ok(FolderPeerUpdate {
+            association_present: observed.iter().any(|v| v.device_id == *device),
+            configuration,
+        })
+    }
+
+    async fn write_folder_peers(
+        &self,
+        folder: &FolderId,
+        peers: &[FolderPeer],
+        operation: &'static str,
+    ) -> Result<()> {
+        let url = self.connection.folder_url(folder)?;
+        self.connection
+            .request_bytes(
+                operation,
+                reqwest::Method::PATCH,
+                url,
+                Some(&json!({"devices":peers})),
+                true,
+            )
+            .await
+            .map(|_| ())
+    }
+}
+impl crate::folders::FoldersClient<'_> {
+    /// Read the current introduction of an exact third device to one folder.
+    /// Compare this with a prior observation to distinguish addition, retention
+    /// and withdrawal. Current connections are separate from configuration.
+    /// This never changes a trust flag, redials a peer or sends files.
     ///
     /// If snapshots differ, the error names the changed facts without exposing
     /// device IDs or the folder path. A failed read keeps its original error.
     /// A change found in the snapshots ends the check before the final identity
     /// read. The SDK makes no modification and performs no automatic reread.
-    pub async fn observe_folder_introduction_detailed(
-        &self,
+    pub async fn observe_introduction(
+        self,
         folder: &FolderId,
         introducer: &DeviceId,
         peer: &DeviceId,
@@ -52,9 +195,10 @@ impl Client {
             stage: Stage::CheckIdentity,
             source,
         };
-        self.require_remote_device(introducer)
+        self.0
+            .require_remote_device(introducer)
             .map_err(input_error)?;
-        self.require_remote_device(peer).map_err(input_error)?;
+        self.0.require_remote_device(peer).map_err(input_error)?;
         if introducer == peer {
             return Err(input_error(Error::InvalidConfiguration {
                 reason: "select distinct introducer and introduced device identities",
@@ -65,23 +209,23 @@ impl Client {
         let result = context
             .wait(context.deadline, READ, async {
                 context.phase(OperationPhase::Checking);
-                self.observe_control_identity().await?;
-                let generation =
-                    self.system_status()
-                        .await?
-                        .start_time
-                        .ok_or(Error::InvalidConfiguration {
-                            reason: "the selected instance did not report its start time",
-                        })?;
+                self.0.observe_control_identity().await?;
+                let generation = self.0.system_status().await?.start_time.ok_or(
+                    Error::InvalidConfiguration {
+                        reason: "the selected instance did not report its start time",
+                    },
+                )?;
                 stage = Stage::FirstSnapshot;
                 let (before_path, mut report) = self
+                    .0
                     .read_folder_introduction(folder, introducer, peer)
                     .await?;
                 context.phase(OperationPhase::Verifying);
                 stage = Stage::Connections;
-                let connections = self.connections().await?;
+                let connections = self.0.network().connections().await?;
                 stage = Stage::SecondSnapshot;
                 let (after_path, current) = self
+                    .0
                     .read_folder_introduction(folder, introducer, peer)
                     .await?;
                 let changes: Vec<_> = [
@@ -117,7 +261,8 @@ impl Client {
                     }));
                 }
                 stage = Stage::FinalIdentity;
-                if self.system_status().await?.start_time.as_deref() != Some(generation.as_str()) {
+                if self.0.system_status().await?.start_time.as_deref() != Some(generation.as_str())
+                {
                     return Ok(Err(Failure::Changed {
                         stage,
                         changes: vec![Change::EngineGeneration],
@@ -138,62 +283,13 @@ impl Client {
         result.map_err(|source| Failure::ReadFailed { stage, source })?
     }
 
-    async fn read_folder_introduction(
-        &self,
-        folder: &FolderId,
-        introducer: &DeviceId,
-        peer: &DeviceId,
-    ) -> Result<(crate::TargetPath, FolderIntroductionReport)> {
-        let devices = self.devices().await?;
-        let unique = |id: &DeviceId| {
-            let mut matches = devices.iter().filter(|device| device.device_id == *id);
-            let found = matches.next();
-            if matches.next().is_some() {
-                return Err(Error::InvalidConfiguration {
-                    reason: "the device list repeats an introduction identity",
-                });
-            }
-            found
-                .map(|entry| entry.advanced_configuration())
-                .transpose()
-        };
-        let introducer_settings = unique(introducer)?.ok_or_else(|| Error::DeviceNotFound {
-            id: introducer.clone(),
-        })?;
-        let third = unique(peer)?;
-        let config = self.folder(folder).await?;
-        let members = folder_peers(&config)?;
-        let associated = match folder_peer_index(&members, peer) {
-            Ok(_) => true,
-            Err(Error::FolderPeerNotAssociated) => false,
-            Err(error) => return Err(error),
-        };
-        let source = third
-            .as_ref()
-            .and_then(|device| device.introduced_by.as_ref());
-        Ok((
-            config.path,
-            FolderIntroductionReport {
-                introducer_trusted: introducer_settings.introducer,
-                keep_withdrawn_introductions: introducer_settings.skip_introduction_removals,
-                device_registered: third.is_some(),
-                device_origin_matches: source.map(
-                    |value| matches!(value, IntroductionSource::Device(id) if id == introducer),
-                ),
-                folder_associated: associated,
-                introducer_connected: None,
-                peer_connected: None,
-            },
-        ))
-    }
-
     /// Change one existing folder's association with the exact selected peer.
     /// Read back that peer independently from the preserved associations.
     /// If the scoped state already matches, return without a PATCH.
     /// This reports configuration and leaves connection and data effects to
     /// the native engine. Coordinate other management writers.
-    pub async fn change_folder_peer_and_verify(
-        &self,
+    pub async fn change_peer_and_verify(
+        self,
         folder: &FolderId,
         device: &DeviceId,
         change: FolderPeerChange<'_>,
@@ -201,33 +297,31 @@ impl Client {
     ) -> Result<FolderPeerWorkflowReport> {
         const CHANGE: &str = "change the selected folder's peer association";
         const VERIFY: &str = "verify the selected folder's peer association";
-        self.require_remote_device(device)?;
+        self.0.require_remote_device(device)?;
         if matches!(change, FolderPeerChange::EncryptionPassword(Some(""))) {
             return Err(Error::InvalidCredential {
                 reason: "use the explicit clear option for an empty folder password",
             });
         }
-        let url = self.connection.folder_url(folder)?;
+        let url = self.0.connection.folder_url(folder)?;
         let context = options.start()?;
         let mut write = Default::default();
         let mut guard = None;
         let mut admission = None;
         let mut already = None;
         let result = context
-            .dispatch_write(self, &mut guard, CHANGE, async {
-                let start =
-                    self.system_status()
-                        .await?
-                        .start_time
-                        .ok_or(Error::InvalidConfiguration {
-                            reason: "the selected instance did not report its start time",
-                        })?;
-                self.device(device).await?;
-                let current = self.folder(folder).await?;
+            .dispatch_write(self.0, &mut guard, CHANGE, async {
+                let start = self.0.system_status().await?.start_time.ok_or(
+                    Error::InvalidConfiguration {
+                        reason: "the selected instance did not report its start time",
+                    },
+                )?;
+                self.0.devices().get(device).await?;
+                let current = self.get(folder).await?;
                 let mut peers = folder_peers(&current)?;
                 let unchanged = other_associations(&peers, device)?;
                 let facts = folder_peer_facts(&peers, device, change)?;
-                self.check_folder_peer_generation(&start).await?;
+                self.0.check_folder_peer_generation(&start).await?;
                 if facts.2 {
                     already = Some(facts);
                     return Ok(None);
@@ -252,9 +346,11 @@ impl Client {
                 admission = Some((start, current.path, unchanged));
                 let body = json!({"devices":peers});
                 let request =
-                    self.connection
+                    self.0
+                        .connection
                         .authorized_request(reqwest::Method::PATCH, url, Some(&body));
                 let reply = self
+                    .0
                     .connection
                     .send_workflow_write(CHANGE, request, &context, &mut write)
                     .await?;
@@ -279,15 +375,15 @@ impl Client {
         if let Some((start, path, expected)) = admission.filter(|_| write.dispatched && !refused) {
             let observed = context
                 .verify_write(VERIFY, async {
-                    self.check_folder_peer_generation(&start).await?;
-                    let current = self.folder(folder).await?;
+                    self.0.check_folder_peer_generation(&start).await?;
+                    let current = self.get(folder).await?;
                     if current.path != path {
                         return Err(Error::ConfigurationChanged);
                     }
                     let peers = folder_peers(&current)?;
                     let facts = folder_peer_facts(&peers, device, change)?;
                     let preserved = other_associations(&peers, device)? == expected;
-                    self.check_folder_peer_generation(&start).await?;
+                    self.0.check_folder_peer_generation(&start).await?;
                     Ok((facts, preserved))
                 })
                 .await;
@@ -306,30 +402,17 @@ impl Client {
         Ok(report)
     }
 
-    async fn check_folder_peer_generation(&self, expected: &str) -> Result<()> {
-        if self.system_status().await?.start_time.as_deref() != Some(expected) {
-            return Err(Error::ConfigurationChanged);
-        }
-        Ok(())
-    }
-    /// Read pending device records. An empty object is distinct from an API error.
-    /// Nonempty VerySync records and their dismissal need separate native evidence.
-    pub async fn pending_devices(&self) -> Result<BTreeMap<DeviceId, PendingDeviceInfo>> {
-        self.connection
-            .get_json("read pending devices", "rest/cluster/pending/devices")
-            .await
-    }
-
     /// Read actual offered folder IDs, optionally restricted to one offering peer.
     /// The returned remote folder ID is not assumed to equal a key's local ID.
     pub async fn pending_folders(
-        &self,
+        self,
         device: Option<&DeviceId>,
     ) -> Result<BTreeMap<FolderId, PendingFolderOffers>> {
         let query = device
             .map(|id| vec![("device", id.as_str())])
             .unwrap_or_default();
-        self.connection
+        self.0
+            .connection
             .get_json_with_query(
                 "read pending folder offers",
                 "rest/cluster/pending/folders",
@@ -338,53 +421,23 @@ impl Client {
             .await
     }
 
-    /// Dismiss one existing device record. This does not persist an ignore rule.
-    /// No mutation is retried; a new remote attempt may create another record.
-    pub async fn dismiss_pending_device(&self, device: &DeviceId) -> Result<PendingDismissal> {
-        self.require_remote_device(device)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        if !self.pending_devices().await?.contains_key(device) {
-            return Err(Error::PendingOfferNotFound);
-        }
-        let url = self.connection.management_url(
-            "rest/cluster/pending/devices",
-            &[("device", device.as_str())],
-        )?;
-        self.connection
-            .request_bytes(
-                "dismiss pending device",
-                reqwest::Method::DELETE,
-                url,
-                None,
-                true,
-            )
-            .await?;
-        let records = self
-            .pending_devices()
-            .await
-            .map_err(|e| uncertain("read back dismissed device", e))?;
-        Ok(PendingDismissal {
-            record_absent: !records.contains_key(device),
-        })
-    }
-
     /// Dismiss only one exact folder/peer offer, without ignoring future offers.
     /// No all-peers default is inferred and no local path or registration is changed.
-    pub async fn dismiss_folder_offer(
-        &self,
+    pub async fn dismiss_offer(
+        self,
         folder: &FolderId,
         device: &DeviceId,
     ) -> Result<PendingDismissal> {
-        self.require_remote_device(device)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.require_folder_offer(folder, device).await?;
-        let url = self.connection.management_url(
+        self.0.require_remote_device(device)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.0.require_folder_offer(folder, device).await?;
+        let url = self.0.connection.management_url(
             "rest/cluster/pending/folders",
             &[("folder", folder.as_str()), ("device", device.as_str())],
         )?;
-        self.connection
+        self.0
+            .connection
             .request_bytes(
                 "dismiss pending folder offer",
                 reqwest::Method::DELETE,
@@ -403,7 +456,7 @@ impl Client {
     }
 
     /// Read one peer's actual persistent ignored-folder configuration.
-    pub async fn ignored_folders(&self, device: &DeviceId) -> Result<Vec<IgnoredFolder>> {
+    pub async fn ignored_folders(self, device: &DeviceId) -> Result<Vec<IgnoredFolder>> {
         #[derive(Deserialize)]
         struct Index {
             devices: Vec<Peer>,
@@ -416,6 +469,7 @@ impl Client {
             folders: Vec<IgnoredFolder>,
         }
         let index: Index = self
+            .0
             .connection
             .get_json("read ignored folders", "rest/config")
             .await?;
@@ -430,15 +484,15 @@ impl Client {
     /// Persistently ignore this peer's currently observed folder offer.
     /// Its actual label/time are retained; unrelated ignored entries are preserved.
     /// Configuration and pending readback are separate observations, not a transfer receipt.
-    pub async fn ignore_folder_offer(
-        &self,
+    pub async fn ignore_offer(
+        self,
         folder: &FolderId,
         device: &DeviceId,
     ) -> Result<IgnoredFolderUpdate> {
-        self.require_remote_device(device)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        let records = self.require_folder_offer(folder, device).await?;
+        self.0.require_remote_device(device)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        let records = self.0.require_folder_offer(folder, device).await?;
         let offer = &records[folder].offered_by[device];
         let mut ignored = self.ignored_folders(device).await?;
         if !ignored.iter().any(|v| v.id == *folder) {
@@ -449,25 +503,25 @@ impl Client {
                 extra: BTreeMap::new(),
             });
         }
-        self.write_ignored_folders(folder, device, &ignored).await
+        self.0.write_ignored_folders(folder, device, &ignored).await
     }
 
     /// Remove this exact peer's persistent folder ignore, preserving other entries.
     /// A subsequent remote announcement is required before an offer can reappear.
-    pub async fn unignore_folder(
-        &self,
+    pub async fn unignore(
+        self,
         folder: &FolderId,
         device: &DeviceId,
     ) -> Result<IgnoredFolderUpdate> {
-        self.require_remote_device(device)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
+        self.0.require_remote_device(device)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
         let mut ignored = self.ignored_folders(device).await?;
         if !ignored.iter().any(|v| v.id == *folder) {
             return Err(Error::FolderNotIgnored);
         }
         ignored.retain(|v| v.id != *folder);
-        self.write_ignored_folders(folder, device, &ignored).await
+        self.0.write_ignored_folders(folder, device, &ignored).await
     }
 
     /// Associate an existing local folder with an existing remote device.
@@ -475,36 +529,36 @@ impl Client {
     /// This adds no sharing key or implicit trust, changes no role, and preserves
     /// existing per-peer fields. Join a caller-chosen validated key separately;
     /// a remote offer's ID alone is not authority to grant access to a group.
-    pub async fn share_folder_with(
-        &self,
+    pub async fn share_with(
+        self,
         folder: &FolderId,
         device: &DeviceId,
     ) -> Result<FolderPeerUpdate> {
-        self.change_folder_peer(folder, device, true).await
+        self.0.change_folder_peer(folder, device, true).await
     }
 
     /// Remove only this folder-to-peer association. Keep both registrations/files.
     /// Actual disconnect or transfer cessation requires independent observation.
-    pub async fn unshare_folder_from(
-        &self,
+    pub async fn unshare_from(
+        self,
         folder: &FolderId,
         device: &DeviceId,
     ) -> Result<FolderPeerUpdate> {
-        self.change_folder_peer(folder, device, false).await
+        self.0.change_folder_peer(folder, device, false).await
     }
 
     /// Read whether this exact folder association has an encryption password.
     ///
     /// An omitted native field remains absent. The password is used only to
     /// compute its presence and is never included in the returned value.
-    pub async fn folder_peer_encryption_password_is_set(
-        &self,
+    pub async fn peer_encryption_password_is_set(
+        self,
         folder: &FolderId,
         device: &DeviceId,
     ) -> Result<Option<bool>> {
-        self.require_remote_device(device)?;
-        self.system_status().await?;
-        let peers = folder_peers(&self.folder(folder).await?)?;
+        self.0.require_remote_device(device)?;
+        self.0.system_status().await?;
+        let peers = folder_peers(&self.get(folder).await?)?;
         let peer = &peers[folder_peer_index(&peers, device)?];
         Ok(folder_peer_password(peer)?.map(|value| !value.is_empty()))
     }
@@ -522,28 +576,29 @@ impl Client {
     /// reports the native readback. Successful transfer and recovery require
     /// independent verification. After an uncertain outcome, read current
     /// configuration before considering another write.
-    pub async fn set_folder_peer_encryption_password(
-        &self,
+    pub async fn set_peer_encryption_password(
+        self,
         folder: &FolderId,
         device: &DeviceId,
         password: Option<&str>,
     ) -> Result<FolderPeerEncryptionUpdate> {
-        self.require_remote_device(device)?;
+        self.0.require_remote_device(device)?;
         let requested = password.unwrap_or_default();
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.device(device).await?;
-        let mut peers = folder_peers(&self.folder(folder).await?)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.0.devices().get(device).await?;
+        let mut peers = folder_peers(&self.get(folder).await?)?;
         let index = folder_peer_index(&peers, device)?;
         peers[index].extra.insert(
             "encryptionPassword".to_owned(),
             Value::String(requested.to_owned()),
         );
-        self.write_folder_peers(folder, &peers, "set folder peer encryption password")
+        self.0
+            .write_folder_peers(folder, &peers, "set folder peer encryption password")
             .await?;
 
         let observed = async {
-            let peers = folder_peers(&self.folder(folder).await?)?;
+            let peers = folder_peers(&self.get(folder).await?)?;
             let actual = folder_peer_password(&peers[folder_peer_index(&peers, device)?])?;
             Ok(FolderPeerEncryptionUpdate {
                 password_is_set: actual.map(|value| !value.is_empty()),
@@ -554,103 +609,51 @@ impl Client {
             .await
             .map_err(|error| uncertain("read back folder peer encryption password", error))
     }
+}
 
-    async fn require_folder_offer(
-        &self,
-        folder: &FolderId,
-        device: &DeviceId,
-    ) -> Result<BTreeMap<FolderId, PendingFolderOffers>> {
-        let records = self.pending_folders(Some(device)).await?;
-        if !has_offer(&records, folder, device) {
+impl crate::devices::DevicesClient<'_> {
+    /// Read pending device records. An empty object is distinct from an API error.
+    /// Nonempty VerySync records and their dismissal need separate native evidence.
+    pub async fn pending_devices(self) -> Result<BTreeMap<DeviceId, PendingDeviceInfo>> {
+        self.0
+            .connection
+            .get_json("read pending devices", "rest/cluster/pending/devices")
+            .await
+    }
+
+    /// Dismiss one existing device record. This does not persist an ignore rule.
+    /// No mutation is retried; a new remote attempt may create another record.
+    pub async fn dismiss_pending(self, device: &DeviceId) -> Result<PendingDismissal> {
+        self.0.require_remote_device(device)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        if !self.pending_devices().await?.contains_key(device) {
             return Err(Error::PendingOfferNotFound);
         }
-        Ok(records)
-    }
-    async fn write_ignored_folders(
-        &self,
-        folder: &FolderId,
-        device: &DeviceId,
-        ignored: &[IgnoredFolder],
-    ) -> Result<IgnoredFolderUpdate> {
-        let url = self.device_url(device)?;
-        let body = json!({"ignoredFolders":ignored});
-        self.connection
+        let url = self.0.connection.management_url(
+            "rest/cluster/pending/devices",
+            &[("device", device.as_str())],
+        )?;
+        self.0
+            .connection
             .request_bytes(
-                "change ignored folder",
-                reqwest::Method::PATCH,
+                "dismiss pending device",
+                reqwest::Method::DELETE,
                 url,
-                Some(&body),
+                None,
                 true,
             )
             .await?;
-        let readback = self
-            .ignored_folders(device)
+        let records = self
+            .pending_devices()
             .await
-            .map_err(|e| uncertain("read back ignored folders", e))?;
-        let pending = self
-            .pending_folders(Some(device))
-            .await
-            .map_err(|e| uncertain("read back ignored folder offers", e))?;
-        Ok(IgnoredFolderUpdate {
-            is_ignored: readback.iter().any(|v| v.id == *folder),
-            pending_offer_absent: !has_offer(&pending, folder, device),
+            .map_err(|e| uncertain("read back dismissed device", e))?;
+        Ok(PendingDismissal {
+            record_absent: !records.contains_key(device),
         })
-    }
-    async fn change_folder_peer(
-        &self,
-        folder: &FolderId,
-        device: &DeviceId,
-        present: bool,
-    ) -> Result<FolderPeerUpdate> {
-        self.require_remote_device(device)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.device(device).await?;
-        let previous = self.folder(folder).await?;
-        let mut peers = folder_peers(&previous)?;
-        if present {
-            if !peers.iter().any(|v| v.device_id == *device) {
-                peers.push(FolderPeer {
-                    device_id: device.clone(),
-                    extra: BTreeMap::new(),
-                });
-            }
-        } else {
-            peers.retain(|v| v.device_id != *device);
-        }
-        self.write_folder_peers(folder, &peers, "change folder peer association")
-            .await?;
-        let configuration = self
-            .folder(folder)
-            .await
-            .map_err(|e| uncertain("read back folder peer association", e))?;
-        let observed = folder_peers(&configuration)
-            .map_err(|e| uncertain("decode changed folder peer association", e))?;
-        Ok(FolderPeerUpdate {
-            association_present: observed.iter().any(|v| v.device_id == *device),
-            configuration,
-        })
-    }
-
-    async fn write_folder_peers(
-        &self,
-        folder: &FolderId,
-        peers: &[FolderPeer],
-        operation: &'static str,
-    ) -> Result<()> {
-        let url = self.connection.folder_url(folder)?;
-        self.connection
-            .request_bytes(
-                operation,
-                reqwest::Method::PATCH,
-                url,
-                Some(&json!({"devices":peers})),
-                true,
-            )
-            .await
-            .map(|_| ())
     }
 }
+
 fn has_offer(
     records: &BTreeMap<FolderId, PendingFolderOffers>,
     folder: &FolderId,

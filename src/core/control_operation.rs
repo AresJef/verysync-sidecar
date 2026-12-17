@@ -83,6 +83,7 @@ pub struct ControlOperationEvent {
 /// management endpoint and matching device identity and engine version.
 ///
 /// A reopened receipt cannot be converted into this type.
+#[must_use]
 pub struct PreparedControlOperation {
     pub(crate) endpoint: ManagementEndpoint,
     pub(crate) receipt: ControlOperationReceipt,
@@ -151,6 +152,7 @@ impl<T> ControlOperationResult<T> {
 /// observation. Store it privately. It carries no management credentials,
 /// trusted endpoint, process handle or permission to send a write.
 #[derive(Clone)]
+#[must_use]
 pub struct ControlOperationReceipt(ReceiptData);
 
 #[derive(Clone, Deserialize, Serialize)]

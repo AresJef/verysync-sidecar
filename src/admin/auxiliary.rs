@@ -243,6 +243,7 @@ impl fmt::Debug for TargetIpLocation {
 /// A native usage-report snapshot collected on explicit request. Collection is
 /// separate from enabling or sending usage reports. All values are private.
 #[derive(Clone, Deserialize)]
+#[must_use]
 pub struct NativeUsageReport {
     /// Native program version, including its prefix.
     pub version: String,
@@ -403,6 +404,7 @@ pub enum NativeFolderOpenLocation {
 /// ignores opener launch errors and can silently ignore nonlocal requests.
 /// This receipt never proves a desktop window opened or a process succeeded.
 #[derive(Clone)]
+#[must_use]
 pub struct NativeFolderOpenReceipt {
     /// Exact registration selected for the request, omitted from Debug.
     pub folder: crate::FolderId,

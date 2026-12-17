@@ -1,5 +1,5 @@
 //! One explicit native tunnel probe without discovery, retries or license changes.
-use super::{mutation_error, Client, ConnectOptions};
+use super::{mutation_error, ConnectOptions};
 use crate::{
     ApiKey, DeviceId, DeviceTunnelProbe, Error, ManagementEndpoint, ResponseDiagnostic, Result,
 };
@@ -31,19 +31,19 @@ impl ConnectOptions {
     }
 }
 
-impl Client {
+impl crate::network::NetworkClient<'_> {
     /// Probe one exact configured remote peer using the native tunnel handler.
     /// This GET can initiate peer traffic, so it serializes with mutations and
     /// checks the local identity first. It does not resume devices, open a GUI
     /// session, select a gateway or alter authorization. Negative native results
     /// are returned as data. No probe is retried or HTTP redirect followed.
-    pub async fn probe_device_tunnel(&self, peer: &DeviceId) -> Result<DeviceTunnelProbe> {
+    pub async fn probe_device_tunnel(self, peer: &DeviceId) -> Result<DeviceTunnelProbe> {
         const OPERATION: &str = "probe native device tunnel";
-        self.require_remote_device(peer)?;
-        let _guard = self.connection.mutation_lock.lock().await;
-        self.system_status().await?;
-        self.device(peer).await?;
-        let mut url = self.connection.management_url("rest/tunnel/test/", &[])?;
+        self.0.require_remote_device(peer)?;
+        let _guard = self.0.connection.mutation_lock.lock().await;
+        self.0.system_status().await?;
+        self.0.devices().get(peer).await?;
+        let mut url = self.0.connection.management_url("rest/tunnel/test/", &[])?;
         // The fixed native handler redirects the unsuffixed form. Build the
         // canonical route explicitly rather than following credential redirects.
         url.path_segments_mut()
@@ -54,6 +54,7 @@ impl Client {
             .push(peer.as_str())
             .push("");
         let (status, bytes) = self
+            .0
             .connection
             .request_bytes(OPERATION, reqwest::Method::GET, url, None, true)
             .await?;

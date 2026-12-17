@@ -187,6 +187,7 @@ impl std::fmt::Debug for FolderPeerChange<'_> {
 /// Original association reply and a credential-free readback.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct FolderPeerWorkflowReport {
     /// Dispatch and reply facts for the optional PATCH.
     pub write: crate::ManagementWriteEvidence,
@@ -306,15 +307,6 @@ pub enum FolderIntroductionObservationError {
     },
 }
 
-impl FolderIntroductionObservationError {
-    pub(crate) fn into_legacy_error(self) -> crate::Error {
-        match self {
-            Self::Changed { .. } => crate::Error::ConfigurationChanged,
-            Self::ReadFailed { source, .. } => source,
-        }
-    }
-}
-
 impl std::fmt::Display for FolderIntroductionObservationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -349,6 +341,7 @@ impl std::error::Error for FolderIntroductionObservationError {
 /// The current status of a selected peer and folder at one receiving instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[must_use]
 pub struct FolderIntroductionReport {
     /// Whether the chosen introducer is currently trusted.
     pub introducer_trusted: Option<bool>,
