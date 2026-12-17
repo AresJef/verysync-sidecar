@@ -142,3 +142,6 @@ async fn compiled_examples_query_control_and_keep_synthetic_files() -> TestResul
     }
     Ok(())
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;

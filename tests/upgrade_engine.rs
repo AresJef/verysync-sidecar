@@ -1,11 +1,11 @@
 //! Real different-version transitions, not same-version reinstall evidence.
-#[path = "common/full_index_upgrade_cases.rs"]
+#[path = "upgrade_engine/full_index_upgrade_cases.rs"]
 mod full_index_upgrade_cases;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
 #[path = "common/preferences.rs"]
 pub mod preferences;
-#[path = "common/state_copy_retention_native.rs"]
+#[path = "upgrade_engine/state_copy_retention_native.rs"]
 mod state_copy_retention_native;
 #[path = "common/upgrade_receipt_native.rs"]
 mod upgrade_receipt_native;
@@ -273,12 +273,7 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
         matches!(core.client().upgrades().query_provider_once(std::time::Duration::from_secs(30)).await.and_then(|report| report.result),
         Err(Error::Http { response }) if response.status() == 501)
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let mut core =
         ManagedInstance::start(settings.upgrade_checks(ManagedUpgradeChecks::Manual)).await?;
@@ -336,12 +331,7 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
         let client = match connected {
             Ok(client) => client,
             Err(error) => {
-                let exit = core
-                    .shutdown(verysync_sidecar::OperationOptions::new(
-                        Duration::from_secs(10),
-                    ))
-                    .await?
-                    .original?;
+                let exit = crate::lifecycle::shutdown(&mut core).await?;
                 assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
                 eprintln!("fixed old-version Local-API admission rejected: {error:?}");
                 return Err(error.into());
@@ -483,12 +473,7 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
                     std::fs::read(data.join("retained.bin"))?,
                     b"native upgrade retained bytes"
                 );
-                let exit = core
-                    .shutdown(verysync_sidecar::OperationOptions::new(
-                        Duration::from_secs(10),
-                    ))
-                    .await?
-                    .original?;
+                let exit = crate::lifecycle::shutdown(&mut core).await?;
                 assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
                 std::fs::remove_dir_all(&root).inspect_err(|e| {
                     report_cli_io_failure("kernel-remove-fixture-after-normal-exit", &root, e)
@@ -645,12 +630,7 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
         std::fs::read(data.join("retained.bin"))?,
         b"native upgrade retained bytes"
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     result?;
     std::fs::remove_dir_all(&root).inspect_err(|e| {
@@ -715,12 +695,7 @@ async fn offline_backup_restore_preserves_old_index_and_rejects_corruption() -> 
         .await
         .is_err());
     assert!(!active.exists());
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert!(core
         .backup_state(StateBackupOptions::new(root.join("too-small"))?.max_total_bytes(1)?)
@@ -745,13 +720,7 @@ async fn offline_backup_restore_preserves_old_index_and_rejects_corruption() -> 
         Duration::from_secs(10),
     )
     .await?;
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     core.client()
         .folders()
         .update(&id, &FolderPatch::default().label("after snapshot"))
@@ -770,12 +739,7 @@ async fn offline_backup_restore_preserves_old_index_and_rejects_corruption() -> 
         }
     })
     .await??;
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let restored = backup
         .restore_to(root.join("restored"), Duration::from_secs(30))
@@ -824,12 +788,7 @@ async fn offline_backup_restore_preserves_old_index_and_rejects_corruption() -> 
         std::fs::read(data.join("later.bin"))?,
         b"later data remains outside the state snapshot"
     );
-    let exit = restored_core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut restored_core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::write(
         backup.directory().join("data").join("cert.pem"),
@@ -923,12 +882,7 @@ async fn failed_program_selection_stays_selected_until_explicit_reselection() ->
         .expect("authenticated restart");
     assert!(transition.previous_exit.tree_stopped && !transition.previous_exit.forced);
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -1144,12 +1098,7 @@ async fn actual_2331_to_baseline_switch_preserves_index_identity_and_credentials
         }
     })
     .await??;
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let restored = saved_old
         .restore_to(root.join("rollback"), Duration::from_secs(30))
@@ -1194,12 +1143,7 @@ async fn actual_2331_to_baseline_switch_preserves_index_identity_and_credentials
     for (name, bytes) in samples {
         assert_eq!(std::fs::read(data.join(name))?, bytes);
     }
-    let exit = old_again
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut old_again).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -1258,12 +1202,7 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
             .await
             .and_then(|report| report.result)
             .is_err());
-        let exit = core
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(&mut core).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
         let check = if detailed {
             let attempt = core
@@ -1313,19 +1252,8 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
             );
         }
         assert_eq!(Sha256::digest(std::fs::read(&program)?).as_slice(), old_sha);
-        core.restart(
-            None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-        )
-        .await?
-        .transition
-        .expect("restart must reach authenticated readiness");
-        let exit = core
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        crate::lifecycle::restart(&mut core).await?;
+        let exit = crate::lifecycle::shutdown(&mut core).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
         let unchanged_config = std::fs::read(base.state_directory().join("setting.dat"))?;
         let command = if provider {
@@ -1390,21 +1318,10 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
                 std::fs::read(base.state_directory().join("setting.dat"))?,
                 unchanged_config
             );
-            core.restart(
-                None,
-                verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-            )
-            .await?
-            .transition
-            .expect("restart must reach authenticated readiness");
+            crate::lifecycle::restart(&mut core).await?;
             assert_eq!(core.program_info().version, "v2.33.1");
             assert_eq!(core.client().system_status().await?.device_id, identity);
-            let exit = core
-                .shutdown(verysync_sidecar::OperationOptions::new(
-                    Duration::from_secs(10),
-                ))
-                .await?
-                .original?;
+            let exit = crate::lifecycle::shutdown(&mut core).await?;
             assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
             std::fs::remove_dir_all(root)?;
             println!(
@@ -1445,12 +1362,7 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
         .expect("authenticated restart");
         assert_eq!(core.program_info().version, "v2.33.2");
         assert_eq!(core.client().system_status().await?.device_id, identity);
-        let exit = core
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(&mut core).await?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
         std::fs::remove_dir_all(&root).inspect_err(|e| {
             report_cli_io_failure("remove-fixture-after-upgraded-normal-exit", &root, e)
@@ -1510,12 +1422,7 @@ async fn cancelled_copies_release_real_leases_and_never_admit_partial_state() ->
     let settings = options(&root.join("c"))?;
     let mut core = ManagedInstance::start(settings.clone()).await?;
     let identity = core.client().system_status().await?.device_id;
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let name = "bounded-cancellation-sample.bin";
     let bytes = 128 * 1024 * 1024;
@@ -1538,20 +1445,9 @@ async fn cancelled_copies_release_real_leases_and_never_admit_partial_state() ->
             .await
             .is_err()
     );
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let backup = core
         .backup_state(StateBackupOptions::new(root.join("complete"))?)
@@ -1598,16 +1494,9 @@ async fn cancelled_copies_release_real_leases_and_never_admit_partial_state() ->
 async fn exact_program_pids(program: &std::path::Path) -> TestResult<Vec<u32>> {
     let program = program.to_owned();
     tokio::task::spawn_blocking(move || {
-        #[cfg(windows)]
-        let python = "python";
-        #[cfg(unix)]
-        let python = "python3";
+        let python = crate::test_scripts::python();
         let output = std::process::Command::new(python)
-            .arg(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("scripts")
-                    .join("prepare-test-engine.py"),
-            )
+            .arg(crate::test_scripts::directory().join("prepare-test-engine.py"))
             .arg("list-owned-processes")
             .env("VERYSYNC_TEST_BINARY", program)
             .output()?;
@@ -1652,12 +1541,7 @@ async fn cancelled_new_version_start_retains_selection_and_releases_exact_tree()
     let mut core = ManagedInstance::start(settings).await?;
     let identity = core.client().system_status().await?.device_id;
     let old_info = core.program_info().clone();
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_file(base.state_directory().join(".verysync-sidecar-core.log"))?;
     let blocker = std::net::TcpListener::bind(address)?;
@@ -1706,12 +1590,7 @@ async fn cancelled_new_version_start_retains_selection_and_releases_exact_tree()
     assert_eq!(core.program_info().version, "v2.33.2");
     assert_eq!(core.client().system_status().await?.device_id, identity);
     assert_eq!(Sha256::digest(std::fs::read(&next)?).as_slice(), next_sha);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert!(exact_program_pids(&next).await?.is_empty());
     std::fs::remove_dir_all(root)?;
@@ -1771,12 +1650,7 @@ async fn cancelled_cli_download_stops_exact_helper_without_program_or_state_repl
     .version_policy(VersionPolicy::AllowUnverified);
     let mut core = ManagedInstance::start(settings).await?;
     let identity = core.client().system_status().await?.device_id;
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let config = std::fs::read(base.state_directory().join("setting.dat")).inspect_err(|e| {
         eprintln!(
@@ -1863,21 +1737,10 @@ async fn cancelled_cli_download_stops_exact_helper_without_program_or_state_repl
         ))?,
         config
     );
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(core.program_info().version, "v2.33.1");
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root).inspect_err(|e| {
         eprintln!(
@@ -2007,12 +1870,7 @@ async fn cancelled_streamed_upload_ends_actual_partial_request_without_program_r
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
     assert_eq!(core.client().version().await?.version, "v2.33.1");
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -2080,3 +1938,9 @@ fn report_upgrade_diagnostic(stage: &str, bytes: &[u8]) {
         })
     );
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

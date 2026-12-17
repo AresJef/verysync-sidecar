@@ -58,12 +58,7 @@ fn endpoints(a: &Path, b: &Path) -> Result<(StorageEndpoint, StorageEndpoint)> {
 }
 async fn shut(mut core: ManagedInstance, identity: &DeviceId) -> TestResult {
     assert_eq!(&core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     Ok(())
 }
@@ -462,3 +457,6 @@ async fn public_two_way_larger_chooses_actual_larger_bytes() -> TestResult {
 async fn public_two_way_manual_resolution_changes_only_preview_until_explicit_run() -> TestResult {
     conflict(LocalSyncConflictPolicy::Manual).await
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

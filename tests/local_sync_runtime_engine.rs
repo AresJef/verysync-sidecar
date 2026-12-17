@@ -1,5 +1,5 @@
 //! Real in-flight controls, native Local Sync events, cancellation and restart.
-#[path = "common/backend_outage_cases.rs"]
+#[path = "local_sync_runtime_engine/backend_outage_cases.rs"]
 mod backend_outage_cases;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
@@ -417,13 +417,7 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
         matches!(resumed_stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g))) if g.reason==EventGapReason::ResumedContinuityUnverified)
     );
     assert!(cursor.engine_started_at.is_some());
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     let gap = tokio::time::timeout(Duration::from_secs(3), resumed_stream.next())
         .await?
         .ok_or("resumed stream ended")??;
@@ -453,12 +447,7 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
             "stop_ack_complete": stopped.write.response_complete,
         })
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     peer.stop()?;
     std::fs::remove_dir_all(root)?;
@@ -596,13 +585,7 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         .await?;
     // Establish actual persisted registration before intentionally interrupting
     // a later run. An in-memory create/readback is not an fsync receipt.
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(
         core.client().local_sync().job(&job.job_id).await?.job_id,
         job.job_id
@@ -880,12 +863,7 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         matches!(core.client().local_sync().run_results(&job.job_id, &receipt.id, 0, 100).await, Err(Error::Http{response}) if response.status()==409)
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     recovered_peer.stop()?;
     println!(
@@ -895,3 +873,9 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

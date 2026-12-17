@@ -758,13 +758,9 @@ mod fixture_unit_tests {
 
     #[cfg(unix)]
     fn exact_program_inventory() -> super::TestResult<Vec<u32>> {
-        let python = std::env::var_os("VERYSYNC_TEST_PYTHON").unwrap_or_else(|| "python3".into());
+        let python = crate::test_scripts::python();
         let output = std::process::Command::new(python)
-            .arg(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("scripts")
-                    .join("prepare-test-engine.py"),
-            )
+            .arg(crate::test_scripts::directory().join("prepare-test-engine.py"))
             .arg("list-owned-processes")
             .output()?;
         if !output.status.success() {

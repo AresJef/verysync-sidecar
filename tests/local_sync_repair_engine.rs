@@ -230,22 +230,11 @@ async fn public_marker_rebuild_and_baseline_recovery_restore_real_safety_guards_
     original_files(&a, &b)?;
     let clean = analyze(&core, &job.job_id).await?;
     assert_eq!(clean.count, 0);
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(analyze(&core, &job.job_id).await?.count, 0);
     original_files(&a, &b)?;
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     println!(
         "public Local Sync recovery evidence: {}",
@@ -254,3 +243,6 @@ async fn public_marker_rebuild_and_baseline_recovery_restore_real_safety_guards_
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

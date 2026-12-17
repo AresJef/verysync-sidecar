@@ -320,12 +320,7 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
         b"old endpoint must remain"
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     peer.stop()?;
     println!(
@@ -335,3 +330,9 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

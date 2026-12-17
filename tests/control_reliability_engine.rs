@@ -4,9 +4,9 @@
 #[path = "common/control_fault_origin.rs"]
 mod control_fault_origin;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[path = "common/control_loopback_capture.rs"]
+#[path = "control_reliability_engine/control_loopback_capture.rs"]
 mod control_loopback_capture;
-#[path = "common/control_native_request_log.rs"]
+#[path = "control_reliability_engine/control_native_request_log.rs"]
 mod control_native_request_log;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
@@ -1371,3 +1371,6 @@ async fn native_shutdown_once_observes_late_exit_or_expiry_of_the_same_generatio
     }
     Ok(())
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;

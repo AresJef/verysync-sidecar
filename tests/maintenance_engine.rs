@@ -122,12 +122,7 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
     ));
     assert_eq!(core.client().system_status().await?.device_id, id);
     core.client().folders().set_paused(&folder.id, true).await?;
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert!(matches!(
         core.run_database_command(DatabaseCommand::ResetAll, Duration::ZERO)
@@ -228,21 +223,10 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
         Sha256::digest(std::fs::read(path.join("sample.txt"))?),
         Sha256::digest(bytes)
     );
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(core.client().instance().device_id, id);
     assert!(core.client().folders().get(&folder.id).await?.paused);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     eprintln!(
         "public stopped database command evidence: {}",
@@ -448,24 +432,13 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
             .await?
             .body_bytes(),
     )?;
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let original_a = counts_oracle(&core, &folders[0].id).await?;
     let original_b = counts_oracle(&core, &folders[1].id).await?;
     assert_indexed(&original_a, samples[0].len())?;
     assert_indexed(&original_b, samples[1].len())?;
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     let scope = IndexResetScope::Folder(folders[0].id.clone());
     let ack = core.client().admin().request_index_reset(&scope).await?;
     assert_eq!(ack.scope, scope);
@@ -481,13 +454,7 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
     let retained = counts_oracle(&core, &folders[1].id).await?;
     assert_indexed(&retained, samples[1].len())?;
     assert_eq!(oracle_table(&retained)?, oracle_table(&original_b)?);
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     let after: serde_json::Value = serde_json::from_slice(
         core.client()
             .raw_request(&config_request)
@@ -510,13 +477,7 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
     for folder in &folders {
         assert_index_absent(&counts_oracle(&core, &folder.id).await?)?;
     }
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     let after: serde_json::Value = serde_json::from_slice(
         core.client()
             .raw_request(&config_request)
@@ -541,12 +502,7 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
         assert_eq!(&actual, bytes);
         assert_eq!(Sha256::digest(actual), Sha256::digest(bytes));
     }
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     eprintln!(
         "public index reset evidence: {}",
@@ -709,12 +665,7 @@ async fn public_profiles_metrics_and_clone_serialization_preserve_the_owned_core
     let unauthenticated = builder.build()?.get(url).send().await?;
     assert!(matches!(unauthenticated.status().as_u16(), 401 | 403));
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     eprintln!(
         "public core profile and metrics evidence: {}",
@@ -887,12 +838,7 @@ async fn public_core_errors_logs_levels_and_owned_diagnostics() -> TestResult {
     }
     assert!(diagnostics.database_size > 0);
     assert!(!format!("{diagnostics:?}").contains(root.to_str().ok_or("UTF-8 test root")?));
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     eprintln!(
         "public core maintenance evidence: {}",
@@ -934,12 +880,7 @@ async fn actual_stopped_native_storage_paths_preserve_owned_state_and_identity()
         Err(Error::ManagedFailure { .. })
     ));
     assert_eq!(core.client().system_status().await?.device_id, id);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let state = core.state_directory().to_owned();
     let protected = [
@@ -1010,12 +951,7 @@ async fn actual_stopped_native_storage_paths_preserve_owned_state_and_identity()
     .transition
     .expect("restart must reach authenticated readiness");
     assert_eq!(core.client().instance().device_id, id);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert_eq!(std::fs::read(&sentinel)?, sample);
     std::fs::remove_dir_all(&root)?;
@@ -1067,12 +1003,7 @@ async fn actual_native_completion_instructions_keep_private_text_and_owned_profi
         .await,
         Err(verysync_sidecar::Error::ManagedFailure { .. })
     ));
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let protected = [
         "setting.dat",
@@ -1165,12 +1096,7 @@ async fn actual_native_completion_instructions_keep_private_text_and_owned_profi
     .transition
     .expect("restart must reach authenticated readiness");
     assert_eq!(core.client().instance().device_id, id);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert_eq!(std::fs::read(&sentinel)?, bytes);
     std::fs::remove_dir_all(&root)?;
@@ -1178,3 +1104,6 @@ async fn actual_native_completion_instructions_keep_private_text_and_owned_profi
     eprintln!("native completion evidence: {{\"instruction_text_receipts\":{instruction_receipts},\"native_unsupported_shell_receipts\":{unsupported_shell_receipts},\"unicode_and_space_program_path_preserved\":true,\"no_sdk_shell_evaluation\":true,\"synthetic_shell_configuration_retained\":true,\"private_state_and_identity_bytes_retained\":true,\"same_identity_after_explicit_restart\":true,\"both_normal_owned_tree_exits\":true}}");
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

@@ -37,13 +37,13 @@ impl ManagementService {
     fn start_fixture(root: &Path, backend_port: u16, native_ca: Option<&str>) -> TestResult<Self> {
         std::fs::create_dir(root)?;
         privacy::protect_directory(root)?;
-        let python = std::env::var_os("VERYSYNC_STORAGE_TEST_PYTHON")
+        let python = crate::test_scripts::service_python("VERYSYNC_STORAGE_TEST_PYTHON")
             .ok_or("explicit private management test Python required")?;
         let mut random = [0; 24];
         getrandom::fill(&mut random).map_err(|_| "management fixture entropy failed")?;
         let password: String = random.iter().map(|v| format!("{v:02x}")).collect();
         let child = Command::new(python)
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/management-test-service.py"))
+            .arg(crate::test_scripts::directory().join("management-test-service.py"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(std::fs::File::create(

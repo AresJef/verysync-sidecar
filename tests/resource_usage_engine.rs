@@ -159,12 +159,7 @@ async fn explicit_native_resource_workload() -> TestResult {
     }
     assert_eq!(core.client().system_status().await?.device_id, identity);
     assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     event(
         &mut journal,
@@ -174,3 +169,6 @@ async fn explicit_native_resource_workload() -> TestResult {
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

@@ -1,5 +1,5 @@
 //! Native logical-node relay evidence; this is not a WAN bandwidth benchmark.
-#[path = "common/introducer_cases.rs"]
+#[path = "p2p_three_nodes/introducer_cases.rs"]
 mod introducer_cases;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
@@ -7,7 +7,7 @@ mod managed_fixture;
 pub mod preferences;
 #[path = "common/private_redial.rs"]
 mod private_redial;
-#[path = "common/three_node_diagnostic.rs"]
+#[path = "p2p_three_nodes/three_node_diagnostic.rs"]
 mod three_node_diagnostic;
 use managed_fixture::{options, TestResult};
 use serde_json::json;
@@ -296,7 +296,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
         assert_eq!(summary.dispatch, OperationDispatch::NotApplicable);
         assert_eq!(summary.observation, OperationObservation::CurrentState);
         assert_eq!(summary.next_step, OperationNextStep::ObserveOriginal);
-        println!("sdk31 31 partial: {}", summary.next_step);
+        println!("workflow partial: {}", summary.next_step);
     }
     assert!(first_only.recipients[&b_id]
         .files
@@ -417,7 +417,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
         verysync_sidecar::operation::OperationNextStep::Done
     );
     println!(
-        "sdk31 66 all named receivers: {}",
+        "workflow all named receivers: {}",
         matched.operation_summary().next_step
     );
     assert!(complete
@@ -459,12 +459,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
         .iter()
         .all(|item| item.source == DeliveryEvidenceSource::CallerWitness));
     for core in [&mut c, &mut b, &mut a] {
-        let exit = core
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(core).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     println!(
@@ -718,12 +713,7 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
         ("retained-readonly-normal-exit", &mut b),
     ] {
         phase.set(stage);
-        let exit = core
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(core).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     println!(
@@ -756,3 +746,6 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     );
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

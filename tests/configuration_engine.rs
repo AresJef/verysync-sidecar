@@ -1,33 +1,33 @@
 //! Actual default inheritance, independent runtime state and persisted configuration.
 #[cfg(target_os = "linux")]
-#[path = "common/copy_range_cases.rs"]
+#[path = "configuration_engine/copy_range_cases.rs"]
 mod copy_range_cases;
-#[path = "common/default_ignore_cases.rs"]
+#[path = "configuration_engine/default_ignore_cases.rs"]
 mod default_ignore_cases;
-#[path = "common/default_versioning_cases.rs"]
+#[path = "configuration_engine/default_versioning_cases.rs"]
 mod default_versioning_cases;
-#[path = "common/device_options_cases.rs"]
+#[path = "configuration_engine/device_options_cases.rs"]
 mod device_options_cases;
-#[path = "common/encrypted_folder_cases.rs"]
+#[path = "configuration_engine/encrypted_folder_cases.rs"]
 mod encrypted_folder_cases;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "common/extended_attribute_cases.rs"]
+#[path = "configuration_engine/extended_attribute_cases.rs"]
 mod extended_attribute_cases;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "common/file_permission_cases.rs"]
+#[path = "configuration_engine/file_permission_cases.rs"]
 mod file_permission_cases;
-#[path = "common/folder_options_cases.rs"]
+#[path = "configuration_engine/folder_options_cases.rs"]
 mod folder_options_cases;
-#[path = "common/folder_policy_cases.rs"]
+#[path = "configuration_engine/folder_policy_cases.rs"]
 mod folder_policy_cases;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
 #[cfg(target_os = "linux")]
-#[path = "common/ownership_cases.rs"]
+#[path = "configuration_engine/ownership_cases.rs"]
 mod ownership_cases;
 #[path = "common/preferences.rs"]
 pub mod preferences;
-#[path = "common/process_priority.rs"]
+#[path = "configuration_engine/process_priority.rs"]
 mod process_priority;
 use managed_fixture::{options, TestResult};
 use std::time::Duration;
@@ -160,13 +160,7 @@ async fn native_whole_section_gui_migration_changes_credentials_and_adopts_expli
             "GUI replacement changed an unrelated section"
         );
     }
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let persisted = core.client().admin().gui_listener().await?;
     assert_eq!(
@@ -177,12 +171,7 @@ async fn native_whole_section_gui_migration_changes_credentials_and_adopts_expli
         std::fs::read(root.join("caller-sentinel"))?,
         b"GUI migration caller data"
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!("native_full_gui_migration=true write_acknowledged={acknowledged} explicit_endpoint_and_key_adoption=true old_key_rejected_at_new_endpoint=true real_new_password_login=true stored_password_not_plaintext=true unrelated_sections_retained=true normal_restart_same_identity_and_endpoint=true caller_bytes_retained=true normal_owned_tree_exit=true");
     Ok(())
@@ -276,13 +265,7 @@ async fn native_whole_section_replacements_preserve_credentials_other_sections_a
         );
         assert_eq!(core.client().system_status().await?.device_id, identity);
     }
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert!(
         core.client()
             .admin()
@@ -296,12 +279,7 @@ async fn native_whole_section_replacements_preserve_credentials_other_sections_a
         std::fs::read(data.join("sentinel"))?,
         b"whole section caller bytes"
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!("native_whole_section_put=2 existing_gui_credentials_and_unknown_values_preserved=true other_sections_and_files_preserved=true normal_restart_persistence=true same_identity=true normal_owned_tree_exit=true");
     Ok(())
@@ -377,12 +355,7 @@ async fn native_narrow_configuration_reads_preserve_identity_folders_and_state()
         std::fs::read(data.join("sentinel"))?,
         b"narrow queries preserve caller files"
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!("native_narrow_configuration_reads=3 empty_and_populated_folder_collection=true full_config_alias_equal=true ping_pong=true identity_configuration_files_preserved=true normal_owned_exit=true");
     Ok(())
@@ -442,13 +415,7 @@ async fn native_system_preferences_write_real_event_audit_and_preserve_target_se
             "unrelated section changed"
         );
     }
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     let persisted = core.client().admin().system_preferences().await?;
     assert!(
         persisted.event_audit_enabled && persisted.thumbnail_enabled && persisted.proxy_enabled
@@ -522,13 +489,7 @@ async fn native_system_preferences_write_real_event_audit_and_preserve_target_se
         disabled_settings.thumbnail_cache_directory,
         NativePathSelection::Default
     ));
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert!(
         !core
             .client()
@@ -542,12 +503,7 @@ async fn native_system_preferences_write_real_event_audit_and_preserve_target_se
         std::fs::read(&sentinel)?,
         b"unrelated native preference sentinel"
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     drop(listener);
     println!("native_system_preferences_effects=12 proxy_transfer_and_thumbnail_artifact_not_claimed=true");
@@ -623,13 +579,7 @@ async fn native_crash_preferences_preserve_fixed_usage_fields_and_survive_restar
             before.usage_post_insecurely
         );
     }
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     let persisted = core.client().admin().diagnostics_options().await?;
     assert!(!persisted.crash_reporting_enabled && persisted.crash_report_url() == url);
     assert!(persisted.usage_identifier() == before.usage_identifier());
@@ -639,12 +589,7 @@ async fn native_crash_preferences_preserve_fixed_usage_fields_and_survive_restar
         full.native_document()["options"]["TOSAccepted"]
             == original.native_document()["options"]["TOSAccepted"]
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     drop(listener);
     println!("native_crash_preferences_effects=10 no_report_upload_requested=true");
@@ -753,13 +698,7 @@ async fn native_general_preferences_preserve_sections_disable_progress_and_chang
             "unrelated native section changed"
         );
     }
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let persisted = core.client().admin().general_options().await?;
     assert_eq!(persisted.progress_update_interval_seconds, -1);
@@ -807,12 +746,7 @@ async fn native_general_preferences_preserve_sections_disable_progress_and_chang
         };
         assert!(priority_after.iter().all(|p| p == expected));
     }
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!("native_general_preferences_effects=18 scoped_original_and_readback=true scoped_exact_11_fields=true repeat_zero_write=true");
     Ok(())
@@ -935,20 +869,9 @@ async fn full_configuration_save_preserves_sections_and_rejects_stale_snapshots(
             .keep_temporaries_hours,
         hours + 2
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(core.client().instance().device_id, identity);
     let persisted = core.client().admin().configuration().await?;
     assert_eq!(
@@ -1092,12 +1015,7 @@ async fn full_configuration_save_preserves_sections_and_rejects_stale_snapshots(
             .await?
             .configuration_absent
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     println!("full_configuration_save_effects=14");
     Ok(())
@@ -1251,20 +1169,9 @@ async fn defaults_are_inherited_only_by_new_objects_and_survive_normal_restart()
         "native_configuration_in_sync_before_restart={}",
         before_restart.config_in_sync
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(core.client().instance().device_id, identity);
     assert_eq!(
         core.client().admin().folder_defaults().await?.label,
@@ -1312,19 +1219,14 @@ async fn defaults_are_inherited_only_by_new_objects_and_survive_normal_restart()
             .configuration_absent
     );
     for owned in [&mut core, &mut peer] {
-        let exit = owned
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(owned).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     println!("configuration_defaults_effects=18");
     Ok(())
 }
 
-#[path = "common/socks5_peer.rs"]
+#[path = "configuration_engine/socks5_peer.rs"]
 mod socks5_peer;
 
 #[tokio::test]
@@ -1444,13 +1346,7 @@ async fn native_socks5_proxy_authentication_transfer_and_explicit_disable_preser
             )
             .await?,
     );
-    a.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut a).await?;
     tokio::time::timeout(Duration::from_secs(10), async {
         while peer.counts().0 == 0 {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1483,13 +1379,7 @@ async fn native_socks5_proxy_authentication_transfer_and_explicit_disable_preser
         .await?;
     crate::preferences::assert_completed(&change);
     assert!(!format!("{change:?}").contains("private%40token"));
-    a.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut a).await?;
     assert_eq!(
         a.client()
             .admin()
@@ -1557,13 +1447,7 @@ async fn native_socks5_proxy_authentication_transfer_and_explicit_disable_preser
     );
     let peer =
         tokio::time::timeout(Duration::from_secs(10), peer.reset_after_sender_exit()).await??;
-    a.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut a).await?;
     // Count from before the new generation starts, through its full reconnect interval.
     tokio::time::sleep(Duration::from_secs(6)).await;
     assert_eq!(peer.accepted(), 0);
@@ -1581,12 +1465,7 @@ async fn native_socks5_proxy_authentication_transfer_and_explicit_disable_preser
     let cleared = a.client().admin().system_preferences().await?;
     assert!(!cleared.proxy_enabled && cleared.proxy_address().is_empty());
     for core in [&mut a, &mut b] {
-        let exit = core
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(core).await?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     }
     peer.close().await?;
@@ -1802,13 +1681,7 @@ async fn native_remote_device_name_policy_uses_global_selection_and_preserves_re
                 )
                 .await?,
         );
-        a.restart(
-            None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-        )
-        .await?
-        .transition
-        .expect("restart must reach authenticated readiness");
+        crate::lifecycle::restart(&mut a).await?;
         assert_eq!(a.client().instance().device_id, aid);
         assert!(
             a.client()
@@ -2003,13 +1876,7 @@ async fn native_home_free_threshold_blocks_index_updates_and_explicit_reset_reco
             .name
             == "later.txt"
     );
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     home_policy_index_ready(core.client(), &folder, 2).await?;
     assert!(
         core.client()
@@ -2034,12 +1901,7 @@ async fn native_home_free_threshold_blocks_index_updates_and_explicit_reset_reco
         std::fs::read(root.join("sentinel"))?,
         b"unrelated disk-policy bytes"
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -2175,13 +2037,7 @@ async fn native_temporary_retention_scans_expire_only_aged_native_inputs_and_sur
         .write(true)
         .open(&restart_old)?
         .set_times(FileTimes::new().set_modified(aged))?;
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     core.client().folders().request_scan(&folder).await?;
     home_policy_index_ready(core.client(), &folder, 1).await?;
     assert!(!restart_old.try_exists()?);
@@ -2198,12 +2054,7 @@ async fn native_temporary_retention_scans_expire_only_aged_native_inputs_and_sur
     for path in [&sentinel, &ordinary, &retained, &outside] {
         assert_eq!(std::fs::read(path)?, bytes);
     }
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -2224,10 +2075,10 @@ async fn native_temporary_retention_scans_expire_only_aged_native_inputs_and_sur
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-#[path = "common/sleep_prevention_cases.rs"]
+#[path = "configuration_engine/sleep_prevention_cases.rs"]
 mod sleep_prevention_cases;
 
-#[path = "common/windows_sleep_observation.rs"]
+#[path = "configuration_engine/windows_sleep_observation.rs"]
 mod windows_sleep_observation;
 
 async fn configuration_policy_listener(core: &ManagedInstance) -> TestResult<std::net::SocketAddr> {
@@ -2260,22 +2111,28 @@ async fn configuration_policy_listener(core: &ManagedInstance) -> TestResult<std
     .map_err(Into::into)
 }
 
-#[path = "common/folder_concurrency_cases.rs"]
+#[path = "configuration_engine/folder_concurrency_cases.rs"]
 mod folder_concurrency_cases;
-#[path = "common/progress_interval_cases.rs"]
+#[path = "configuration_engine/progress_interval_cases.rs"]
 mod progress_interval_cases;
 
-#[path = "common/dial_concurrency_cases.rs"]
+#[path = "configuration_engine/dial_concurrency_cases.rs"]
 mod dial_concurrency_cases;
 
-#[path = "common/incoming_request_budget_cases.rs"]
+#[path = "configuration_engine/incoming_request_budget_cases.rs"]
 mod incoming_request_budget_cases;
 
-#[path = "common/general_integer_domain_cases.rs"]
+#[path = "configuration_engine/general_integer_domain_cases.rs"]
 mod general_integer_domain_cases;
 
-#[path = "common/temporary_index_policy_cases.rs"]
+#[path = "configuration_engine/temporary_index_policy_cases.rs"]
 mod temporary_index_policy_cases;
 
-#[path = "common/incoming_admission_cases.rs"]
+#[path = "configuration_engine/incoming_admission_cases.rs"]
 mod incoming_admission_cases;
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

@@ -10,7 +10,7 @@ use verysync_sidecar::{
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-#[path = "common/managed_startup.rs"]
+#[path = "managed_instance/managed_startup.rs"]
 mod managed_startup;
 
 fn source() -> TestResult<LocalProgram> {
@@ -280,7 +280,7 @@ async fn start_refuses_existing_application_state_without_rewriting_files() -> T
     Ok(())
 }
 
-#[path = "common/managed_pause.rs"]
+#[path = "managed_instance/managed_pause.rs"]
 mod managed_pause;
 
 fn lifecycle_root() -> TestResult<tempfile::TempDir> {
@@ -384,12 +384,7 @@ async fn shutdown_timeout_retains_owner_until_the_real_root_resumes() -> TestRes
     // Direct Linux/Windows inner mode freezes the API itself. macOS freezes
     // its monitor while the worker can acknowledge the shutdown request.
     #[cfg(any(target_os = "linux", windows))]
-    let exit = instance
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut instance).await?;
     #[cfg(not(any(target_os = "linux", windows)))]
     let exit = tokio::time::timeout(Duration::from_secs(10), instance.wait_for_exit()).await??;
     assert_eq!(exit.code, Some(0));
@@ -860,16 +855,9 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
         ))
         .await?
         .original?;
-    #[cfg(windows)]
-    let python = "python";
-    #[cfg(unix)]
-    let python = "python3";
+    let python = crate::test_scripts::python();
     let cleanup = std::process::Command::new(python)
-        .arg(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("scripts")
-                .join("prepare-test-engine.py"),
-        )
+        .arg(crate::test_scripts::directory().join("prepare-test-engine.py"))
         .arg("check-cleanup")
         .env("VERYSYNC_TEST_BINARY", &copy)
         .output()?;
@@ -986,3 +974,9 @@ async fn supervisor_records_real_capture_reset_and_keeps_management_responsive()
     root.close()?;
     outcome
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

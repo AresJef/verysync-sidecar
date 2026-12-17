@@ -595,7 +595,7 @@ BUSINESS_UPGRADE_TRACES = {
     "native_business_install_reports_previous_after_unanswered_upload": "s30-install-previous",
     "native_business_install_preserves_unknown_when_program_file_is_unavailable": "s30-install-missing",
 }
-REOPEN_UPGRADE_TRACE = "sdk31_native_upgrade_reopen_after_three_real_initiator_exits"
+REOPEN_UPGRADE_TRACE = "native_upgrade_reopen_after_three_real_initiator_exits"
 
 
 UNIX_SOCKET_PATH_LIMIT_BYTES = 104
@@ -679,7 +679,7 @@ def main():
         raise ValueError("the blocked CLI check requires its dedicated selector and blocked metadata")
     if args.test_filter == "stopped_cli_blocked_check" and not args.blocked_upgrade_check:
         raise ValueError("use --blocked-upgrade-check to select the provider-blocked CLI case")
-    trace_controls = (args.test_target == "transport_contract" and args.test_filter == "sdk31_"
+    trace_controls = (args.test_target == "transport_contract" and args.test_filter == "receipt_trace_"
                       and args.sdk_completion_consumer)
     trace_upgrade = (
         args.test_target == "upgrade_engine" and args.upgrade_consumer

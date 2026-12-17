@@ -7,19 +7,19 @@ mod managed_fixture;
 #[path = "common/preferences.rs"]
 pub mod preferences;
 
-#[path = "common/auxiliary_maintenance_effects.rs"]
+#[path = "engine_control/auxiliary_maintenance_effects.rs"]
 mod auxiliary_maintenance_effects;
-#[path = "common/direct_restart_effects.rs"]
+#[path = "engine_control/direct_restart_effects.rs"]
 mod direct_restart_effects;
-#[path = "common/gui_resource_effects.rs"]
+#[path = "engine_control/gui_resource_effects.rs"]
 mod gui_resource_effects;
-#[path = "common/hardware_effects.rs"]
+#[path = "engine_control/hardware_effects.rs"]
 mod hardware_effects;
-#[path = "common/native_helper_effects.rs"]
+#[path = "engine_control/native_helper_effects.rs"]
 mod native_helper_effects;
-#[path = "common/response_proxy.rs"]
+#[path = "engine_control/response_proxy.rs"]
 mod response_proxy;
-#[path = "common/target_directory_effects.rs"]
+#[path = "engine_control/target_directory_effects.rs"]
 mod target_directory_effects;
 
 use engine_fixture::{EngineFixture, TestBinary, TestResult};
@@ -193,10 +193,8 @@ async fn two_private_instances_have_separate_identity_authentication_and_cleanup
         "fixtures must not share API keys"
     );
 
-    let helper = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("scripts")
-        .join("prepare-test-engine.py");
-    let python = if cfg!(windows) { "python" } else { "python3" };
+    let helper = crate::test_scripts::directory().join("prepare-test-engine.py");
+    let python = crate::test_scripts::python();
     let cleanup_probe = std::process::Command::new(python)
         .arg(helper)
         .arg("check-cleanup")
@@ -1271,3 +1269,9 @@ mod isolated_fixture_contracts {
         assert!(privacy::verify_private_file(&key).is_err());
     }
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

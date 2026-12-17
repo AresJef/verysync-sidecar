@@ -58,9 +58,26 @@ def prepare(args):
             "local_sync_repair_engine.rs", "local_sync_runtime_engine.rs", "maintenance_engine.rs",
             "managed_instance.rs", "managed_lifetime.rs", "network.rs", "p2p_three_nodes.rs",
             "sharing.rs", "sync_observation.rs", "transport_contract.rs",
+            "accounts_contract.rs",
+            "preferences_http_contract.rs",
+            "authentication_contract.rs",
+            "configuration_contract.rs",
+            "maintenance_contract.rs",
+            "file_history_contract.rs",
+            "resources_contract.rs",
+            "upgrades_contract.rs",
+            "folder_sync_contract.rs",
+            "connectivity_contract.rs",
+            "registration_contract.rs",
+            "files_contract.rs",
+            "local_sync_contract.rs",
+            "local_api_contract.rs",
         ))
     for name in test_files:
         shutil.copyfile(package / "tests" / name, testroot / name)
+        modules = package / "tests" / Path(name).stem
+        if modules.is_dir():
+            shutil.copytree(modules, testroot / modules.name)
     shutil.copytree(package / "tests/common", testroot / "common")
     fixture_sources = {}
     if args.sdk_completion:
@@ -93,14 +110,12 @@ def prepare(args):
 dunce = "1.0.5"
 flate2 = { version = "1.1.11", default-features = false, features = ["miniz_oxide"] }
 getrandom = "0.4.3"
-jiff = { version = "=0.2.38", default-features = false, features = ["std"] }
-libc = "=0.2.186"
+jiff = { version = "0.2.38", default-features = false, features = ["std"] }
 lz4_flex = "0.13.0"
-lzma-rust2 = { version = "=0.21.0", default-features = false, features = ["std", "xz"] }
+lzma-rust2 = { version = "0.21.0", default-features = false, features = ["std", "xz"] }
 rawzip = "0.5.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "stream"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["std"], optional = true }
-serde = { version = "1.0.229", features = ["derive"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std"], optional = true }
 snap = "1.1.1"
 tar = { version = "0.4.46", default-features = false }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
@@ -119,12 +134,16 @@ engine-tests = []
 [dependencies]
 verysync-sidecar = {{path = "../{package.name}", version = "={identity['version']}"}}
 rmpv = "1.3.1"
+serde = {{ version = "1.0.229", features = ["derive"] }}
 serde_json = "1.0.154"
 sha2 = "0.10.9"
 tempfile = "3.27.0"
 tokio = {{version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"]}}
 url = "2.5.9"
 {extra_dependencies}
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.186"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = {{ version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_Diagnostics_ToolHelp"] }}
 """,
@@ -139,7 +158,10 @@ windows-sys = {{ version = "0.61.2", features = ["Win32_Foundation", "Win32_Secu
         "consumer_lock_sha256": sha256(consumer / "Cargo.lock"),
         "unpacked_crate_lock_sha256": sha256(package / "Cargo.lock"),
         "native_test_source_sha256": sha256(testroot / "common/upgrade_receipt_native.rs"),
-        "consumer_test_sources_sha256": {name: sha256(testroot / name) for name in test_files},
+        "consumer_test_sources_sha256": {
+            path.relative_to(testroot).as_posix(): sha256(path)
+            for path in sorted(testroot.rglob("*")) if path.is_file()
+        },
         "consumer_fixture_sources_sha256": fixture_sources,
         "consumer_uses_separately_unpacked_package": True,
     }, sort_keys=True))

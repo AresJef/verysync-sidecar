@@ -27,8 +27,8 @@ use verysync_sidecar::{
     TargetPath, VersionPolicy,
 };
 
-#[path = "sdk31_upgrade_process_contracts.rs"]
-mod sdk31_upgrade_process_contracts;
+#[path = "../upgrade_engine/upgrade_process_contracts.rs"]
+mod upgrade_process_contracts;
 
 async fn owned_old(
     root: &Path,

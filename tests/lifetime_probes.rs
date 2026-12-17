@@ -642,3 +642,6 @@ mod unix {
         Ok(())
     }
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;

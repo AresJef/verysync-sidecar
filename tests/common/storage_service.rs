@@ -147,7 +147,7 @@ impl Service {
         if write_delay.as_millis() > 100 {
             return Err("bounded write delay is test-only".into());
         }
-        let python = std::env::var_os("VERYSYNC_STORAGE_TEST_PYTHON")
+        let python = crate::test_scripts::service_python("VERYSYNC_STORAGE_TEST_PYTHON")
             .ok_or("explicit private storage test interpreter required")?;
         let share = root.join("synthetic-share");
         if share.try_exists()? {
@@ -184,7 +184,7 @@ impl Service {
         )?;
         let observation_log = root.join("private-service.log");
         let child = Command::new(python)
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/storage-test-services.py"))
+            .arg(crate::test_scripts::directory().join("storage-test-services.py"))
             .args(["--protocol", name])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

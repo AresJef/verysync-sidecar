@@ -60,13 +60,7 @@ async fn public_native_enablement_and_startup_copy_actual_files_without_manual_r
     wait_file(&b.join("first.txt"), b"first automatic payload").await?;
     std::fs::write(a.join("second.txt"), b"after native restart")?;
     assert!(!b.join("second.txt").exists());
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     wait_file(&b.join("second.txt"), b"after native restart").await?;
     let updated = core
         .client()
@@ -95,12 +89,7 @@ async fn public_native_enablement_and_startup_copy_actual_files_without_manual_r
     );
     assert_eq!(std::fs::read(b.join("keep.txt"))?, b"target only");
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     println!(
         "public Local Sync automation evidence: {}",
@@ -178,12 +167,7 @@ async fn public_free_watch_and_schedules_are_reconciled_as_normalized_not_applie
         core.client().local_sync().delete_job(&job.job_id).await?;
     }
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     println!(
         "public Local Sync free automation guard evidence: {}",
@@ -192,3 +176,6 @@ async fn public_free_watch_and_schedules_are_reconciled_as_normalized_not_applie
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

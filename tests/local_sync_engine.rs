@@ -417,12 +417,7 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
         b"target-only sentinel"
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -444,3 +439,6 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     );
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

@@ -1,7 +1,7 @@
 //! Actual version retention and restoration through public Rust APIs.
 #[path = "common/storage_service.rs"]
 mod archive_storage_service;
-#[path = "common/ftp_archive_scope.rs"]
+#[path = "file_history_engine/ftp_archive_scope.rs"]
 mod ftp_archive_scope;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
@@ -362,19 +362,9 @@ async fn remote_archive_case(
             .any(|command| command == "STOR" || command == "APPE"));
         assert!(commands.iter().any(|command| command == "USER"));
         assert!(commands.iter().any(|command| command == "PASS"));
-        let exit = a
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(&mut a).await?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
-        let exit = b
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(&mut b).await?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
         peer.stop()?;
         std::fs::remove_dir_all(root)?;
@@ -437,12 +427,7 @@ async fn remote_archive_case(
         .version_time
         .clone();
     eprintln!("private remote archive stage: real bytes archived and listed");
-    let exit = a
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut a).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     past_archive_generation(&b, &stamp).await?;
     let report = b
@@ -463,20 +448,9 @@ async fn remote_archive_case(
         let (accepted, rejected, _) = sftp_peer_auth(&peer)?;
         assert!(accepted > 0 && rejected > 0);
     }
-    let exit = b
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut b).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
-    b.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut b).await?;
     assert_eq!(
         b.client()
             .files()
@@ -506,12 +480,7 @@ async fn remote_archive_case(
         .map(|x| x.and_then(|v| std::fs::read(v.path()).map(|bytes| (v.file_name(), bytes))))
         .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
     assert_eq!(retained, unchanged);
-    let exit = b
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut b).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     if let Some(bytes) = key_bytes {
         assert_eq!(std::fs::read(&key_file)?, bytes);
@@ -766,12 +735,7 @@ async fn public_same_second_restore_refusal_preserves_selected_old_archive_and_c
         Sha256::digest(&restored)
     );
     assert_eq!(std::fs::read(&same_archive)?, old);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     eprintln!(
         "public archive collision guard evidence: {}",
@@ -1052,12 +1016,7 @@ async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() 
         .await?;
     assert!(prefixed.0.is_empty());
     assert_eq!(std::fs::read(source.join("version-sample.bin"))?, new);
-    let exit = a
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut a).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let restore = [FileVersionRestore::new(
         TargetPath::local("version-sample.bin"),
@@ -1099,7 +1058,7 @@ async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() 
         );
         assert_eq!(summary.effect.len(), 1);
         assert_eq!(summary.effect[0].current_matches, Some(true));
-        println!("sdk31 48 selected file bytes: {}", summary.next_step);
+        println!("workflow selected file bytes: {}", summary.next_step);
     }
     assert_eq!(
         report
@@ -1157,12 +1116,7 @@ async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() 
         .await?
         .0
         .is_empty());
-    let exit = b
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut b).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -1221,12 +1175,7 @@ async fn public_trashcan_restores_the_last_remotely_deleted_file() -> TestResult
     let history = b.client().files().folder_versions(&bf.id, None).await?;
     assert_eq!(history.0[key].len(), 1);
     assert_eq!(history.0[key][0].size, new.len() as u64);
-    let exit = a
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut a).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     past_archive_generation(&b, &history.0[key][0].version_time).await?;
     let report = b
@@ -1248,12 +1197,7 @@ async fn public_trashcan_restores_the_last_remotely_deleted_file() -> TestResult
         Sha256::digest(new)
     );
     assert!(!source.join(relative).exists());
-    let exit = b
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut b).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -1295,12 +1239,7 @@ async fn public_free_audit_settings_report_unretained_enable_and_empty_pages() -
         core.client().files().reset_audit_history().await,
     )?;
     assert_eq!(core.client().files().audit_history(1, 10).await?.total, 0);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -1369,12 +1308,7 @@ async fn public_directory_restore_selects_nested_and_explicit_root_versions() ->
         .0
         .values()
         .any(|versions| !versions.is_empty()));
-    let exit = a
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut a).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     // Native archive names have one-second precision. Restoring a selected
     // archive while archiving the current file in that same second can replace
@@ -1479,12 +1413,7 @@ async fn public_directory_restore_selects_nested_and_explicit_root_versions() ->
         );
         assert_eq!(std::fs::read(source.join(p))?, new);
     }
-    let exit = b
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut b).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -1721,12 +1650,7 @@ shutil.move(str(source),str(destination/'kept.bin'))
         .iter()
         .any(|p| std::fs::read(p).ok().as_deref() == Some(old.as_slice())));
     for core in [&mut b, &mut a] {
-        let exit = core
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(core).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     assert_eq!(std::fs::read(source.join(name))?, refused);
@@ -1737,3 +1661,9 @@ shutil.move(str(source),str(destination/'kept.bin'))
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

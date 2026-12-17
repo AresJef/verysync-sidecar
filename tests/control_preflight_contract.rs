@@ -1,11 +1,10 @@
 //! Independently witness the methods, routes and scopes of operation preflights.
 use serde_json::json;
-use std::net::Ipv4Addr;
+
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
     sync::Notify,
     task::JoinHandle,
 };
@@ -44,7 +43,7 @@ struct Witness {
 
 impl Witness {
     async fn start(expected_key: bool, replies: Vec<Reply>) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let listener = http_wire::bind().await.unwrap();
         let address = listener.local_addr().unwrap();
         assert_ne!(address.port(), 18886);
         let stalled = Arc::new(Notify::new());
@@ -56,17 +55,7 @@ impl Witness {
                         .await
                         .expect("expected exact read")
                         .unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(
-                        tokio::time::timeout(Duration::from_secs(5), stream.read_u8())
-                            .await
-                            .unwrap()
-                            .unwrap(),
-                    );
-                    assert!(request.len() < 4096);
-                }
-                let request = std::str::from_utf8(&request).unwrap();
+                let request = http_wire::exact_headers(&mut stream, 4095).await.unwrap();
                 let mut lines = request.lines();
                 assert_eq!(lines.next().unwrap(), format!("GET {path} HTTP/1.1"));
                 assert_eq!(
@@ -595,3 +584,6 @@ async fn general_preflight_distinguishes_observed_identity_from_recorded_risks()
         witness.confirm().await;
     }
 }
+
+#[path = "common/http_wire.rs"]
+pub mod http_wire;

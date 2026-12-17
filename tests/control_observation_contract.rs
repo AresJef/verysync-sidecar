@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use verysync_sidecar::{
@@ -63,7 +63,7 @@ struct Origin {
 
 impl Origin {
     async fn start() -> TestResult<Self> {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = http_wire::bind().await?;
         let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
         let script = Arc::new(Script {
             state: Mutex::new(ScriptState::default()),
@@ -591,3 +591,6 @@ async fn a_queued_event_cannot_replace_the_snapshot_with_another_engine_generati
     );
     Ok(())
 }
+
+#[path = "common/http_wire.rs"]
+pub mod http_wire;

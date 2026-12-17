@@ -1,12 +1,12 @@
 //! Actual management credential changes and explicit owned-client recovery.
-#[path = "common/explicit_tunnel_probe_cases.rs"]
+#[path = "authentication_engine/explicit_tunnel_probe_cases.rs"]
 mod explicit_tunnel_probe_cases;
 #[path = "common/ldap_service.rs"]
 mod ldap_service;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
 #[cfg(feature = "tls")]
-#[path = "common/management_transport_cases.rs"]
+#[path = "authentication_engine/management_transport_cases.rs"]
 mod management_transport_cases;
 #[path = "common/preferences.rs"]
 pub mod preferences;
@@ -533,13 +533,7 @@ async fn native_tunnel_permissions_negative_probe_and_restart_preserve_owned_dat
             == serde_json::to_value(defaults)?,
         "device defaults changed"
     );
-    a.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut a).await?;
     let persisted = a.client().devices().get(&bid).await?;
     assert_eq!(persisted.allow_tunnel, Some(true));
     assert_eq!(persisted.remote_gui_port, Some(b_addr.port()));
@@ -630,25 +624,14 @@ async fn native_empty_license_metadata_and_uncertain_fetch_preserve_the_owned_in
         unchanged.native_document() == before.native_document(),
         "license request changed configuration"
     );
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     let persisted = core.client().admin().license_status().await?;
     assert!(persisted.licenses().is_none() && persisted.extra().is_empty());
     assert_eq!(
         std::fs::read(&sentinel)?,
         b"license requests retain local data"
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!("native_license_metadata_effects=10 trial_not_invoked=true licensed_positive_effects_pending=true");
     Ok(())
@@ -726,13 +709,7 @@ async fn official_account_empty_logout_and_upstream_failure_preserve_gui_and_ide
             "official account call changed unrelated configuration"
         );
     }
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(
         core.client()
             .admin()
@@ -745,12 +722,7 @@ async fn official_account_empty_logout_and_upstream_failure_preserve_gui_and_ide
         std::fs::read(&sentinel)?,
         b"official account calls retain caller data"
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!("native_official_account_effects=12 successful_cloud_login_and_authenticated_logout_pending=true");
     Ok(())
@@ -900,13 +872,7 @@ async fn gui_preferences_reload_preserve_credentials_and_control_actual_metrics_
             "GUI connection or credential changed"
         );
     }
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     let persisted = core.client().admin().gui_preferences().await?;
     assert!(
         persisted.theme() == "dark"
@@ -915,12 +881,7 @@ async fn gui_preferences_reload_preserve_credentials_and_control_actual_metrics_
     );
     assert_eq!(persisted.session_cookie_duration_seconds, 600);
     assert!(persisted.session_cookie_path() == "/");
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!("native_gui_preferences_effects=15");
     Ok(())
@@ -1003,12 +964,7 @@ async fn native_ldap_search_filter_requires_a_matching_directory_entry() -> Test
             && r["base_matches"] == false
             && r["entries"] == 0));
     peer.stop()?;
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     println!(
         "native_ldap_search_effects=9 helper_platform={}",
@@ -1129,12 +1085,7 @@ async fn ldap_encrypted_authentication(
     assert!(session.logout().await?.session_rejected);
     assert_eq!(core.client().system_status().await?.device_id, identity);
     peer.stop()?;
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     println!(
         "native_ldap_encrypted_effects=12 transport={transport_name} helper_platform={}",
@@ -1221,12 +1172,7 @@ async fn native_ldap_bind_and_authentication_failure_preserve_api_management() -
         .set_gui_auth_mode(&GuiAuthMode::Static, Duration::from_secs(10))
         .await?;
     assert!(mode.requested_mode_matches);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     println!(
         "native_ldap_effects=12 helper_platform={}",
@@ -1335,12 +1281,7 @@ async fn gui_password_sessions_logout_and_api_key_management_are_independent() -
     assert_eq!(second.system_status().await?.device_id, identity);
     assert_eq!(core.client().system_status().await?.device_id, identity);
     assert!(second.logout().await?.session_rejected);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     root.close()?;
     println!("native_gui_authentication_effects=14; credential update and separate fresh session verified; verified workflow refused original cookie; fresh read before repeated goal prevented a second logout; other session and API key remained usable; fixture removed");
@@ -1413,20 +1354,9 @@ async fn key_rotation_reauthenticates_owner_retains_files_and_rejects_old_key() 
         matches!(&denied, Err(Error::AccessDenied { response }) if response.status() == 403)
             || matches!(&denied, Err(Error::Authentication { status: 401 }))
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(core.client().instance().device_id, identity);
     assert!(core.client().folders().get(&folder).await?.paused);
     assert!(core
@@ -1481,14 +1411,15 @@ async fn key_rotation_reauthenticates_owner_retains_files_and_rejects_old_key() 
         b"credential change retains synthetic bytes"
     );
     for owned in [&mut core, &mut other] {
-        let exit = owned
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(owned).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     println!("management_key_rotation_effects=20");
     Ok(())
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

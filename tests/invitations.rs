@@ -1,7 +1,7 @@
 //! Real pending offers, persistent ignores and caller-chosen key acceptance.
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
-#[path = "common/peer_proxy.rs"]
+#[path = "invitations/peer_proxy.rs"]
 mod peer_proxy;
 #[path = "common/preferences.rs"]
 pub mod preferences;
@@ -261,13 +261,7 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
     drained(&proxy).await?;
     proxy.close().await?;
     eprintln!("private device ignore stage: restart receiver with both ignored identities");
-    b.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut b).await?;
     assert_eq!(b.client().instance().device_id, b_id);
     assert_eq!(b.client().devices().ignored_devices().await?.len(), 2);
     let proxy = peer_proxy::PeerProxy::start(&listener(b.client()).await?).await?;
@@ -328,12 +322,7 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
     assert_eq!(c.client().system_status().await?.device_id, c_id);
     assert_eq!(std::fs::read(root.join("sample.bin"))?, sample);
     for instance in [&mut c, &mut a] {
-        let exit = instance
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(instance).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     proxy.close().await?;
@@ -628,13 +617,7 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
         first_ignore
     );
     eprintln!("private invitation stage: restart receiver with two persistent ignores");
-    b.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut b).await?;
     assert_eq!(b.client().instance().device_id, b_id);
     assert_eq!(b.client().folders().ignored_folders(&a_id).await?.len(), 2);
     let updated = a
@@ -774,12 +757,7 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     ));
     eprintln!("private invitation stage: actual normal process-tree exits");
     for instance in [&mut b, &mut a] {
-        let exit = instance
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(instance).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -789,3 +767,6 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     );
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

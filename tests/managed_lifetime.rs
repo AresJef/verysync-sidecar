@@ -14,7 +14,7 @@ use verysync_sidecar::{
 
 #[path = "common/managed_ui.rs"]
 mod managed_ui;
-#[path = "common/owned_example.rs"]
+#[path = "managed_lifetime/owned_example.rs"]
 mod owned_example;
 #[cfg(windows)]
 #[allow(dead_code)]
@@ -452,12 +452,10 @@ impl Drop for Host {
 async fn inventory(binary: &Path) -> TestResult<Vec<u32>> {
     let binary = binary.to_owned();
     tokio::task::spawn_blocking(move || -> TestResult<_> {
-        let python = std::env::var_os("VERYSYNC_TEST_PYTHON")
-            .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+        let python = crate::test_scripts::python();
         let output = Command::new(python)
             .arg(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("scripts")
+                crate::test_scripts::directory()
                     .join("prepare-test-engine.py"),
             )
             .arg("list-owned-processes")
@@ -695,12 +693,7 @@ async fn exercise(mode: &'static str) -> TestResult {
             Some(restarted.client().instance().device_id.as_str()) == ready["identity"].as_str(),
             "explicit retry changed identity",
         )?;
-        let exit = restarted
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(&mut restarted).await?;
         require(
             exit.code == Some(0) && exit.tree_stopped && !exit.forced,
             "retry did not normally finish",
@@ -1020,3 +1013,9 @@ async fn persistent_core_survives_actual_caller_kill_with_native_ui_observation(
 async fn persistent_core_force_stop_is_explicit_and_observes_real_tree_exit() -> TestResult {
     persistent_exercise("persist-force").await
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

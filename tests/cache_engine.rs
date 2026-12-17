@@ -404,12 +404,7 @@ async fn shared_preparation_offline_hit_and_corrupt_index_repair_preserve_a_runn
         );
         return Err(error.into());
     }
-    let exit = instance
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut instance).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     verify_cache_after_owner_exit(&root, &cache, first.program().path(), old_digest).await?;
     println!(
@@ -814,3 +809,6 @@ async fn verify_cache_after_owner_exit(
     println!("cache persistent fixture owner_exited=true same_device_alive=true use_unknown=true sha_unchanged=true exact_core_exit=true");
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

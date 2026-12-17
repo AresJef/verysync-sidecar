@@ -74,12 +74,7 @@ async fn official_fixed_archive_prepares_and_runs_the_exact_native_program(
     let _authenticated = instance.client().system_status().await?;
     let sample = root.join("retained sample");
     std::fs::write(&sample, b"synthetic retained bytes")?;
-    let exit = instance
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut instance).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     // A completed stop releases SDK-owned state handles before returning.
     // Windows rejects this immediate rename while the capture remains open.
@@ -112,3 +107,6 @@ async fn official_fixed_archive_prepares_and_runs_the_exact_native_program(
     })?;
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

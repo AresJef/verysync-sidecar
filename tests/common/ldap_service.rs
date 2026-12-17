@@ -94,14 +94,14 @@ impl LdapService {
         shared: Option<&Path>,
     ) -> TestResult<Self> {
         privacy::protect_directory(root)?;
-        let python = std::env::var_os("VERYSYNC_STORAGE_TEST_PYTHON")
+        let python = crate::test_scripts::service_python("VERYSYNC_STORAGE_TEST_PYTHON")
             .ok_or("explicit private LDAP test Python required")?;
         let mut random = [0; 24];
         getrandom::fill(&mut random).map_err(|_| "private LDAP randomness failed")?;
         let password: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let credentials = GuiCredentials::new("ldap-test-user", password.clone())?;
         let child = Command::new(python)
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ldap-test-service.py"))
+            .arg(crate::test_scripts::directory().join("ldap-test-service.py"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(std::fs::File::create(root.join("private-ldap-peer.log"))?)
@@ -240,15 +240,15 @@ pub struct SharedPrivateCa {
 pub fn issue_shared_private_ca_bundle(dir: &Path) -> TestResult<SharedPrivateCa> {
     std::fs::create_dir(dir)?;
     privacy::protect_directory(dir)?;
-    let python =
-        std::env::var_os("VERYSYNC_STORAGE_TEST_PYTHON").ok_or("private interpreter required")?;
+    let python = crate::test_scripts::service_python("VERYSYNC_STORAGE_TEST_PYTHON")
+        .ok_or("private interpreter required")?;
     let issue = r#"import json, sys, private_tls_fixture
 from pathlib import Path
 bundle=private_tls_fixture.issue_ephemeral_ca_bundle(Path(sys.argv[1]), ca_cn="Isolated LDAP test CA",
     ca_pem_name="private-ca.pem",leaf_cert_name="synthetic-ldap-cert.pem",leaf_key_name="synthetic-ldap-key.pem")
 print(json.dumps(bundle["sha256"]))"#;
     let result = Command::new(python)
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts"))
+        .current_dir(crate::test_scripts::directory())
         .args(["-B", "-c", issue])
         .arg(dir)
         .output()?;

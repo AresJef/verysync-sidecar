@@ -7,8 +7,9 @@ use verysync_sidecar::{raw::RawMethod, raw::RawRequest, raw::RequestEffect, Mana
 
 async fn listeners() -> TestResult<serde_json::Value> {
     let output = tokio::task::spawn_blocking(|| {
-        Command::new(if cfg!(windows) { "python" } else { "python3" })
-            .args(["scripts/prepare-test-engine.py", "list-owned-listeners"])
+        Command::new(crate::test_scripts::python())
+            .arg(crate::test_scripts::directory().join("prepare-test-engine.py"))
+            .arg("list-owned-listeners")
             .output()
     })
     .await??;
@@ -110,12 +111,7 @@ async fn fresh_core_uses_independent_tunnel_address_and_only_owned_loopback_list
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let exit = instance
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut instance).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     println!(
         "public independent listener evidence: {}",
@@ -124,3 +120,9 @@ async fn fresh_core_uses_independent_tunnel_address_and_only_owned_loopback_list
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

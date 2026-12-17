@@ -2,11 +2,11 @@
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use verysync_sidecar::{
@@ -50,7 +50,7 @@ struct FixtureState {
 
 impl Fixture {
     async fn start() -> TestResult<Self> {
-        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let socket = http_wire::bind().await?;
         let endpoint = ManagementEndpoint::http(&format!("http://{}/", socket.local_addr()?))?;
         let state = Arc::new(Mutex::new(FixtureState {
             device: DEVICE,
@@ -716,3 +716,6 @@ fn run_consumer(executable: &std::path::Path, input: &str) -> TestResult<std::pr
         }
     }
 }
+
+#[path = "common/http_wire.rs"]
+pub mod http_wire;

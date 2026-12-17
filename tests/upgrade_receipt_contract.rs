@@ -8,7 +8,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
     sync::{mpsc, watch},
 };
 use verysync_sidecar::{
@@ -64,7 +63,7 @@ async fn measured_peer(
     delay_response: Duration,
 ) -> Result<(Client, mpsc::UnboundedReceiver<String>, Arc<WireCounts>), Box<dyn std::error::Error>>
 {
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let listener = http_wire::bind().await?;
     let address = listener.local_addr()?;
     let (records, observed) = mpsc::unbounded_channel();
     let reply = Arc::new(reply);
@@ -78,14 +77,7 @@ async fn measured_peer(
             let identity = Arc::clone(&identity);
             let incoming = Arc::clone(&incoming);
             tokio::spawn(async move {
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
-                    match stream.read_u8().await {
-                        Ok(b) => request.push(b),
-                        Err(_) => return,
-                    }
-                }
-                let Ok(request) = std::str::from_utf8(&request) else {
+                let Ok(request) = http_wire::exact_headers(&mut stream, 8192).await else {
                     return;
                 };
                 let line = request.lines().next().unwrap_or_default();
@@ -631,3 +623,6 @@ async fn distinct_clients_for_the_same_authenticated_device_share_four_extra_rea
     println!("shared quota across independent clients actual_a_routes={a_counts:?} actual_b_routes={b_counts:?} healthy_routes={:?} healthy_max_us={:?}", routes_healthy.after_handshake(), healthy_us.last());
     Ok(())
 }
+
+#[path = "common/http_wire.rs"]
+pub mod http_wire;

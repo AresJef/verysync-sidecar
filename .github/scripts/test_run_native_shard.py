@@ -354,9 +354,9 @@ class NativeShards(unittest.TestCase):
                     self.verify_probe(kind, log.replace(marker, ""), valid=False)
 
     def test_upgrade_requires_three_sequential_children_of_one_active_parent(self):
-        prefix = "upgrade_receipt_native::sdk31_upgrade_process_contracts::"
-        parent = prefix + "sdk31_native_upgrade_reopen_after_three_real_initiator_exits"
-        child = prefix + "sdk31_upgrade_receipt_child"
+        prefix = "upgrade_receipt_native::upgrade_process_contracts::"
+        parent = prefix + "native_upgrade_reopen_after_three_real_initiator_exits"
+        child = prefix + "upgrade_receipt_child"
         for package, count in [(LINUX, 29), (WINDOWS, 30)]:
             case, = [case for case in self.cases(package, "external-egress")
                      if case["target"] == "upgrade_engine" and case["kind"] == "isolated_cargo_test"]

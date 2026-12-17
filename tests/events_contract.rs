@@ -1,5 +1,5 @@
 //! Synthetic event transport/failure evidence; not engine-effect acceptance.
-#[path = "common/event_gap_continuity.rs"]
+#[path = "events_contract/event_gap_continuity.rs"]
 mod event_gap_continuity;
 use serde_json::{json, Value};
 use std::sync::{
@@ -8,7 +8,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{oneshot, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 use verysync_sidecar::{
@@ -73,7 +73,7 @@ fn consume_failure(counter: &AtomicUsize) -> bool {
 }
 impl Server {
     async fn start() -> TestResult<Self> {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = http_wire::bind().await?;
         let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
         let state = Arc::new(State {
             events: Mutex::new(vec![event(1, "StartupCompleted")]),
@@ -150,15 +150,7 @@ impl Drop for Server {
     }
 }
 async fn serve(mut socket: TcpStream, state: Arc<State>) -> TestResult {
-    let mut bytes = Vec::new();
-    while !bytes.windows(4).any(|v| v == b"\r\n\r\n") {
-        let mut buffer = [0; 1024];
-        let size = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buffer)).await??;
-        if size == 0 || bytes.len() + size > 8192 {
-            return Err("invalid bounded event fixture request".into());
-        }
-        bytes.extend_from_slice(&buffer[..size]);
-    }
+    let bytes = http_wire::headers(&mut socket, 8192, Duration::from_secs(2)).await?;
     let header = std::str::from_utf8(&bytes)?;
     if !header
         .lines()
@@ -412,14 +404,14 @@ async fn a_newest_tail_gap_and_reported_restart_require_reconciliation() -> Test
     };
     assert_eq!(gap.reason, EventGapReason::MissingEvents);
     assert_eq!(gap.resume_from.last_id, 4);
-    println!("sdk31 37 missing: {}", gap.reason);
+    println!("workflow missing: {}", gap.reason);
     assert!(matches!(next(&mut stream).await?,EventStreamItem::Event(e) if e.cursor.last_id==5));
     *server.state.generation.lock().unwrap() = "generation-two".to_owned();
     let EventStreamItem::Gap(gap) = next(&mut stream).await? else {
         return Err("restart gap missing".into());
     };
     assert_eq!(gap.reason, EventGapReason::EngineStartTimeChanged);
-    println!("sdk31 37 generation: {}", gap.reason);
+    println!("workflow generation: {}", gap.reason);
     stream.close().await?;
     server.finish().await
 }
@@ -452,7 +444,7 @@ async fn resume_checks_identity_before_io_and_reports_uncertain_continuity() -> 
         return Err("an independent subscription adopted continuity without proof".into());
     };
     assert_eq!(gap.reason, EventGapReason::ResumedContinuityUnverified);
-    println!("sdk31 37 resumed: {}", gap.reason);
+    println!("workflow resumed: {}", gap.reason);
     stream.close().await?;
     server.finish().await
 }
@@ -644,7 +636,7 @@ async fn scan_workflow_keeps_scope_original_reply_and_event_gap_separate() -> Te
         if mode == 3 {
             assert_eq!(summary.reply, OperationReply::Unobserved);
         }
-        println!("sdk31 30 mode={mode}: {}", summary.next_step);
+        println!("workflow mode={mode}: {}", summary.next_step);
         if mode == 2 {
             let gap = report.event_gap.ok_or("stream gap was not reported")?;
             assert_eq!(gap.reason, EventGapReason::MissingEvents);
@@ -1166,3 +1158,6 @@ async fn filtered_event_sources_keep_independent_ids_and_canonical_query_masks()
         .all(|s| s == "ConfigSaved,StateChanged"));
     server.finish().await
 }
+
+#[path = "common/http_wire.rs"]
+pub mod http_wire;

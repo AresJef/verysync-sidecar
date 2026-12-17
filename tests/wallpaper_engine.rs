@@ -2,7 +2,7 @@
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
 use managed_fixture::{options, TestResult};
-use std::time::Duration;
+
 use verysync_sidecar::{admin::NativeWallpaperStatus, Error, ManagedInstance};
 #[tokio::test]
 async fn actual_native_wallpaper_resource_and_conditional_response() -> TestResult {
@@ -26,12 +26,7 @@ async fn actual_native_wallpaper_resource_and_conditional_response() -> TestResu
             std::fs::read(root.join("sample.txt"))?,
             b"retained wallpaper fixture bytes"
         );
-        let exit = owner
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(&mut owner).await?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
         std::fs::remove_dir_all(root)?;
         println!("native_wallpaper_source_denial_preserved=true source_bypass_not_enabled=true normal_owned_tree_exit=true");
@@ -72,14 +67,12 @@ async fn actual_native_wallpaper_resource_and_conditional_response() -> TestResu
         std::fs::read(root.join("sample.txt"))?,
         b"retained wallpaper fixture bytes"
     );
-    let exit = owner
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut owner).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("native_wallpaper_image_resource=true native_conditional_304=true image_never_saved_or_applied=true sample_config_identity_preserved=true normal_owned_tree_exit=true");
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

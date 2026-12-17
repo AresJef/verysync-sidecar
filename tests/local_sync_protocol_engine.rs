@@ -1,7 +1,7 @@
 //! Actual native protocol traffic and data effects, with synthetic owned peers.
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
-#[path = "common/sftp_identity_cases.rs"]
+#[path = "local_sync_protocol_engine/sftp_identity_cases.rs"]
 mod sftp_identity_cases;
 #[path = "common/storage_diagnostic.rs"]
 mod storage_diagnostic;
@@ -169,12 +169,7 @@ async fn protocol_effects(protocol: StorageProtocol) -> TestResult {
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let core_arch = core.client().instance().version.arch.clone();
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     server.stop()?;
     println!(
@@ -267,13 +262,7 @@ async fn public_ftp_anonymous_authentication_has_actual_refusal_and_data_effects
     let first = execute(&core, &job.job_id).await?;
     assert_eq!(first.summary.failed, 0);
     assert_eq!(std::fs::read(peer.share.join("anonymous %.bin"))?, payload);
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     let retained = core.client().local_sync().job(&job.job_id).await?;
     assert_eq!(retained.side_b.extra()["user"], "anonymous");
     let next = vec![0x36; 65536];
@@ -292,12 +281,7 @@ async fn public_ftp_anonymous_authentication_has_actual_refusal_and_data_effects
     core.client().local_sync().delete_job(&job.job_id).await?;
     assert_eq!(std::fs::read(peer.share.join("after-restart.bin"))?, next);
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     peer.stop()?;
     let observations = std::fs::read_to_string(&peer.observation_log)?
@@ -410,12 +394,7 @@ async fn public_https_webdav_rejects_untrusted_certificate_and_requires_explicit
     core.client().local_sync().delete_job(&job.job_id).await?;
     assert_eq!(std::fs::read(peer.share.join("tls-payload.bin"))?, payload);
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     peer.stop()?;
     println!(
@@ -510,12 +489,7 @@ async fn public_smb_domain_ntlm_and_guest_selection_have_actual_peer_and_data_ef
             b"authentication target-only"
         );
         assert_eq!(core.client().system_status().await?.device_id, identity);
-        let exit = core
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(&mut core).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
         peer.stop()?;
         let records = std::fs::read_to_string(root.join("smb-auth-observations.jsonl"))?
@@ -813,13 +787,7 @@ async fn dav_child(root: std::path::PathBuf, payload: Vec<u8>, prefix: &str) -> 
     let first = execute(&core, &job.job_id).await?;
     assert_eq!(first.summary.failed, 0);
     assert_eq!(std::fs::read(share.join("trusted TLS %.bin"))?, payload);
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     let retained = core.client().local_sync().job(&job.job_id).await?;
     assert_disabled_insecure_tls_readback(&retained.side_b);
     core.client()
@@ -845,12 +813,7 @@ async fn dav_child(root: std::path::PathBuf, payload: Vec<u8>, prefix: &str) -> 
         next_payload
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     println!(
         "{prefix}{}",
@@ -936,13 +899,7 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
             .await?;
         assert!(strict.requested_fields_match);
         assert_disabled_insecure_tls_readback(&strict.configuration.side_b);
-        core.restart(
-            None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-        )
-        .await?
-        .transition
-        .expect("restart must reach authenticated readiness");
+        crate::lifecycle::restart(&mut core).await?;
         let retained = core.client().local_sync().job(&job.job_id).await?;
         assert!(!retained.enabled);
         assert_eq!(retained.side_b.uri(), selected.uri());
@@ -1008,3 +965,9 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
     }
     Ok(())
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

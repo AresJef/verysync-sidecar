@@ -317,12 +317,7 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
     }
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let core_arch = core.client().instance().version.arch.clone();
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     peer.stop()?;
     println!(
@@ -348,3 +343,9 @@ async fn public_smb_reverse_two_way_conflicts_and_selection() -> TestResult {
 async fn public_webdav_reverse_two_way_conflicts_and_selection() -> TestResult {
     effects(StorageProtocol::WebDav).await
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

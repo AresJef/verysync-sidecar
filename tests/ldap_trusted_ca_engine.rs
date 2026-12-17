@@ -136,13 +136,7 @@ async fn positive(root: &Path, peer: &LdapService, host: &str) -> TestResult {
     );
     core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
         .await?;
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert!(
         !core
             .client()
@@ -164,12 +158,7 @@ async fn positive(root: &Path, peer: &LdapService, host: &str) -> TestResult {
         .iter()
         .any(|row| row["operation"] == "bindRequest" && row["encrypted"] == false));
     assert_eq!(std::fs::read(sentinel)?, b"strict trusted LDAP keeps bytes");
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     Ok(())
 }
@@ -274,12 +263,7 @@ async fn refusal(
         std::fs::read(&sentinel)?,
         b"strict StartTLS preserves caller data"
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     if transport == LdapTransport::StartTls {
         let diagnostic = String::from_utf8_lossy(exit.diagnostic.body_bytes());
@@ -511,3 +495,9 @@ async fn linux_child(root: &Path, test: &str, starttls: bool) -> TestResult {
     );
     Ok(())
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

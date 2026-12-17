@@ -1,6 +1,6 @@
 //! Host actions are explicit; the privileged case is only for a disposable CI VM.
 #[cfg(feature = "host-configuration-tests")]
-#[path = "common/linux_sleep_inhibitor_cases.rs"]
+#[path = "host_control_engine/linux_sleep_inhibitor_cases.rs"]
 mod linux_sleep_inhibitor_cases;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
@@ -8,7 +8,7 @@ mod managed_fixture;
     feature = "host-configuration-tests",
     any(target_os = "linux", target_os = "macos")
 ))]
-#[path = "common/packet_qos_cases.rs"]
+#[path = "host_control_engine/packet_qos_cases.rs"]
 mod packet_qos_cases;
 #[path = "common/preferences.rs"]
 pub mod preferences;
@@ -33,12 +33,7 @@ async fn stopped_owner() -> TestResult<(PathBuf, ManagedInstance)> {
             .await,
         Err(verysync_sidecar::Error::ManagedFailure { .. })
     ));
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     Ok((root, core))
 }
@@ -206,3 +201,9 @@ async fn privileged_native_watch_limit_is_raised_then_independently_restored() -
     println!("native_host_actual_kernel_raised_by_one=true independently_read_before_after=true exact_original_kernel_limit_restored=true private_sample_retained=true normal_owned_core_exit=true no_service_or_persistent_configuration=true");
     Ok(())
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

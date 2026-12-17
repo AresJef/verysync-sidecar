@@ -25,7 +25,7 @@ USE_CASES = {
     "first-read": "examples/connect_existing.rs",
     "first-owned": "examples/first_owned.rs",
     "first-delivery": "examples/first_delivery.rs",
-    "fixture-owner": "tests/fixtures/sdk31_first_use_owner.rs",
+    "fixture-owner": "tests/fixtures/first_use_owner.rs",
 }
 MAX_FIXTURE_BODY = 1024 * 1024
 SELECTED = b"one synthetic file for the first delivery\n"

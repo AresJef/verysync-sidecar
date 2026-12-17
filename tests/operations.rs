@@ -84,12 +84,7 @@ async fn real_scan_observation_requires_actual_entry_exit_and_index_effect() -> 
         sample
     );
     assert_eq!(client.system_status().await?.device_id, identity);
-    let exit = instance
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut instance).await?;
     assert!(exit.tree_stopped && !exit.forced);
     std::fs::remove_dir_all(root)?;
     println!(
@@ -148,12 +143,7 @@ async fn cancelling_observation_never_stops_an_independently_submitted_scan() ->
         client.folders().request_scan(&id).await,
         Err(Error::ScanNotIdle)
     ));
-    let exit = instance
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut instance).await?;
     assert!(exit.tree_stopped && !exit.forced);
     std::fs::remove_dir_all(root)?;
     println!(
@@ -165,3 +155,6 @@ async fn cancelling_observation_never_stops_an_independently_submitted_scan() ->
     );
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

@@ -93,12 +93,68 @@
           "target": "transport_contract",
           "allowed_ignored_helpers": [
             "download_receipt_controls::download_receipt_witness_ordinary_baseline",
-            "sdk31_control_process_contracts::sdk31_control_receipt_child",
-            "s301_private_receipt_observer_child"
+            "control_process_contracts::control_receipt_child",
+            "private_receipt_observer_child"
           ],
           "windows_ignored_helpers": [
             "download_receipt_controls::download_receipt_windows_same_call_recovery_after_rollback"
           ]
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "accounts_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "preferences_http_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "authentication_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "configuration_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "maintenance_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "file_history_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "resources_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "upgrades_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "folder_sync_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "connectivity_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "registration_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "files_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "local_sync_contract"
+        },
+        {
+          "kind": "cargo_contract",
+          "target": "local_api_contract"
         },
         {
           "kind": "cargo_contract",
@@ -572,8 +628,8 @@
           ],
           "child_summaries": [
             {
-              "parent": "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_native_upgrade_reopen_after_three_real_initiator_exits",
-              "child": "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_upgrade_receipt_child",
+              "parent": "upgrade_receipt_native::upgrade_process_contracts::native_upgrade_reopen_after_three_real_initiator_exits",
+              "child": "upgrade_receipt_native::upgrade_process_contracts::upgrade_receipt_child",
               "status": "ok",
               "summary": [
                 1,
@@ -584,8 +640,8 @@
               ]
             },
             {
-              "parent": "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_native_upgrade_reopen_after_three_real_initiator_exits",
-              "child": "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_upgrade_receipt_child",
+              "parent": "upgrade_receipt_native::upgrade_process_contracts::native_upgrade_reopen_after_three_real_initiator_exits",
+              "child": "upgrade_receipt_native::upgrade_process_contracts::upgrade_receipt_child",
               "status": "ok",
               "summary": [
                 1,
@@ -596,8 +652,8 @@
               ]
             },
             {
-              "parent": "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_native_upgrade_reopen_after_three_real_initiator_exits",
-              "child": "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_upgrade_receipt_child",
+              "parent": "upgrade_receipt_native::upgrade_process_contracts::native_upgrade_reopen_after_three_real_initiator_exits",
+              "child": "upgrade_receipt_native::upgrade_process_contracts::upgrade_receipt_child",
               "status": "ok",
               "summary": [
                 1,
@@ -610,7 +666,7 @@
           ],
           "allowed_ignored_helpers": [
             "upgrade_receipt_native::reopen_private_upgrade_receipt_child",
-            "upgrade_receipt_native::sdk31_upgrade_process_contracts::sdk31_upgrade_receipt_child",
+            "upgrade_receipt_native::upgrade_process_contracts::upgrade_receipt_child",
             "upgrade_receipt_native::stopped_cli_blocked_check_preserves_actual_nonzero_exit_with_no_installation"
           ]
         },

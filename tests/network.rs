@@ -1,19 +1,19 @@
 //! Actual private listener, connection, transport and discovery observations.
 #[path = "../examples/acceptance_pair/observe.rs"]
 mod acceptance_pair;
-#[path = "common/discovery_fixture.rs"]
+#[path = "network/discovery_fixture.rs"]
 mod discovery_fixture;
-#[path = "common/local_announcement_cases.rs"]
+#[path = "network/local_announcement_cases.rs"]
 mod local_announcement_cases;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
-#[path = "common/network_limit_effects.rs"]
+#[path = "network/network_limit_effects.rs"]
 mod network_limit_effects;
 #[path = "common/preferences.rs"]
 pub mod preferences;
 #[path = "common/resource_fixture.rs"]
 mod resource_fixture;
-#[path = "common/tracker_observation_cases.rs"]
+#[path = "network/tracker_observation_cases.rs"]
 mod tracker_observation_cases;
 use managed_fixture::{options, TestResult};
 use serde_json::json;
@@ -394,12 +394,7 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
     for instance in [&mut b, &mut a] {
-        let exit = instance
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(instance).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -497,12 +492,7 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
     assert_eq!(observed["unexpected_requests"], 0);
     assert_eq!(observed["pin_parameter_not_transmitted"], true);
     for instance in [&mut b, &mut a] {
-        let exit = instance
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(instance).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -710,12 +700,7 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
     connection(b.client(), &a_id, false).await?;
     drop(rejector);
     for instance in [&mut b, &mut a] {
-        let exit = instance
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(instance).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -1049,12 +1034,7 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
     for instance in [&mut b, &mut a] {
-        let exit = instance
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(instance).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     crate::preferences::assert_completed(
@@ -1092,12 +1072,7 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
         .await?;
     assert_eq!(failed.result, RelayProbeResult::Failed);
     assert!(failed.error.as_ref().is_some_and(|s| !s.is_empty()));
-    let exit = relay
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut relay).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -1124,3 +1099,9 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     );
     Ok(())
 }
+
+#[path = "common/test_scripts.rs"]
+pub mod test_scripts;
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

@@ -1,23 +1,23 @@
 //! Actual file payloads through public APIs, independent of raw characterization.
 #[path = "common/download_failure_diagnostics.rs"]
 mod download_failure_diagnostics;
-#[path = "common/file_only_download.rs"]
+#[path = "file_transfer_engine/file_only_download.rs"]
 mod file_only_download;
+#[path = "file_transfer_engine/heap_observation.rs"]
+mod heap_observation;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
-#[path = "common/production_reliability.rs"]
+#[path = "file_transfer_engine/production_reliability.rs"]
 mod production_reliability;
-#[path = "common/production_upload_fault.rs"]
+#[path = "file_transfer_engine/production_upload_fault.rs"]
 mod production_upload_fault;
 #[path = "common/resource_faults.rs"]
 mod resource_faults;
 #[path = "common/resource_fixture.rs"]
 mod resource_fixture;
-#[path = "common/section32_heap_observation.rs"]
-mod section32_heap_observation;
-#[path = "common/single_file_version_probe.rs"]
+#[path = "file_transfer_engine/single_file_version_probe.rs"]
 mod single_file_version_probe;
-#[path = "common/verified_file_download.rs"]
+#[path = "file_transfer_engine/verified_file_download.rs"]
 mod verified_file_download;
 use managed_fixture::{options, TestResult};
 use sha2::{Digest, Sha256};
@@ -165,13 +165,7 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
     );
     assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
     println!("native process fault phase: before_explicit_restart");
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     println!("native process fault phase: explicit_restart_returned_ready");
     assert_ne!(core.process_id(), original_pid);
     assert_eq!(core.client().system_status().await?.device_id, identity);
@@ -530,12 +524,7 @@ async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects
     assert_eq!(core.client().system_status().await?.device_id, identity);
     assert_eq!(std::fs::read(&long_file)?, payload);
     assert_eq!(std::fs::read(directory.join("source.txt"))?, payload);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(&root)?;
     println!(
@@ -722,12 +711,7 @@ async fn public_download_streams_full_ranges_and_archives_without_overwriting_ou
         assert_eq!(std::fs::read(&output)?, data);
     }
     assert_eq!(std::fs::read(profile.join("payload 二 %.bin"))?, data);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -864,12 +848,7 @@ async fn public_upload_streams_real_inputs_checks_remote_digest_and_controls_rep
     }
     assert_eq!(std::fs::read(&input)?, data);
     assert_eq!(std::fs::read(&second)?, replacement);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -1003,12 +982,7 @@ async fn public_inflight_cancellation_retains_explicit_partial_outputs_and_owned
     assert!(replace.await.unwrap_err().is_cancelled());
     core.client().system_status().await?;
 
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let downloaded = std::fs::read(&output)?;
     let uploaded = match std::fs::read(&native) {
@@ -1164,12 +1138,7 @@ async fn public_native_archives_preserve_directory_and_selected_payloads_in_all_
         std::fs::read(profile.join("batch").join("second.txt"))?,
         b"second"
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -1222,3 +1191,6 @@ fn archive_contents(
     }
     Ok(result)
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

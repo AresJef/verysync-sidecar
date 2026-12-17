@@ -467,12 +467,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
         Err(error) => return Err(error.into()),
     };
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert_eq!(std::fs::read(caller_sample)?, caller_bytes);
     std::fs::remove_dir_all(root)?;
@@ -676,12 +671,7 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
         b"source nested bytes"
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert_eq!(std::fs::read(caller_sample)?, caller_bytes);
     std::fs::remove_dir_all(root)?;
@@ -761,12 +751,7 @@ async fn public_cancelled_directory_copy_reconciles_partial_merge_without_rollin
     copy.abort();
     assert!(copy.await.unwrap_err().is_cancelled());
     core.client().system_status().await?;
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert_eq!(
         std::fs::read(to.join("destination-only.txt"))?,
@@ -806,3 +791,6 @@ async fn public_cancelled_directory_copy_reconciles_partial_merge_without_rollin
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

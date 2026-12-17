@@ -1,5 +1,5 @@
 //! Actual private device controls and their independent connection/file effects.
-#[path = "common/device_removal_diagnostic.rs"]
+#[path = "devices/device_removal_diagnostic.rs"]
 mod device_removal_diagnostic;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
@@ -399,12 +399,7 @@ async fn actual_peer_defaults_creation_patch_conflicts_and_self_protection() -> 
     );
     assert_eq!(a.client().devices().list().await?.len(), 1);
     for instance in [&mut b, &mut a] {
-        let exit = instance
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(instance).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -802,12 +797,7 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
     assert_eq!(b.client().folders().get(&bf.id).await?.id, bf.id);
     assert!(b.client().devices().get(&a_id).await.is_ok());
     for instance in [&mut b, &mut a] {
-        let exit = instance
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(instance).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -820,3 +810,6 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
     }
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

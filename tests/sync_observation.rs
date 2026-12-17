@@ -1,5 +1,5 @@
 //! Actual indexed data, bounded pages and a native file-access failure.
-#[path = "common/lan_bandwidth_cases.rs"]
+#[path = "sync_observation/lan_bandwidth_cases.rs"]
 mod lan_bandwidth_cases;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
@@ -7,7 +7,7 @@ mod managed_fixture;
 pub mod preferences;
 #[path = "common/private_redial.rs"]
 mod private_redial;
-#[path = "common/shutdown_diagnostic.rs"]
+#[path = "sync_observation/shutdown_diagnostic.rs"]
 mod shutdown_diagnostic;
 use managed_fixture::{options, TestResult};
 use serde_json::json;
@@ -224,13 +224,7 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
             .await?
             .requested_fields_match
     );
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     indexed_files(core.client(), &b, 2).await?;
     let settings = core.client().sync().folder_scan_configuration(&b).await?;
     assert_eq!(settings.rescan_interval_seconds, 0);
@@ -266,12 +260,7 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
         std::fs::read(b_path.join("watched.bin"))?,
         b"filesystem notification bytes"
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -390,13 +379,7 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
     assert!(!already.write.dispatched && matches!(already.original, Ok(None)));
     core.client().folders().request_scan(&id).await?;
     indexed_files(core.client(), &id, 2).await?;
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(
         core.client()
             .folders()
@@ -475,12 +458,7 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
         std::fs::read(unrelated.join("untouched.bin"))?,
         b"unrelated bytes"
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -678,12 +656,7 @@ async fn actual_snapshots_pages_unknown_remote_and_file_errors_preserve_data() -
     })
     .await??;
     for instance in [&mut b, &mut a] {
-        let exit = instance
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(instance).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -1038,12 +1011,7 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
     a.client().devices().set_paused(&b_id, true).await?;
     b.client().devices().set_paused(&a_id, true).await?;
     for instance in [&mut b, &mut a] {
-        let exit = instance
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(instance).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -1814,12 +1782,7 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
     a.client().devices().set_paused(&b_id, true).await?;
     b.client().devices().set_paused(&a_id, true).await?;
     for core in [&mut b, &mut a] {
-        let exit = core
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(core).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -2078,13 +2041,7 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
             .await?
             .requested_mode_match
     );
-    b.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut b).await?;
     // Managed restart binds a fresh private listener. Discovery is disabled,
     // so the sole active dialer must explicitly receive that actual address.
     let restarted_address = private_tcp(b.client()).await?;
@@ -2588,13 +2545,7 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
         .file_type()
         .is_symlink());
     assert!(marker_data.join(".verysync").is_dir() && root.join("marker-backup").is_dir());
-    a.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut a).await?;
     a.client()
         .folders()
         .request_scan(&mf.configuration.id)
@@ -2617,12 +2568,7 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
         b"retained marker bytes"
     );
     for core in [&mut b, &mut a] {
-        let exit = core
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(core).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -2814,12 +2760,7 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
     a.client().devices().set_paused(&b_id, true).await?;
     b.client().devices().set_paused(&a_id, true).await?;
     for core in [&mut b, &mut a] {
-        let exit = core
-            .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
-            ))
-            .await?
-            .original?;
+        let exit = crate::lifecycle::shutdown(core).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
     std::fs::remove_dir_all(root)?;
@@ -2829,3 +2770,6 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
     );
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

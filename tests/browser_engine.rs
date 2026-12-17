@@ -560,13 +560,7 @@ async fn actual_windows_native_browser_preserves_data_and_cancels_observed_owned
         fs::read(state.join("caller-sentinel.bin"))?,
         b"primary caller bytes"
     );
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let baseline: std::collections::BTreeSet<_> = windows_native::matching(&program)?
         .into_iter()
@@ -635,3 +629,6 @@ async fn actual_windows_native_browser_preserves_data_and_cancels_observed_owned
     println!("native Windows browser evidence: actual_native_verify_and_unverified_dispatch=true exact_owned_url=true successful_actor_outlives_root_and_exact_exit_observed=true observed_exact_image_new_pid_before_cancel=true held_native_process_handle_exit_after_cancel=true cancellation_helper_lease_released=true primary_identity_and_config_and_caller_bytes_preserved=true separate_helper_keys=true helper_reused=true stopped_target_verify_refused=true normal_primary_tree_exit=true GUI_rollback_not_claimed=true");
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

@@ -113,12 +113,7 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
         std::fs::read(directory.join("二 空格 %2e%2e %.txt"))?,
         b"literal Unicode percent data"
     );
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -156,13 +151,7 @@ async fn public_native_thumbnails_read_actual_image_content_and_preserve_sources
         )
         .await?;
     crate::preferences::assert_completed(&selected);
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     let selected_after_restart = core.client().admin().system_preferences().await?;
     assert!(selected_after_restart.thumbnail_enabled);
     assert!(matches!(selected_after_restart.thumbnail_cache_directory,
@@ -314,13 +303,7 @@ async fn public_native_thumbnails_read_actual_image_content_and_preserve_sources
     for (_, bytes) in &cache_files {
         assert_eq!(raster_dimensions(bytes)?, (128, 128));
     }
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(thumbnail_cache_files(&selected_cache)?, cache_files);
     let disabled = core
         .client()
@@ -337,24 +320,13 @@ async fn public_native_thumbnails_read_actual_image_content_and_preserve_sources
         )
         .await?;
     crate::preferences::assert_completed(&disabled);
-    core.restart(
-        None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
-    )
-    .await?
-    .transition
-    .expect("restart must reach authenticated readiness");
+    crate::lifecycle::restart(&mut core).await?;
     assert_eq!(thumbnail_cache_files(&selected_cache)?, cache_files);
     assert_eq!(core.client().system_status().await?.device_id, identity);
     for (name, source) in [("red %.png", IMAGE_0), ("blue 二.png", IMAGE_1)] {
         assert_eq!(std::fs::read(profile.join(name))?, source);
     }
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -472,12 +444,7 @@ async fn public_owned_resource_volume_probe_reads_only_the_exact_private_sample(
         Ok(_) => return Err("missing sample unexpectedly present".into()),
     };
     assert!(missing_status == 404 || missing_status == 403);
-    let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -486,3 +453,6 @@ async fn public_owned_resource_volume_probe_reads_only_the_exact_private_sample(
     );
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

@@ -1,7 +1,7 @@
 //! Real key preparation and registration; peer/transfer verdicts are separate.
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
-#[path = "common/native_folder_registration_ids.rs"]
+#[path = "sharing/native_folder_registration_ids.rs"]
 mod native_folder_registration_ids;
 use managed_fixture::{options, TestResult};
 use serde_json::json;
@@ -68,19 +68,9 @@ async fn actual_engine_keys_register_distinct_local_ids_and_preserve_permissions
     assert_eq!(second.configuration.id, ro_id);
     assert!(first.configuration.extra["readWriteSecret"] == keys.read_write_key.expose_secret());
     assert!(second.configuration.extra["readWriteSecret"] == "");
-    let exit = b
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut b).await?;
     assert!(exit.tree_stopped && !exit.forced);
-    let exit = a
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut a).await?;
     assert!(exit.tree_stopped && !exit.forced);
     std::fs::remove_dir_all(root)?;
     println!(
@@ -142,19 +132,9 @@ async fn rejected_keys_wrong_target_and_duplicate_groups_do_not_register() -> Te
         saved.configuration.id
     );
     assert!(!root.join("not-created").exists());
-    let exit = b
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut b).await?;
     assert!(exit.tree_stopped && !exit.forced);
-    let exit = a
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut a).await?;
     assert!(exit.tree_stopped && !exit.forced);
     std::fs::remove_dir_all(root)?;
     println!(
@@ -332,19 +312,9 @@ async fn key_registered_folders_receive_real_data_over_private_loopback() -> Tes
         "private key join probe effects: {}",
         json!({"actual_loopback_listeners":true,"distinct_local_ids":af.configuration.id!=bf.configuration.id,"origin_connected":connected_a,"receiver_connected":connected_b,"actual_received_sample_matches":observed.is_ok()})
     );
-    let exit = b
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut b).await?;
     assert!(exit.tree_stopped && !exit.forced);
-    let exit = a
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut a).await?;
     assert!(exit.tree_stopped && !exit.forced);
     observed?;
     assert!(connected_a && connected_b);
@@ -358,3 +328,6 @@ async fn key_registered_folders_receive_real_data_over_private_loopback() -> Tes
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;

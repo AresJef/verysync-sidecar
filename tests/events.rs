@@ -161,12 +161,7 @@ async fn actual_changes_unknown_events_and_backpressure_preserve_the_engine_and_
         Sha256::digest(std::fs::read(path.join("sample.bin"))?),
         sample
     );
-    let exit = owner
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut owner).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(&root)?;
     println!(
@@ -243,12 +238,7 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
         .reconnect_delay(Duration::from_millis(500))?;
     let mut stream = client.subscribe_events(policy).await?;
     let first_start = stream.cursor().engine_started_at.clone();
-    let exit = owner
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut owner).await?;
     assert!(exit.tree_stopped);
     assert!(
         matches!(next(&mut stream).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ConnectionInterrupted)
@@ -291,12 +281,7 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
     stream.close().await?;
     authenticated(owner.client(), &identity).await?;
     assert_eq!(identity_hashes(&state)?, hashes);
-    let exit = owner
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut owner).await?;
     assert!(exit.tree_stopped && !exit.forced);
     std::fs::remove_dir_all(&root)?;
     println!(
@@ -468,12 +453,7 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
     for name in ["second.txt", "third.txt"] {
         assert_eq!(std::fs::read(path.join(name))?, name.as_bytes());
     }
-    let exit = owner
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut owner).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("actual_disk_events=3 initial_empty_native_response_interrupted={first_interrupted} distinct_disk_cursor=true actual_local_change_payload=true source_bound_resume=true initial_error_not_retried=true bounded_queue_observed=true unconsumed_cursor_not_advanced=true cancelled_next_preserves_stream=true close_leaves_core_authenticated=true identity_configuration_and_three_files_preserved=true normal_owned_exit=true");
@@ -638,14 +618,12 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
         .await?;
     closed.close().await?;
     assert_eq!(std::fs::read(state.join("setting.dat"))?, configuration);
-    let exit = owner
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
-        ))
-        .await?
-        .original?;
+    let exit = crate::lifecycle::shutdown(&mut owner).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;
     println!("actual_native_event_filters=3 actual_config_saved_only_events={selected} actual_folder_paused_only=true actual_union_saved_and_state=true independent_source_bound_cursors=true canonical_reordered_duplicate_resume=true cross_filter_resume_rejected=true initial_empty_response_interruptions={interrupted} explicit_initial_errors_no_retry=true secret_payload_debug_hidden=true identity_configuration_and_sentinel_preserved=true normal_owned_exit=true");
     Ok(())
 }
+
+#[path = "common/lifecycle.rs"]
+pub mod lifecycle;
