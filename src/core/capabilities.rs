@@ -785,25 +785,27 @@ fn upstream_limits(instance: &InstanceInfo) -> Vec<KnownUpstreamLimit> {
             true,
         ),
         (
-            "R26",
+            "windows_directory_mutation_500",
             "directory",
-            "A Windows directory creation returning HTTP 500 can leave residue.",
+            "On Windows, directory move-with-merge and recursive deletion \
+             can return HTTP 500 after moving or deleting children while leaving the directory \
+             behind. Inspect the filesystem before deciding how to proceed.",
             windows,
         ),
         (
-            "R17",
+            "sftp_unverified_host_key",
             "sftp",
             "The SFTP client does not verify the server host key.",
             true,
         ),
         (
-            "R18-U04",
+            "strict_ldap_starttls",
             "ldap",
             "Strict LDAP StartTLS fails on v2.33.2.",
             true,
         ),
         (
-            "R12/R13",
+            "config_write_http_200",
             "configuration",
             "HTTP 200 does not prove configuration changes took effect.",
             true,

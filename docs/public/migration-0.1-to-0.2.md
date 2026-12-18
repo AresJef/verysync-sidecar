@@ -117,11 +117,11 @@ observations. ShutdownRequestEvidence is now operation::ManagementWriteEvidence.
   the default. Disk and Filtered cursors are specific to their source.
   Explicitly select every preview action with sync::LocalSyncSelection::all().
   Pause and resume use set_paused with true and false respectively.
-* For H1 restart recovery, pass None to reuse the selection. After failed
+* For restart recovery, pass `None` to reuse the selection. After failed
   startup inspect shutdown, startup_error and transition. The replacement
   remains selected. Wait for cleanup after cancellation and reconcile its path
   and digest before attempting recovery. There is no automatic rollback.
-* For H2, ManagedInstance::upload_kernel_upgrade binds the archive and
+* `ManagedInstance::upload_kernel_upgrade` binds the archive and
   trusted executable digest to an owned attempt. Keep its receipt. Submission
   alone cannot establish installation or readiness. Never replay an uncertain write.
 

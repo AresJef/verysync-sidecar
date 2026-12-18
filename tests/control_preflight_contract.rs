@@ -558,11 +558,26 @@ async fn general_preflight_distinguishes_observed_identity_from_recorded_risks()
         let witness = Witness::start(true, script).await;
         let gui = witness.gui().await;
         let report = gui.preflight(reads).await;
-        for code in ["provider", "R26", "R17", "R18-U04", "R12/R13", "cdn"] {
-            assert!(report
+        for code in [
+            "provider",
+            "windows_directory_mutation_500",
+            "sftp_unverified_host_key",
+            "strict_ldap_starttls",
+            "config_write_http_200",
+            "cdn",
+        ] {
+            let advisory = report
                 .advisories
                 .iter()
-                .any(|item| item.code == code && item.status == StaticRisk));
+                .find(|item| item.code == code)
+                .unwrap_or_else(|| panic!("missing advisory {code}"));
+            assert_eq!(advisory.status, StaticRisk);
+            if code == "windows_directory_mutation_500" {
+                let summary = advisory.summary;
+                assert!(summary.contains("move-with-merge"));
+                assert!(summary.contains("recursive deletion"));
+                assert!(!summary.to_ascii_lowercase().contains("directory creation"));
+            }
         }
         let identity = report
             .advisories

@@ -9,8 +9,8 @@ See the [migration guide](docs/public/migration-0.1-to-0.2.md) for breaking chan
 - Organize `src/` into 14 top-level entries. Share five internal foundations
   and parse only the supported subset of `appconf.yaml`.
 - Expose a 29-symbol root prelude, 12 public modules and eight borrowed `Client`
-  handles. Mark outcomes with `#[must_use]`. Guard restart recovery (H1),
-  single managed uploads (H2), private archive extraction (H3) and GUI
+  handles. Mark outcomes with `#[must_use]`. Guard restart recovery,
+  single managed uploads, private archive extraction and GUI
   reauthentication with managed connection handoff.
 - Support steady-state upgrades with `OfficialProgram::from_pinned_manifest`.
   Follow [the self-hosted example](examples/self_hosted_upgrade.rs) for an upgrade.
@@ -19,7 +19,7 @@ See the [migration guide](docs/public/migration-0.1-to-0.2.md) for breaking chan
   v2.33.2 risks covering upgrade feeds, Windows directories, SFTP, LDAP,
   ineffective writes and background traffic. Review `preflight` advisories.
 - Consolidate tests, remove chapter-based names and prepare isolated engines
-  with `tests/fixtures/prepare_engine.rs` (P4). Keep drivers in `.github/scripts/`.
+  with `tests/fixtures/prepare_engine.rs`. Keep drivers in `.github/scripts/`.
   Exclude scripts and CSV inventories from the crate and validate shipped links
   during package compatibility and release checks.
 

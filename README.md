@@ -10,10 +10,10 @@ See the [0.1 to 0.2 migration guide](docs/public/migration-0.1-to-0.2.md) for im
 ## Production risks in VerySync v2.33.2
 
 * The official upgrade feed hardcodes plaintext HTTP and lacks a Windows ARM64 package. Supply independently verified pins.
-* Windows directory creation can return HTTP 500 and leave an empty directory (R26). Inspect the target before retrying.
-* Local Sync SFTP does not verify host keys (R17). Avoid it where peer authentication is required.
-* Strict LDAP StartTLS always fails (R18-U04). Keep certificate verification enabled.
-* Configuration writes can return HTTP 200 without taking effect (R12/R13). Verify stored fields and runtime behavior separately.
+* On Windows, directory move-with-merge and recursive deletion can return HTTP 500 after moving or deleting children while leaving the directory behind. Inspect the filesystem before deciding how to proceed.
+* Local Sync SFTP does not verify host keys. Avoid it where peer authentication is required.
+* Strict LDAP StartTLS always fails. Keep certificate verification enabled.
+* Configuration writes can return HTTP 200 without taking effect. Verify stored fields and runtime behavior separately.
 * Background CDN and telemetry connections can leave the host. Enforce outbound policy with the host firewall.
 
 ## Quick start
@@ -439,7 +439,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before running engine integration tests.
 ## API stability
 
 The 0.1.x series preserves the stable public Rust API introduced in 0.1.0.
-The planned 0.2.0 release will introduce breaking changes and include a complete
+The 0.2.0 release introduces breaking changes and includes a complete
 0.1 → 0.2 migration guide. Updates within 0.2.x will maintain SemVer compatibility.
 See the [API compatibility guide](docs/public/api-compatibility.md).
 

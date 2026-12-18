@@ -58,10 +58,11 @@ See [GUI listeners](../public/gui-listener.md).
 ## Tier B: Control, recovery and protocol semantics
 
 ### Device removal
-Across platforms, test `Client::disconnect_and_remove_device(id, total_timeout)` for
-actual disconnection before one deletion, retained folders, files and identity, and
-normal shutdown. A paused setting cannot prove disconnection. Keep `remove_device`
-as one DELETE. Inspect configuration and associations at deletion and preserve remote
+Across platforms, test `client.devices().remove(&peer, mode, options)` with
+`DeviceRemovalMode::DisconnectFirst { timeout }`. Verify actual disconnection
+before one deletion, retained folders, files and identity, and normal shutdown.
+A paused setting cannot prove disconnection. With `DeviceRemovalMode::Direct`,
+require a single DELETE. Inspect configuration and associations at deletion and preserve remote
 settings and files. Demonstrate readmission by the existing share key with fresh data.
 Never imply guaranteed live disconnect, revocation or a permanent ban. Preserve the
 original failed disconnect expectation. Partial macOS and Linux evidence covers only

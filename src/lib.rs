@@ -22,10 +22,10 @@
 //! ## Production risks in VerySync v2.33.2
 //!
 //! * The official upgrade feed hardcodes plaintext HTTP and lacks a Windows ARM64 package. Supply independently verified pins.
-//! * Windows directory creation can return HTTP 500 and leave an empty directory (R26). Inspect the target before retrying.
-//! * Local Sync SFTP does not verify host keys (R17). Avoid it where peer authentication is required.
-//! * Strict LDAP StartTLS always fails (R18-U04). Keep certificate verification enabled.
-//! * Configuration writes can return HTTP 200 without taking effect (R12/R13). Verify stored fields and runtime behavior separately.
+//! * On Windows, directory move-with-merge and recursive deletion can return HTTP 500 after moving or deleting children while leaving the directory behind. Inspect the filesystem before deciding how to proceed.
+//! * Local Sync SFTP does not verify host keys. Avoid it where peer authentication is required.
+//! * Strict LDAP StartTLS always fails. Keep certificate verification enabled.
+//! * Configuration writes can return HTTP 200 without taking effect. Verify stored fields and runtime behavior separately.
 //! * Background CDN and telemetry connections can leave the host. Enforce outbound policy with the host firewall.
 //!
 //! ## Find an operation

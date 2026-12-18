@@ -538,7 +538,7 @@ async fn local_sync_actor(
 }
 
 #[tokio::test]
-#[ignore = "explicitly launched by the section 31 two-process receipt test"]
+#[ignore = "explicitly launched by the two-process upgrade receipt test"]
 async fn control_receipt_child() -> TestResult {
     let root = PathBuf::from(std::env::var_os("VSS31_CONTROL_ROOT").ok_or("missing fixture root")?);
     let role = std::env::var("VSS31_CONTROL_ROLE")?;

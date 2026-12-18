@@ -84,7 +84,7 @@ when verified, the program on disk.
 
 `UpgradeReceipt::decode` reopens the stored facts for inspection. The bytes
 carry neither an executable location nor an original process owner. A new
-application can call `ManagedOptions::observe_current_upgrade_program` with
+application can call `managed::observe_current_upgrade_program` with
 its separately trusted private state and dedicated executable. The state
 must be stopped and match the receipt's device. The return value compares the
 current file against the recorded digests and preserves an unknown original
@@ -263,8 +263,8 @@ check. The SDK performs no automatic fallback from a missing provider release.
 
 ## Explicit contained CLI operation
 
-`run_cli_upgrade(KernelUpgradeCommand, timeout)` requires an already normally
-stopped owner. `Check`, `Provider` and `FromUrl` map to the actual native
+`run_cli_upgrade(KernelUpgradeCommand, Option<&OfficialProgram>, Duration)`
+requires a normally stopped owner. `Check`, `Provider` and `FromUrl` map to the actual native
 `upgrade --check-only`, `upgrade` and `upgrade --from URL` forms with an explicit
 private `--home`. URLs require HTTP(S), a host and no credentials/fragment.
 The kernel handles provider/URL transport, not the SDK's pinned downloader.
@@ -354,7 +354,7 @@ selected program before deciding whether to continue.
 
 ## Check a dedicated executable after an uncertain upgrade
 
-Use `ManagedInstance::upload_kernel_upgrade_with_target_receipt` for a running
+Use `ManagedInstance::upload_kernel_upgrade` for a running
 owned instance or `run_cli_upgrade` with a modifying
 stopped-state command. These methods check the original executable and bind the
 trusted digest of the matching standard v2.33.2 executable before it can change.

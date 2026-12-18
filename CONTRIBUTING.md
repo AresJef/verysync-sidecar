@@ -105,7 +105,8 @@ independently verified effects such as transferred bytes or normal shutdown.
 Opt in explicitly to special fixtures. Never change the developer host, its
 startup settings, firewall, browser installation or global proxy.
 
-- For upgrades, prepare the pinned v2.33.1 source with `prepare --upgrade-source`.
+- For upgrades, add `--upgrade-source` to the `prepare_engine` command above
+  to prepare the pinned v2.33.1 source.
   Set `VERYSYNC_TEST_UPGRADE_SOURCE_BINARY` and `VERYSYNC_TEST_UPGRADE_SOURCE_SHA256`
   separately and supply the verified v2.33.2 `VERYSYNC_TEST_ARCHIVE`. Modify only
   dedicated writable copies. Also run `check-cleanup --upgrade-source`.
