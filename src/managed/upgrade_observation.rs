@@ -469,6 +469,7 @@ fn fixed_program_digest(
     }
     #[derive(serde::Deserialize)]
     struct Binary {
+        id: String,
         archive_sha256: String,
         binary_sha256: String,
     }
@@ -501,18 +502,31 @@ fn fixed_program_digest(
     if manifest.version != target.version().as_str() {
         return Err(invalid());
     }
+    let bundled = OfficialProgram::select(target.version(), selected).map_err(|_| invalid())?;
+    // The upload sends the filename, but the mirror host and directory are private.
+    if target.archive_filename() != bundled.archive_filename()
+        || target.archive_bytes() != bundled.archive_bytes()
+        || target.archive_format() != bundled.archive_format()
+        || target.executable_name() != bundled.executable_name()
+        || target.archive_sha256() != bundled.archive_sha256()
+    {
+        return Err(invalid());
+    }
+    let id = selected.id();
     let archive = target.archive_sha256();
     let mut matches = manifest
         .packages
         .into_iter()
-        .filter(|item| decode_digest(&item.archive_sha256) == Some(archive));
+        .filter(|item| item.id == id && decode_digest(&item.archive_sha256) == Some(archive));
     let digest = matches
         .next()
         .and_then(|item| decode_digest(&item.binary_sha256));
     if matches.next().is_some() {
         return Err(invalid());
     }
-    digest.ok_or_else(invalid)
+    digest
+        .filter(|digest| target.binary_sha256().is_none_or(|pin| pin == *digest))
+        .ok_or_else(invalid)
 }
 
 fn decode_digest(hex: &str) -> Option<[u8; 32]> {
@@ -520,8 +534,109 @@ fn decode_digest(hex: &str) -> Option<[u8; 32]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::{
+        releases::PinnedProgramSpec, BuildVariant, PinnedVersion, ProgramArchitecture, ProgramOs,
+        ProgramTarget,
+    };
+
+    pub(crate) const AMD64_DIGEST: &str =
+        "770324d3411bf6ff7d18109ba5fa1e5057056b5e93441f29185b50895f55693a";
+
+    pub(crate) fn linux_program(arch: ProgramArchitecture) -> OfficialProgram {
+        OfficialProgram::select(
+            &PinnedVersion::new(crate::BASELINE_ENGINE_VERSION).unwrap(),
+            ProgramTarget::new(ProgramOs::Linux, arch, BuildVariant::Standard),
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn mirror_spec(program: &OfficialProgram) -> PinnedProgramSpec {
+        PinnedProgramSpec {
+            version: program.version().as_str().into(),
+            target: program.target(),
+            url: format!(
+                "https://mirror.example.invalid/releases/{}",
+                program.archive_filename()
+            )
+            .parse()
+            .unwrap(),
+            archive_bytes: program.archive_bytes(),
+            archive_sha256: crate::internal::hex_digest::encode_lower(&program.archive_sha256()),
+            format: program.archive_format(),
+            executable_name: program.executable_name().into(),
+            binary_sha256: None,
+        }
+    }
+
+    #[test]
+    fn fixed_program_digest_binds_catalog_identity_and_optional_pin() {
+        let owner = crate::EngineVersion {
+            version: crate::BASELINE_ENGINE_VERSION.into(),
+            os: "linux".into(),
+            arch: "amd64".into(),
+            long_version: None,
+            extra: Default::default(),
+        };
+        let bundled = linux_program(ProgramArchitecture::Amd64);
+        let expected = decode_digest(AMD64_DIGEST).unwrap();
+        assert_eq!(fixed_program_digest(&bundled, &owner).unwrap(), expected);
+        let mirror = mirror_spec(&bundled);
+        let bind = |spec| {
+            let program = OfficialProgram::from_pinned_manifest(spec).unwrap();
+            fixed_program_digest(&program, &owner)
+        };
+        for binary_sha256 in [None, Some(AMD64_DIGEST.into())] {
+            assert_eq!(
+                bind(PinnedProgramSpec {
+                    binary_sha256,
+                    ..mirror.clone()
+                })
+                .unwrap(),
+                expected
+            );
+        }
+
+        let reject = |spec| {
+            assert!(matches!(
+                bind(spec),
+                Err(Error::InvalidConfiguration { .. })
+            ))
+        };
+        let arm = mirror_spec(&linux_program(ProgramArchitecture::Arm64));
+        for binary_sha256 in [
+            None,
+            Some("7134a1d78cc45a47f6eb1455094ccd199b98a36eb05862b2ef95332538127b98".into()),
+        ] {
+            reject(PinnedProgramSpec {
+                archive_sha256: arm.archive_sha256.clone(),
+                binary_sha256,
+                ..mirror.clone()
+            });
+        }
+        reject(PinnedProgramSpec {
+            binary_sha256: Some("00".repeat(32)),
+            ..mirror.clone()
+        });
+        reject(PinnedProgramSpec {
+            archive_bytes: mirror.archive_bytes + 1,
+            ..mirror.clone()
+        });
+        reject(PinnedProgramSpec {
+            executable_name: "other".into(),
+            ..mirror.clone()
+        });
+        reject(PinnedProgramSpec {
+            url: mirror.url.join("other.tar.gz").unwrap(),
+            ..mirror.clone()
+        });
+        reject(PinnedProgramSpec {
+            format: crate::releases::ArchiveFormat::Zip,
+            url: mirror.url.join("other.zip").unwrap(),
+            ..mirror
+        });
+    }
 
     #[test]
     fn comparison_rejects_aliases_and_distinguishes_a_replaced_directory() -> Result<()> {

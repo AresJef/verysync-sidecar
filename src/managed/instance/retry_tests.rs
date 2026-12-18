@@ -435,45 +435,130 @@ async fn borrowed_domains_share_one_client_and_gui_reload_reauthenticates_once()
 
 #[tokio::test]
 async fn owned_archive_receipt_binds_owner_and_target_before_archive_failure() {
+    use crate::managed::upgrade_observation::tests::{linux_program, mirror_spec, AMD64_DIGEST};
     use sha2::{Digest, Sha256};
     let peer = Peer::start("unused", false, Fault::Drop, true).await;
     let temp = tempfile::tempdir().unwrap();
     let mut owner = fixture_owner(&peer, &temp);
     std::fs::write(owner.selected_program().path(), b"synthetic program").unwrap();
     owner.info.sha256 = Sha256::digest(b"synthetic program").into();
-    let target = crate::official_programs()
-        .unwrap()
-        .into_iter()
-        .find(|p| {
-            p.target()
-                == crate::ProgramTarget::new(
-                    crate::ProgramOs::Linux,
-                    crate::ProgramArchitecture::Amd64,
-                    crate::BuildVariant::Standard,
-                )
+    let bundled = linux_program(crate::ProgramArchitecture::Amd64);
+    let mirror = crate::OfficialProgram::from_pinned_manifest(mirror_spec(&bundled)).unwrap();
+    for target in [bundled, mirror] {
+        let outcome = owner
+            .upload_kernel_upgrade(
+                temp.path().join("absent"),
+                &target,
+                OperationOptions::new(LONG),
+            )
+            .await
+            .unwrap();
+        assert!(outcome.result.is_err());
+        assert_eq!(outcome.receipt.owner_generation(), Some(owner.generation));
+        assert_eq!(
+            outcome.receipt.previous_program_sha256(),
+            Some(owner.info.sha256),
+            "{:?}",
+            outcome.result
+        );
+        assert_eq!(
+            outcome.receipt.target_program_sha256(),
+            crate::internal::hex_digest::decode_fixed(AMD64_DIGEST)
+        );
+        assert_eq!(
+            outcome.receipt.archive_sha256(),
+            Some(target.archive_sha256())
+        );
+    }
+    assert_eq!(peer.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn owned_archive_receipt_rejects_mismatched_targets_before_intent_or_dispatch() {
+    use crate::managed::{
+        upgrade_observation::tests::{linux_program, mirror_spec, AMD64_DIGEST},
+        KernelInstallationOutcome, KernelUpgradeCommand, UpgradeCheckpointStage,
+    };
+    use crate::{releases::PinnedProgramSpec, OfficialProgram, ProgramArchitecture};
+    use sha2::{Digest, Sha256};
+
+    let peer = Peer::start("unused", false, Fault::Drop, true).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut owner = fixture_owner(&peer, &temp);
+    let generation = owner.generation;
+    let archive = temp.path().join("absent");
+    std::fs::write(owner.selected_program().path(), b"synthetic program").unwrap();
+    owner.info.sha256 = Sha256::digest(b"synthetic program").into();
+    let mirror = mirror_spec(&linux_program(ProgramArchitecture::Amd64));
+    let arm = mirror_spec(&linux_program(ProgramArchitecture::Arm64));
+    let options = || {
+        OperationOptions::new(LONG).save_upgrade_checkpoints(|checkpoint| async move {
+            assert_eq!(checkpoint.stage, UpgradeCheckpointStage::RequestFinished);
+            Ok(())
         })
-        .unwrap();
-    let outcome = owner
-        .upload_kernel_upgrade(
-            temp.path().join("absent"),
-            &target,
-            OperationOptions::new(LONG),
-        )
-        .await
-        .unwrap();
-    assert!(outcome.result.is_err());
-    assert_eq!(outcome.receipt.owner_generation(), Some(owner.generation));
-    assert_eq!(
-        outcome.receipt.previous_program_sha256(),
-        Some(owner.info.sha256),
-        "{:?}",
-        outcome.result
-    );
-    assert!(outcome.receipt.target_program_sha256().is_some());
-    assert_eq!(
-        outcome.receipt.archive_sha256(),
-        Some(target.archive_sha256())
-    );
+    };
+    let invalid = [
+        PinnedProgramSpec {
+            archive_sha256: arm.archive_sha256,
+            ..mirror.clone()
+        },
+        PinnedProgramSpec {
+            binary_sha256: Some("00".repeat(32)),
+            ..mirror
+        },
+    ]
+    .map(|spec| OfficialProgram::from_pinned_manifest(spec).unwrap());
+
+    for target in &invalid {
+        let upload = owner
+            .upload_kernel_upgrade(&archive, target, options())
+            .await
+            .unwrap();
+        assert!(matches!(
+            upload.result,
+            Err(Error::InvalidConfiguration { .. })
+        ));
+        assert_eq!(upload.receipt.dispatch(), UpgradeDispatch::Preparing);
+        assert_eq!(upload.receipt.target_program_sha256(), None);
+        let cli = owner
+            .run_cli_upgrade(KernelUpgradeCommand::Provider, Some(target), LONG)
+            .await
+            .unwrap();
+        assert!(matches!(
+            cli.result,
+            Err(Error::InvalidConfiguration { .. })
+        ));
+        assert_eq!(cli.receipt.dispatch(), UpgradeDispatch::Preparing);
+        assert_eq!(cli.receipt.target_program_sha256(), None);
+    }
+
+    // Model a matching owner digest. Invalid pins must fail before reading the synthetic file.
+    owner.info.sha256 = crate::internal::hex_digest::decode_fixed(AMD64_DIGEST).unwrap();
+    for target in &invalid {
+        let install = owner
+            .install_kernel_upgrade(&archive, target, options())
+            .await
+            .unwrap();
+        let ready = owner
+            .upgrade_kernel_and_wait_ready(&archive, target, options())
+            .await
+            .unwrap();
+        assert!(!ready.sdk_start_attempted);
+        for report in [install, ready.installation] {
+            assert_eq!(report.outcome, KernelInstallationOutcome::NotInstalled);
+            assert_eq!(report.admission_attempts, 0);
+            assert!(matches!(
+                report.installation.result,
+                Err(Error::InvalidConfiguration { .. })
+            ));
+            assert_eq!(
+                report.installation.receipt.dispatch(),
+                UpgradeDispatch::Preparing
+            );
+            assert_eq!(report.installation.receipt.target_program_sha256(), None);
+        }
+    }
+    assert_eq!(owner.generation, generation);
     assert_eq!(peer.requests.lock().unwrap().len(), 2);
 }
 

@@ -109,7 +109,7 @@ fn caller_pins_are_canonical_and_do_not_extend_the_catalog() -> TestResult {
             ProgramArchitecture::Amd64,
             BuildVariant::Standard,
         ),
-        url: "https://example.invalid/root.tar.gz".parse()?,
+        url: "https://example.invalid/SYNTHETIC_PATH_TOKEN/SYNTHETIC_FILENAME.tar.gz".parse()?,
         archive_bytes: 123,
         archive_sha256: "ab".repeat(32),
         format: ArchiveFormat::TarGz,
@@ -117,6 +117,12 @@ fn caller_pins_are_canonical_and_do_not_extend_the_catalog() -> TestResult {
         binary_sha256: Some("cd".repeat(32)),
     };
     let asset = OfficialProgram::from_pinned_manifest(spec.clone())?;
+    assert_eq!(asset.download_url(), &spec.url);
+    let source = EngineSource::from(asset.clone());
+    for debug in [format!("{asset:?}"), format!("{source:?}")] {
+        assert!(!debug.contains("SYNTHETIC_PATH_TOKEN"));
+        assert!(!debug.contains("SYNTHETIC_FILENAME"));
+    }
     assert_eq!(asset.binary_sha256(), Some([0xcd; 32]));
     assert_eq!(asset.archive_sha256(), [0xab; 32]);
     assert!(OfficialProgram::select(asset.version(), asset.target()).is_err());

@@ -185,7 +185,7 @@ pub struct ProgramAbi {
 }
 /// One immutable fixed official artifact, with its archive SHA-256.
 /// Construction performs no filesystem access, HTTP request or execution.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OfficialProgram {
     #[cfg(feature = "download")]
     pub(crate) bundled: bool,
@@ -199,6 +199,19 @@ pub struct OfficialProgram {
     format: ArchiveFormat,
     executable_name: String,
     abi: ProgramAbi,
+}
+
+impl std::fmt::Debug for OfficialProgram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The filename is also part of the caller's URL path.
+        f.debug_struct("OfficialProgram")
+            .field("version", &self.version)
+            .field("target", &self.target)
+            .field("bytes", &self.bytes)
+            .field("format", &self.format)
+            .field("has_binary_pin", &self.binary_sha256.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Caller-authenticated artifact metadata. A pin does not certify the publisher
