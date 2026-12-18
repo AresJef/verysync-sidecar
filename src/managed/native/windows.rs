@@ -746,7 +746,7 @@ mod tests {
 pub(super) struct PinnedHandle {
     path: std::path::PathBuf,
     identity: super::FileIdentity,
-    file: std::sync::Mutex<Option<File>>,
+    file: std::sync::Arc<std::sync::Mutex<Option<File>>>,
 }
 
 #[cfg(feature = "download")]
@@ -754,6 +754,7 @@ mod preparation {
     use super::*;
     use crate::managed::native::{preparation::leaf, Directory, FileIdentity};
     use std::path::{Component, PathBuf, Prefix, PrefixComponent};
+    use std::sync::{Arc, Mutex, Weak};
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_TRAVERSE,
     };
@@ -846,11 +847,46 @@ mod preparation {
 
     impl PinnedHandle {
         fn open(path: &Path) -> io::Result<Self> {
-            let file = pin(path, 0)?;
+            // Independent walks of the same path must not install a second strict
+            // pin during publication. Only live walks own the shared handle.
+            type Entry = (PathBuf, Weak<Mutex<Option<File>>>);
+            static PINS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+            let mut pins = PINS
+                .lock()
+                .map_err(|_| io::Error::other("directory pin registry poisoned"))?;
+            pins.retain(|(_, slot)| slot.strong_count() != 0);
+            let existing = pins
+                .iter()
+                .find(|(key, _)| key.as_os_str() == path.as_os_str())
+                .and_then(|(_, slot)| slot.upgrade());
+            let (file, identity) = if let Some(shared) = existing {
+                drop(pins);
+                let guard = shared
+                    .lock()
+                    .map_err(|_| io::Error::other("directory pin poisoned"))?;
+                let identity = observed_file_stamp(pinned(&guard)?)?.identity;
+                // Reopen every component to reject reparse points and changed paths.
+                verify_identity(&pin(path, 0)?, identity)?;
+                drop(guard);
+                (shared, identity)
+            } else {
+                // Reserve the slot before opening so other walks wait only on this path.
+                let file = Arc::new(Mutex::new(None));
+                let mut guard = file
+                    .lock()
+                    .map_err(|_| io::Error::other("directory pin poisoned"))?;
+                pins.push((path.to_owned(), Arc::downgrade(&file)));
+                drop(pins);
+                let strict = pin(path, 0)?;
+                let identity = observed_file_stamp(&strict)?.identity;
+                *guard = Some(strict);
+                drop(guard);
+                (file, identity)
+            };
             Ok(Self {
                 path: path.to_owned(),
-                identity: observed_file_stamp(&file)?.identity,
-                file: std::sync::Mutex::new(Some(file)),
+                identity,
+                file,
             })
         }
     }
@@ -861,7 +897,7 @@ mod preparation {
             for ancestor in &self._ancestors {
                 let slot = ancestor
                     .file
-                    .try_lock()
+                    .lock()
                     .map_err(|_| io::Error::other("ancestor directory pin unavailable"))?;
                 pinned(&slot)?;
             }
@@ -922,9 +958,12 @@ mod preparation {
             self.private_identity(pinned(&guard)?).map(drop)
         }
         pub(crate) fn create_private_directory_in(&self, path: &Path) -> io::Result<Self> {
-            let _guard = self.lock_pin()?;
             let path = self.path.join(leaf(path)?);
-            create_directory(&path)?;
+            {
+                // Release the guard before the child walk checks this ancestor.
+                let _guard = self.lock_pin()?;
+                create_directory(&path)?;
+            }
             let directory = Self::walk(&path)?;
             directory.check_private()?;
             Ok(directory)
@@ -1041,7 +1080,9 @@ mod preparation {
             for peer in peers {
                 for handle in std::iter::once(&peer.file).chain(&peer._ancestors) {
                     if handle.identity != identity
-                        || pins.iter().any(|(other, _, _)| ptr::eq(*other, handle))
+                        || pins
+                            .iter()
+                            .any(|(other, _, _)| Arc::ptr_eq(&other.file, &handle.file))
                     {
                         continue;
                     }
@@ -1095,8 +1136,8 @@ mod preparation {
             remove_download_entry(pinned(&guard)?, path, &file)
         }
         pub(crate) fn remove_child(&self, path: &Path, child: Self) -> io::Result<()> {
-            let guard = self.lock_pin()?;
             let expected = child.identity()?;
+            let guard = self.lock_pin()?;
             drop(child);
             let file = pin(&self.path.join(leaf(path)?), DELETE)?;
             if observed_file_stamp(&file)?.identity != expected {
