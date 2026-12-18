@@ -45,12 +45,12 @@ const MAX_JOB_MEMBERS: usize = 256;
 pub(crate) struct Job(OwnedHandle);
 
 #[derive(serde::Serialize)]
-pub(super) struct JobSnapshot {
-    pub(super) limit_flags: u32,
-    pub(super) handle_inheritable: bool,
-    pub(super) root_in_job: bool,
-    pub(super) active_processes: u32,
-    pub(super) process_ids: Vec<u32>,
+pub(crate) struct JobSnapshot {
+    pub(crate) limit_flags: u32,
+    pub(crate) handle_inheritable: bool,
+    pub(crate) root_in_job: bool,
+    pub(crate) active_processes: u32,
+    pub(crate) process_ids: Vec<u32>,
 }
 
 struct LocalAllocation(*mut core::ffi::c_void);
@@ -154,7 +154,7 @@ pub(super) fn private_acl(path: &Path, require_protected: bool, owner: &str) -> 
 }
 
 impl Job {
-    pub(super) fn try_clone(&self) -> io::Result<Self> {
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
         self.0.try_clone().map(Self)
     }
 
@@ -162,7 +162,7 @@ impl Job {
         Self::new_with_kill_on_close(true)
     }
 
-    pub(super) fn new_with_kill_on_close(kill_on_close: bool) -> io::Result<Self> {
+    pub(crate) fn new_with_kill_on_close(kill_on_close: bool) -> io::Result<Self> {
         // SAFETY: Null security attributes/name create a fresh unnamed,
         // noninheritable handle. Check it before transferring unique ownership.
         let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
@@ -193,7 +193,7 @@ impl Job {
         Ok(job)
     }
 
-    pub(super) fn snapshot(&self, child: &Child) -> io::Result<JobSnapshot> {
+    pub(crate) fn snapshot(&self, child: &Child) -> io::Result<JobSnapshot> {
         let mut handle_flags = 0;
         let mut in_job = 0;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -292,7 +292,7 @@ impl Job {
         Ok(info.ActiveProcesses)
     }
 
-    pub(super) fn wait_empty(&self, timeout: Duration) -> io::Result<()> {
+    pub(crate) fn wait_empty(&self, timeout: Duration) -> io::Result<()> {
         let deadline = Instant::now() + timeout;
         while self.active_processes()? != 0 {
             if Instant::now() >= deadline {

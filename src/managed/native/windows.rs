@@ -753,10 +753,16 @@ pub(super) struct PinnedHandle {
 mod preparation {
     use super::*;
     use crate::managed::native::{preparation::leaf, Directory, FileIdentity};
-    use std::path::{Component, Prefix};
+    use std::path::{Component, PathBuf, Prefix, PrefixComponent};
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_TRAVERSE,
     };
+
+    fn volume_root(prefix: PrefixComponent<'_>) -> PathBuf {
+        let mut current = PathBuf::from(prefix.as_os_str());
+        current.push(Component::RootDir);
+        current
+    }
 
     fn open_stage_for_removal(path: &Path) -> io::Result<File> {
         // The source must not move between validation and publication.
@@ -894,7 +900,7 @@ mod preparation {
             {
                 return Err(io::Error::other("expected absolute volume path"));
             }
-            let mut current = Path::new(prefix.as_os_str()).join(r"\");
+            let mut current = volume_root(prefix);
             let mut file = PinnedHandle::open(&current)?;
             let mut ancestors = Vec::new();
             for component in parts {
@@ -1122,6 +1128,57 @@ mod preparation {
             let mut file = directory.create_private_file_in(name)?;
             file.write_all(bytes)?;
             Ok(observed_file_stamp(&file)?.identity)
+        }
+
+        #[test]
+        fn volume_roots_keep_their_prefix() {
+            for root in [r"C:\", r"\\?\C:\", r"\\server\share\"] {
+                let Some(Component::Prefix(prefix)) = Path::new(root).components().next() else {
+                    panic!("missing prefix for {root}");
+                };
+                assert_eq!(volume_root(prefix).as_os_str(), root);
+            }
+        }
+
+        #[test]
+        fn cache_index_publication_with_independent_walk() -> io::Result<()> {
+            use crate::internal::fs_safe::PrivateStage;
+
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().join("cache");
+            create_directory(&root)?;
+            let parent = Directory::walk(&root)?;
+            let generation = parent.create_private_directory_in(Path::new("generation"))?;
+            let index = root.join("index.json");
+            stage(&parent, Path::new("index.json"), b"old")?;
+            let peer = Directory::walk(&root)?;
+            let held = parent.open_regular_in(Path::new("index.json"))?;
+            let blocked = PrivateStage::write(&index, b"blocked")?;
+            assert!(parent
+                .replace_cache_index(&generation, blocked, &index)
+                .is_err());
+            assert_eq!(fs::read(&index)?, b"old");
+            assert_strict(&root);
+            drop(held);
+
+            let next = PrivateStage::write(&index, b"new")?;
+            let result = parent.replace_cache_index(&generation, next, &index);
+            assert_strict(&root);
+            drop(peer);
+            if result.is_err() {
+                assert_eq!(fs::read(&index)?, b"old");
+            }
+            result?;
+            assert_eq!(fs::read(&index)?, b"new");
+            drop(generation);
+            assert_strict(&root);
+            Ok(())
+        }
+
+        // The WOW64 workflow selects the Windows preparation module.
+        #[tokio::test]
+        async fn concurrent_slots_publish_and_cancel_independently() {
+            crate::managed::cache::selection_tests::concurrent_slots_publish_and_cancel_independently().await;
         }
 
         #[tokio::test]

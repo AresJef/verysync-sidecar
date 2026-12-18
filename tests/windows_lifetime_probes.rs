@@ -5,10 +5,6 @@
 #[allow(dead_code)]
 #[path = "common/engine_fixture.rs"]
 mod engine_fixture;
-#[cfg(windows)]
-#[allow(dead_code)]
-#[path = "common/windows_fixture.rs"]
-mod windows_fixture;
 
 #[cfg(not(windows))]
 #[test]
@@ -18,8 +14,8 @@ fn windows_lifetime_case() -> Result<(), &'static str> {
 
 #[cfg(windows)]
 mod windows {
+    use super::engine_fixture::windows_fixture::Job;
     use super::engine_fixture::{EngineFixture, TestBinary, TestResult};
-    use super::windows_fixture::Job;
     use std::fs::{self, File};
     use std::io::{self, BufRead, Write};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

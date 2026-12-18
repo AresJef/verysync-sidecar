@@ -638,16 +638,13 @@ fn decode_filename(value: &[u8]) -> io::Result<OsString> {
     #[cfg(windows)]
     let decoded = {
         use std::os::windows::ffi::OsStringExt;
-        let mut chunks = value.chunks_exact(2);
-        let wide: Vec<_> = chunks
-            .by_ref()
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        if !chunks.remainder().is_empty() {
+        let (pairs, remainder) = value.as_chunks::<2>();
+        if !remainder.is_empty() {
             return Err(io::Error::other(
                 "invalid native download filename encoding",
             ));
         }
+        let wide: Vec<_> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
         OsString::from_wide(&wide)
     };
     let mut components = Path::new(&decoded).components();

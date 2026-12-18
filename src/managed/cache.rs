@@ -621,7 +621,7 @@ fn windows_system_creates_and_reopens_the_real_cache_lease() -> Result<()> {
 }
 
 #[cfg(test)]
-mod selection_tests {
+pub(super) mod selection_tests {
     use super::*;
     use crate::{
         ArchiveFormat, BuildVariant, PinnedProgramSpec, ProgramArchitecture, ProgramOs,
@@ -630,11 +630,8 @@ mod selection_tests {
     use std::io::Write;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[tokio::test]
-    async fn same_container_different_members_have_independent_verified_slots() {
-        let temp = tempfile::tempdir().unwrap();
-        let input = temp.path().join("input");
-        let mut writer = rawzip::ZipArchiveWriter::new(File::create(&input).unwrap());
+    fn two_member_archive(input: &Path) -> (Vec<u8>, PinnedProgramSpec) {
+        let mut writer = rawzip::ZipArchiveWriter::new(File::create(input).unwrap());
         for marker in ['A', 'B'] {
             let mut binary = [0; 64];
             binary[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -653,8 +650,8 @@ mod selection_tests {
             entry.finish(descriptor).unwrap();
         }
         writer.finish().unwrap();
-        let bytes = fs::read(&input).unwrap();
-        let mut spec = PinnedProgramSpec {
+        let bytes = fs::read(input).unwrap();
+        let spec = PinnedProgramSpec {
             version: "v2.33.2".into(),
             target: ProgramTarget::new(
                 ProgramOs::Linux,
@@ -668,6 +665,99 @@ mod selection_tests {
             executable_name: "verysync".into(),
             binary_sha256: None,
         };
+        (bytes, spec)
+    }
+
+    async fn request(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            assert!(header.len() < 4096);
+            header.push(stream.read_u8().await.unwrap());
+        }
+        assert!(header.starts_with(b"GET "));
+        stream
+    }
+
+    async fn respond(mut stream: tokio::net::TcpStream, bytes: &[u8]) {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        stream.write_all(header.as_bytes()).await.unwrap();
+        stream.write_all(bytes).await.unwrap();
+    }
+
+    #[cfg_attr(not(windows), tokio::test)]
+    pub(in crate::managed) async fn concurrent_slots_publish_and_cancel_independently() {
+        for cancel in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (bytes, mut spec) = two_member_archive(&temp.path().join("input"));
+            let a = OfficialProgram::from_pinned_manifest(spec.clone()).unwrap();
+            spec.url = "https://example.invalid/B.zip".parse().unwrap();
+            let b = OfficialProgram::from_pinned_manifest(spec).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let source = format!("http://{}/archive", listener.local_addr().unwrap());
+            let cache = ProgramCache::new(temp.path().join("cache"))
+                .unwrap()
+                .source_url(source.parse().unwrap())
+                .unwrap();
+
+            // The worker signals readiness only after pinning the generation and parent.
+            // Withhold B's response until A has committed under those independent pins.
+            let mut pending = Box::pin(cache.resolve(b.clone(), CachePolicy::DownloadMissing));
+            let paused = tokio::select! {
+                stream = request(&listener) => stream,
+                result = &mut pending => panic!("B ended before its request: {result:?}"),
+            };
+            let mut first = Box::pin(cache.resolve(a.clone(), CachePolicy::DownloadMissing));
+            tokio::select! {
+                () = async { respond(request(&listener).await, &bytes).await } => (),
+                result = &mut first => panic!("A ended before its response: {result:?}"),
+            }
+            assert_eq!(first.await.unwrap().status(), CacheStatus::Downloaded);
+            if cancel {
+                drop(pending);
+                drop(paused);
+                // Reacquiring the slot waits for the cancelled worker to release its lease.
+                assert!(matches!(
+                    cache.resolve(b, CachePolicy::Offline).await,
+                    Err(Error::CacheMiss)
+                ));
+            } else {
+                respond(paused, &bytes).await;
+                assert_eq!(pending.await.unwrap().status(), CacheStatus::Downloaded);
+                let hit = cache.resolve(b, CachePolicy::Offline).await.unwrap();
+                assert_eq!(fs::read(hit.program().path()).unwrap()[63], b'B');
+            }
+            #[cfg(windows)]
+            {
+                let junction = temp.path().join("redirect");
+                assert!(std::process::Command::new("cmd.exe")
+                    .current_dir(temp.path())
+                    .args(["/D", "/C", "mklink", "/J", "redirect", "cache"])
+                    .status()
+                    .unwrap()
+                    .success());
+                let redirected = ProgramCache::new(&junction).unwrap();
+                assert!(matches!(
+                    redirected.resolve(a.clone(), CachePolicy::Offline).await,
+                    Err(Error::CacheRejected { .. })
+                ));
+                fs::remove_dir(junction).unwrap();
+            }
+            let hit = cache.resolve(a, CachePolicy::Offline).await.unwrap();
+            assert_eq!(fs::read(hit.program().path()).unwrap()[63], b'A');
+            let inventory = cache.inventory(Vec::new(), 32).await.unwrap();
+            assert_eq!(inventory.generations.len(), if cancel { 1 } else { 2 });
+        }
+    }
+
+    #[tokio::test]
+    async fn same_container_different_members_have_independent_verified_slots() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        let (bytes, mut spec) = two_member_archive(&input);
         let a = OfficialProgram::from_pinned_manifest(spec.clone()).unwrap();
         spec.url = "https://example.invalid/B.zip".parse().unwrap();
         let b = OfficialProgram::from_pinned_manifest(spec.clone()).unwrap();
@@ -689,22 +779,7 @@ mod selection_tests {
             .unwrap();
         let server = tokio::spawn(async move {
             for _ in 0..2 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = [0; 4096];
-                stream.read_exact(&mut request[..4]).await.unwrap();
-                assert_eq!(&request[..4], b"GET ");
-                let _ = stream.read(&mut request).await.unwrap();
-                stream
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            bytes.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-                stream.write_all(&bytes).await.unwrap();
+                respond(request(&listener).await, &bytes).await;
             }
         });
         for (asset, marker) in [(&a, b'A'), (&b, b'B')] {
