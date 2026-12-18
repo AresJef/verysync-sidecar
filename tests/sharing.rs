@@ -190,7 +190,20 @@ async fn key_registered_folders_receive_real_data_over_private_loopback() -> Tes
         }
     }
     async fn loopback(client: &Client) -> TestResult<String> {
-        raw(client,RawMethod::Patch,&["rest","config","options"],Some(json!({"listenAddresses":["tcp://127.0.0.1:0"],"globalAnnounceEnabled":false,"localAnnounceEnabled":false,"relaysEnabled":false,"natEnabled":false}))).await?;
+        raw(
+            client,
+            RawMethod::Patch,
+            &["rest", "config", "options"],
+            Some(json!({
+                "listenAddresses": ["tcp://127.0.0.1:0"],
+                "globalAnnounceEnabled": false,
+                "localAnnounceEnabled": false,
+                "relaysEnabled": false,
+                "natEnabled": false,
+                "reconnectionIntervalS": 1,
+            })),
+        )
+        .await?;
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let status = client.system_status().await?;
@@ -252,6 +265,7 @@ async fn key_registered_folders_receive_real_data_over_private_loopback() -> Tes
         .await?;
         device["deviceID"] = json!(peer_id.as_str());
         device["addresses"] = json!([peer_address]);
+        device["paused"] = json!(true);
         raw(
             client,
             RawMethod::Post,
@@ -277,6 +291,10 @@ async fn key_registered_folders_receive_real_data_over_private_loopback() -> Tes
             .ok_or("association readback missing")?
             .iter()
             .any(|entry| entry["deviceID"] == peer_id.as_str()));
+    }
+    // Allow dialing only after both peers recognize each other and share the folder.
+    for (client, peer_id) in [(a.client(), &b_id), (b.client(), &a_id)] {
+        client.devices().set_paused(peer_id, false).await?;
     }
     a.client()
         .folders()
