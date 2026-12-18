@@ -227,18 +227,36 @@ function Get-BirthUtc($Process) {
     return $Process.CreationDate.ToUniversalTime().ToString('o')
   }
 }
-$processes = @(Get-ProcessInventory)
-$owned = [System.Collections.Generic.HashSet[uint32]]::new()
-if ($OwnedRoot -ne 0) {
-  if (-not ($processes | Where-Object ProcessId -eq $OwnedRoot)) { throw 'Owned root absent during UI observation' }
+function Get-OwnedProcessIds([uint32]$OwnedRoot, $processes) {
+  $owned = [System.Collections.Generic.HashSet[uint32]]::new()
+  if ($OwnedRoot -eq 0) { return ,$owned } # Baseline without an engine.
+  $root = $processes | Where-Object ProcessId -eq $OwnedRoot | Select-Object -First 1
+  if ($null -eq $root) { throw 'Owned root absent during UI observation' }
+  if ($null -eq $root.CreationDate) { throw 'Owned root creation time unavailable during UI observation' }
   [void]$owned.Add($OwnedRoot)
+  $ownedBirth = @{}
+  $ownedBirth[$OwnedRoot] = $root.CreationDate.ToUniversalTime()
   do {
     $before = $owned.Count
     foreach ($process in $processes) {
-      if ($owned.Contains([uint32]$process.ParentProcessId)) { [void]$owned.Add([uint32]$process.ProcessId) }
+      $processId = [uint32]$process.ProcessId
+      $parentId = [uint32]$process.ParentProcessId
+      if ($owned.Contains($processId) -or -not $owned.Contains($parentId)) { continue }
+      # Keep uncertain children and inherit the earliest possible birth for their descendants.
+      $childBirth = $ownedBirth[$parentId]
+      if ($null -ne $process.CreationDate) {
+        $childBirth = $process.CreationDate.ToUniversalTime()
+        # An older child references a previous holder of the parent PID.
+        if ($childBirth -lt $ownedBirth[$parentId]) { continue }
+      }
+      [void]$owned.Add($processId)
+      $ownedBirth[$processId] = $childBirth
     }
   } while ($before -ne $owned.Count)
+  return ,$owned
 }
+$processes = @(Get-ProcessInventory)
+$owned = Get-OwnedProcessIds $OwnedRoot $processes
 $sampleStart = [DateTime]::UtcNow.ToString('o')
 $rows = [ManagedUiQuery]::Windows()
 $sampleEnd = [DateTime]::UtcNow.ToString('o')
@@ -275,6 +293,20 @@ $ownedWindowDetails = @(
       relationship=$detail.relationship;sample_started_utc=$sampleStart;sample_ended_utc=$sampleEnd}
   }
 )
+# Place the genuine grandchild before its parent to require another expansion pass.
+$t0 = [DateTime]::UtcNow
+$treeControls = @(
+  [pscustomobject]@{ProcessId=1; ParentProcessId=0; CreationDate=$t0}
+  [pscustomobject]@{ProcessId=2; ParentProcessId=1; CreationDate=$t0.AddSeconds(-10)}
+  [pscustomobject]@{ProcessId=3; ParentProcessId=2; CreationDate=$t0.AddSeconds(-9)}
+  [pscustomobject]@{ProcessId=5; ParentProcessId=4; CreationDate=$t0.AddSeconds(2)}
+  [pscustomobject]@{ProcessId=4; ParentProcessId=1; CreationDate=$t0.AddSeconds(1)}
+  [pscustomobject]@{ProcessId=6; ParentProcessId=1; CreationDate=$null}
+)
+$controlIds = Get-OwnedProcessIds 1 $treeControls
+if (-not $controlIds.SetEquals([uint32[]]@(1, 4, 5, 6))) {
+  throw 'Process tree calibration failed to distinguish recycled parent PIDs or retain possible descendants.'
+}
 $windowControls = @([ManagedUiQuery]::CalibrateWindows() | ForEach-Object {
   [ordered]@{handle=[long]$_[0];pid=[uint32]$_[1];visible=($_[2] -eq 1);
     created_utc=(Get-BirthUtc ($byPid[[uint32]$_[1]]));inside_selected_tree=$owned.Contains([uint32]$_[1])}
