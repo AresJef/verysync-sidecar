@@ -51,8 +51,82 @@ impl StartupCase {
 
     async fn cleanup(self) -> TestResult {
         wait_no_processes(&self.binary).await?;
-        std::fs::remove_dir_all(self.root)?;
-        Ok(())
+        remove_case_root_with(
+            &self.root,
+            cfg!(windows),
+            || std::fs::remove_dir_all(&self.root),
+            tokio::time::sleep,
+        )
+        .await
+    }
+}
+
+async fn remove_case_root_with<F: std::future::Future<Output = ()>>(
+    root: &Path,
+    retry_sharing_violation: bool,
+    mut remove: impl FnMut() -> std::io::Result<()>,
+    mut sleep: impl FnMut(Duration) -> F,
+) -> TestResult {
+    // Match fs_safe::sharing_delay while Windows releases the exited image.
+    const DELAYS_MS: [u64; 8] = [10, 25, 50, 100, 200, 400, 600, 1000];
+    let mut retries = 0;
+    while let Err(error) = remove() {
+        if retry_sharing_violation && error.raw_os_error() == Some(32) {
+            if let Some(&delay) = DELAYS_MS.get(retries) {
+                sleep(Duration::from_millis(delay)).await;
+                retries += 1;
+                continue;
+            }
+        }
+        return Err(format!(
+            "Failed to remove startup case directory {root:?} after {} attempt(s): {error}",
+            retries + 1
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn case_root_retries_only_bounded_windows_sharing_violations() {
+    let root = Path::new("synthetic-startup-case");
+    for (enabled, code, failures, expected_attempts) in [
+        (true, 32, 2, 3),
+        (true, 5, 1, 1),
+        (true, 32, 9, 9),
+        (false, 32, 1, 1),
+    ] {
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let result = remove_case_root_with(
+            root,
+            enabled,
+            || {
+                attempts += 1;
+                if attempts <= failures {
+                    return Err(std::io::Error::from_raw_os_error(code));
+                }
+                Ok(())
+            },
+            |delay| {
+                delays.push(delay.as_millis());
+                std::future::ready(())
+            },
+        )
+        .await;
+        assert_eq!(attempts, expected_attempts);
+        assert_eq!(
+            delays,
+            [10, 25, 50, 100, 200, 400, 600, 1000][..attempts - 1]
+        );
+        if attempts > failures {
+            result.unwrap();
+        } else {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("synthetic-startup-case"));
+            assert!(message.contains(&format!("{attempts} attempt")));
+            assert!(message.contains(&std::io::Error::from_raw_os_error(code).to_string()));
+        }
     }
 }
 
@@ -196,6 +270,7 @@ async fn managed_start_separates_created_from_ready_and_keeps_legacy_cause() -> 
     ))
     .await
     .and_then(crate::lifecycle::confirmed_exit)?;
+    drop(core);
     case.cleanup().await?;
     Ok(())
 }
@@ -255,12 +330,14 @@ async fn cancelled_start_case(persistent: bool) -> TestResult {
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
+    drop(retried);
     canary
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
+    drop(canary);
     case.cleanup().await?;
     let label = if persistent {
         "cancelled persistent startup"
@@ -305,6 +382,7 @@ async fn cancelled_start_by_caller_deadline_releases_actual_created_processes() 
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
+    drop(retried);
     case.cleanup().await?;
     println!("public caller startup deadline evidence: {{\"actual_core_observed\":true,\"owned_future_deadline_elapsed\":true,\"independent_process_exit_confirmed\":true,\"partial_state_retained\":true,\"explicit_retry_ready\":true}}");
     Ok(())
@@ -357,6 +435,7 @@ async fn cancelled_start_by_sdk_deadline_cleans_an_observed_process() -> TestRes
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
+    drop(retried);
     case.cleanup().await?;
     println!("public SDK startup deadline evidence: {{\"actual_core_observed\":true,\"actual_retained_root_frozen\":true,\"typed_sdk_timeout\":true,\"independent_process_exit_confirmed\":true,\"lease_released_separately\":true,\"explicit_retry_same_identity\":true}}");
     Ok(())
@@ -434,12 +513,14 @@ async fn cancelled_start_by_runtime_shutdown_keeps_cleanup_independent() -> Test
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
+    drop(retried);
     canary
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
+    drop(canary);
     case.cleanup().await?;
     println!("public runtime startup cancellation evidence: {{\"actual_core_observed\":true,\"pending_runtime_dropped\":true,\"native_cleanup_without_runtime\":true,\"other_instance_untouched\":true,\"identity_retained\":true,\"explicit_retry_ready\":true}}");
     Ok(())
@@ -462,6 +543,7 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
+    drop(first);
     wait_no_processes(&case.binary).await?;
     let cert_path = case.state.join("cert.pem");
     let certificate = std::fs::read(&cert_path)?;
@@ -614,6 +696,7 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
+    drop(restored);
     case.cleanup().await?;
     #[cfg(unix)]
     println!("public private resource admission evidence: {{\"certificate_alias_rejected\":true,\"external_synthetic_target_unchanged\":true,\"link_preserved_for_explicit_repair\":true,\"fifo_configuration_rejected_without_blocking\":true}}");

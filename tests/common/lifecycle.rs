@@ -4,10 +4,19 @@ use verysync_sidecar::{managed::ManagedExit, ManagedInstance, OperationOptions, 
 
 /// Require authenticated readiness after restarting the same program.
 pub async fn restart(core: &mut ManagedInstance) -> Result<()> {
-    core.restart(None, OperationOptions::new(Duration::from_secs(30)))
-        .await?
-        .transition
-        .expect("restart must reach authenticated readiness");
+    restart_within(core, Duration::from_secs(30)).await
+}
+
+/// Require authenticated readiness within the caller's total restart budget.
+pub async fn restart_within(core: &mut ManagedInstance, timeout: Duration) -> Result<()> {
+    let report = core.restart(None, OperationOptions::new(timeout)).await?;
+    assert!(
+        report.transition.is_some(),
+        "restart must reach authenticated readiness: timeout={timeout:?}, completion={:?}, shutdown.original={:?}, startup_error={:?}",
+        report.completion(),
+        report.shutdown.original,
+        report.startup_error,
+    );
     Ok(())
 }
 

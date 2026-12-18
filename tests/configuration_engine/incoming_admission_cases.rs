@@ -505,9 +505,9 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
         admission
             .observe(
                 "restart_sender",
-                serde_json::json!({"restart":30,"request":10}),
+                serde_json::json!({"restart":60,"request":10}),
                 async {
-                    crate::lifecycle::restart(&mut a).await?;
+                    crate::lifecycle::restart_within(&mut a, Duration::from_secs(60)).await?;
                     if a.client().instance().device_id != aid
                         || source_pids.contains(&a.process_id())
                         || a.client()
