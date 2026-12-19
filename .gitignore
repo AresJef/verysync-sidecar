@@ -63,3 +63,4 @@
 **/.envrc
 **/.orca/
 **/.claude/settings.local.json
+**/CLAUDE.local.md

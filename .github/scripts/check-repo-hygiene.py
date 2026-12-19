@@ -253,11 +253,8 @@ def check_manifest(root, tracked, report):
 def check_docs(root, tracked, path, text, report):
     if path == "AGENTS.md" and len(text.splitlines()) > 150:
         report("agents-lines", path)
-    if path == "CLAUDE.md":
-        if len(text.splitlines()) > 10:
-            report("claude-lines", path)
-        if "AGENTS.md" not in text:
-            report("claude-reference", path)
+    if path == "CLAUDE.md" and text != "@AGENTS.md\n":
+        report("claude-pointer", path)
     for match in re.finditer(r"(?:\]\(\s*|^\s*\[[^\]]+\]:\s*)(?:<([^>]+)>|([^\s)]+))", text, re.M):
         link = match[1] or match[2]
         if link.lower().startswith(("http://", "https://", "mailto:", "#")):
@@ -291,7 +288,11 @@ def audit(root, args, report):
     for path in records("ls-files", "-ci", "--exclude-standard", "-z"):
         report("tracked-ignored", os.fsdecode(path))
     # Git's quiet mode requires exactly one pathname per invocation.
-    for path in ("tools/.env", "tools/", ".worktreeinclude"):
+    for path in (
+        "tools/.env", "tools/", ".worktreeinclude",
+        "CLAUDE.local.md", "src/CLAUDE.local.md",
+        ".claude/settings.local.json", "src/.claude/settings.local.json",
+    ):
         try:
             git("check-ignore", "-q", "--", path)
         except ValueError as error:

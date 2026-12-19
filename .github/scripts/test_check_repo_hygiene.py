@@ -23,6 +23,8 @@ IGNORE = """tools/
 .worktreeinclude
 docs/internal/
 **/*.log
+**/CLAUDE.local.md
+**/.claude/settings.local.json
 """
 
 
@@ -40,7 +42,7 @@ class HygieneTests(unittest.TestCase):
         self.write(".gitignore", IGNORE)
         self.write("orca.yaml", CONFIG)
         self.write("AGENTS.md", "[Guide](docs/agents-md-refs/guide.md#usage)\n")
-        self.write("CLAUDE.md", "See [instructions](AGENTS.md).\n")
+        self.write("CLAUDE.md", "@AGENTS.md\n")
         self.write("docs/agents-md-refs/guide.md", "[Back](../../AGENTS.md) [Web](https://example.com) "
                    "[Mail](mailto:test@example.invalid) [Here](#usage)\n")
         self.write("Cargo.toml", '[package]\ninclude = ["/src/**/*.rs", "/docs/public/**/*.md"]\n')
@@ -90,7 +92,6 @@ class HygieneTests(unittest.TestCase):
 
     def test_boundary_values(self):
         self.write("AGENTS.md", "Line\n" * 150)
-        self.write("CLAUDE.md", "AGENTS.md\n" * 10)
         config = "setupAgentStartupPolicy: start-immediately\n#"
         self.write("orca.yaml", config.ljust(256 * 1024, "a"))
         self.check()
@@ -113,6 +114,30 @@ class HygieneTests(unittest.TestCase):
             with self.subTest(rule=rule):
                 self.write("orca.yaml", config + "\n")
                 self.check("yaml-" + rule)
+
+    def test_claude_pointer(self):
+        self.check()
+        for content in (
+            "@AGENTS.md",
+            "@AGENTS.md\n\n",
+            "@AGENTS.md\n\nAGENTS.md is the single source of engineering rules for this repository.\n",
+            " @AGENTS.md\n",
+            "@AGENTS.md \n",
+            "See [instructions](AGENTS.md).\n",
+            "",
+        ):
+            with self.subTest(content=content):
+                self.write("CLAUDE.md", content)
+                self.check("claude-pointer")
+
+    def test_local_claude_ignores(self):
+        rule = "git check-ignore failed (exit 1)"
+        for name in ("CLAUDE.local.md", ".claude/settings.local.json"):
+            for missing, retained in ((name, f"/src/{name}"), (f"src/{name}", f"/{name}")):
+                with self.subTest(missing=missing):
+                    self.write(".gitignore", IGNORE.replace(f"**/{name}", retained))
+                    errors = json.loads(self.check(rule))["errors"]
+                    self.assertEqual(errors, [{"rule": rule, "path": missing}])
 
     def test_ignore_each_required_path(self):
         self.write(".gitignore", "tools/\n")
@@ -270,8 +295,6 @@ PATH="$ORIGINAL_PATH" exec git "$@"
             ("AGENTS.md", "x\n" * 151, "agents-lines"),
             ("AGENTS.md", "[bad](missing.md)", "relative-link"),
             ("AGENTS.md", "[bad](untracked.md)", "relative-link"),
-            ("CLAUDE.md", "AGENTS.md\n" * 11, "claude-lines"),
-            ("CLAUDE.md", "Nothing", "claude-reference"),
             (".github/scripts/test.py", "\u9fff", "english-only"),
             (".github/workflows/repo-hygiene.yml", "a\r", "lf-only"),
             ("docs/agents-md-refs/guide.md", "[bad](../missing)", "relative-link"),
