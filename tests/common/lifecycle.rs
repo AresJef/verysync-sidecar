@@ -1,6 +1,9 @@
 //! Shared native lifecycle calls for owned engines.
 use std::time::Duration;
-use verysync_sidecar::{managed::ManagedExit, ManagedInstance, OperationOptions, Result};
+use verysync_sidecar::{
+    managed::{ManagedExit, ManagedExitObservationOutcome},
+    ManagedInstance, OperationOptions, Result,
+};
 
 /// Require authenticated readiness after restarting the same program.
 pub async fn restart(core: &mut ManagedInstance) -> Result<()> {
@@ -34,9 +37,22 @@ pub fn confirmed_exit_stage(
 ) -> Result<ManagedExit> {
     if report.original.is_err() {
         let request = &report.request;
+        let later = match &report.later {
+            None => "none",
+            Some(Err(_)) => "error",
+            Some(Ok(observation)) => match observation.outcome {
+                ManagedExitObservationOutcome::Exited(_) => "exited",
+                ManagedExitObservationOutcome::TimedOut => "running",
+                _ => "error",
+            },
+        };
         eprintln!(
-            "stage={stage} dispatched={} status={:?} response_complete={}",
-            request.dispatched, request.status, request.response_complete
+            "stage={stage} dispatched={} status={:?} response_complete={} initial_limit_ms={} confirmed_exit={} later={later}",
+            request.dispatched,
+            request.status,
+            request.response_complete,
+            report.initial_limit.as_millis(),
+            report.confirmed_exit().is_some(),
         );
     }
     report
@@ -48,7 +64,12 @@ pub fn confirmed_exit_stage(
 
 /// Use the full shutdown budget without sending another request.
 pub async fn shutdown(core: &mut ManagedInstance) -> Result<ManagedExit> {
-    core.shutdown(OperationOptions::new(Duration::from_secs(10)))
+    shutdown_within(core, Duration::from_secs(20)).await
+}
+
+/// Reserve time for passive exit confirmation after the initial graceful wait.
+pub async fn shutdown_within(core: &mut ManagedInstance, timeout: Duration) -> Result<ManagedExit> {
+    core.shutdown(OperationOptions::new(timeout))
         .await
         .and_then(confirmed_exit)
 }

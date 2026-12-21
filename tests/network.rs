@@ -143,14 +143,14 @@ async fn acceptance_pair_observes_real_files_and_disconnect_recovery() -> TestRe
         write_plan(&plan)?;
         assert_eq!(
             acceptance_pair::run(&plan_path).await.err().ok_or("wrong transport accepted")?.to_string(),
-            "a peer did not report the expected transport",
+            "One test node reported a different connection method. Check the selected peer and transport.",
         );
         plan["transport"] = json!("tcp");
         plan["expected_sha256"] = json!("0".repeat(64));
         write_plan(&plan)?;
         assert_eq!(
             acceptance_pair::run(&plan_path).await.err().ok_or("wrong hash accepted")?.to_string(),
-            "a retrieved synthetic file differs from its declared size or digest",
+            "The retrieved sample differs from the expected size or SHA-256. Compare it with the selected source before repeating the observation.",
         );
         plan["expected_sha256"] = json!(first.file_sha256);
         write_plan(&plan)?;

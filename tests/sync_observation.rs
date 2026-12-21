@@ -1037,9 +1037,10 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
             format!("file-{index:04}.bin")
         };
         let mut random = 0x1234abcd9876u64 ^ (index + 1);
-        // Keep the initial rate probe small. Fill the receiver's burst allowance
-        // with distinct alphabetically preceding payloads before the priority POST.
-        let size = if (1..=64).contains(&index) {
+        // Keep the readiness probe small. The 44 MiB alphabetical prefix exceeds
+        // the legacy puller's 32 MiB pending budget so other files stay queued
+        // during the priority POST without relying on a writable pending limit.
+        let size = if (1..=176).contains(&index) {
             256 * 1024
         } else {
             8192
@@ -1119,6 +1120,10 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
     let fixture = b.client().folders().get(folder).await?;
     assert_eq!(fixture.extra["antsPullerEnabled"], false);
     assert_eq!(fixture.extra["pullerSessionEnabled"], false);
+    assert_eq!(
+        fixture.advanced_configuration()?.puller_max_pending_kib,
+        Some(0)
+    );
     for order in [
         FolderPullOrder::Random,
         FolderPullOrder::Alphabetic,
@@ -1131,6 +1136,7 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         let changed = b.client().folders().set_pull_order(folder, &order).await?;
         assert!(changed.requested_order_match && changed.configuration.pull_order == order);
         assert_eq!(changed.configuration.extra["antsPullerEnabled"], false);
+        assert_eq!(changed.configuration.extra["pullerMaxPendingKiB"], 0);
     }
     crate::preferences::assert_completed(
         &b.client()
