@@ -54,7 +54,7 @@ jobs:
             runner: macos-15
             rust: aarch64-apple-darwin
           - package: windows-amd64-standard
-            runner: windows-2022
+            runner: windows-2025
             rust: x86_64-pc-windows-msvc
           - package: windows-arm64-standard
             runner: windows-11-arm
@@ -94,10 +94,6 @@ jobs:
           python .github/scripts/preflight-native-resources.py --check-source
           --protocol tests/fixtures/resource-protocol.json --toolchain "$TEST_TOOLCHAIN"
           --cargo "$(python -c 'import shutil; print(shutil.which("cargo"))')"
-      - name: Verify measurement quality and complete-group contracts
-        run: |
-          python -m unittest discover -s .github/scripts -p 'test_resource_*.py'
-          python -m unittest discover -s .github/scripts -p 'test_macos_observer_activity.py'
       - name: Build the frozen Darwin snapshot helper
         if: runner.os == 'macOS'
         run: |
@@ -215,10 +211,6 @@ jobs:
           python .github/scripts/preflight-native-resources.py --check-source
           --protocol tests/fixtures/resource-protocol.json --toolchain "$TEST_TOOLCHAIN"
           --cargo "$(python -c 'import shutil; print(shutil.which("cargo"))')"
-      - name: Verify measurement quality and complete-group contracts
-        run: |
-          python -m unittest discover -s .github/scripts -p 'test_resource_*.py'
-          python -m unittest discover -s .github/scripts -p 'test_macos_observer_activity.py'
       - name: Build the frozen Darwin snapshot helper
         run: |
           library="$RUNNER_TEMP/verysync-darwin-owned-sample.dylib"

@@ -41,16 +41,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not confirm native Rust' }
           cargo "+$toolchain" fetch --manifest-path $peer --locked
           if ($LASTEXITCODE -ne 0) { throw 'Could not fetch calibration inputs' }
-          cargo "+$toolchain" test --manifest-path $peer --locked --offline
-          if ($LASTEXITCODE -ne 0) { throw 'Exact calibration sample check failed' }
+          cargo "+$toolchain" test --lib --manifest-path $peer --locked --offline | Tee-Object -FilePath "$env:RUNNER_TEMP/wire.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Wire diagnostic tests failed' }
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$env:RUNNER_TEMP/wire.log" `
+            --expect-test tests::calibrates_the_existing_native_sample `
+            --expect-test tests::allows_only_main_release_branches_and_numeric_pull_merges
+          if ($LASTEXITCODE -ne 0) { throw 'Wire diagnostic evidence failed' }
           cargo "+$toolchain" build --manifest-path $peer --locked --offline
           if ($LASTEXITCODE -ne 0) { throw 'Independent native receiver could not be built' }
           cargo "+$toolchain" fetch --locked
           if ($LASTEXITCODE -ne 0) { throw 'Could not fetch the original SDK lockfile' }
           Copy-Item .github/diagnostics/hyperv-wire/paired_wire.rs examples/paired_wire_arm64_diagnostic.rs
           Copy-Item .github/diagnostics/hyperv-wire/paired_wire_arm64.rs examples/paired_wire_arm64.rs
-          cargo "+$toolchain" test --locked --offline --example paired_wire_arm64_diagnostic only_approved_ipv6_nonzero_requests_accept_an_all_zero_observation
-          if ($LASTEXITCODE -ne 0) { throw 'The scoped IPv6 packet acceptance check failed' }
+          cargo "+$toolchain" test --locked --offline --example paired_wire_arm64_diagnostic | Tee-Object -FilePath "$env:RUNNER_TEMP/wire.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Wire diagnostic tests failed' }
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$env:RUNNER_TEMP/wire.log" `
+            --expect-test amd64_packet_boundary_accepts_only_scoped_nonzero_requests_with_only_zero_observed `
+            --expect-test paired_wire_arm64::traffic_class_tests::only_approved_ipv6_nonzero_requests_accept_an_all_zero_observation `
+            --expect-test paired_wire_arm64::wire_ref_tests::allows_only_main_release_branches_and_numeric_pull_merges
+          if ($LASTEXITCODE -ne 0) { throw 'Wire diagnostic evidence failed' }
           cargo "+$toolchain" build --locked --offline --example paired_wire_arm64_diagnostic
           if ($LASTEXITCODE -ne 0) { throw 'The actual native SDK harness could not be built' }
       - name: Explicitly prepare the pinned native ARM64 VerySync

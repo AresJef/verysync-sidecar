@@ -30,12 +30,12 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
 
 jobs:
   windows-legacy-build:
     name: Link legacy Windows Rust examples (${{ matrix.target }})
-    runs-on: windows-2022
+    runs-on: windows-2025
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -119,7 +119,7 @@ jobs:
             rust: i686-unknown-linux-gnu
             execution: x86 on x64 Linux
           - package: windows-386-standard
-            runner: windows-2022
+            runner: windows-2025
             rust: i686-pc-windows-msvc
             execution: WOW64
     defaults:
@@ -157,11 +157,6 @@ jobs:
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal --force-non-host
           rustc +"$TEST_TOOLCHAIN" -vV
           rustc +"$TEST_TOOLCHAIN" --print cfg
-      - name: Check exact extraction, selection and isolated-runner contracts
-        run: |
-          python -m unittest discover -s .github/scripts -p test_verify_owned_processes.py
-          python -m unittest discover -s .github/scripts -p test_prepare_test_examples.py
-          python -m unittest discover -s .github/scripts -p test_run_isolated_engine_tests.py
       - name: Fetch locked dependencies before isolated execution
         run: cargo +"$TEST_TOOLCHAIN" fetch --locked
       - name: Explicitly prepare the matching fixed 32-bit official core
@@ -171,8 +166,19 @@ jobs:
       - name: Compile all public targets and execute synthetic contracts in 32-bit Rust
         run: |
           cargo +"$TEST_TOOLCHAIN" check --all-targets --all-features --locked
-          cargo +"$TEST_TOOLCHAIN" test --lib --test client_contract --test transport_contract --test managed_contract --test events_contract --test devices_contract --test invitations_contract --test network_contract --test sync_observation_contract --test releases --locked
-          cargo +"$TEST_TOOLCHAIN" test --features download --lib managed::native::windows::preparation --locked
+          helpers=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            helpers+=(--allow-ignored managed::native::windows::tests::windows_rejects_the_foreign_owner_before_mutating_directory_or_file)
+          fi
+          ignored=(--allow-ignored control_process_contracts::control_receipt_child
+                   --allow-ignored download_receipt_controls::download_receipt_witness_ordinary_baseline
+                   --allow-ignored private_receipt_observer_child)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ignored+=(--allow-ignored download_receipt_controls::download_receipt_windows_same_call_recovery_after_rollback)
+          fi
+          set -eo pipefail
+          cargo +"$TEST_TOOLCHAIN" test --lib --test client_contract --test transport_contract --test managed_contract --test admin_contract --test sync_contract --test peer_contract --locked --offline -- --test-threads=1 | tee "$RUNNER_TEMP/platform.log"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/platform.log" --expect-runs 7 "${helpers[@]}" "${ignored[@]}"
       - name: Explicitly build every required controller example
         run: >-
           python .github/scripts/prepare-test-examples.py --toolchain "$TEST_TOOLCHAIN"
@@ -181,33 +187,33 @@ jobs:
         # The following suites also execute manage_owned, not just library tests.
         id: native_engine_control
         continue-on-error: true
-        run: >-
-          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
-          --test-target engine_control --evidence-dir "${{ runner.temp }}/vs-x86-control"
+        run: |
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --test-target engine_control --evidence-dir "${{ runner.temp }}/vs-x86-control"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-x86-control/engine-control.log"
       - name: Verify actual startup, cancellation, shutdown and state reuse
         id: native_managed_instance
         continue-on-error: true
-        run: >-
-          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
-          --test-target managed_instance --evidence-dir "${{ runner.temp }}/vs-x86-managed"
+        run: |
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --test-target managed_instance --evidence-dir "${{ runner.temp }}/vs-x86-managed"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-x86-managed/managed-instance.log"
       - name: Verify real owned-host exit and exact process containment
         id: native_managed_lifetime
         continue-on-error: true
-        run: >-
-          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
-          --test-target managed_lifetime --evidence-dir "${{ runner.temp }}/vs-x86-lifetime"
+        run: |
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --test-target managed_lifetime --evidence-dir "${{ runner.temp }}/vs-x86-lifetime"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-x86-lifetime/managed-lifetime.log"
       - name: Verify actual peer pause, resume and removal effects
         id: native_devices
         continue-on-error: true
-        run: >-
-          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
-          --test-target devices --evidence-dir "${{ runner.temp }}/vs-x86-devices"
+        run: |
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --test-target peers_engine --test-filter devices:: --evidence-dir "${{ runner.temp }}/vs-x86-devices"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-x86-devices/peers-engine.log"
       - name: Verify actual synthetic key-based sharing
         id: native_sharing
         continue-on-error: true
-        run: >-
-          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
-          --test-target sharing --evidence-dir "${{ runner.temp }}/vs-x86-sharing"
+        run: |
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --test-target peers_engine --test-filter sharing:: --evidence-dir "${{ runner.temp }}/vs-x86-sharing"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-x86-sharing/peers-engine.log"
       - name: Require exact owned-executable cleanup
         id: native_cleanup
         if: always()
@@ -369,8 +375,6 @@ jobs:
         run: >-
           env -u CARGO_BUILD_TARGET cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}"
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
-      - name: Verify private metadata terminal and bounded calibration contracts
-        run: python -m unittest discover -s .github/scripts -p test_calibrate_arm_core.py
       - name: Calibrate the fixed core on bounded explicit CPU models before SDK tests
         run: python .github/scripts/calibrate-arm-core.py
       - name: Require exact cleanup immediately after version calibration
@@ -387,21 +391,21 @@ jobs:
       - name: Verify real public Rust management and synthetic file effects under emulation
         id: emulated_engine_control
         continue-on-error: true
-        run: >-
-          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
-          --test-target engine_control --evidence-dir "${{ runner.temp }}/vs-arm-control"
+        run: |
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --test-target engine_control --evidence-dir "${{ runner.temp }}/vs-arm-control"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-arm-control/engine-control.log"
       - name: Verify actual owned startup, cancellation, shutdown and state reuse under emulation
         id: emulated_managed_instance
         continue-on-error: true
-        run: >-
-          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
-          --test-target managed_instance --evidence-dir "${{ runner.temp }}/vs-arm-managed"
+        run: |
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --test-target managed_instance --evidence-dir "${{ runner.temp }}/vs-arm-managed"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-arm-managed/managed-instance.log"
       - name: Require positive owned-core inventory and actual public host-exit effects
         id: emulated_managed_lifetime
         continue-on-error: true
-        run: >-
-          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
-          --test-target managed_lifetime --evidence-dir "${{ runner.temp }}/vs-arm-lifetime"
+        run: |
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --test-target managed_lifetime --evidence-dir "${{ runner.temp }}/vs-arm-lifetime"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-arm-lifetime/managed-lifetime.log"
       - name: Require exact owned-executable cleanup
         id: emulated_cleanup
         if: always()
@@ -794,7 +798,6 @@ jobs:
         if: matrix.custom_std == true
         run: |
           ulimit -c 0
-          python -m unittest discover -s .github/scripts -p test_cargo_mips_std.py
           python - <<'PYMIPS'
           import hashlib, json, os, pathlib, subprocess, sys
           root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'vs-linux-emulator'
@@ -864,7 +867,6 @@ jobs:
         run: ${{ matrix.compiler }}-readelf -h -l -A --version-info "$VERYSYNC_TEST_BINARY"
       - name: Verify bounded private metadata contracts and the exact fixed CPU
         run: |
-          python -m unittest discover -s .github/scripts -p test_calibrate_arm_core.py
           python .github/scripts/calibrate-arm-core.py
           python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Verify standalone Rust unwinding before any PPC SDK panic case
@@ -917,29 +919,27 @@ jobs:
       - name: Require actual private management readiness before the MIPS suites
         id: mips_management_prerequisite
         if: matrix.custom_std == true
-        run: >-
-          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
-          --cargo "$VERYSYNC_CARGO" --test-target engine_control
-          --test-filter connect_auth_version_and_identity_through_the_public_api
-          --evidence-dir "${{ runner.temp }}/vs-mips-management-prerequisite"
+        run: |
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --cargo "$VERYSYNC_CARGO" --test-target engine_control --test-filter connect_auth_version_and_identity_through_the_public_api --evidence-dir "${{ runner.temp }}/vs-mips-management-prerequisite"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-mips-management-prerequisite/engine-control.log"
       - name: Verify actual management and synthetic file effects
         id: emulated_engine_control
         continue-on-error: true
-        run: >-
-          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
-          --cargo "$VERYSYNC_CARGO" --test-target engine_control --evidence-dir "${{ runner.temp }}/vs-other-control"
+        run: |
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --cargo "$VERYSYNC_CARGO" --test-target engine_control --evidence-dir "${{ runner.temp }}/vs-other-control"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-other-control/engine-control.log"
       - name: Verify actual startup, cancellation, shutdown and state reuse
         id: emulated_managed_instance
         continue-on-error: true
-        run: >-
-          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
-          --cargo "$VERYSYNC_CARGO" --test-target managed_instance --evidence-dir "${{ runner.temp }}/vs-other-managed"
+        run: |
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --cargo "$VERYSYNC_CARGO" --test-target managed_instance --evidence-dir "${{ runner.temp }}/vs-other-managed"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-other-managed/managed-instance.log"
       - name: Require positive core inventory and actual owned host-exit effects
         id: emulated_managed_lifetime
         continue-on-error: true
-        run: >-
-          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
-          --cargo "$VERYSYNC_CARGO" --test-target managed_lifetime --evidence-dir "${{ runner.temp }}/vs-other-lifetime"
+        run: |
+          python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --cargo "$VERYSYNC_CARGO" --test-target managed_lifetime --evidence-dir "${{ runner.temp }}/vs-other-lifetime"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-other-lifetime/managed-lifetime.log"
       - name: Require exact owned-executable cleanup
         id: emulated_cleanup
         if: always()

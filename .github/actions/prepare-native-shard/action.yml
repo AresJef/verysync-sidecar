@@ -39,13 +39,6 @@ runs:
         TMPDIR="$root" python -B -c 'import runpy; runpy.run_path(".github/scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
         printf 'TMPDIR=%s\nVERYSYNC_SHORT_TMPDIR=%s\n' "$root" "$root" >> "$GITHUB_ENV"
         trap - EXIT
-    - name: Check extraction and exact process inventory contracts
-      if: inputs.test_examples == 'true'
-      shell: bash
-      run: |
-        python -m unittest discover -s .github/scripts -p test_verify_owned_processes.py
-        python -m unittest discover -s .github/scripts -p test_prepare_test_examples.py
-        python -m unittest discover -s .github/scripts -p test_run_isolated_engine_tests.py
     - name: Install native Rust toolchain
       shell: bash
       env:

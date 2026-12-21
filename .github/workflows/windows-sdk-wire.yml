@@ -40,6 +40,10 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           cp .github/diagnostics/hyperv-wire/paired_wire.rs examples/paired_wire_diagnostic.rs
+          set -eo pipefail
+          cargo +1.89.0 test --locked --no-default-features --example paired_wire_diagnostic | tee "$RUNNER_TEMP/wire.log"
+          python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/wire.log" \
+            --expect-test amd64_packet_boundary_accepts_only_scoped_nonzero_requests_with_only_zero_observed
           cargo +1.89.0 build --locked --no-default-features --target x86_64-unknown-linux-musl --example paired_wire_diagnostic
       - name: Produce the private-test-application-only ISO and record its exact bytes
         id: emit
@@ -56,7 +60,7 @@ jobs:
           retention-days: 1
   sender:
     name: Build the exact native Windows Rust sender
-    runs-on: windows-2022
+    runs-on: windows-2025
     timeout-minutes: 16
     outputs:
       exe_sha: ${{ steps.build.outputs.sha }}
@@ -71,6 +75,11 @@ jobs:
           rustup toolchain install 1.89.0-x86_64-pc-windows-msvc --profile minimal
           if ($LASTEXITCODE -ne 0) { throw 'Cannot prepare the fixed Rust 1.89 toolchain' }
           Copy-Item .github/diagnostics/hyperv-wire/paired_wire.rs examples/paired_wire_diagnostic.rs
+          cargo +1.89.0-x86_64-pc-windows-msvc test --locked --example paired_wire_diagnostic | Tee-Object -FilePath "$env:RUNNER_TEMP/wire.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Wire diagnostic tests failed' }
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$env:RUNNER_TEMP/wire.log" `
+            --expect-test amd64_packet_boundary_accepts_only_scoped_nonzero_requests_with_only_zero_observed
+          if ($LASTEXITCODE -ne 0) { throw 'Wire diagnostic evidence failed' }
           cargo +1.89.0-x86_64-pc-windows-msvc build --locked --example paired_wire_diagnostic
           if ($LASTEXITCODE -ne 0) { throw 'Native sender could not be compiled' }
           $sha = (Get-FileHash target/debug/examples/paired_wire_diagnostic.exe -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -84,7 +93,7 @@ jobs:
           retention-days: 1
   wire:
     name: Observe the socket control and SDK on one owned Windows link
-    runs-on: windows-2022
+    runs-on: windows-2025
     needs: [fixture, sender]
     timeout-minutes: 14
     steps:

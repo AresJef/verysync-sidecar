@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -79,6 +78,8 @@ class HostedEvidence(unittest.TestCase):
                  "run_id": ref["id"], "run_attempt": 2,
                  "steps": [dict(SUCCESS, name=step) for step in steps]}
                 for n, (name, steps) in enumerate(self.roster[lane].items(), 1)]
+        first = [dict(job, id=job["id"] + 100, run_attempt=1) for job in jobs]
+        self.replies[path + "/attempts/1/jobs?per_page=100&page=1"] = {"total_count": len(first), "jobs": first}
         self.jobs[lane] = jobs
         self.replies[path + "/attempts/2/jobs?per_page=100&page=1"] = {"total_count": len(jobs), "jobs": jobs}
 
@@ -95,7 +96,7 @@ class HostedEvidence(unittest.TestCase):
         with patch.object(release, "engine_jobs", return_value=self.roster["engine"]) as expand:
             counts = release.verify_candidate_actions(self.data)
             expand.assert_called_once_with(".", self.replies[self.paths["engine"]]["head_sha"])
-        self.assertEqual(sum(row["required_jobs"] for row in counts.values()), 58)
+        self.assertEqual(sum(row["required_jobs"] for row in counts.values()), 61)
         return counts
 
     def test_full_attempts_and_mixed_fresh_heavy(self):
@@ -169,6 +170,41 @@ class HostedEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify()
 
+    def test_bounded_partial_reruns(self):
+        lane = "contracts"
+        ref = self.data["candidate_runs"][lane]
+        path = self.paths[lane]
+        run = self.replies[path]
+        first = self.replies[path + "/attempts/1/jobs?per_page=100&page=1"]["jobs"]
+        ref["attempt"] = run["run_attempt"] = 1
+        self.assertEqual(self.verify()[lane]["attempts_used"], [1])
+        first[0]["conclusion"] = "failure"
+        for attempt in (2, 3):
+            ref["attempt"] = run["run_attempt"] = attempt
+            job = dict(self.jobs[lane][0], id=attempt, run_attempt=attempt)
+            self.replies[f"{path}/attempts/{attempt}/jobs?per_page=100&page=1"] = {
+                "total_count": 1, "jobs": [job]}
+            result = self.verify()[lane]
+            self.assertEqual(result["attempts_used"], [1, attempt])
+            self.assertEqual(result["rerun_jobs"], [job["name"]])
+            self.assertEqual(result["job_attempts"][job["name"]], attempt)
+            job["conclusion"] = "failure"
+        ref["attempt"] = run["run_attempt"] = 4
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_latest_job_and_identity_are_mandatory(self):
+        job = self.jobs["quality"][0]
+        for change in ({"conclusion": "failure"}, {"conclusion": "cancelled"},
+                       {"status": "in_progress"}, {"head_sha": "f" * 40},
+                       {"tree_sha": "f" * 40}, {"run_id": 999}, {"steps": []}):
+            with patch.dict(job, change), self.assertRaises(ValueError):
+                self.verify()
+        path = self.paths["engine"] + "/attempts/2/jobs?per_page=100&page=1"
+        with patch.dict(self.replies[path], jobs=self.jobs["engine"][:1], total_count=1):
+            with self.assertRaisesRegex(ValueError, "artifact catalogs"):
+                self.verify()
+
     def test_attempt_change_between_reads(self):
         path = self.paths["quality"]
         responses = iter([self.replies[path], dict(self.replies[path], run_attempt=3)])
@@ -188,7 +224,16 @@ class Planning(unittest.TestCase):
                                                      "--repo", repo, "--baseline", base]))
         self.assertEqual(result["tier"], "tier0")
         self.assertEqual(result["waves"], [list(release.LIGHT)])
-        self.assertEqual(release.plan(repo, base, doc, "all")["waves"][1][0], "resources")
+        full = release.plan(repo, base, doc, "all")
+        self.assertEqual(full["waves"][1][0], "resources")
+        workflow = (ROOT / ".github/workflows/platform-matrix.yml").read_text()
+        tier = workflow.split("workflow_dispatch:", 1)[1].split("  pull_request:", 1)[0]
+        self.assertIn("      tier:", tier)
+        self.assertIn("default: core", tier)
+        self.assertIn("options: [core, full]", tier)
+        self.assertIn("cross-os-contracts.yml", result["commands"]["contracts"])
+        for lane, command in full["commands"].items():
+            self.assertEqual(command.endswith(" -f tier=full"), lane == "platform")
         self.assertIn("not_ancestor", release.plan(repo, doc, base)["reasons"])
         changed = fixture.commit({"src/lib.rs": "pub fn changed() {}"})
         candidate = release.compute_release_digest(repo, changed)
@@ -203,22 +248,6 @@ class Planning(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.verify_candidate_actions(data, repo)
             remote.assert_not_called()
-
-    def test_dynamic_consumer_version(self):
-        guide = load(ROOT / ".github/scripts/verify-first-success.py")
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root / "Cargo.toml").write_text('[package]\nversion = "3.4.5"\n')
-            args = SimpleNamespace(cargo="cargo", toolchain="1.89.0", work=root, source=root, evidence=root)
-            def simulate(command, *args, **kwargs):
-                if "new" in command:
-                    command[-1].mkdir()
-                    (command[-1] / "Cargo.toml").write_text("[dependencies]\n")
-            with patch.object(guide, "call", simulate), patch.object(guide.shutil, "copyfile"):
-                guide.build_consumers(args, {"CARGO_TARGET_DIR": folder})
-            for name in guide.USE_CASES:
-                self.assertIn('version = "=3.4.5"', (root / name / "Cargo.toml").read_text())
-
 
 class Archives(unittest.TestCase):
     def setUp(self):
@@ -494,6 +523,6 @@ class Publication(unittest.TestCase):
             release.publish(data)
         self.assertEqual(writes[0], {"ref": "refs/tags/v0.1.2", "sha": data["source"]})
         body = writes[1]["body"]
-        self.assertEqual(body.count("/attempts/2"), 8)
+        self.assertEqual(body.count("/attempts/2"), 9)
         for text in ("QEMU", "Alpine", "2026-11-16", "fresh", "reused", data["reuse_baseline"]["source"]):
             self.assertIn(text, body)

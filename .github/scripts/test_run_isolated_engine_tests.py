@@ -293,6 +293,25 @@ class SocketContracts(unittest.TestCase):
 
 
 class ProxyContracts(unittest.TestCase):
+    def test_drain_waits_for_late_handler_failure_without_disclosing_input(self):
+        release = threading.Event()
+
+        def fail(*args):
+            release.wait(5)
+            raise RuntimeError("private request")
+
+        with HELPER.BlockedProxy() as proxy, patch.object(proxy, "finish_request", fail):
+            with socket.socket() as request:
+                proxy.process_request(request, ("127.0.0.1", 1))
+                try:
+                    with self.assertRaises(TimeoutError):
+                        proxy.drain(timeout=0)
+                finally:
+                    release.set()
+                with self.assertRaisesRegex(RuntimeError, "^Isolated proxy handler failures: 1$"):
+                    proxy.drain(timeout=5)
+                self.assertEqual(proxy.active_handlers, 0)
+
     def test_controlled_metadata_requires_exclusive_pinned_mode(self):
         argv = [str(SOURCE), "--toolchain", "synthetic", "--test-target", "upgrade_engine",
                 "--evidence-dir", "unused", "--serve-controlled-upgrade-metadata"]

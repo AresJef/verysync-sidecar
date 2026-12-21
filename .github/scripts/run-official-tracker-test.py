@@ -190,8 +190,7 @@ def main():
             watcher.join()
             control.unlink(missing_ok=True)
             proxy.ack.unlink(missing_ok=True)
-            proxy.shutdown()
-            server.join(timeout=2)
+            proxy.stop_and_drain(server)
         report = {"explicit_official_tracker_network_opt_in": True,
                   "scope": "specialist child HTTP proxy; no OS-wide no-egress claim",
                   "allowed_official_https_hosts": sorted(HOSTS), "native_TLS_preserved": True,

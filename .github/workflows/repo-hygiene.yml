@@ -29,20 +29,34 @@ jobs:
           fetch-depth: 0
       - name: Test repository checks
         run: python3 -B -S -m unittest discover -s .github/scripts -p 'test_*.py' -v
-      - name: Check repository and history
+      - name: Check repository tree
+        run: |
+          python3 -B -S .github/scripts/check-repo-hygiene.py
+          echo "Repository tree passed at \`$GITHUB_SHA\`." >> "$GITHUB_STEP_SUMMARY"
+      - name: Check commit history
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
           BEFORE: ${{ github.event.before }}
           BASE_REF: ${{ inputs.base_ref }}
         shell: bash
         run: |
-          args=()
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            args+=(--range "$PR_BASE..$PR_HEAD")
-          elif [[ "$GITHUB_EVENT_NAME" == push && "$BEFORE" =~ [1-9a-f] ]]; then
-            args+=(--range "$BEFORE..$GITHUB_SHA")
-          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$BASE_REF" ]]; then
-            args+=("--range=$BASE_REF..$GITHUB_SHA")
+          base="${PR_BASE:-${BEFORE:-$BASE_REF}}"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+            base=refs/remotes/origin/main
           fi
-          python3 -B .github/scripts/check-repo-hygiene.py "${args[@]}"
+          if ! commit=$(git rev-parse --verify --end-of-options "$base^{commit}") ||
+             ! git merge-base --is-ancestor "$commit" HEAD; then
+            if [[ -n "$BASE_REF" || -n "$PR_BASE" ]]; then
+              echo "Requested history base is missing or not an ancestor." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            echo "Tree only. No ancestor available for per-commit checks." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ "$commit" == "$GITHUB_SHA" ]]; then
+            echo "Tree only. Base equals HEAD, so there are no intervening commits." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "Checking each commit in $commit..HEAD." >> "$GITHUB_STEP_SUMMARY"
+          python3 -B -S .github/scripts/check-repo-hygiene.py --range "$commit..HEAD"
+          echo "Per-commit history passed." >> "$GITHUB_STEP_SUMMARY"

@@ -39,6 +39,7 @@ class ReleaseDomains(unittest.TestCase):
             "src/capabilities.rs": f"library_version: {ENV},",
             "docs/public/getting-started.md": "Guide", "README.md": "Intro",
             "CHANGELOG.md": "History", PROTOCOL: "{}", BINARY: "{}",
+            ".github/workflows/cross-os-contracts.yml": "offline",
             ".github/workflows/resource-collection.yml": "workflow", DOMAIN: "domain",
         })
         self.original = compute_release_digest(self.repo, self.base)
@@ -105,6 +106,13 @@ class ReleaseDomains(unittest.TestCase):
         (self.repo / "build.rs").touch()
         self.assertEqual(compute_release_digest(self.repo, self.base), self.original)
 
+    def test_cross_os_gate_is_mandatory_only_for_candidates(self):
+        old = self.commit({".github/workflows/cross-os-contracts.yml": None})
+        self.assertNotEqual(compute_release_digest(self.repo, old)["input_digest"],
+                            self.original["input_digest"])
+        with self.assertRaisesRegex(ValueError, "cross-OS"):
+            compute_release_digest(self.repo, old, candidate=True)
+
     def test_domain_membership(self):
         changes = {
             "src/lib.rs": DOC + "fn changed() {}",
@@ -112,9 +120,9 @@ class ReleaseDomains(unittest.TestCase):
             "Cargo.lock": LOCK.replace("1.0.0", "1.0.1"),
             BINARY: "new", PROTOCOL: "new", DOMAIN: "new",
             "tests/resource_usage_engine.rs": "new", "tests/common/resource_fixture.rs": "new",
-            "scripts/measure-native-resources.py": "new", ".github/resource-intel-bounds/x": "new",
+            ".github/scripts/measure-native-resources.py": "new", ".github/resource-intel-bounds/x": "new",
         }
-        full_only = {"docs/capabilities.csv", ".github/workflows/quality.yml",
+        full_only = {".github/workflows/cross-os-contracts.yml", "docs/capabilities.csv", ".github/workflows/quality.yml",
                      "docs/public/unreferenced.md", "scripts/another.py", "LICENSE-MIT"}
         for path, content in (changes | dict.fromkeys(full_only, "new")).items():
             with self.subTest(path=path):

@@ -58,7 +58,6 @@ jobs:
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
           cargo +"$TEST_TOOLCHAIN" fetch --locked
           python -c 'import os,sys; print("VERYSYNC_TEST_PACKET_PYTHON="+sys.executable, file=open(os.environ["GITHUB_ENV"], "a"))'
-          python -B -m unittest discover -s .github/scripts -p test_owned_tcp_qos.py
       - name: Explicitly prepare this profile's private fixed core
         run: >-
           cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}"
@@ -76,11 +75,11 @@ jobs:
           --evidence-dir "${{ runner.temp }}/vs-owned-packet-class"
       - name: Require one actual case and all original selections
         run: |
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/vs-owned-packet-class/host-control-engine.log" --expect-passed 1 --expect-test packet_qos_cases::native_packet_class_marks_owned_tcp_data_and_retains_real_files
           python - <<'PY'
           import json, os
           from pathlib import Path
           text = (Path(os.environ["RUNNER_TEMP"]) / "vs-owned-packet-class/host-control-engine.log").read_text()
-          assert "test result: ok. 1 passed; 0 failed; 0 ignored;" in text
           marker = "native packet-class evidence: "
           phases = [json.loads(line.split(marker, 1)[1]) for line in text.splitlines() if marker in line]
           assert [p["selected"] for p in phases] == [16, 32, 0]
@@ -135,7 +134,6 @@ jobs:
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
           cargo +"$TEST_TOOLCHAIN" fetch --locked
           python -c 'import os,sys; print("VERYSYNC_TEST_PACKET_PYTHON="+sys.executable, file=open(os.environ["GITHUB_ENV"], "a"))'
-          python -B -m unittest discover -s .github/scripts -p test_owned_tcp_qos.py
       - name: Explicitly prepare this profile's private fixed core
         run: >-
           cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}"
@@ -153,11 +151,11 @@ jobs:
           --evidence-dir "${{ runner.temp }}/vs-owned-ipv6-packet-class"
       - name: Require one actual case and all original selections
         run: |
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/vs-owned-ipv6-packet-class/host-control-engine.log" --expect-passed 1 --expect-test packet_qos_cases::native_ipv6_packet_class_marks_owned_tcp_data_and_retains_real_files
           python - <<'PY'
           import json, os
           from pathlib import Path
           text = (Path(os.environ["RUNNER_TEMP"]) / "vs-owned-ipv6-packet-class/host-control-engine.log").read_text()
-          assert "test result: ok. 1 passed; 0 failed; 0 ignored;" in text
           marker = "native packet-class evidence: "
           phases = [json.loads(line.split(marker, 1)[1]) for line in text.splitlines() if marker in line]
           assert [p["selected"] for p in phases] == [16, 32, 0]

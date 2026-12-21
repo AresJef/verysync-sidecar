@@ -78,68 +78,6 @@
       "cleanup": "check-cleanup",
       "cases": [
         {
-          "kind": "cargo_contract",
-          "target": "lib",
-          "windows_ignored_helpers": [
-            "managed::native::windows::tests::windows_rejects_the_foreign_owner_before_mutating_directory_or_file"
-          ]
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "client_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "transport_contract",
-          "allowed_ignored_helpers": [
-            "download_receipt_controls::download_receipt_witness_ordinary_baseline",
-            "control_process_contracts::control_receipt_child",
-            "private_receipt_observer_child"
-          ],
-          "windows_ignored_helpers": [
-            "download_receipt_controls::download_receipt_windows_same_call_recovery_after_rollback"
-          ]
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "admin_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "sync_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "peer_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "local_api_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "managed_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "lib",
-          "features": "download",
-          "windows_ignored_helpers": [
-            "managed::native::windows::tests::windows_rejects_the_foreign_owner_before_mutating_directory_or_file",
-            "managed::cache::windows_system_creates_and_reopens_the_real_cache_lease"
-          ]
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "download",
-          "features": "download"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "cache",
-          "features": "download"
-        },
-        {
           "kind": "windows_managed_permissions",
           "target": "windows_managed_permissions",
           "os": [
@@ -156,15 +94,9 @@
         {
           "kind": "isolated_cargo_test",
           "target": "managed_instance",
-          "os": [
-            "windows"
-          ],
-          "test_filter": "restart_preserves_identity_folders_settings_and_samples",
-          "expected_passed": 1
-        },
-        {
-          "kind": "isolated_cargo_test",
-          "target": "managed_instance"
+          "windows_witnesses": [
+            "test restart_preserves_identity_folders_settings_and_samples ..."
+          ]
         },
         {
           "kind": "isolated_cargo_test",
@@ -486,6 +418,15 @@
         {
           "kind": "isolated_cargo_test",
           "target": "network",
+          "test_filter": "acceptance_pair_observes_real_files_and_disconnect_recovery",
+          "expected_passed": 1,
+          "witnesses": [
+            "Acceptance pair effects: two real TCP peers, 262181 bytes before and after recovery, wrong route/hash/disconnect rejected, exact normal cleanup"
+          ]
+        },
+        {
+          "kind": "isolated_cargo_test",
+          "target": "network",
           "args": [
             "--allow-private-discovery"
           ],
@@ -584,10 +525,6 @@
           ]
         },
         {
-          "kind": "upgrade_http_consumer",
-          "target": "upgrade_receipt_contract"
-        },
-        {
           "kind": "upgrade_recovery_consumer",
           "target": "upgrade_engine",
           "test_filter": "native_same_attempt_observes",
@@ -629,7 +566,8 @@
         "Observe actual owned logind locks during real transfer and release",
         "Require one actual native case and all original policy phases",
         "Verify actual copy strategy and data on the isolated Linux receiver",
-        "Require exact owned-core cleanup"
+        "Require exact owned-core cleanup",
+        "Verify unprivileged sleep inhibitor controls"
       ],
       "cleanup": "check-cleanup"
     },
@@ -647,7 +585,8 @@
         "Prepare a separate sleep inhibitor receipt",
         "Observe actual owned logind locks during real transfer and release",
         "Require one actual native case and all original policy phases",
-        "Require exact owned-core cleanup"
+        "Require exact owned-core cleanup",
+        "Verify unprivileged sleep inhibitor controls"
       ],
       "cleanup": "check-cleanup"
     },

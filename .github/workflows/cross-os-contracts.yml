@@ -1,0 +1,52 @@
+name: Cross-OS contracts
+
+on:
+  push:
+    branches: [main, 'ci/release/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cross-os-offline:
+    name: Offline contracts (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Fetch locked dependencies
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          cargo +1.99.1 fetch --locked
+      - name: Verify offline platform contracts
+        shell: bash
+        run: |
+          set -eo pipefail
+          helpers=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            helpers+=(--allow-ignored managed::native::windows::tests::windows_rejects_the_foreign_owner_before_mutating_directory_or_file)
+            helpers+=(--allow-ignored managed::cache::windows_system_creates_and_reopens_the_real_cache_lease)
+          fi
+          cargo +1.99.1 test --lib --features download --locked --offline -- --test-threads=1 | tee "$RUNNER_TEMP/lib.log"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/lib.log" "${helpers[@]}"
+          cargo +1.99.1 test --test download --test cache --features download --locked --offline -- --test-threads=1 | tee "$RUNNER_TEMP/download.log"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/download.log" --expect-runs 2
+          ignored=(--allow-ignored control_process_contracts::control_receipt_child
+                   --allow-ignored download_receipt_controls::download_receipt_witness_ordinary_baseline
+                   --allow-ignored private_receipt_observer_child)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ignored+=(--allow-ignored download_receipt_controls::download_receipt_windows_same_call_recovery_after_rollback)
+          fi
+          cargo +1.99.1 test --test client_contract --test transport_contract --test managed_contract --test local_api_contract --locked --offline -- --test-threads=1 | tee "$RUNNER_TEMP/contracts.log"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/contracts.log" --expect-runs 4 "${ignored[@]}"

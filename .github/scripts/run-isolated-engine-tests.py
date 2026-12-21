@@ -321,6 +321,61 @@ class MetadataRequest(http.server.BaseHTTPRequestHandler):
             self.server.proxy.controlled_upgrade_metadata_served += 1
 
 
+class DrainingHandlers:
+    """Count scheduled requests until handler cleanup and error reporting finish."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.errors = 0
+        self.guard = threading.Lock()
+        self.drained = threading.Condition(self.guard)
+        self.active_handlers = 0
+
+    def process_request(self, request, client_address):
+        # Reserve before starting the thread so shutdown cannot miss a late start.
+        with self.drained:
+            self.active_handlers += 1
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.handler_finished()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.handler_finished()
+
+    def handler_finished(self):
+        with self.drained:
+            self.active_handlers -= 1
+            self.drained.notify_all()
+
+    def drain(self, timeout=35):
+        with self.drained:
+            if not self.drained.wait_for(lambda: self.active_handlers == 0, timeout):
+                raise TimeoutError("Isolated proxy handlers did not finish")
+            if self.errors:
+                raise RuntimeError(f"Isolated proxy handler failures: {self.errors}")
+
+    def stop_and_drain(self, server):
+        self.shutdown()
+        server.join(timeout=5)
+        if server.is_alive():
+            raise TimeoutError("Isolated proxy did not stop")
+        self.drain()
+
+    def handle_error(self, request, client_address):
+        # No request headers, targets, environment or credential-bearing trace.
+        with self.guard:
+            self.errors += 1
+
+
+class MetadataServer(DrainingHandlers, http.server.ThreadingHTTPServer):
+    pass
+
+
 @contextmanager
 def controlled_metadata(proxy):
     openssl = shutil.which("openssl")
@@ -344,7 +399,7 @@ def controlled_metadata(proxy):
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
-        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), MetadataRequest) as server:
+        with MetadataServer(("127.0.0.1", 0), MetadataRequest) as server:
             server.payload = controlled_metadata_payload()
             server.proxy = proxy
             server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
@@ -354,12 +409,11 @@ def controlled_metadata(proxy):
             try:
                 yield cert
             finally:
-                server.shutdown()
-                thread.join()
+                server.stop_and_drain(thread)
                 proxy.controlled_upgrade_metadata_port = None
 
 
-class BlockedProxy(socketserver.ThreadingTCPServer):
+class BlockedProxy(DrainingHandlers, socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = False
 
@@ -368,7 +422,6 @@ class BlockedProxy(socketserver.ThreadingTCPServer):
         self.relay_timeout_seconds = relay_timeout_seconds
         super().__init__(("127.0.0.1", 0), BlockRequest)
         self.observed = {}
-        self.errors = 0
         self.discovery_file = discovery_file
         self.discovery_token = discovery_token
         self.forwarded = 0
@@ -382,7 +435,6 @@ class BlockedProxy(socketserver.ThreadingTCPServer):
         self.started_at = time.monotonic()
         self.upgrade_archive = upgrade_archive
         self.upgrade_archives_served = 0
-        self.guard = threading.Lock()
 
     def private_discovery_port(self, method, target):
         if method != "CONNECT" or not self.discovery_file or not self.discovery_token:
@@ -441,12 +493,6 @@ class BlockedProxy(socketserver.ThreadingTCPServer):
         except ValueError:
             pass
         return None
-
-    def handle_error(self, request, client_address):
-        # No request headers, targets, environment or credential-bearing trace.
-        with self.guard:
-            self.errors += 1
-
 
 class BlockRequest(socketserver.StreamRequestHandler):
     def official_relay(self, upstream, deadline):
@@ -846,40 +892,39 @@ def main():
                     (args.evidence_dir / "native-opener-fixture.json").write_text(json.dumps(opener), encoding="utf-8")
                     print("Isolated native opener observations: " + json.dumps({key: opener[key] for key in ("fixture_only", "name", "sha256", "captured_calls", "owned_capture_and_executable_removed", "target_pe_machine", "socket_provider_pe_machine", "target_runtime_preflight") if key in opener}, sort_keys=True), flush=True)
             finally:
-                proxy.shutdown()
-                server.join(timeout=5)
-        with proxy.guard:
-            observed = [{"method": method, "hostname": host, "count": count}
-                        for (method, host), count in sorted(proxy.observed.items())]
-            errors = proxy.errors
-            upgrade_tunnels = [dict(record) for record in proxy.upgrade_tunnels]
-            upgrade_tunnels_omitted = proxy.upgrade_tunnels_omitted
-        report = {"scope": "test-only HTTP proxy observations; not an OS-wide no-egress proof",
-                  "loopback_only": not args.allow_upgrade_metadata, "listener_loopback_only": True,
-                  "forwarding_implemented": (args.allow_private_discovery or args.allow_upgrade_metadata
-                                             or args.serve_controlled_upgrade_metadata),
-                  "controlled_upgrade_metadata_enabled": args.serve_controlled_upgrade_metadata,
-                  "controlled_upgrade_metadata_connections": proxy.controlled_upgrade_metadata_connections,
-                  "controlled_upgrade_metadata_served": proxy.controlled_upgrade_metadata_served,
-                  "external_forwarding_implemented": args.allow_upgrade_metadata,
-                  "official_upgrade_metadata_host": "upgrades.verysync.cn:443" if args.allow_upgrade_metadata else None,
-                  "official_upgrade_metadata_connections": proxy.upgrade_connections,
-                  "official_upgrade_metadata_tunnels": upgrade_tunnels,
-                  "official_upgrade_metadata_tunnels_omitted": upgrade_tunnels_omitted,
-                  "pinned_upgrade_archives_served": proxy.upgrade_archives_served,
-                  "private_discovery_forwarding_enabled": args.allow_private_discovery,
-                  "private_connections_forwarded": proxy.forwarded,
-                  "requests_blocked": observed, "handler_errors": errors,
-                  "wallpaper_source_proxy_bypass_suffix": "bing.com" if args.allow_wallpaper_source else None,
-                  "test_target": args.test_target,
-                  "test_filter": args.test_filter,
-                  "exact_cases": args.exact_case,
-                  "package_consumer": (args.sdk_completion_consumer is not None
-                                       or args.upgrade_consumer is not None),
-                  "test_exit_code": returncode}
-        (args.evidence_dir / "proxy-observations.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        print("Isolated engine HTTP proxy observations: " + json.dumps(report, sort_keys=True))
-        return returncode
+                proxy.stop_and_drain(server)
+    with proxy.guard:
+        observed = [{"method": method, "hostname": host, "count": count}
+                    for (method, host), count in sorted(proxy.observed.items())]
+        errors = proxy.errors
+        upgrade_tunnels = [dict(record) for record in proxy.upgrade_tunnels]
+        upgrade_tunnels_omitted = proxy.upgrade_tunnels_omitted
+    report = {"scope": "test-only HTTP proxy observations; not an OS-wide no-egress proof",
+              "loopback_only": not args.allow_upgrade_metadata, "listener_loopback_only": True,
+              "forwarding_implemented": (args.allow_private_discovery or args.allow_upgrade_metadata
+                                         or args.serve_controlled_upgrade_metadata),
+              "controlled_upgrade_metadata_enabled": args.serve_controlled_upgrade_metadata,
+              "controlled_upgrade_metadata_connections": proxy.controlled_upgrade_metadata_connections,
+              "controlled_upgrade_metadata_served": proxy.controlled_upgrade_metadata_served,
+              "external_forwarding_implemented": args.allow_upgrade_metadata,
+              "official_upgrade_metadata_host": "upgrades.verysync.cn:443" if args.allow_upgrade_metadata else None,
+              "official_upgrade_metadata_connections": proxy.upgrade_connections,
+              "official_upgrade_metadata_tunnels": upgrade_tunnels,
+              "official_upgrade_metadata_tunnels_omitted": upgrade_tunnels_omitted,
+              "pinned_upgrade_archives_served": proxy.upgrade_archives_served,
+              "private_discovery_forwarding_enabled": args.allow_private_discovery,
+              "private_connections_forwarded": proxy.forwarded,
+              "requests_blocked": observed, "handler_errors": errors,
+              "wallpaper_source_proxy_bypass_suffix": "bing.com" if args.allow_wallpaper_source else None,
+              "test_target": args.test_target,
+              "test_filter": args.test_filter,
+              "exact_cases": args.exact_case,
+              "package_consumer": (args.sdk_completion_consumer is not None
+                                   or args.upgrade_consumer is not None),
+              "test_exit_code": returncode}
+    (args.evidence_dir / "proxy-observations.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print("Isolated engine HTTP proxy observations: " + json.dumps(report, sort_keys=True))
+    return returncode
 
 
 if __name__ == "__main__":

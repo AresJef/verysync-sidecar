@@ -32,12 +32,17 @@ jobs:
       - name: Install MSRV
         run: rustup toolchain install 1.89.0 --profile minimal
       - name: Exercise offline preparation and exact archive retention
+        shell: bash
         run: |
-          cargo +1.89.0 test --example prepare_engine --features engine-tests,download --locked
+          cargo +1.89.0 test --example prepare_engine --features engine-tests,download --locked | tee "$RUNNER_TEMP/catalog.log"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/catalog.log"
           cargo +1.89.0 build --example prepare_engine --features engine-tests,download --locked
           python3 -B -S .github/scripts/test_prepare_engine.py target/debug/examples/prepare_engine
       - name: Check every in-scope fixed archive through the public Rust API
-        run: cargo +1.89.0 test --features engine-tests,download --test download_catalog --locked -- --nocapture
+        shell: bash
+        run: |
+          cargo +1.89.0 test --features engine-tests,download --test download_catalog --locked -- --nocapture | tee "$RUNNER_TEMP/catalog.log"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/catalog.log"
       - name: Expand the native shard manifest
         id: plan
         run: python3 -B .github/scripts/run-native-shard.py --matrix >> "$GITHUB_OUTPUT"
@@ -199,6 +204,12 @@ jobs:
         run: |
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
           cargo +"$TEST_TOOLCHAIN" fetch --locked
+      - name: Verify unprivileged sleep inhibitor controls
+        run: |
+          cargo +"$TEST_TOOLCHAIN" test --locked --offline --features host-configuration-tests --test host_control_engine linux_sleep_inhibitor_cases::inhibitor_snapshot_ | tee "$RUNNER_TEMP/controls.log"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/controls.log" --expect-passed 2 \
+            --expect-test linux_sleep_inhibitor_cases::inhibitor_snapshot_requires_actual_owned_native_sleep_lock \
+            --expect-test linux_sleep_inhibitor_cases::inhibitor_snapshot_refuses_missing_malformed_or_wrong_owned_lock
       - name: Explicitly prepare fixed private Linux core
         run: >-
           cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}"
@@ -234,11 +245,11 @@ jobs:
           --evidence-dir "${{ runner.temp }}/vs-linux-sleep-inhibitor-positive"
       - name: Require one actual native case and all original policy phases
         run: |
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/vs-linux-sleep-inhibitor-positive/host-control-engine.log" --expect-passed 1 --expect-test linux_sleep_inhibitor_cases::native::privileged_native_linux_sleep_inhibitor_tracks_transfer_and_releases
           python - <<'PY'
           import json, os
           from pathlib import Path
           text = (Path(os.environ["RUNNER_TEMP"]) / "vs-linux-sleep-inhibitor-positive" / "host-control-engine.log").read_text()
-          assert "test result: ok. 1 passed; 0 failed; 0 ignored;" in text
           marker = "native Linux idle-sleep policy evidence: "
           phases = [json.loads(line.split(marker, 1)[1]) for line in text.splitlines() if marker in line]
           assert [phase["enabled"] for phase in phases] == [False, True, False]

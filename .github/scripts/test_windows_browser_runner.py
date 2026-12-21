@@ -82,7 +82,8 @@ class ScopeContracts(unittest.TestCase):
         job = Mock(); job.spawn.return_value = process
         report = {}
         with patch.object(RUNNER, "WindowsChildJob", return_value=job), patch.object(RUNNER.sys, "stdout", SimpleNamespace(buffer=io.BytesIO())):
-            RUNNER.run_bounded(["owned-test"], {}, io.BytesIO(), report)
+            with self.assertRaises(ValueError):
+                RUNNER.run_bounded(["owned-test"], {}, io.BytesIO(), report)
         self.assertFalse(report["native_sdk_effects_verified"])
         self.assertTrue(report["contained_processes_stopped"])
 

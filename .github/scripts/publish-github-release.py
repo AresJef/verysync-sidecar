@@ -19,13 +19,14 @@ import tomllib
 import urllib.parse
 import urllib.request
 
-from release_domains import compute_release_digest
+from release_domains import CROSS_OS_WORKFLOW, compute_release_digest
 
 NATIVE_TARGETS = frozenset(f"{system}-{arch}-standard" for system in ("macos", "windows", "linux")
                            for arch in ("amd64", "arm64"))
 QUALITY_JOBS = frozenset(("Minimum Rust 1.89", "Format, build, lint and docs"))
 ACTION_WORKFLOWS = {
     "quality": "quality.yml",
+    "contracts": CROSS_OS_WORKFLOW,
     "hygiene": "repo-hygiene.yml",
     "package": "package-compatibility.yml",
     "engine": "engine-tests.yml",
@@ -34,16 +35,20 @@ ACTION_WORKFLOWS = {
     "windows_amd64_packets": "windows-sdk-wire.yml",
     "windows_arm64_packets": "windows-arm64-sdk-wire.yml",
 }
-LIGHT = ("quality", "hygiene", "package")
+LIGHT = ("quality", "contracts", "hygiene", "package")
 HEAVY = tuple(lane for lane in ACTION_WORKFLOWS if lane not in LIGHT)
 STABLE = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
 PLATFORM_CLEANUP_STEP = "Require exact owned-executable cleanup"
 CANDIDATE_ACTION_JOBS = {
+    "contracts": {
+        f"Offline contracts ({runner})": ("Verify offline platform contracts",)
+        for runner in ("ubuntu-latest", "macos-15", "windows-2025")
+    },
     "quality": {
         "Minimum Rust 1.89": ("Install MSRV",),
         "Format, build, lint and docs": ("Install Rust", "Audit locked dependencies against current RustSec advisories",),
     },
-    "hygiene": {"hygiene": ("Test repository checks", "Check repository and history")},
+    "hygiene": {"hygiene": ("Test repository checks", "Check repository tree", "Check commit history")},
     "package": {
         "Package, SemVer, clean consumer and 32-bit guard": (
             "Freeze and bound the candidate archive",
@@ -51,6 +56,7 @@ CANDIDATE_ACTION_JOBS = {
             "Require detection of controlled API removals",
             "Self-check the candidate and fetch locked migration dependencies",
             "Build clean MSRV consumers and exercise packaged examples",
+            "Verify packaged upgrade receipt contracts",
             "Verify consumer storage order and cancellation on the frozen default consumer",
             "Compile the 32-bit library including native TLS dependencies",
         ),
@@ -87,7 +93,6 @@ CANDIDATE_ACTION_JOBS = {
     "resources": {
         **{f"Resource coverage ({name})": (
             "Verify frozen preparation inputs before preparing the engine",
-            "Verify measurement quality and complete-group contracts",
             "Retain actual counter resolution and balanced timer wakeup calibration",
             "Require complete fresh-process preparation on this actual profile",
             "Collect four formal and two independent original-order cycles",
@@ -494,10 +499,11 @@ def validate_metadata(metadata, require_fresh="none"):
                 and baseline["version"].rsplit(".", 1)[0] == metadata["version"].rsplit(".", 1)[0]
                 and baseline["source"] != metadata["source"], "invalid reuse baseline")
     runs = metadata["candidate_runs"]
-    require(isinstance(runs, dict) and runs.keys() == ACTION_WORKFLOWS.keys(), "expected eight lanes")
+    require(isinstance(runs, dict) and runs.keys() == ACTION_WORKFLOWS.keys(), "candidate workflow roster differs")
     for lane, ref in runs.items():
         require(isinstance(ref, dict) and ref.keys() - {"origin"} == {"id", "attempt"}
-                and all(type(ref[k]) is int and ref[k] > 0 for k in ("id", "attempt")),
+                and all(type(ref[k]) is int and ref[k] > 0 for k in ("id", "attempt"))
+                and ref["attempt"] <= 3,
                 "invalid run reference")
         origin = ref.get("origin", "fresh")
         require(origin == "fresh" or (origin == "reused" and lane in HEAVY and baseline is not None),
@@ -507,7 +513,7 @@ def validate_metadata(metadata, require_fresh="none"):
 
 
 def plan(repo, baseline, candidate="HEAD", require_fresh="none"):
-    current = compute_release_digest(repo, candidate)
+    current = compute_release_digest(repo, candidate, candidate=True)
     prior = compute_release_digest(repo, baseline)
     result = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), "merge-base",
                              "--is-ancestor", prior["source"], current["source"]])
@@ -525,7 +531,7 @@ def plan(repo, baseline, candidate="HEAD", require_fresh="none"):
     waves = [[*LIGHT, "engine"], list(HEAVY[1:])] if reasons else [list(LIGHT)]
     fresh = [lane for wave in waves for lane in wave]
     commands = {lane: f"gh workflow run {ACTION_WORKFLOWS[lane]} --repo AresJef/verysync-sidecar --ref <candidate-branch>"
-                for lane in fresh}
+                + (" -f tier=full" if lane == "platform" else "") for lane in fresh}
     return {"tier": "tier1" if reasons else "tier0", "reasons": reasons,
             "candidate": current, "baseline": prior, "fresh_lanes": fresh,
             "reused_lanes": [] if reasons else list(HEAVY), "waves": waves, "commands": commands}
@@ -565,21 +571,53 @@ def candidate_attempt_jobs(run_path, attempt):
     return jobs
 
 
-def validate_candidate_jobs(source, run_id, attempt, jobs, expected):
-    require(len({job["id"] for job in jobs}) == len(jobs), "candidate workflow repeated a job ID")
-    required = {job["name"]: job for job in jobs}
-    require(len(jobs) == len(expected) and required.keys() == expected.keys(), "job roster differs")
-    for name, job in required.items():
+def candidate_job_audit(run_path, reference, source, tree, expected, catalog=None):
+    # The Git commit API binds source to tree before we read any jobs. GitHub
+    # exposes head_sha on each job, but no independent job tree field.
+    latest = {}
+    seen_ids = set()
+    rerun = set()
+    for attempt in range(1, reference["attempt"] + 1):
+        names = set()
+        for job in candidate_attempt_jobs(run_path, attempt):
+            name = job["name"]
+            require(name in expected and name not in names and type(job["id"]) is int
+                    and job["id"] > 0 and job["id"] not in seen_ids,
+                    "unknown or duplicate candidate job")
+            require(type(job["run_id"]) is int and type(job["run_attempt"]) is int
+                    and job["run_id"] == reference["id"] and job["run_attempt"] == attempt
+                    and job["head_sha"] == source and job.get("tree_sha", tree) == tree,
+                    f"candidate job identity differs: {name}")
+            names.add(name)
+            seen_ids.add(job["id"])
+            if name in latest:
+                rerun.add(name)
+            latest[name] = job
+    require(latest.keys() == expected.keys(), "job roster differs")
+    # A re-created catalog freezes a new archive. No shard from a previous
+    # generation can attest to that archive, even on the same commit.
+    if catalog:
+        require(catalog in latest, "missing artifact catalog")
+        generation = latest[catalog]["run_attempt"]
+        require(all(job["run_attempt"] >= generation for job in latest.values()),
+                "candidate jobs span different artifact catalogs")
+    for name, job in latest.items():
         require(job["status"] == "completed" and job["conclusion"] == "success",
                 f"candidate job did not complete successfully: {name}")
-        require(job["run_id"] == run_id and job["run_attempt"] == attempt and job["head_sha"] == source
-                and type(job["runner_id"]) is int and job["runner_id"] > 0,
-                f"candidate job source, attempt or runner differs: {name}")
+        require(type(job["runner_id"]) is int and job["runner_id"] > 0,
+                f"candidate job runner differs: {name}")
         for step in expected[name]:
             matching = [entry for entry in job["steps"] if entry["name"] == step]
             require(len(matching) == 1 and matching[0]["status"] == "completed"
                     and matching[0]["conclusion"] == "success",
                     f"candidate job did not complete a required step: {name} / {step}")
+
+    winners = {name: job["run_attempt"] for name, job in latest.items()}
+    audit = {"attempts_used": sorted(set(winners.values())), "rerun_jobs": sorted(rerun),
+             "job_attempts": winners, "tree_sha": tree, "listed_jobs": len(seen_ids)}
+    if catalog:
+        audit["artifact_catalog_job_id"] = latest[catalog]["id"]
+    return audit
 
 
 def verify_candidate_actions(metadata, repo="."):
@@ -612,12 +650,15 @@ def verify_candidate_actions(metadata, repo="."):
         run_path = f'{repository}/actions/runs/{reference["id"]}'
         run = github(run_path)
         validate_candidate_run(metadata, lane, workflow, reference, run, tested)
-        jobs = candidate_attempt_jobs(run_path, reference["attempt"])
         required = engine_jobs(repo, tested) if lane == "engine" else CANDIDATE_ACTION_JOBS[lane]
-        validate_candidate_jobs(tested, reference["id"], reference["attempt"], jobs, required)
+        tree = (baseline if origin == "reused" else metadata)["tree"]
+        catalog = "Fixed archive catalog (static, no engine execution)" if lane == "engine" else None
+        audit = candidate_job_audit(run_path, reference, tested, tree, required, catalog)
+        print(f"{lane} run {reference['id']} attempts used {audit['attempts_used']}, "
+              f"rerun jobs {audit['rerun_jobs']}, winning attempts {audit['job_attempts']}", file=sys.stderr)
         validate_candidate_run(metadata, lane, workflow, reference, github(run_path), tested)
         counts[lane] = {**reference, "origin": origin, "head_sha": tested,
-                        "required_jobs": len(required), "listed_jobs": len(jobs),
+                        "required_jobs": len(required), **audit,
                         "tested_at": run.get("run_started_at")}
     return counts
 

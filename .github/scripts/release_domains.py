@@ -15,7 +15,6 @@ REQUIRED = {
     "releases/verysync-v2.33.2-standard-binaries.json",
     ".github/workflows/resource-collection.yml", ".github/scripts/release_domains.py",
 }
-# Legacy measurement helpers are included whenever present in the selected tree.
 RESOURCE = REQUIRED | {
     "releases/verysync-v2.33.2.json",  # Also consumed directly by engine preparation.
     "tests/resource_usage_engine.rs",
@@ -25,12 +24,6 @@ RESOURCE = REQUIRED | {
     "tests/common/net.rs",
     "tests/common/resource_faults.rs",
     "tests/common/resource_fixture.rs",
-    "scripts/measure-native-resources.py", "scripts/collect-native-resources.py",
-    "scripts/preflight-native-resources.py", "scripts/report-native-resources.py",
-    "scripts/check-native-resource-profile.py", "scripts/darwin-owned-sample.c",
-    "scripts/darwin_owned_reader.py", "scripts/macos-observer-activity.py",
-    "scripts/prepare-test-engine.py", "scripts/run-isolated-engine-tests.py",
-    "scripts/resource-test-requirements.txt",
     ".github/scripts/measure-native-resources.py", ".github/scripts/collect-native-resources.py",
     ".github/scripts/preflight-native-resources.py", ".github/scripts/report-native-resources.py",
     ".github/scripts/check-native-resource-profile.py", ".github/scripts/darwin-owned-sample.c",
@@ -39,6 +32,7 @@ RESOURCE = REQUIRED | {
     ".github/scripts/resource-test-requirements.txt",
     "tests/fixtures/prepare_engine.rs", "releases/verysync-upgrade-test-source-v2.33.1.json",
 }
+CROSS_OS_WORKFLOW = "cross-os-contracts.yml"
 RESOURCE_PREFIXES = ("src/", ".github/resource-intel-bounds/")
 
 
@@ -245,8 +239,12 @@ def rust_inputs(files):
     return stripped, included, resource_includes
 
 
-def compute_release_digest(repo_root: str | Path, ref: str = "HEAD") -> dict[str, str]:
+def compute_release_digest(repo_root: str | Path, ref: str = "HEAD", *, candidate=False) -> dict[str, str]:
     source, tree, files = snapshot(repo_root, ref)
+    # Historical baselines may predate the offline gate. Its introduction
+    # changes the full input digest, so they cannot provide reused evidence.
+    if candidate and ".github/workflows/" + CROSS_OS_WORKFLOW not in files:
+        raise ValueError("Missing cross-OS candidate workflow")
     version, cargo, lock = manifests(files)
     stripped, included, resource_includes = rust_inputs(files)
     normalized = {"Cargo.toml": cargo, "Cargo.lock": lock}

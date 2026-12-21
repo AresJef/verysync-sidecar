@@ -35,7 +35,6 @@ STDLIB_TESTS = (
     "test_run_native_shard.py",
     "test_script_test_inventory.py",
     "test_storage_peer_observations.py",
-    "test_summarize_ci_timings.py",
     "test_upgrade_receipt_witness.py",
     "test_verify_owned_processes.py",
     "test_windows_browser_association_pilot.py",

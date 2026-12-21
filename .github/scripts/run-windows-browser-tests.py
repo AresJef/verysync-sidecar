@@ -237,7 +237,7 @@ class WindowsChildJob:
 
 def run_bounded(command, env, log, report):
     job = WindowsChildJob(); process = None; reader = None
-    markers = {"native": False, "one_case": False, "read_error": None}
+    markers = {"native": False, "read_error": None}
     report["contained_processes_stopped"] = False
     def drain():
         try:
@@ -245,7 +245,6 @@ def run_bounded(command, env, log, report):
                 log.write(line); log.flush()
                 sys.stdout.buffer.write(line); sys.stdout.buffer.flush()
                 markers["native"] |= b"native Windows browser evidence:" in line
-                markers["one_case"] |= b"test result: ok. 1 passed; 0 failed; 0 ignored;" in line
         except BaseException as error:
             markers["read_error"] = type(error).__name__
     try:
@@ -262,7 +261,15 @@ def run_bounded(command, env, log, report):
                 report["owned_job_image_diagnostic_error"] = type(error).__name__
         job.wait_empty(3)
         report["owned_job_empty_before_outer_termination"] = True
-        report["native_sdk_effects_verified"] = report["test_exit_code"] == 0 and markers["native"] and markers["one_case"]
+        report["native_sdk_effects_verified"] = False
+        if report["test_exit_code"] == 0 and markers["native"]:
+            log.seek(0)
+            verifier = load("native_shard", "run-native-shard.py")
+            verifier.cargo_result(log.read().decode("utf-8"), {
+                "expected_passed": 1,
+                "expect_tests": ["actual_windows_native_browser_preserves_data_and_cancels_observed_owned_root"],
+            })
+            report["native_sdk_effects_verified"] = True
     finally:
         try:
             job.terminate()
@@ -346,7 +353,7 @@ def main():
             command = [str(test_executable), "actual_windows_native_browser",
                        "--test-threads=1", "--nocapture"]
             report["native_sdk_command_started"] = True
-            with (args.evidence_dir / "browser-engine.log").open("wb") as log:
+            with (args.evidence_dir / "browser-engine.log").open("w+b") as log:
                 run_bounded(command, env, log, report)
             report["actors"] = finish_actors(Path(env["VERYSYNC_TEST_OPENER_CAPTURE_DIR"]), executable)
         finally:
@@ -362,7 +369,7 @@ def main():
                         transaction.restore()
                         report["registry_restored"] = True
                 finally:
-                    proxy.shutdown(); server.join(timeout=5)
+                    proxy.stop_and_drain(server)
                     report["proxy"] = {"external_forwarding_implemented": False,
                                        "listener_loopback_only": True, "handler_errors": proxy.errors}
                     (args.evidence_dir / "observations.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

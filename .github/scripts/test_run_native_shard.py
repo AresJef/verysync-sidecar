@@ -82,7 +82,7 @@ class NativeShards(unittest.TestCase):
     def test_external_switches_fail_closed(self):
         cases = self.cases(LINUX, "external-egress")
         self.assertEqual([c["target"] for c in cases], ["download_engine", "upgrade_engine",
-                         "upgrade_receipt_contract", "upgrade_engine", "upgrade_engine", "wallpaper_engine"])
+                         "upgrade_engine", "upgrade_engine", "wallpaper_engine"])
         self.assertIn("native_wallpaper_source_denial_preserved=true source_bypass_not_enabled=true normal_owned_tree_exit=true",
                       cases[-1]["witnesses"])
         for flag in ["--allow-wallpaper-source", "--allow-wallpaper", "--allow-upgrade-metadata",
@@ -256,6 +256,24 @@ class NativeShards(unittest.TestCase):
             if case["target"] == "network":
                 self.assertTrue(case["witnesses"], case["test_filter"])
 
+    def test_verify_libtest_log(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "cargo.log"
+            argv = ["native", "--verify-libtest-log", str(log), "--expect-test", "module::real",
+                    "--expect-passed", "1"]
+            good = "running 1 test\ntest module::real ... ok\n" + summary(1)
+            with patch.object(sys, "argv", argv):
+                log.write_text(good)
+                NATIVE.main()
+                for bad in ("running 0 tests\n" + summary(0), good.replace(summary(1), summary(0, 1)),
+                            good.replace("module::real", "module::other"), good.replace("1 test", "2 tests"),
+                            good + "\n" + good, "running 1 test\ntest outer ... \n" + good + "\nok\n" + summary(1),
+                            good.replace("... ok", "... FAILED"), good.replace("... ok", "... FAILED\nok"),
+                            good.replace("... ok", "... ok\nok")):
+                    log.write_text(bad)
+                    with self.assertRaises(ValueError):
+                        NATIVE.main()
+
     def test_watch_limit_requires_one_real_restored_case(self):
         log = ("running 1 test\ntest privileged_native_watch_limit_is_raised_then_independently_restored ... "
                "native_host_actual_kernel_raised_by_one=true exact_original_kernel_limit_restored=true\nok\n"
@@ -272,6 +290,11 @@ class NativeShards(unittest.TestCase):
             core = self.cases(package, "core-lifecycle")
             targets = [c["target"] for c in core]
             self.assertNotIn("engine_control", targets)
+            self.assertEqual(targets.count("managed_instance"), 1)
+            self.assertNotIn("lib", targets)
+            if platform["os"] == "windows":
+                self.assertIn("test restart_preserves_identity_folders_settings_and_samples ...",
+                              core[targets.index("managed_instance")]["witnesses"])
             config = self.cases(package, "config-sync")
             self.assertEqual(sum(c["target"] == "engine_control" for c in config), 1)
             self.assertEqual("browser_engine" in targets, platform["os"] != "windows")
@@ -289,12 +312,17 @@ class NativeShards(unittest.TestCase):
             self.assertEqual(local["expected_passed"], 37)
             self.assertEqual(len(local["child_summaries"]), 2)
             self.assertEqual(files[3]["kind"], "bounded_disk_full")
+            pair, = [case for case in files if case.get("test_filter") ==
+                     "acceptance_pair_observes_real_files_and_disconnect_recovery"]
+            self.assertNotIn("args", pair)
+            self.assertEqual(pair["expected_passed"], 1)
+            self.assertIn("two real TCP peers", pair["witnesses"][0])
             self.assertEqual(files[-1]["test_filter"], "probe_pending_device_after_unknown_native_announcement"
                              if package == LINUX else "actual_")
             external = self.cases(package, "external-egress")
-            self.assertEqual([c["kind"] for c in external[2:5]],
-                             ["upgrade_http_consumer", "upgrade_recovery_consumer", "upgrade_blocked_cli"])
-            self.assertEqual(external[4]["args"], ["--blocked-upgrade-check"])
+            self.assertEqual([c["kind"] for c in external[2:4]],
+                             ["upgrade_recovery_consumer", "upgrade_blocked_cli"])
+            self.assertEqual(external[3]["args"], ["--blocked-upgrade-check"])
             self.assertEqual(external[-1]["args"], [])
 
     def test_unknown_inputs_and_missing_switch(self):
@@ -483,18 +511,16 @@ class NativeShards(unittest.TestCase):
                 if shard["id"] == "core-lifecycle":
                     probe = "windows_lifetime_probes" if package == WINDOWS else "lifetime_probes"
                     expected[NATIVE.ROOT, "engine-tests"].update({"lib", probe})
-                    expected[NATIVE.ROOT, None] = {c["target"] for c in cases
-                                                   if c["kind"] == "cargo_contract" and "features" not in c}
-                    expected[NATIVE.ROOT, "download"] = {"lib", "download", "cache"}
+                    if package == WINDOWS:
+                        expected[NATIVE.ROOT, "download"] = {"lib"}
                 if shard["id"] == "external-egress":
-                    expected[consumer, None] = {"upgrade_receipt_contract"}
                     expected[consumer, "engine-tests"] = {"upgrade_engine"}
                 self.assertEqual(groups, expected)
 
     def test_any_failed_build_prevents_execution_and_first_case_failure_stops(self):
         platform, cases = NATIVE.select(self.data, LINUX, "external-egress")
         failure = subprocess.CalledProcessError(3, "fixture")
-        for index in range(4):
+        for index in range(3):
             with patch.object(NATIVE.subprocess, "run", side_effect=[None] * index + [failure]) as build, \
                     patch.object(NATIVE, "run_case") as run:
                 with self.assertRaises(subprocess.CalledProcessError):
@@ -505,13 +531,13 @@ class NativeShards(unittest.TestCase):
                 NATIVE, "run_case", side_effect=failure) as run:
             with self.assertRaises(subprocess.CalledProcessError):
                 NATIVE.run_shard(platform, cases, "1.89.0", Path("temp"))
-            self.assertEqual(build.call_count, 4)
+            self.assertEqual(build.call_count, 3)
             run.assert_called_once()
 
     def test_upgrade_consumers_keep_separate_scopes(self):
         platform, cases = NATIVE.select(self.data, LINUX, "external-egress")
         with tempfile.TemporaryDirectory() as root, patch.object(NATIVE.subprocess, "run") as run:
-            for i, case in enumerate(cases[3:5]):
+            for i, case in enumerate(cases[2:4]):
                 evidence = Path(root) / str(i)
                 evidence.mkdir()
                 n = case["expected_passed"]

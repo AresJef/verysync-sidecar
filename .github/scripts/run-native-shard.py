@@ -17,7 +17,6 @@ DRIVERS = {
     "managed_repair": "managed-repair-regressions",
     "lifetime_probe": "mechanism",
     "bounded_disk_full": "disk_full_engine",
-    "upgrade_http_consumer": "upgrade_receipt_contract",
     "upgrade_recovery_consumer": "upgrade_engine",
     "upgrade_blocked_cli": "upgrade_engine",
 }
@@ -44,9 +43,9 @@ def expected_jobs(data):
 
 def validate_case(case, shard, platforms):
     target, kind = case["target"], case["kind"]
-    if kind in ("isolated_cargo_test", "cargo_contract"):
+    if kind == "isolated_cargo_test":
         valid = re.fullmatch(r"\w+", target) and (ROOT / "tests" / (target + ".rs")).is_file()
-        require(valid or (kind == "cargo_contract" and target == "lib"), f"unknown target {target}")
+        require(valid, f"unknown target {target}")
         require(target != "disk_full_engine", "bounded filesystem driver required")
     else:
         require(DRIVERS.get(kind) == target, f"unknown driver or target: {kind} / {target}")
@@ -80,9 +79,13 @@ def validate_case(case, shard, platforms):
         if case.get("test_filter"):
             require(env.get("VERYSYNC_TEST_GUI_RESTORE_LOST_REPLY") == "isolated-native-case"
                     and case.get("witnesses"), "missing lost-reply switch or witness")
-    if target == "network" and kind == "isolated_cargo_test":
-        require(env.get("VERYSYNC_TEST_LOCAL_ANNOUNCEMENT") == "github-actions-isolated-vm",
-                "missing announcement scope")
+    if target == "network":
+        if case.get("test_filter") == "acceptance_pair_observes_real_files_and_disconnect_recovery":
+            require(shard == "files-storage-p2p" and not env and case.get("expected_passed") == 1
+                    and case.get("witnesses"), "missing private TCP acceptance contract")
+        else:
+            require(env.get("VERYSYNC_TEST_LOCAL_ANNOUNCEMENT") == "github-actions-isolated-vm",
+                    "missing announcement scope")
     if target.startswith("control_") and target.endswith("_engine"):
         require(case.get("unix_env", {}).get("VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE") == "1",
                 "missing capture switch")
@@ -214,6 +217,7 @@ def cargo_result(text, case):
     require(summary[1] == "ok" and passed > 0 and failed == measured == 0
             and passed + ignored == count, "invalid top-level test result")
     require(passed == case.get("expected_passed", passed), "unexpected passed count")
+    require(passed >= case.get("min_passed", 1), "too few passing tests")
     expected_children = []
     for entry in case.get("child_summaries", []):
         values = entry["summary"]
@@ -230,6 +234,18 @@ def cargo_result(text, case):
     names = re.findall(r"^test (\S+) \.\.\. ignored(?:, .*|)$", output, re.M)
     require(len(names) == ignored and sorted(names) == sorted(case.get("allowed_ignored_helpers", [])),
             f"unexpected ignored tests: {names}")
+    if "expect_tests" in case:
+        # Serial --nocapture may place diagnostics between the name and status.
+        records = list(re.finditer(r"^test (\S+) \.\.\.(.*?)(?=^test \S+ \.\.\.|\Z)", output, re.M | re.S))
+        successes = []
+        for entry in records:
+            statuses = [line for line in entry[2].strip().splitlines() if line in ("ok", "FAILED")]
+            require(not statuses or statuses == ["ok"], "conflicting or failed test status")
+            if statuses:
+                successes.append(entry[1])
+        require(len(records) == count and len(set(successes)) == passed == len(successes),
+                "test lines disagree with summary")
+        require(set(case["expect_tests"]) <= set(successes), "expected test did not pass")
     for marker in case.get("witnesses", []):
         require(marker in output, f"missing witness: {marker}")
     return output
@@ -266,8 +282,8 @@ def windows_sleep(output):
 def check_watch_limit(text):
     cargo_result(text, {
         "expected_passed": 1,
+        "expect_tests": ["privileged_native_watch_limit_is_raised_then_independently_restored"],
         "witnesses": [
-            "test privileged_native_watch_limit_is_raised_then_independently_restored ...",
             "native_host_actual_kernel_raised_by_one=true",
             "exact_original_kernel_limit_restored=true",
         ],
@@ -286,11 +302,9 @@ def precompile(cases, toolchain, system, temp):
         kind, target = case["kind"], case["target"]
         directory = ROOT
         features = "engine-tests"
-        if kind in {"upgrade_http_consumer", "upgrade_recovery_consumer", "upgrade_blocked_cli"}:
+        if kind in {"upgrade_recovery_consumer", "upgrade_blocked_cli"}:
             directory = consumer_dir(temp)
-        if kind in {"cargo_contract", "upgrade_http_consumer"}:
-            features = case.get("features")
-        elif kind == "windows_managed_permissions":
+        if kind == "windows_managed_permissions":
             target, features = "lib", "download"
         elif kind == "managed_repair":
             target = "lib"
@@ -338,56 +352,41 @@ def run_case(case, platform, toolchain, temp, evidence):
         result.check_returncode()
         check_probe_runs(result.stdout, case["runs"]["windows"])
         return
-    if kind in {"cargo_contract", "upgrade_http_consumer"}:
-        command = ["cargo", "+" + toolchain, "test", "--locked", "--offline"]
-        if kind == "upgrade_http_consumer":
-            command += ["--manifest-path", str(consumer / "Cargo.toml")]
-        if "features" in case:
-            command += ["--features", case["features"]]
-        command += ["--lib"] if target == "lib" else ["--test", target]
-        command += ["--", "--test-threads=1"]
-        evidence.mkdir()
-        log = evidence / "contract.log"
-        with log.open("wb") as output:
-            result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, env=env)
-        print(log.read_text(encoding="utf-8", errors="replace"), flush=True)
-        result.check_returncode()
+    script = "run-isolated-engine-tests.py"
+    args = list(case.get("args", []))
+    log = evidence / (target.replace("_", "-") + ".log")
+    if kind == "bounded_disk_full":
+        script = "run-bounded-disk-full-tests.py"
+        args += ["--parent", str(temp)]
+        log = evidence / "native" / log.name
+    elif kind == "managed_repair":
+        args += ["--managed-repair-regressions"]
+    elif kind == "lifetime_probe":
+        args += ["--mechanism", platform["os"]]
     else:
-        script = "run-isolated-engine-tests.py"
-        args = list(case.get("args", []))
-        log = evidence / (target.replace("_", "-") + ".log")
-        if kind == "bounded_disk_full":
-            script = "run-bounded-disk-full-tests.py"
-            args += ["--parent", str(temp)]
-            log = evidence / "native" / log.name
-        elif kind == "managed_repair":
-            args += ["--managed-repair-regressions"]
-        elif kind == "lifetime_probe":
-            args += ["--mechanism", platform["os"]]
-        else:
-            args += ["--test-target", target]
-            if "test_filter" in case:
-                args += ["--test-filter", case["test_filter"]]
-            if kind in {"upgrade_recovery_consumer", "upgrade_blocked_cli"}:
-                args += ["--upgrade-consumer", str(consumer)]
-            if kind == "upgrade_recovery_consumer":
-                args += ["--upgrade-process-trace", str(trace)]
-        subprocess.run([python, ".github/scripts/" + script, "--toolchain", toolchain, *args,
-                        "--evidence-dir", str(evidence)], env=env, check=True)
-        if "--serve-controlled-upgrade-metadata" in args:
-            check_controlled_metadata(json.loads((evidence / "proxy-observations.json").read_text(encoding="utf-8")))
-        if kind == "lifetime_probe":
-            log = evidence / f"mechanism-{platform['os']}.log"
-            check_probe_runs(log.read_text(encoding="utf-8"), case["runs"][platform["os"]])
-            return
-        if kind == "bounded_disk_full":
-            receipt = json.loads((evidence / "bounded-filesystem-result.json").read_text())
-            require(receipt["cleanup_verified"] is True, "bounded volume cleanup missing")
+        args += ["--test-target", target]
+        if "test_filter" in case:
+            args += ["--test-filter", case["test_filter"]]
+        if kind in {"upgrade_recovery_consumer", "upgrade_blocked_cli"}:
+            args += ["--upgrade-consumer", str(consumer)]
         if kind == "upgrade_recovery_consumer":
-            subprocess.run([python, ".github/scripts/trace-upgrade-recovery.py", "--verify",
-                            "--trace", str(trace / "intermediate.json"), "--log", str(log),
-                            "--output", str(evidence / "independent-process-witness.json"),
-                            "--scoped-trace", str(evidence / "owned-process-events.json")], check=True)
+            args += ["--upgrade-process-trace", str(trace)]
+    subprocess.run([python, ".github/scripts/" + script, "--toolchain", toolchain, *args,
+                    "--evidence-dir", str(evidence)], env=env, check=True)
+    if "--serve-controlled-upgrade-metadata" in args:
+        check_controlled_metadata(json.loads((evidence / "proxy-observations.json").read_text(encoding="utf-8")))
+    if kind == "lifetime_probe":
+        log = evidence / f"mechanism-{platform['os']}.log"
+        check_probe_runs(log.read_text(encoding="utf-8"), case["runs"][platform["os"]])
+        return
+    if kind == "bounded_disk_full":
+        receipt = json.loads((evidence / "bounded-filesystem-result.json").read_text())
+        require(receipt["cleanup_verified"] is True, "bounded volume cleanup missing")
+    if kind == "upgrade_recovery_consumer":
+        subprocess.run([python, ".github/scripts/trace-upgrade-recovery.py", "--verify",
+                        "--trace", str(trace / "intermediate.json"), "--log", str(log),
+                        "--output", str(evidence / "independent-process-witness.json"),
+                        "--scoped-trace", str(evidence / "owned-process-events.json")], check=True)
     output = cargo_result(log.read_text(encoding="utf-8", errors="replace"), case)
     if target == "configuration_engine" and platform["os"] == "windows":
         windows_sleep(output)
@@ -405,12 +404,46 @@ def run_shard(platform, cases, toolchain, temp):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify-libtest-log", type=Path)
+    parser.add_argument("--expect-runs", type=int, default=1)
+    parser.add_argument("--expect-test", action="append", default=[])
+    parser.add_argument("--expect-passed", type=int)
+    parser.add_argument("--min-passed", type=int, default=1)
+    parser.add_argument("--allow-ignored", action="append", default=[], metavar="TEST_NAME")
     mode.add_argument("--matrix", action="store_true")
     mode.add_argument("--watch-limit-log", type=Path)
     parser.add_argument("--platform")
     parser.add_argument("--shard")
     mode.add_argument("--verify-probe-log", nargs=2)
     args = parser.parse_args()
+    if args.verify_libtest_log:
+        case = dict(expect_tests=args.expect_test, min_passed=args.min_passed,
+                    allowed_ignored_helpers=args.allow_ignored)
+        if args.expect_passed is not None:
+            case["expected_passed"] = args.expect_passed
+        text = args.verify_libtest_log.read_text(encoding="utf-8")
+        if args.expect_runs == 1:
+            cargo_result(text, case)
+            return
+        # Only a summary can end a target. A killed staging subprocess
+        # prints its own header, which cargo_result checks in parent context.
+        runs = []
+        lines = []
+        for line in text.splitlines():
+            lines.append(line)
+            if SUMMARY.fullmatch(line):
+                runs.append("\n".join(lines))
+                lines = []
+        require(args.expect_runs > 1 and len(runs) == args.expect_runs
+                and not args.expect_test and not "".join(lines).strip(), "unexpected run count")
+        remaining = args.allow_ignored.copy()
+        for run in runs:
+            allowed = [name for name in remaining if f"test {name} ... ignored" in run]
+            cargo_result(run, dict(case, allowed_ignored_helpers=allowed))
+            for name in allowed:
+                remaining.remove(name)
+        require(not remaining, "missing ignored helpers")
+        return
     if args.watch_limit_log:
         check_watch_limit(args.watch_limit_log.read_text(encoding="utf-8"))
         return

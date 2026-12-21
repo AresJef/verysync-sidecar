@@ -17,7 +17,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let mut core = ManagedInstance::start(options).await?;
     let owned: Result<(), Box<dyn std::error::Error>> = async {
-        // verify-first-success copies this source alone into an independent crate.
         use std::io::Read;
         let mut bytes = Vec::new();
         fs::File::open(state.join("setting.dat"))?.take(1_048_577).read_to_end(&mut bytes)?;

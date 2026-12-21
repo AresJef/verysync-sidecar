@@ -60,7 +60,7 @@ jobs:
           - { package: linux-arm64-standard, runner: ubuntu-24.04-arm, rust: aarch64-unknown-linux-gnu }
           - { package: macos-amd64-standard, runner: macos-15-intel, rust: x86_64-apple-darwin }
           - { package: macos-arm64-standard, runner: macos-15, rust: aarch64-apple-darwin }
-          - { package: windows-amd64-standard, runner: windows-2022, rust: x86_64-pc-windows-msvc }
+          - { package: windows-amd64-standard, runner: windows-2025, rust: x86_64-pc-windows-msvc }
           - { package: windows-arm64-standard, runner: windows-11-arm, rust: aarch64-pc-windows-msvc }
     defaults:
       run:
@@ -121,7 +121,7 @@ jobs:
               --manifest-path "$RUNNER_TEMP/pr-build/unpacked/verysync-sidecar-${{ needs.package.outputs.version }}/Cargo.toml" \
               --target-dir "$RUNNER_TEMP/pr-build/target" --lib "$case" -- --test-threads=1 --nocapture \
               2>&1 | tee "$log"
-            grep -E 'test result: ok. [1-9][0-9]* passed; 0 failed;' "$log"
+            python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$log"
           done
           grep -F 'staging retry native control: os_code=32 attempts=2 private_cleanup=true' \
             "$RUNNER_TEMP/production-evidence/download_staging.log"
@@ -183,7 +183,7 @@ jobs:
           - { package: linux-arm64-standard, runner: ubuntu-24.04-arm, rust: aarch64-unknown-linux-gnu }
           - { package: macos-amd64-standard, runner: macos-15-intel, rust: x86_64-apple-darwin }
           - { package: macos-arm64-standard, runner: macos-15, rust: aarch64-apple-darwin }
-          - { package: windows-amd64-standard, runner: windows-2022, rust: x86_64-pc-windows-msvc }
+          - { package: windows-amd64-standard, runner: windows-2025, rust: x86_64-pc-windows-msvc }
           - { package: windows-arm64-standard, runner: windows-11-arm, rust: aarch64-pc-windows-msvc }
     defaults:
       run:

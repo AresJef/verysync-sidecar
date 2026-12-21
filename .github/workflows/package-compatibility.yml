@@ -65,7 +65,7 @@ jobs:
             --evidence "$RUNNER_TEMP/migration"
       - name: Build clean MSRV consumers and exercise packaged examples
         run: |
-          set -u
+          set -euo pipefail
           for profile in minimal default all; do
             settings="$RUNNER_TEMP/$profile.env"
             proof="$RUNNER_TEMP/proof-$profile"
@@ -87,12 +87,11 @@ jobs:
                 shift 2
                 cargo +1.89.0 test --locked --offline "$@" --test "$target" "$test_name" \
                   -- --exact --nocapture 2>&1 | tee "$log"
-                if grep -Eq 'Package consumer not requested|0 passed' "$log"; then
+                if grep -Eq 'Package consumer not requested' "$log"; then
                   echo "Packaged consumer was skipped or no test passed for $target" >&2
                   exit 1
                 fi
-                grep -Fx "test $test_name ... ok" "$log"
-                grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+                python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$log" --expect-test "$test_name" --expect-passed 1
               }
               run_consumer_test control_contract \
                 control_preview_contract::package_consumer_requires_approval_before_one_scoped_write
@@ -110,6 +109,13 @@ jobs:
               grep -F '"case": "C-preview-only"' "$proof/output.jsonl"
             )
           done
+      - name: Verify packaged upgrade receipt contracts
+        shell: bash
+        run: |
+          python3 -B -S .github/scripts/prepare-upgrade-receipt-consumer.py --toolchain 1.89.0 --sdk-completion \
+            --work "$RUNNER_TEMP/upgrade" --identity "$RUNNER_TEMP/frozen/package.json" --crate "$RUNNER_TEMP/frozen/candidate.crate"
+          cargo +1.89.0 test --manifest-path "$RUNNER_TEMP/upgrade/consumer/Cargo.toml" --locked --offline --test upgrade_receipt_contract | tee "$RUNNER_TEMP/upgrade.log"
+          python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/upgrade.log"
       - name: Verify consumer storage order and cancellation on the frozen default consumer
         run: |
           python3 -B .github/scripts/check-consumer-storage-order.py storage --consumer-work "$RUNNER_TEMP/work-default" \
