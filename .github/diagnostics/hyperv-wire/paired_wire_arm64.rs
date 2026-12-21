@@ -1,5 +1,8 @@
 use super::*;
+use std::future::Future;
+use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::mpsc;
 use std::thread;
 use verysync_sidecar::{
@@ -194,6 +197,183 @@ fn owned_tcp(pid: u32, peer: SocketAddr, local_port: u16) -> Result {
     )
 }
 
+fn milestone(case: (u8, i64), stage: &str) -> Result {
+    writeln!(
+        io::stderr(),
+        "ARM64_VS_WIRE_PROGRESS family={} class={} stage={stage}",
+        case.0,
+        case.1
+    )?;
+    io::stderr().flush()?;
+    Ok(())
+}
+
+struct Nodes {
+    a: ManagedInstance,
+    b: ManagedInstance,
+    aid: DeviceId,
+    bid: DeviceId,
+    a_keys: [Vec<u8>; 2],
+    b_keys: [Vec<u8>; 2],
+    a_before: ConfigurationSnapshot,
+    b_before: ConfigurationSnapshot,
+}
+
+// Keep both construction and polling of each phase off the caller's debug stack frame.
+type Phase<'a, T = ()> = Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
+
+#[inline(never)]
+fn start_nodes<'a>(root: &'a Path, binary: &'a Path, backend: SocketAddr) -> Phase<'a, Box<Nodes>> {
+    Box::pin(async move {
+        let a = ManagedInstance::start(managed(&root.join("a"), binary, ARM64_SHA)?).await?;
+        let b = ManagedInstance::start(managed(&root.join("b"), binary, ARM64_SHA)?).await?;
+        preconfigure(a.client(), None).await?;
+        preconfigure(b.client(), Some(backend)).await?;
+        let (aid, bid) = (
+            a.client().instance().device_id.clone(),
+            b.client().instance().device_id.clone(),
+        );
+        let (a_keys, b_keys) = (credentials(&a)?, credentials(&b)?);
+        let (a_before, b_before) = (
+            a.client().admin().configuration().await?,
+            b.client().admin().configuration().await?,
+        );
+
+        Ok(Box::new(Nodes {
+            a,
+            b,
+            aid,
+            bid,
+            a_keys,
+            b_keys,
+            a_before,
+            b_before,
+        }))
+    })
+}
+
+#[inline(never)]
+fn configure_and_restart(nodes: &mut Nodes, case: (u8, i64), backend: SocketAddr) -> Phase<'_> {
+    Box::pin(async move {
+        let Nodes { a, b, .. } = nodes;
+        let patch = GeneralOptionsPatch::default().traffic_class(case.1);
+        let report = a
+            .client()
+            .admin()
+            .change_preferences(
+                PreferenceChange::General(&patch),
+                OperationOptions::new(Duration::from_secs(30)),
+            )
+            .await?;
+        ensure(
+            matches!(&report.current, Some(PreferenceReadback::General(settings)) if settings.traffic_class == Some(case.1)),
+            "native traffic class write did not match",
+        )?;
+        verify_preferences(report)?;
+        milestone(case, "preferences_applied")?;
+        for (instance, seconds) in [(&mut *a, 30), (&mut *b, 25)] {
+            instance
+                .restart(None, OperationOptions::new(Duration::from_secs(seconds)))
+                .await?
+                .transition
+                .expect("restart must reach authenticated readiness");
+        }
+        ensure(
+            a.client().admin().general_options().await?.traffic_class == Some(case.1),
+            "native traffic class was not retained through restart",
+        )?;
+        listener(b.client(), backend).await
+    })
+}
+
+#[inline(never)]
+fn transfer<'a>(
+    nodes: &'a Nodes,
+    relay: &'a Relay,
+    wire_ip: SocketAddr,
+    backend: SocketAddr,
+    source: &'a Path,
+    received: &'a Path,
+    bytes: &'a [u8],
+) -> Phase<'a, (u16, u16)> {
+    Box::pin(async move {
+        let Nodes { a, b, aid, bid, .. } = nodes;
+        let keys = a.client().folders().generate_share().await?;
+        let write = a
+            .client()
+            .folders()
+            .validate_share_key(&keys.read_write_key)
+            .await?;
+        let read = b
+            .client()
+            .folders()
+            .validate_share_key(&keys.read_only_key)
+            .await?;
+        let af = a
+            .client()
+            .folders()
+            .join(&JoinFolderOptions::new(write, TargetPath::local(source)).paused(true))
+            .await?
+            .configuration
+            .id;
+        let bf = b
+            .client()
+            .folders()
+            .join(&JoinFolderOptions::new(read, TargetPath::local(received)).paused(true))
+            .await?
+            .configuration
+            .id;
+        add_peer(b.client(), aid, "dynamic".to_string()).await?;
+        add_peer(a.client(), bid, format!("tcp://{wire_ip}")).await?;
+        a.client().folders().share_with(&af, bid).await?;
+        b.client().folders().share_with(&bf, aid).await?;
+        b.client().folders().set_paused(&bf, false).await?;
+        a.client().folders().set_paused(&af, false).await?;
+        file_received(b.client(), &bf, &received.join(FILE), bytes).await?;
+
+        let open = relay.next("ARM64_TUN_RELAY_OPEN ")?;
+        let front = number(&open, "source_port=")?;
+        let upstream = number(&open, "upstream_source_port=")?;
+        ensure(
+            connected(a.client(), bid, PeerConnectionType::TcpClient).await? == wire_ip
+                && connected(b.client(), aid, PeerConnectionType::TcpServer).await?
+                    == SocketAddr::new(backend.ip(), upstream),
+            "the real authenticated pair did not match both measured TCP halves",
+        )?;
+        owned_tcp(a.process_id(), wire_ip, front)?;
+
+        Ok((front, upstream))
+    })
+}
+
+#[inline(never)]
+fn verify_and_shutdown(nodes: &mut Nodes) -> Phase<'_> {
+    Box::pin(async move {
+        let Nodes {
+            a,
+            b,
+            aid,
+            bid,
+            a_keys,
+            b_keys,
+            a_before,
+            b_before,
+        } = nodes;
+        retained(a_before, &a.client().admin().configuration().await?)?;
+        retained(b_before, &b.client().admin().configuration().await?)?;
+        ensure(
+            a.client().system_status().await?.device_id == *aid
+                && b.client().system_status().await?.device_id == *bid
+                && credentials(a)? == *a_keys
+                && credentials(b)? == *b_keys,
+            "the two independent identities changed",
+        )?;
+        closed(a).await?;
+        closed(b).await
+    })
+}
+
+#[inline(never)]
 async fn one_case(
     case: (u8, i64),
     root: &Path,
@@ -202,6 +382,7 @@ async fn one_case(
     dll: &Path,
     adapter: &std::ffi::OsStr,
 ) -> Result<TrafficClassOutcome> {
+    milestone(case, "case_start")?;
     let (_, dest) = addresses(case.0)?;
     let wire_ip = SocketAddr::new(dest, 47529);
     let lease = TcpListener::bind(("127.0.0.1", 0))?;
@@ -214,105 +395,22 @@ async fn one_case(
     let bytes = sample(case);
     fs::write(source.join(FILE), &bytes)?;
 
-    let mut a = ManagedInstance::start(managed(&root.join("a"), binary, ARM64_SHA)?).await?;
-    let mut b = ManagedInstance::start(managed(&root.join("b"), binary, ARM64_SHA)?).await?;
-    preconfigure(a.client(), None).await?;
-    preconfigure(b.client(), Some(backend)).await?;
-    let (aid, bid) = (
-        a.client().instance().device_id.clone(),
-        b.client().instance().device_id.clone(),
-    );
-    let (a_keys, b_keys) = (credentials(&a)?, credentials(&b)?);
-    let (a_before, b_before) = (
-        a.client().admin().configuration().await?,
-        b.client().admin().configuration().await?,
-    );
-    let patch = GeneralOptionsPatch::default().traffic_class(case.1);
-    let report = a
-        .client()
-        .admin()
-        .change_preferences(
-            PreferenceChange::General(&patch),
-            OperationOptions::new(Duration::from_secs(30)),
-        )
-        .await?;
-    ensure(
-        matches!(&report.current, Some(PreferenceReadback::General(settings)) if settings.traffic_class == Some(case.1)),
-        "native traffic class write did not match",
-    )?;
-    verify_preferences(report)?;
-    for (instance, seconds) in [(&mut a, 30), (&mut b, 25)] {
-        instance
-            .restart(None, OperationOptions::new(Duration::from_secs(seconds)))
-            .await?
-            .transition
-            .expect("restart must reach authenticated readiness");
-    }
-    ensure(
-        a.client().admin().general_options().await?.traffic_class == Some(case.1),
-        "native traffic class was not retained through restart",
-    )?;
-    listener(b.client(), backend).await?;
+    let mut nodes = start_nodes(root, binary, backend).await?;
+    milestone(case, "nodes_started")?;
+    configure_and_restart(&mut nodes, case, backend).await?;
+    milestone(case, "nodes_restarted")?;
     let mut relay = Relay::start(relay_tool, dll, adapter, case.0, backend.port())?;
-    let keys = a.client().folders().generate_share().await?;
-    let write = a
-        .client()
-        .folders()
-        .validate_share_key(&keys.read_write_key)
-        .await?;
-    let read = b
-        .client()
-        .folders()
-        .validate_share_key(&keys.read_only_key)
-        .await?;
-    let af = a
-        .client()
-        .folders()
-        .join(&JoinFolderOptions::new(write, TargetPath::local(&source)).paused(true))
-        .await?
-        .configuration
-        .id;
-    let bf = b
-        .client()
-        .folders()
-        .join(&JoinFolderOptions::new(read, TargetPath::local(&received)).paused(true))
-        .await?
-        .configuration
-        .id;
-    add_peer(b.client(), &aid, "dynamic".to_string()).await?;
-    add_peer(a.client(), &bid, format!("tcp://{wire_ip}")).await?;
-    a.client().folders().share_with(&af, &bid).await?;
-    b.client().folders().share_with(&bf, &aid).await?;
-    b.client().folders().set_paused(&bf, false).await?;
-    a.client().folders().set_paused(&af, false).await?;
-    file_received(b.client(), &bf, &received.join(FILE), &bytes).await?;
-
-    let open = relay.next("ARM64_TUN_RELAY_OPEN ")?;
-    let front = number(&open, "source_port=")?;
-    let upstream = number(&open, "upstream_source_port=")?;
-    ensure(
-        connected(a.client(), &bid, PeerConnectionType::TcpClient).await? == wire_ip
-            && connected(b.client(), &aid, PeerConnectionType::TcpServer).await?
-                == SocketAddr::new(backend.ip(), upstream),
-        "the real authenticated pair did not match both measured TCP halves",
-    )?;
-    owned_tcp(a.process_id(), wire_ip, front)?;
-    retained(&a_before, &a.client().admin().configuration().await?)?;
-    retained(&b_before, &b.client().admin().configuration().await?)?;
-    ensure(
-        a.client().system_status().await?.device_id == aid
-            && b.client().system_status().await?.device_id == bid
-            && credentials(&a)? == a_keys
-            && credentials(&b)? == b_keys,
-        "the two independent identities changed",
-    )?;
-    closed(&mut a).await?;
-    closed(&mut b).await?;
+    milestone(case, "relay_started")?;
+    let (front, upstream) =
+        transfer(&nodes, &relay, wire_ip, backend, &source, &received, &bytes).await?;
+    milestone(case, "transfer_verified")?;
+    verify_and_shutdown(&mut nodes).await?;
     let classes = relay.finish(front, upstream)?;
     ensure(
         fs::read(source.join(FILE))? == bytes && fs::read(received.join(FILE))? == bytes,
         "the actual source and received files must survive shutdown",
     )?;
+    milestone(case, "shutdown_complete")?;
     let outcome = traffic_class_outcome(case.0, case.1, &classes);
     println!(
         "ARM64_VS_WIRE_CASE {}",
