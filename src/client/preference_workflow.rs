@@ -162,8 +162,8 @@ impl crate::admin::AdminClient<'_> {
         let mut write = Default::default();
         let mut chosen = None;
         let mut unchanged = None;
-        let attempted = context
-            .dispatch_write(self.0, &mut guard, WRITE, async {
+        let attempted = boxed_phase(|| {
+            context.dispatch_write(self.0, &mut guard, WRITE, async {
                 let generation = self.0.system_status().await?.start_time.ok_or(
                     Error::InvalidConfiguration {
                         reason: "the selected instance did not report its start time",
@@ -193,7 +193,8 @@ impl crate::admin::AdminClient<'_> {
                     .await?;
                 Ok(Some(ResponseDiagnostic::new(reply.status, reply.body)))
             })
-            .await;
+        })
+        .await;
         let original = workflow_write_result(WRITE, write, attempted);
         let refused = write.response_complete
             && matches!(
@@ -215,53 +216,59 @@ impl crate::admin::AdminClient<'_> {
             context.phase(OperationPhase::Verifying);
             if write.dispatched {
                 let verified = if matches!(section, Section::Gui) {
-                    let enabled = context.read_retries_enabled(self.0.transient_read_retries);
-                    let first_deadline = if enabled {
-                        context
-                            .deadline
-                            .min(Instant::now() + Duration::from_secs(2))
-                    } else {
-                        context.deadline
-                    };
-                    let (headers, first) = FirstRead::observe(context.wait(
-                        first_deadline,
-                        READ,
-                        self.0.read_reloaded_gui(&generation, &mut report.client),
-                    ))
-                    .await;
-                    match first {
-                        Ok(value) => Ok(value),
-                        Err(error) => {
-                            const BACKOFF: Duration = Duration::from_millis(200);
-                            if let Ok(retry) = ReadRetryExecutor::reserve_gui_read(
-                                self.0,
-                                enabled,
-                                context.deadline,
-                                BACKOFF,
-                                headers,
-                                &error,
-                            ) {
-                                context.phase(OperationPhase::WaitingToRetry);
-                                context
-                                    .wait(context.deadline, READ, async {
-                                        tokio::time::sleep(BACKOFF).await;
-                                        context.phase(OperationPhase::Verifying);
-                                        retry.gui_preferences(&generation, &mut report.client).await
-                                    })
-                                    .await
-                            } else {
-                                Err(error)
+                    boxed_phase(async || {
+                        let enabled = context.read_retries_enabled(self.0.transient_read_retries);
+                        let first_deadline = if enabled {
+                            context
+                                .deadline
+                                .min(Instant::now() + Duration::from_secs(2))
+                        } else {
+                            context.deadline
+                        };
+                        let (headers, first) = FirstRead::observe(context.wait(
+                            first_deadline,
+                            READ,
+                            self.0.read_reloaded_gui(&generation, &mut report.client),
+                        ))
+                        .await;
+                        match first {
+                            Ok(value) => Ok(value),
+                            Err(error) => {
+                                const BACKOFF: Duration = Duration::from_millis(200);
+                                if let Ok(retry) = ReadRetryExecutor::reserve_gui_read(
+                                    self.0,
+                                    enabled,
+                                    context.deadline,
+                                    BACKOFF,
+                                    headers,
+                                    &error,
+                                ) {
+                                    context.phase(OperationPhase::WaitingToRetry);
+                                    context
+                                        .wait(context.deadline, READ, async {
+                                            tokio::time::sleep(BACKOFF).await;
+                                            context.phase(OperationPhase::Verifying);
+                                            retry
+                                                .gui_preferences(&generation, &mut report.client)
+                                                .await
+                                        })
+                                        .await
+                                } else {
+                                    Err(error)
+                                }
                             }
                         }
-                    }
+                    })
+                    .await
                 } else {
-                    context
-                        .wait(
+                    boxed_phase(|| {
+                        context.wait(
                             context.deadline,
                             READ,
                             self.0.preference_value(&generation, section),
                         )
-                        .await
+                    })
+                    .await
                 }
                 .and_then(|value| {
                     let count = matching(&value);
@@ -277,8 +284,8 @@ impl crate::admin::AdminClient<'_> {
             }
             if report.current.is_some() {
                 let reader = report.client.as_ref().unwrap_or(self.0);
-                let verified = context
-                    .wait(
+                let verified = boxed_phase(|| {
+                    context.wait(
                         context.deadline,
                         "observe current native preference effects",
                         async {
@@ -291,7 +298,8 @@ impl crate::admin::AdminClient<'_> {
                             Ok((application, runtime))
                         },
                     )
-                    .await;
+                })
+                .await;
                 match verified {
                     Ok((application, runtime)) => {
                         report.application = Some(application);
@@ -305,6 +313,13 @@ impl crate::admin::AdminClient<'_> {
         context.phase(OperationPhase::Finished);
         Ok(report)
     }
+}
+
+// Construct the future in a separate frame. Passing an already constructed
+// future to Box::pin leaves a large temporary in the shared debug poll frame.
+#[inline(never)]
+fn boxed_phase<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
 }
 
 fn encode_change(
@@ -350,4 +365,23 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(|_| Error::InvalidConfiguration {
         reason: "selected preferences do not match the native schema",
     })
+}
+
+#[cfg(test)]
+#[test]
+fn preference_futures_stay_small_and_send() {
+    use crate::admin::AdminClient;
+
+    // Measure the concrete return types without connecting to an engine or polling.
+    fn future_size<F: std::future::Future + Send>(
+        _: impl FnOnce(AdminClient<'static>, PreferenceChange<'static>, OperationOptions) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    let change = future_size(AdminClient::change_preferences);
+    let apply = future_size(AdminClient::apply_preferences);
+    eprintln!("change_preferences = {change} bytes, apply_preferences = {apply} bytes");
+    assert!(change <= 256, "change_preferences uses {change} bytes");
+    assert!(apply <= 3_072, "apply_preferences uses {apply} bytes");
 }
