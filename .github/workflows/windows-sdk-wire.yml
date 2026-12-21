@@ -37,7 +37,7 @@ jobs:
       - name: Build guest counterpart with Rust 1.89 and the locked SDK tree
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-          RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
         run: |
           cp .github/diagnostics/hyperv-wire/paired_wire.rs examples/paired_wire_diagnostic.rs
           set -eo pipefail

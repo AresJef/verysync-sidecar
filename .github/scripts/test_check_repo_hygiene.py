@@ -279,6 +279,30 @@ PATH="$ORIGINAL_PATH" exec git "$@"
         self.assertIn("binary-nul", output)
         self.assertNotIn(marker, output)
 
+    def test_workflow_checks_diverged_and_missing_push_bases(self):
+        workflow = (CHECK.parents[1] / "workflows/repo-hygiene.yml").read_text()
+        step = workflow.split("      - name: Check commit history\n", 1)[1].split("        run: |\n", 1)[1]
+        script = step.split("\n      - ", 1)[0]
+        parallel = self.git("commit-tree", "HEAD^{tree}", "-p", self.base, "-m", "parallel")
+        self.git("update-ref", "refs/remotes/origin/main", parallel)
+        self.write("witness.crate", "synthetic")
+        self.commit()
+        (self.root / "witness.crate").unlink()
+        self.commit()
+        self.check()
+        self.write(".github/scripts/check-repo-hygiene.py", CHECK.read_bytes())
+        summary = self.parent / "summary"
+        env = dict(self.env, GITHUB_SHA=self.git("rev-parse", "HEAD"), GITHUB_STEP_SUMMARY=str(summary),
+                   PR_BASE="", BASE_REF="")
+        for before in ("0" * 40, parallel, "f" * 40):
+            with self.subTest(before=before):
+                summary.write_text("")
+                result = subprocess.run(["bash", "-eo", "pipefail"], input=script, text=True,
+                                        cwd=self.root, env=dict(env, BEFORE=before), capture_output=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(self.base + "..HEAD", summary.read_text())
+                self.assertIn("witness.crate", result.stderr)
+
     def test_range_validation(self):
         self.check("empty-range", "--range", "HEAD..HEAD")
         self.check(None, "--range", "HEAD..HEAD", "--allow-empty-range")

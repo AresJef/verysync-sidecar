@@ -40,21 +40,40 @@ jobs:
           BASE_REF: ${{ inputs.base_ref }}
         shell: bash
         run: |
-          base="${PR_BASE:-${BEFORE:-$BASE_REF}}"
-          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
-            base=refs/remotes/origin/main
-          fi
-          if ! commit=$(git rev-parse --verify --end-of-options "$base^{commit}") ||
-             ! git merge-base --is-ancestor "$commit" HEAD; then
-            if [[ -n "$BASE_REF" || -n "$PR_BASE" ]]; then
+          requested="${PR_BASE:-$BASE_REF}"
+          if [[ -n "$requested" ]]; then
+            if ! commit=$(git rev-parse --verify --end-of-options "$requested^{commit}") ||
+               ! git merge-base --is-ancestor "$commit" HEAD; then
               echo "Requested history base is missing or not an ancestor." >> "$GITHUB_STEP_SUMMARY"
               exit 1
             fi
-            echo "Tree only. No ancestor available for per-commit checks." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+          else
+            # A force push or a new branch can diverge from its comparison tip.
+            # Check from the common ancestor even when neither tip contains the other.
+            missing_before=false
+            tip=refs/remotes/origin/main
+            if [[ -z "$BEFORE" || "$BEFORE" =~ ^0+$ ]]; then
+              if ! git show-ref --verify --quiet "$tip"; then
+                echo "Tree only. No push base or origin/main available." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            elif previous=$(git rev-parse --quiet --verify --end-of-options "$BEFORE^{commit}"); then
+              tip="$previous"
+            else
+              missing_before=true
+              echo "Push base unavailable. Checking for a range from origin/main." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if ! commit=$(git merge-base "$tip" HEAD); then
+              echo "Cannot establish a common ancestor for the history check." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            if [[ "$commit" == "$GITHUB_SHA" && "$missing_before" == true ]]; then
+              echo "Missing push base and no outgoing range from origin/main." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
           fi
           if [[ "$commit" == "$GITHUB_SHA" ]]; then
-            echo "Tree only. Base equals HEAD, so there are no intervening commits." >> "$GITHUB_STEP_SUMMARY"
+            echo "Tree only. Comparison ancestor equals HEAD, so there are no intervening commits." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           echo "Checking each commit in $commit..HEAD." >> "$GITHUB_STEP_SUMMARY"

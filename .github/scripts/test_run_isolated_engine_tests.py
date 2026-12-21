@@ -440,6 +440,41 @@ class ProxyContracts(unittest.TestCase):
             self.assertEqual(report["test_exit_code"], 7)
             self.assertFalse(report["external_forwarding_implemented"])
 
+    def test_pinned_archive_failures_are_counted_before_drain(self):
+        package = {"filename": "fixture.zip", "bytes": 4, "sha256": hashlib.sha256(b"good").hexdigest()}
+        request = b"GET http://dl.verysync.com/releases/v2.33.2/fixture.zip HTTP/1.1\r\n\r\n"
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / package["filename"]
+            for payload in (b"good", b"evil", b"oversized", b"x", None):
+                with self.subTest(payload=payload), HELPER.BlockedProxy(upgrade_archive=(archive, package)) as proxy:
+                    if payload is None:
+                        archive.unlink(missing_ok=True)
+                    else:
+                        archive.write_bytes(payload)
+                    client, server = socket.socketpair()
+                    with client, server:
+                        client.sendall(request)
+                        proxy.process_request(server, ("127.0.0.1", 1))
+                        if payload == b"good":
+                            proxy.drain(timeout=5)
+                            self.assertEqual(proxy.upgrade_archives_served, 1)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "^Isolated proxy handler failures: 1$"):
+                                proxy.drain(timeout=5)
+                            self.assertEqual(proxy.upgrade_archives_served, 0)
+
+    def test_pinned_archive_peer_disconnect_does_not_count_as_delivery(self):
+        archive = MagicMock()
+        archive.open.return_value.__enter__.return_value = io.BytesIO(b"good")
+        package = {"filename": "fixture.zip", "bytes": 4, "sha256": hashlib.sha256(b"good").hexdigest()}
+        with HELPER.BlockedProxy(upgrade_archive=(archive, package)) as proxy:
+            handler = MagicMock(server=proxy)
+            handler.rfile = io.BytesIO(b"GET http://dl.verysync.com/releases/v2.33.2/fixture.zip HTTP/1.1\r\n\r\n")
+            handler.wfile.write.side_effect = [None, BrokenPipeError()]
+            HELPER.BlockRequest.handle(handler)
+            self.assertEqual(handler.wfile.write.call_count, 2)
+            self.assertEqual(proxy.upgrade_archives_served, 0)
+
     def test_upgrade_exceptions_require_exact_opt_in_hosts_ports_and_pinned_path(self):
         package = {"filename": "verysync-macos-arm64-v2.33.2.zip"}
         target = "upgrades.verysync.cn:443"

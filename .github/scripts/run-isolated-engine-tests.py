@@ -535,22 +535,30 @@ class BlockRequest(socketserver.StreamRequestHandler):
                 self.wfile.write(("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
                                   "Content-Length: " + str(package["bytes"]) +
                                   "\r\nConnection: close\r\n\r\n").encode("ascii"))
-                count = 0
-                digest = hashlib.sha256()
-                with archive.open("rb") as source:
-                    while chunk := source.read(65536):
-                        count += len(chunk)
-                        if count > package["bytes"]:
-                            raise ValueError("pinned test archive changed")
-                        digest.update(chunk)
-                        self.wfile.write(chunk)
-                self.wfile.flush()
-                if count != package["bytes"] or digest.hexdigest() != package["sha256"]:
-                    raise ValueError("pinned test archive changed")
-                with self.server.guard:
-                    self.server.upgrade_archives_served += 1
-            except (OSError, ValueError):
+            except OSError:
                 return
+            # Only socket writes may fail benignly when the peer disconnects.
+            # Archive I/O and integrity failures must reach handle_error.
+            count = 0
+            digest = hashlib.sha256()
+            with archive.open("rb") as source:
+                while chunk := source.read(65536):
+                    count += len(chunk)
+                    if count > package["bytes"]:
+                        raise ValueError("pinned test archive changed")
+                    digest.update(chunk)
+                    try:
+                        self.wfile.write(chunk)
+                    except OSError:
+                        return
+            if count != package["bytes"] or digest.hexdigest() != package["sha256"]:
+                raise ValueError("pinned test archive changed")
+            try:
+                self.wfile.flush()
+            except OSError:
+                return
+            with self.server.guard:
+                self.server.upgrade_archives_served += 1
             return
         if port is not None or controlled is not None or official is not None:
             # Consume bounded CONNECT headers before switching to raw TLS bytes.
