@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     client::{classify_control_read_trust, retry_delay},
-    operation_options::OperationContext,
+    operation_options::{remaining_until, OperationContext},
     operation_summary::access_refused,
     upgrade_receipt::UpgradeAttempt,
     Client, Error, LocalProgram, OfficialProgram, OperationCompletion, OperationNextStep,
@@ -625,7 +625,7 @@ impl ManagedInstance {
                 report.original_exit = Some(self.observe_exit().await?);
                 self.observe_bound_upgrade_program(
                     &report.installation.receipt,
-                    deadline.saturating_duration_since(Instant::now()),
+                    remaining_until(deadline, VERIFY)?,
                     true,
                 )
                 .await
@@ -648,4 +648,18 @@ impl ManagedInstance {
             Err(source) => report.verification_error = Some(source),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn expired_installation_budget_is_distinct_from_zero_observation_input() {
+    let expired = Instant::now();
+    assert!(matches!(
+        remaining_until(expired, VERIFY),
+        Err(Error::Timeout { operation: VERIFY })
+    ));
+    assert!(matches!(
+        super::upgrade_observation::read_deadline(Duration::ZERO),
+        Err(Error::InvalidConfiguration { .. })
+    ));
 }

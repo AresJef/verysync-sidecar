@@ -226,8 +226,12 @@ impl<'a> ReadRetryExecutor<'a> {
         self,
         generation: &str,
         replacement: &mut Option<Client>,
-    ) -> Result<serde_json::Value> {
-        self.0.read_reloaded_gui(generation, replacement).await
+        style: crate::PathStyle,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(crate::PreferenceReadback, usize)> {
+        self.0
+            .read_reloaded_gui(generation, replacement, style, fields)
+            .await
     }
     pub(crate) async fn gui_configuration(
         self,

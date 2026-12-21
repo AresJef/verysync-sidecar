@@ -306,8 +306,9 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
 #[tokio::test]
 async fn accepted_default_patch_with_invalid_readback_is_unknown_without_retry() -> TestResult {
     use verysync_sidecar::admin::FolderDefaultsPatch;
-    let server = ScriptedServer::start({
-        let mut replies = vec![
+    let (done, exited) = tokio::sync::oneshot::channel();
+    let server = ScriptedServer::watch_for_extra_requests(
+        vec![
             linux_version(),
             identity(),
             linux_version(),
@@ -316,14 +317,11 @@ async fn accepted_default_patch_with_invalid_readback_is_unknown_without_retry()
             Reply::json(complete_configuration_fixture()["defaults"]["folder"].clone()),
             generation_status(),
             Reply::json(serde_json::json!({})),
-        ];
-        replies.extend(preference_observation(
+            generation_status(),
             Reply::json(serde_json::json!({"private":KEY})),
-            0,
-            false,
-        ));
-        replies
-    })
+        ],
+        exited,
+    )
     .await?;
     let client = Client::connect(server.options()?).await?;
     let report = client
@@ -344,14 +342,13 @@ async fn accepted_default_patch_with_invalid_readback_is_unknown_without_retry()
     let error = report
         .observation_error
         .expect("invalid readback must retain the cause");
+    assert!(matches!(error, Error::InvalidConfiguration { .. }));
     assert!(!format!("{error:?} {error}").contains(KEY));
+    done.send(()).unwrap();
+    let requests = server.finish().await?;
+    assert_eq!(requests.len(), 10);
     assert_eq!(
-        server
-            .finish()
-            .await?
-            .iter()
-            .filter(|r| r.starts_with("PATCH "))
-            .count(),
+        requests.iter().filter(|r| r.starts_with("PATCH ")).count(),
         1
     );
     Ok(())

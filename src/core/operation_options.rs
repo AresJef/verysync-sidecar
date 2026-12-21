@@ -11,6 +11,15 @@ use crate::{
     OperationDiagnostics, Result, UpgradeCheckpoint,
 };
 
+// An elapsed internal budget is a timeout, even when the next public API
+// rejects a caller-supplied zero duration as invalid configuration.
+pub(crate) fn remaining_until(deadline: Instant, operation: &'static str) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or(Error::Timeout { operation })
+}
+
 type SaveUpgrade =
     dyn Fn(UpgradeCheckpoint) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync;
 type SaveLocalSync = dyn Fn(LocalSyncRunReceipt) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>>
@@ -62,7 +71,8 @@ pub enum ReadRetryDecision {
     CauseNotEligible,
     /// The operation cannot wait for the retry within its deadline.
     InsufficientTime,
-    /// The selected device has spent its shared allowance in this application process.
+    /// The client and its clones exhausted their allowance. Clients that opt
+    /// into transient reads share the allowance across the device in this process.
     SharedBudgetExhausted,
     /// The operation could proceed to its bounded retry phase.
     Permitted,

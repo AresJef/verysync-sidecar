@@ -16,10 +16,12 @@ use super::{
     ManagedExitObservationOutcome, ManagedInstance, ProgramTransition,
 };
 use crate::{
-    operation_diagnostics::DiagnosticRun, operation_options::OperationContext,
-    operation_summary::access_refused, Error, OperationCompletion, OperationDiagnosticEventKind,
-    OperationDiagnosticWrite, OperationNextStep, OperationObservation, OperationOptions,
-    OperationPhase, OperationSummary, Result,
+    operation_diagnostics::DiagnosticRun,
+    operation_options::{remaining_until, OperationContext},
+    operation_summary::access_refused,
+    Error, OperationCompletion, OperationDiagnosticEventKind, OperationDiagnosticWrite,
+    OperationNextStep, OperationObservation, OperationOptions, OperationPhase, OperationSummary,
+    Result,
 };
 
 const CONFIRM_EXIT: &str = "confirm the original instance has stopped";
@@ -270,15 +272,6 @@ pub(super) fn deadline(timeout: Duration) -> Result<tokio::time::Instant> {
         })
 }
 
-fn observation_limit(deadline: tokio::time::Instant) -> Result<Duration> {
-    deadline
-        .checked_duration_since(tokio::time::Instant::now())
-        .filter(|remaining| !remaining.is_zero())
-        .ok_or(Error::Timeout {
-            operation: CONFIRM_EXIT,
-        })
-}
-
 impl ManagedInstance {
     async fn graceful_shutdown(
         &self,
@@ -338,8 +331,11 @@ impl ManagedInstance {
                 context
                     .wait(deadline, CONFIRM_EXIT, async {
                         context.phase(OperationPhase::Verifying);
-                        self.observe_control_exit(&generation, observation_limit(deadline)?)
-                            .await
+                        self.observe_control_exit(
+                            &generation,
+                            remaining_until(deadline, CONFIRM_EXIT)?,
+                        )
+                        .await
                     })
                     .await,
             )
@@ -393,7 +389,7 @@ mod tests {
     #[tokio::test]
     async fn elapsed_observation_is_a_timeout_but_zero_input_is_invalid() {
         assert!(matches!(
-            observation_limit(tokio::time::Instant::now()),
+            remaining_until(tokio::time::Instant::now(), CONFIRM_EXIT),
             Err(Error::Timeout { .. })
         ));
         assert!(matches!(

@@ -252,6 +252,23 @@ pub(crate) fn management_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().user_agent(concat!("verysync-sidecar/", env!("CARGO_PKG_VERSION")))
 }
 
+// Refusal headers survive an interrupted body. A lost reply without a
+// refusal still permits read-only reconciliation of the original PATCH.
+fn gui_patch_refused(write: crate::ManagementWriteEvidence, error: Option<&Error>) -> bool {
+    use crate::operation_summary::{access_refused, operation_cause};
+
+    write
+        .status
+        .is_some_and(|status| !(200..300).contains(&status))
+        || error.is_some_and(|error| {
+            access_refused(error)
+                || matches!(
+                    operation_cause(error),
+                    Error::Http { .. } | Error::Api { .. }
+                )
+        })
+}
+
 pub(crate) fn valid_generation(value: &str) -> bool {
     !value.trim().is_empty()
 }

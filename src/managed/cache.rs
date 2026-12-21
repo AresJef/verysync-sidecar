@@ -2,6 +2,7 @@
 
 use super::{native, PROGRAM_CACHE_MARKER};
 use crate::internal::{fs_safe, hex_digest::encode_lower as hex};
+use crate::operation_options::remaining_until;
 use crate::{DownloadOptions, Error, LocalProgram, OfficialProgram, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,6 +22,7 @@ use url::Url;
 mod inventory;
 pub use inventory::{CacheGeneration, CacheGenerationRole, CacheInventory, CacheProgramReference};
 
+const RESOLVE: &str = "resolve fixed program cache";
 const GENERATION_RECORD: &str = "generation.json";
 const MAX_PROGRAM: u64 = 256 * 1024 * 1024;
 
@@ -156,18 +158,16 @@ impl ProgramCache {
             let destination = lease.directory.join(&generation);
             let mut options = DownloadOptions::new(asset.clone(), &destination)?
                 .fallback_sources(self.fallbacks.clone())?
-                .timeout(deadline.saturating_duration_since(Instant::now()))?
                 .cache_lease(lease.clone());
             if let Some(source) = &self.source {
                 options = options.source_url(source.clone())?;
             }
-            let prepared = options.prepare().await?;
+            let remaining = remaining_until(deadline.into(), RESOLVE)?;
+            let prepared = options.timeout(remaining)?.prepare().await?;
             owner(move || commit(lease, generation, prepared, &cancelled, deadline)).await
         })
         .await
-        .map_err(|_| Error::Timeout {
-            operation: "resolve fixed program cache",
-        })?
+        .map_err(|_| Error::Timeout { operation: RESOLVE })?
     }
 }
 
@@ -560,9 +560,7 @@ fn check(cancelled: &AtomicBool, deadline: Instant) -> Result<()> {
         return Err(rejected("cache resolution was cancelled"));
     }
     if Instant::now() >= deadline {
-        return Err(Error::Timeout {
-            operation: "resolve fixed program cache",
-        });
+        return Err(Error::Timeout { operation: RESOLVE });
     }
     Ok(())
 }
@@ -891,4 +889,21 @@ pub(super) mod selection_tests {
             Err(Error::CacheCorrupt { .. })
         ));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn expired_cache_budget_is_distinct_from_zero_download_input() {
+    let expired = Instant::now();
+    assert!(matches!(
+        remaining_until(expired.into(), RESOLVE),
+        Err(Error::Timeout { operation: RESOLVE })
+    ));
+    let root = tempfile::tempdir().unwrap();
+    let asset = crate::official_programs().unwrap().remove(0);
+    let options = DownloadOptions::new(asset, root.path().join("program")).unwrap();
+    assert!(matches!(
+        options.timeout(Duration::ZERO),
+        Err(Error::DownloadRejected { .. })
+    ));
 }

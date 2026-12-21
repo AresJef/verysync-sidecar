@@ -8,7 +8,7 @@ use crate::{
 };
 use reqwest::Method;
 use serde::{de::DeserializeOwned, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::time::Instant;
 const READ: &str = "verify the selected preferences";
 
@@ -44,9 +44,18 @@ impl Section {
         }
     }
 
-    fn decode(self, value: Value, style: crate::PathStyle) -> Result<PreferenceReadback> {
+    fn decode(
+        self,
+        value: Value,
+        style: crate::PathStyle,
+        fields: &Map<String, Value>,
+    ) -> Result<(PreferenceReadback, usize)> {
         use PreferenceReadback as Readback;
-        Ok(match self {
+        let matched = fields
+            .iter()
+            .filter(|(key, expected)| value.get(*key) == Some(*expected))
+            .count();
+        let current = match self {
             Self::General => Readback::General(decode(value)?),
             Self::System => {
                 let wire: crate::system_preferences::WireSystemPreferences = decode(value)?;
@@ -61,30 +70,40 @@ impl Section {
             Self::Transport => Readback::Transport(decode(value)?),
             Self::Bandwidth => Readback::Bandwidth(decode(value)?),
             Self::RelayServer => Readback::RelayServer(decode(value)?),
-        })
+        };
+        Ok((current, matched))
     }
 }
 
 impl Client {
-    async fn preference_value(&self, generation: &str, section: Section) -> Result<Value> {
+    async fn preference_value(
+        &self,
+        generation: &str,
+        section: Section,
+        style: crate::PathStyle,
+        fields: &Map<String, Value>,
+    ) -> Result<(PreferenceReadback, usize)> {
         self.require_configuration_generation(generation).await?;
         let value = self.connection.get_json(READ, section.route()).await?;
+        let current = section.decode(value, style, fields)?;
         self.require_configuration_generation(generation).await?;
-        Ok(value)
+        Ok(current)
     }
 
     pub(crate) async fn read_reloaded_gui(
         &self,
         generation: &str,
         replacement: &mut Option<Client>,
-    ) -> Result<Value> {
+        style: crate::PathStyle,
+        fields: &Map<String, Value>,
+    ) -> Result<(PreferenceReadback, usize)> {
         let fresh = self
             .admin()
             .reconnect_with_api_key(self.connection.key.clone())
             .await?;
         replacement
             .insert(fresh)
-            .preference_value(generation, Section::Gui)
+            .preference_value(generation, Section::Gui, style, fields)
             .await
     }
 
@@ -153,12 +172,6 @@ impl crate::admin::AdminClient<'_> {
                 })?;
         let route = section.route();
         let url = self.0.connection.management_url(route, &[])?;
-        let matching = |value: &Value| {
-            fields
-                .iter()
-                .filter(|(key, expected)| value.get(*key) == Some(*expected))
-                .count()
-        };
         let context = options.start()?;
         let mut guard = None;
         let mut write = Default::default();
@@ -172,8 +185,7 @@ impl crate::admin::AdminClient<'_> {
                     },
                 )?;
                 let current: Value = self.0.connection.get_json(READ, route).await?;
-                let matched = matching(&current);
-                let current = section.decode(current, style)?;
+                let (current, matched) = section.decode(current, style, fields)?;
                 self.0.require_configuration_generation(&generation).await?;
                 if matched == fields.len() {
                     chosen = Some(generation);
@@ -198,11 +210,15 @@ impl crate::admin::AdminClient<'_> {
         })
         .await;
         let original = workflow_write_result(WRITE, write, attempted);
-        let refused = write.response_complete
-            && matches!(
-                original,
-                Err(Error::Authentication { .. } | Error::AccessDenied { .. })
-            );
+        let refused = if matches!(section, Section::Gui) {
+            super::gui_patch_refused(write, original.as_ref().err())
+        } else {
+            write.response_complete
+                && matches!(
+                    original,
+                    Err(Error::Authentication { .. } | Error::AccessDenied { .. })
+                )
+        };
         let mut report = PreferenceReport {
             client: None,
             write,
@@ -224,7 +240,12 @@ impl crate::admin::AdminClient<'_> {
                         let (headers, first) = FirstRead::observe(context.wait(
                             first_deadline,
                             READ,
-                            self.0.read_reloaded_gui(&generation, &mut report.client),
+                            self.0.read_reloaded_gui(
+                                &generation,
+                                &mut report.client,
+                                style,
+                                fields,
+                            ),
                         ))
                         .await;
                         match first {
@@ -240,7 +261,12 @@ impl crate::admin::AdminClient<'_> {
                                                 .await;
                                             context.phase(OperationPhase::Verifying);
                                             retry
-                                                .gui_preferences(&generation, &mut report.client)
+                                                .gui_preferences(
+                                                    &generation,
+                                                    &mut report.client,
+                                                    style,
+                                                    fields,
+                                                )
                                                 .await
                                         })
                                         .await
@@ -256,15 +282,11 @@ impl crate::admin::AdminClient<'_> {
                         context.wait(
                             context.deadline,
                             READ,
-                            self.0.preference_value(&generation, section),
+                            self.0.preference_value(&generation, section, style, fields),
                         )
                     })
                     .await
-                }
-                .and_then(|value| {
-                    let count = matching(&value);
-                    Ok((section.decode(value, style)?, count))
-                });
+                };
                 match verified {
                     Ok((current, count)) => {
                         report.current = Some(current);

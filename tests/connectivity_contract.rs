@@ -183,8 +183,7 @@ Reply {
             delay: Duration::ZERO,
         },
 generation_status(),
-Reply::json(serde_json::Value::Null),
-generation_status()]);replies})
+Reply::json(serde_json::Value::Null)]);replies})
     .await?;
     let client = Client::connect(server.options()?).await?;
     let changed = client
@@ -268,14 +267,19 @@ async fn relay_changed_readback_is_unknown_and_probe_never_follows_changed_ident
 {
     use verysync_sidecar::network::RelayServerPatch;
     let different = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB";
-    let server = ScriptedServer::start({let mut replies=vec![linux_version(),
-identity(),
-linux_version(),
-identity(),
-generation_status(),
-Reply::json(serde_json::json!({"enabled":true,"listen":"","statusAddr":"","public":false,"poolAddrs":"","natEnabled":false,"authEnabled":false,"token":"","providedBy":"","sessionLimitBps":0,"globalLimitBps":0,"networkTimeout":0,"pingInterval":0,"messageTimeout":0})),
-generation_status(),
-Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply::json(serde_json::json!({"relayServer":null})["relayServer"].clone()),0,false));replies.extend([Reply::json(serde_json::json!({"myID":different}))]);replies})
+    let server = ScriptedServer::start(vec![
+        linux_version(),
+        identity(),
+        linux_version(),
+        identity(),
+        generation_status(),
+        Reply::json(serde_json::json!({"enabled":true,"listen":"","statusAddr":"","public":false,"poolAddrs":"","natEnabled":false,"authEnabled":false,"token":"","providedBy":"","sessionLimitBps":0,"globalLimitBps":0,"networkTimeout":0,"pingInterval":0,"messageTimeout":0})),
+        generation_status(),
+        Reply::json(serde_json::json!({})),
+        generation_status(),
+        Reply::json(serde_json::Value::Null),
+        Reply::json(serde_json::json!({"myID":different})),
+    ])
     .await?;
     let client = Client::connect(server.options()?).await?;
     let report = client
@@ -419,11 +423,7 @@ async fn network_patch_rechecks_identity_and_never_retries_unknown_outcomes() ->
                 headers: String::new(),
                 delay: Duration::ZERO,
             });
-            replies.extend(preference_observation(
-                Reply::json(serde_json::Value::Null),
-                0,
-                false,
-            ));
+            replies.extend([generation_status(), Reply::json(serde_json::Value::Null)]);
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;

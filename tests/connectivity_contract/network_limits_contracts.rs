@@ -44,15 +44,25 @@ async fn network_limits_require_every_selected_readback_and_preserve_unknown_out
                     _ => (-1).into(),
                 };
             }
-            let server = ScriptedServer::start({let mut replies=vec![linux_version(),
-identity(),
-linux_version(),
-identity(),
-generation_status(),
-Reply::json(serde_json::json!({"listenAddresses":[],"globalAnnounceServers":[],"globalAnnounceEnabled":false,"localAnnounceEnabled":false,"localAnnouncePort":21027,"localAnnounceMCAddr":"[ff12::8384]:21027","reconnectionIntervalS":5})),
-generation_status(),
-Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply::json(config["options"].clone()),2,!matches!(shape,"private-type"|"negative")));replies})
-            .await?;
+            let mut replies = vec![
+                linux_version(),
+                identity(),
+                linux_version(),
+                identity(),
+                generation_status(),
+                Reply::json(
+                    serde_json::json!({"listenAddresses":[],"globalAnnounceServers":[],"globalAnnounceEnabled":false,"localAnnounceEnabled":false,"localAnnouncePort":21027,"localAnnounceMCAddr":"[ff12::8384]:21027","reconnectionIntervalS":5}),
+                ),
+                generation_status(),
+                Reply::json(serde_json::json!({})),
+            ];
+            let observed = Reply::json(config["options"].clone());
+            if matches!(shape, "private-type" | "negative") {
+                replies.extend([generation_status(), observed]);
+            } else {
+                replies.extend(preference_observation(observed, 2, true));
+            }
+            let server = ScriptedServer::start(replies).await?;
             let client = Client::connect(server.options()?).await?;
             let result = client
                 .admin()

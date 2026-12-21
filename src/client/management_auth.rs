@@ -214,11 +214,7 @@ impl crate::admin::AdminClient<'_> {
             })
             .await;
         let original = workflow_write_result(CHANGE, write, attempted);
-        let refused = write.response_complete
-            && matches!(
-                original,
-                Err(Error::Authentication { .. } | Error::AccessDenied { .. })
-            );
+        let refused = super::gui_patch_refused(write, original.as_ref().err());
         let mut report = GuiCredentialWorkflowReport {
             write,
             original,

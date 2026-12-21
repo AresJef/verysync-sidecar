@@ -289,7 +289,11 @@ async fn malformed_selected_device_readback_is_unknown_for_create_update_and_def
                     generation_status(),
                 ],
             );
-            replies.extend(preference_observation(observed, 0, operation == "defaults"));
+            if operation == "defaults" {
+                replies.extend(preference_observation(observed, 0, true));
+            } else {
+                replies.extend([generation_status(), observed]);
+            }
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;

@@ -730,7 +730,8 @@ async fn only_gui_readback_retries_and_stops_after_one_disconnect_retry() -> Tes
         if gui {
             replies.push(Reply::status(0));
         }
-        let server = ScriptedServer::start(replies).await?;
+        let (done, exited) = tokio::sync::oneshot::channel();
+        let server = ScriptedServer::watch_for_extra_requests(replies, exited).await?;
         let client = Client::connect(server.options()?).await?;
         let gui_patch = GuiPreferencesPatch::default().theme("changed");
         let system_patch = SystemPreferencesPatch::default().proxy_enabled(true);
@@ -751,6 +752,7 @@ async fn only_gui_readback_retries_and_stops_after_one_disconnect_retry() -> Tes
             report.observation_error,
             Some(Error::Transport { .. })
         ));
+        done.send(()).unwrap();
         let requests = server.finish().await?;
         assert_eq!(requests.len(), 9 + usize::from(gui));
         assert_eq!(
@@ -758,5 +760,173 @@ async fn only_gui_readback_retries_and_stops_after_one_disconnect_retry() -> Tes
             1
         );
     }
+    Ok(())
+}
+
+fn gui_document() -> serde_json::Value {
+    serde_json::json!({
+        "enabled": true, "authMode": "static", "user": "synthetic",
+        "password": "synthetic-hash", "apiKey": KEY, "metricsWithoutAuth": false,
+        "theme": "default", "debugging": false, "insecureAdminAccess": false,
+        "insecureSkipHostcheck": false, "insecureAllowFrameLoading": false,
+        "sendBasicAuthPrompt": false, "sessionCookieDurationS": 0, "sessionCookiePath": "/"
+    })
+}
+
+fn gui_patch_sequence(reply: Reply) -> Vec<Reply> {
+    vec![
+        linux_version(),
+        identity(),
+        linux_version(),
+        identity(),
+        generation_status(),
+        Reply::json(gui_document()),
+        generation_status(),
+        reply,
+    ]
+}
+
+#[tokio::test]
+async fn refused_gui_patches_never_reconnect_or_submit_a_password() -> TestResult {
+    use verysync_sidecar::admin::{GuiCredentials, GuiPreferencesPatch, PreferenceChange};
+    use verysync_sidecar::OperationOptions;
+
+    for credentials in [false, true] {
+        for reply in [
+            Reply::status(400),
+            Reply::status(401),
+            Reply::status(403),
+            Reply::status(500),
+            Reply {
+                headers: "Content-Length: 100\r\n".into(),
+                ..Reply::status(500)
+            },
+            Reply::json(serde_json::json!({"error":"license","code":3000})),
+            Reply::json(serde_json::json!({"error":"refused"})),
+        ] {
+            let status = reply.status;
+            let complete = reply.headers.is_empty();
+            let (done, exited) = tokio::sync::oneshot::channel();
+            let server =
+                ScriptedServer::watch_for_extra_requests(gui_patch_sequence(reply), exited).await?;
+            let client = Client::connect(server.options()?).await?;
+            let options = OperationOptions::new(Duration::from_secs(3));
+            let (write, error) = if credentials {
+                let report = client
+                    .admin()
+                    .change_gui_credentials(
+                        &GuiCredentials::new("synthetic", "new-password")?,
+                        options,
+                    )
+                    .await?;
+                assert_eq!(report.reconnect_attempts, 0);
+                assert!(report.retry_decision.is_none() && report.login.is_none());
+                (report.write, report.original.unwrap_err())
+            } else {
+                let report = client
+                    .admin()
+                    .change_preferences(
+                        PreferenceChange::Gui(&GuiPreferencesPatch::default().theme("changed")),
+                        options,
+                    )
+                    .await?;
+                assert!(report.client.is_none() && report.current.is_none());
+                assert!(report.observation_error.is_none());
+                (report.write, report.original.unwrap_err())
+            };
+            assert!(write.dispatched);
+            assert_eq!(write.status, Some(status));
+            assert_eq!(write.response_complete, complete);
+            match status {
+                401 => assert!(matches!(error, Error::Authentication { .. })),
+                403 => assert!(matches!(error, Error::AccessDenied { .. })),
+                200 => assert!(matches!(
+                    error,
+                    Error::LicenseRequired { .. } | Error::MutationOutcomeUnknown { .. }
+                )),
+                _ => assert!(matches!(error, Error::MutationOutcomeUnknown { .. })),
+            }
+            done.send(()).unwrap();
+            let requests = server.finish().await?;
+            assert_eq!(requests.len(), 8);
+            assert_eq!(
+                requests.iter().filter(|r| r.starts_with("PATCH ")).count(),
+                1
+            );
+            assert!(!requests.iter().any(|r| r.starts_with("POST ")));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_gui_document_stops_before_the_trailing_generation_read() -> TestResult {
+    use verysync_sidecar::admin::{GuiPreferencesPatch, PreferenceChange};
+    for missing in [false, true] {
+        let mut invalid = gui_document();
+        if missing {
+            invalid.as_object_mut().unwrap().remove("theme");
+        } else {
+            invalid["theme"] = serde_json::json!(42);
+        }
+        let mut replies = gui_patch_sequence(Reply::status(200));
+        replies.extend([
+            linux_version(),
+            identity(),
+            generation_status(),
+            Reply::json(invalid),
+        ]);
+        let (done, exited) = tokio::sync::oneshot::channel();
+        let server = ScriptedServer::watch_for_extra_requests(replies, exited).await?;
+        let client = Client::connect(server.options()?).await?;
+        let report = client
+            .admin()
+            .change_preferences(
+                PreferenceChange::Gui(&GuiPreferencesPatch::default().theme("changed")),
+                verysync_sidecar::OperationOptions::new(Duration::from_secs(3)),
+            )
+            .await?;
+        assert!(matches!(report.original, Ok(Some(_))));
+        assert!(matches!(
+            report.observation_error,
+            Some(Error::InvalidConfiguration { .. })
+        ));
+        assert_eq!(report.selected_fields, 1);
+        assert!(report.current.is_none() && report.matching_fields.is_none());
+        done.send(()).unwrap();
+        assert_eq!(server.finish().await?.len(), 12);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_gui_patch_reply_still_allows_read_only_reconciliation() -> TestResult {
+    use verysync_sidecar::admin::{GuiPreferencesPatch, PreferenceChange};
+    let mut replies = gui_patch_sequence(Reply::status(0));
+    replies.extend([linux_version(), identity()]);
+    let mut current = gui_document();
+    current["theme"] = serde_json::json!("changed");
+    replies.extend(preference_observation(Reply::json(current), 0, true));
+    let server = ScriptedServer::start(replies).await?;
+    let client = Client::connect(server.options()?).await?;
+    let report = client
+        .admin()
+        .change_preferences(
+            PreferenceChange::Gui(&GuiPreferencesPatch::default().theme("changed")),
+            verysync_sidecar::OperationOptions::new(Duration::from_secs(3)),
+        )
+        .await?;
+    assert!(matches!(
+        report.original,
+        Err(Error::MutationOutcomeUnknown { .. })
+    ));
+    assert_eq!(report.write.status, None);
+    assert_eq!(report.matching_fields, Some(1));
+    assert!(report.observation_error.is_none());
+    let requests = server.finish().await?;
+    assert_eq!(
+        requests.iter().filter(|r| r.starts_with("PATCH ")).count(),
+        1
+    );
     Ok(())
 }
