@@ -1,7 +1,9 @@
 # Changelog
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-21
 
+Version 0.2.0 is the first public release to combine the capabilities developed
+for the unpublished 0.1.2 crate with the restructured 0.2.0 architecture and API.
 See the [migration guide](docs/public/migration-0.1-to-0.2.md) for breaking changes.
 
 - Raise the minimum Rust version to 1.89. Replace `fs2` with standard file locks
@@ -23,7 +25,11 @@ See the [migration guide](docs/public/migration-0.1-to-0.2.md) for breaking chan
   Exclude scripts and CSV inventories from the crate and validate shipped links
   during package compatibility and release checks.
 
-## 0.1.2 (unreleased)
+### Included from unpublished 0.1.2 development
+
+These capabilities, developed after 0.1.1 and never released as a standalone
+0.1.2 crate, first ship publicly in 0.2.0 with some module paths and signatures
+reorganized as described in the [migration guide](docs/public/migration-0.1-to-0.2.md).
 
 - List verified-download staging after a process ends and explicitly reclaim an
   abandoned download. Active writes, caller-retained staging, and published
