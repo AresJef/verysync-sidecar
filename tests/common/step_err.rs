@@ -46,7 +46,11 @@ pub fn describe(
                 describe(stage, role, route, source)
             )
         }
-        _ => format!("{:?}", std::mem::discriminant(error)),
+        Error::OperationWaitCancelled { .. } => "OperationWaitCancelled".into(),
+        Error::ResponseTooLarge { .. } => "ResponseTooLarge".into(),
+        Error::InvalidCredential { .. } => "InvalidCredential".into(),
+        Error::InvalidIdentity { .. } => "InvalidIdentity".into(),
+        _ => "Other".into(),
     };
     format!(
         "stage={stage} role={role} route={} error={detail}",

@@ -1009,6 +1009,8 @@ mod isolated_fixture_contracts {
 
     const MODE: &str = "VS_TREE_CASE";
     const MARKER: &str = "VS_TREE_LISTENER";
+    const READINESS: Duration = Duration::from_secs(15);
+    const SLOW_LEAF: &str = "VS_TREE_SLOW_LEAF";
 
     fn command() -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -1023,10 +1025,7 @@ mod isolated_fixture_contracts {
     fn wait_ready(marker: &std::path::Path) {
         let start = std::time::Instant::now();
         while !marker.is_file() {
-            assert!(
-                start.elapsed() < Duration::from_secs(15),
-                "listener did not start"
-            );
+            assert!(start.elapsed() < READINESS, "listener did not start");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -1042,6 +1041,9 @@ mod isolated_fixture_contracts {
         }
         let marker = std::path::PathBuf::from(std::env::var_os(MARKER).unwrap());
         if mode == "leaf" {
+            if std::env::var_os(SLOW_LEAF).is_some() {
+                std::thread::sleep(Duration::from_millis(6800));
+            }
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let ready = marker.with_extension("tmp");
             fs::write(
@@ -1136,8 +1138,11 @@ mod isolated_fixture_contracts {
         } else {
             Duration::from_secs(8)
         };
-        let start = std::time::Instant::now();
-        let result = isolated_case_child::run(&mut leader, timeout);
+        if mode == "leak" {
+            leader.env(SLOW_LEAF, "1");
+        }
+        let result =
+            isolated_case_child::run_after_ready(&mut leader, Some((&marker, READINESS)), timeout);
         let record = fs::read_to_string(&marker).unwrap();
         let (pid, address) = record.split_once(' ').unwrap();
         assert_absent(pid.parse().unwrap());
@@ -1148,9 +1153,9 @@ mod isolated_fixture_contracts {
         }
         let error = result.unwrap_err().to_string();
         if mode == "watchdog" {
-            assert!(error.contains("timed out"), "{error}");
+            assert_eq!(error, "case child watchdog timed out");
         } else {
-            assert!(start.elapsed() < timeout, "waited until watchdog");
+            assert!(!error.contains("watchdog"), "{error}");
             if mode == "leak" {
                 assert!(error.contains("pipe"), "{error}");
             } else {
@@ -1162,6 +1167,14 @@ mod isolated_fixture_contracts {
     #[test]
     fn normal_exit_without_descendants() {
         isolated_case_child::run(command().env(MODE, "alone"), Duration::from_secs(5)).unwrap();
+        let owned = tempfile::tempdir().unwrap();
+        let missing = isolated_case_child::run_after_ready(
+            command().env(MODE, "alone"),
+            Some((&owned.path().join("missing"), READINESS)),
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
+        assert!(missing.to_string().contains("readiness missing"));
     }
 
     #[test]

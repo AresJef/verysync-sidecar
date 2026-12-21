@@ -294,7 +294,14 @@ async fn cancelled_start_case(persistent: bool) -> TestResult {
         tokio::join!(wait_no_processes(original.path()), wait_no_processes(&copy));
     first?;
     second?;
-    result??.cleanup().await
+    result??.cleanup().await?;
+    let label = if persistent {
+        "cancelled persistent startup"
+    } else {
+        "cancelled startup"
+    };
+    println!("public {label} evidence: {{\"actual_private_core_pids_observed\":true,\"future_dropped_before_readiness\":true,\"independent_exact_processes_gone\":true,\"identity_key_certificate_retained\":true,\"sample_sha_retained\":true,\"other_instance_untouched\":true,\"explicit_retry_authenticated_same_identity\":true}}");
+    Ok(())
 }
 
 async fn cancelled_start_inner(mut case: StartupCase, persistent: bool) -> TestResult<StartupCase> {
@@ -386,12 +393,6 @@ async fn cancelled_start_inner(mut case: StartupCase, persistent: bool) -> TestR
             )
         })?;
     drop(canary);
-    let label = if persistent {
-        "cancelled persistent startup"
-    } else {
-        "cancelled startup"
-    };
-    println!("public {label} evidence: {{\"actual_private_core_pids_observed\":true,\"future_dropped_before_readiness\":true,\"independent_exact_processes_gone\":true,\"identity_key_certificate_retained\":true,\"sample_sha_retained\":true,\"other_instance_untouched\":true,\"explicit_retry_authenticated_same_identity\":true}}");
     Ok(case)
 }
 

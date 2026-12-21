@@ -1,4 +1,6 @@
 //! Saturated native request admission; unrelated heap and RSS are not measured.
+#[path = "admission_probe.rs"]
+mod admission_probe;
 use super::folder_concurrency_cases::wait;
 use super::managed_fixture::{options, TestResult};
 use sha2::Digest;
@@ -466,14 +468,15 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                         let profile = a.client().admin().collect_core_support_bundle().await.inspect_err(|_| {
                             eprintln!("admission support bundle request failed at snapshot {index}");
                         })?;
-                        let archive = evidence.join(format!("cap-{selected}-admission-{index}.zip"));
+                        // The temporary path also cleans up on cancellation of this probe.
+                        let archive = tempfile::NamedTempFile::new_in(&evidence)?.into_temp_path();
                         std::fs::write(&archive, profile.body_bytes())?;
-                        let result = inspect_admission(&root, &archive, selected).await;
-                        std::fs::remove_file(archive)?;
-                        let inspected = result?;
-                        let saturated = inspected["admitted_bytes"].as_u64() == Some(selected as u64 * 1024)
-                            && inspected["waiting_for_admission_count"].as_u64().is_some_and(|count| count > 0);
-                        TestResult::Ok(saturated.then_some(inspected))
+                        let result = admission_probe::inspect_admission(
+                            crate::test_scripts::explicit_python().ok_or("explicit fixture Python missing")?,
+                            &root, &archive, selected,
+                        ).await;
+                        archive.close()?;
+                        result
                     },
                 ).await?;
                 verify_held(&receivers, &name).await?;
@@ -673,60 +676,6 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
     std::fs::remove_dir_all(root)?;
     println!("native incoming admission cleanup: actual_two_96MiB_source_and_three_receiver_payloads=true all_four_native_identities_keys_certificates=true unrelated_configuration_sentinel=true all_four_normal_code0_nonforced_tree_and_state_exit=true four_actual_saturated_admission_snapshots=true raw_private_support_archives_removed=true");
     Ok(())
-}
-
-async fn inspect_admission(
-    root: &std::path::Path,
-    archive: &std::path::Path,
-    selected: i64,
-) -> TestResult<serde_json::Value> {
-    use std::io::Read;
-    struct Inspector(std::process::Child);
-    impl Drop for Inspector {
-        fn drop(&mut self) {
-            if !matches!(self.0.try_wait(), Ok(Some(_))) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-    }
-    let stdout = tempfile::NamedTempFile::new_in(root)?;
-    let stderr = tempfile::NamedTempFile::new_in(root)?;
-    let mut command = std::process::Command::new(
-        crate::test_scripts::explicit_python().ok_or("explicit fixture Python missing")?,
-    );
-    command
-        .arg(crate::test_scripts::directory().join("inspect-incoming-admission.py"))
-        .arg(archive)
-        .arg(selected.to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(stdout.as_file().try_clone()?)
-        .stderr(stderr.as_file().try_clone()?);
-    let mut child = Inspector(command.spawn()?);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.0.try_wait()? {
-            break status;
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err("owned admission inspector deadline".into());
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    let mut error = String::new();
-    stderr.reopen()?.take(4097).read_to_string(&mut error)?;
-    if error.len() > 4096 {
-        return Err("admission inspector error exceeded limit".into());
-    }
-    if !status.success() {
-        return Err(format!("native admission inspection failed: {error}").into());
-    }
-    let mut output = String::new();
-    stdout.reopen()?.take(4097).read_to_string(&mut output)?;
-    if output.len() > 4096 {
-        return Err("admission inspector output exceeded limit".into());
-    }
-    Ok(serde_json::from_str(output.trim())?)
 }
 
 async fn diagnose_failure(

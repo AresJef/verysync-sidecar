@@ -121,7 +121,11 @@ impl Server {
         *self.state.events.lock().unwrap() = events;
     }
     async fn finish(self) -> TestResult {
+        self.finish_with_scans(0).await
+    }
+    async fn finish_with_scans(self, expected: usize) -> TestResult {
         self.task.finish().await?;
+        assert_eq!(self.state.scan_requests.load(Ordering::SeqCst), expected);
         Ok(())
     }
 }
@@ -273,8 +277,19 @@ async fn serve(mut socket: TcpStream, bytes: Vec<u8>, state: Arc<State>) -> Test
         "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    concurrent_http::cancellable(socket.write_all(head.as_bytes()).await)?;
-    concurrent_http::cancellable(socket.write_all(&body).await)?;
+    let response = async {
+        socket.write_all(head.as_bytes()).await?;
+        socket.write_all(&body).await
+    }
+    .await;
+    if matches!(
+        url.path(),
+        "/rest/events" | "/rest/events/disk" | "/rest/db/status" | "/rest/system/status"
+    ) {
+        concurrent_http::cancellable(response)?;
+    } else {
+        response?;
+    }
     Ok(())
 }
 fn fast() -> TestResult<EventOptions> {
@@ -464,9 +479,11 @@ async fn reconnect_budget_is_finite_and_success_does_not_reset_it() -> TestResul
         Some(Err(Error::Transport { .. }))
     ));
     assert!(stream.next().await.is_none());
-    assert_eq!(server.state.failures_observed.load(Ordering::SeqCst), 2);
     stream.close().await?;
-    server.finish().await
+    let state = server.state.clone();
+    server.finish().await?;
+    assert_eq!(state.failures_observed.load(Ordering::SeqCst), 2);
+    Ok(())
 }
 
 #[tokio::test]
@@ -493,12 +510,13 @@ async fn disabled_reconnect_and_forbidden_reads_never_retry() -> TestResult {
             (true, Err(Error::AccessDenied { .. })) | (false, Err(Error::Transport { .. }))
         ));
         assert!(stream.next().await.is_none());
+        stream.close().await?;
+        let state = server.state.clone();
+        server.finish().await?;
         assert_eq!(
-            server.state.failures_observed.load(Ordering::SeqCst),
+            state.failures_observed.load(Ordering::SeqCst),
             usize::from(!forbidden)
         );
-        stream.close().await?;
-        server.finish().await?;
     }
     Ok(())
 }
@@ -654,7 +672,7 @@ async fn scan_workflow_keeps_scope_original_reply_and_event_gap_separate() -> Te
                 ScanFolderObservation::Paused
             ));
         }
-        server.finish().await?;
+        server.finish_with_scans(1).await?;
     }
     let server = Server::start().await?;
     let client = server.client().await?;
@@ -669,7 +687,6 @@ async fn scan_workflow_keeps_scope_original_reply_and_event_gap_separate() -> Te
         .await?;
     assert!(matches!(report.original, Err(Error::ScanNotIdle)));
     assert!(!report.write.dispatched);
-    assert_eq!(server.state.scan_requests.load(Ordering::SeqCst), 0);
     server.finish().await
 }
 
@@ -707,7 +724,6 @@ async fn scan_observation_uses_real_transitions_and_preserves_unknown_progress_v
     assert_eq!(progress.raw()["future"], KEY);
     assert!(!format!("{result:?} {scan:?}").contains(KEY));
     assert_eq!(scan.phase(), ScanPhase::Ended);
-    assert_eq!(server.state.scan_requests.load(Ordering::SeqCst), 0);
     scan.close().await?;
     server.finish().await
 }
@@ -762,7 +778,6 @@ async fn scan_wait_timeout_and_close_never_send_a_mutation() -> TestResult {
     ));
     assert_eq!(scan.phase(), ScanPhase::AwaitingStart);
     scan.close().await?;
-    assert_eq!(server.state.scan_requests.load(Ordering::SeqCst), 0);
     client.system_status().await?;
     server.finish().await
 }
@@ -834,8 +849,7 @@ async fn scan_requests_are_explicit_and_paused_targets_reject_before_post() -> T
     );
     let error = client.sync().observe_next_scan(&id).await.unwrap_err();
     assert!(matches!(error, Error::ScanNotIdle));
-    assert_eq!(server.state.scan_requests.load(Ordering::SeqCst), 1);
-    server.finish().await?;
+    server.finish_with_scans(1).await?;
     let display = error.to_string();
     let debug = format!("{error:?}");
     assert!(std::error::Error::source(&error).is_none());
@@ -966,8 +980,10 @@ async fn disk_event_sources_are_distinct_and_resume_mismatch_is_rejected_before_
         matches!(next(&mut resumed).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified && g.resume_from.source==EventSource::Disk)
     );
     resumed.close().await?;
-    assert!(server.state.disk_reads.load(Ordering::SeqCst) > 0);
-    server.finish().await
+    let state = server.state.clone();
+    server.finish().await?;
+    assert!(state.disk_reads.load(Ordering::SeqCst) > 0);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1141,14 +1157,15 @@ async fn filtered_event_sources_keep_independent_ids_and_canonical_query_masks()
         matches!(next(&mut resumed).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified&&g.resume_from.source==EventSource::Filtered(filter.clone()))
     );
     resumed.close().await?;
-    assert!(server
-        .state
+    let state = server.state.clone();
+    server.finish().await?;
+    assert!(state
         .filter_queries
         .lock()
         .unwrap()
         .iter()
         .all(|s| s == "ConfigSaved,StateChanged"));
-    server.finish().await
+    Ok(())
 }
 
 #[path = "common/http_wire.rs"]
@@ -1174,4 +1191,19 @@ async fn blank_generations_cannot_be_minted_or_resumed() -> TestResult {
             .is_err());
     }
     server.finish().await
+}
+
+#[tokio::test]
+async fn queued_duplicate_scans_reach_the_final_counter() -> TestResult {
+    use std::io::Write;
+    let server = Server::start().await?;
+    let port = server.endpoint.http_url().unwrap().port().unwrap();
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let mut peer = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
+        write!(peer,"POST /rest/db/scan?folder=scan-contract HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {KEY}\r\nContent-Length: 0\r\n\r\n")?;
+        peers.push(peer);
+    }
+    assert_eq!(server.state.scan_requests.load(Ordering::SeqCst), 0);
+    server.finish_with_scans(2).await
 }

@@ -108,11 +108,17 @@ impl Fixture {
         Ok(Client::connect(self.options(credential)?).await?)
     }
 
+    async fn finish(self) -> TestResult<FixtureState> {
+        self.task.finish().await?;
+        Ok(Arc::try_unwrap(self.state)
+            .map_err(|_| "preview handler still owns state")?
+            .into_inner()
+            .unwrap())
+    }
+}
+impl FixtureState {
     fn writes(&self, independent: bool) -> Vec<String> {
-        self.state
-            .lock()
-            .unwrap()
-            .requests
+        self.requests
             .iter()
             .filter(|(writer, method, _)| *writer == independent && method != "GET")
             .map(|(_, _, path)| path.clone())
@@ -230,8 +236,8 @@ async fn serve(
     if let Some((status, body)) = response {
         let encoded = serde_json::to_vec(&body)?;
         let header = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", encoded.len());
-        concurrent_http::cancellable(stream.write_all(header.as_bytes()).await)?;
-        concurrent_http::cancellable(stream.write_all(&encoded).await)?;
+        stream.write_all(header.as_bytes()).await?;
+        stream.write_all(&encoded).await?;
     }
     Ok(())
 }
@@ -249,7 +255,7 @@ async fn preview_is_read_only_and_commit_preserves_unselected_values() -> TestRe
             patch: &patch,
         }])
         .await?;
-    assert!(fixture.writes(false).is_empty());
+    assert!(fixture.state.lock().unwrap().writes(false).is_empty());
     assert!(fixture
         .state
         .lock()
@@ -279,10 +285,9 @@ async fn preview_is_read_only_and_commit_preserves_unselected_values() -> TestRe
     assert_eq!(report.steps[0].fields[0].state, State::Confirmed);
     assert!(report.steps[0].observation.is_some());
     assert!(report.steps[0].error.is_none());
-    assert_eq!(fixture.writes(false), ["/rest/config/folders/test-a"]);
-    assert_eq!(fixture.writes(true), ["/rest/config/folders/test-a"]);
-    fixture.task.finish().await?;
-    let state = fixture.state.lock().unwrap();
+    let state = fixture.finish().await?;
+    assert_eq!(state.writes(false), ["/rest/config/folders/test-a"]);
+    assert_eq!(state.writes(true), ["/rest/config/folders/test-a"]);
     assert_eq!(state.folder_items["test-a"]["paused"], true);
     assert_eq!(state.folder_items["test-a"]["future"], 17);
     assert_eq!(state.folder_items["test-b"]["label"], "Old label");
@@ -328,8 +333,9 @@ async fn a_preexisting_conflict_on_later_target_prevents_every_write() -> TestRe
     ));
     assert_eq!(report.steps[1].fields[0].state, State::Conflict);
     assert_eq!(report.steps[1].fields[1].state, State::NotExecuted);
-    assert!(fixture.writes(false).is_empty());
-    fixture.task.finish().await?;
+    let state = fixture.finish().await?;
+    assert!(state.writes(false).is_empty());
+    assert_eq!(state.writes(true), ["/rest/config/folders/test-b"]);
     Ok(())
 }
 
@@ -379,15 +385,13 @@ async fn later_unknown_keeps_one_confirmation_and_one_unexecuted_step() -> TestR
             }
         );
         assert_eq!(report.steps[2].fields[0].state, State::NotExecuted);
+        let state = fixture.finish().await?;
         assert_eq!(
-            fixture.writes(false),
+            state.writes(false),
             ["/rest/config/folders/test-a", "/rest/config/folders/test-b"]
         );
-        assert_eq!(
-            fixture.state.lock().unwrap().folder_items["test-b"]["label"],
-            NEW_LABEL
-        );
-        fixture.task.finish().await?;
+        assert!(state.writes(true).is_empty());
+        assert_eq!(state.folder_items["test-b"]["label"], NEW_LABEL);
     }
     Ok(())
 }
@@ -416,8 +420,9 @@ async fn one_acknowledgement_can_have_one_matching_and_one_different_field() -> 
     assert_eq!(report.steps[0].fields[0].state, State::Confirmed);
     assert_eq!(report.steps[0].fields[1].state, State::Different);
     assert_eq!(report.steps[1].fields[1].state, State::NotExecuted);
-    assert_eq!(fixture.writes(false), ["/rest/config/folders/test-a"]);
-    fixture.task.finish().await?;
+    let state = fixture.finish().await?;
+    assert_eq!(state.writes(false), ["/rest/config/folders/test-a"]);
+    assert!(state.writes(true).is_empty());
     Ok(())
 }
 
@@ -445,9 +450,9 @@ async fn independent_writer_can_interleave_between_precondition_and_application(
     fixture.continue_write.notify_one();
     let report = submit.await?;
     assert_eq!(report.steps[0].fields[0].state, State::Confirmed);
-    assert_eq!(fixture.writes(false).len(), 1);
-    assert_eq!(fixture.writes(true).len(), 1);
-    fixture.task.finish().await?;
+    let state = fixture.finish().await?;
+    assert_eq!(state.writes(false), ["/rest/config/folders/test-a"]);
+    assert_eq!(state.writes(true), ["/rest/config/folders/test-a"]);
     Ok(())
 }
 
@@ -485,8 +490,9 @@ async fn mismatch_identity_version_or_folder_id_rejects_the_write() -> TestResul
                 Some(Error::InvalidConfiguration { .. })
             ),
         });
-        assert!(fixture.writes(false).is_empty());
-        fixture.task.finish().await?;
+        let state = fixture.finish().await?;
+        assert!(state.writes(false).is_empty());
+        assert!(state.writes(true).is_empty());
     }
     Ok(())
 }
@@ -503,7 +509,7 @@ async fn listener_retains_original_submission_and_reads_back_through_explicit_tr
             .await?;
         assert!(preview.steps()[0].may_interrupt_management());
         assert!(!format!("{preview:?}").contains(AFTER));
-        assert!(fixture.writes(false).is_empty());
+        assert!(fixture.state.lock().unwrap().writes(false).is_empty());
         fixture.state.lock().unwrap().drop_gui_reply = drop;
         let mut report = client.commit_settings_preview(preview).await;
         let row = &mut report.steps[0];
@@ -525,10 +531,9 @@ async fn listener_retains_original_submission_and_reads_back_through_explicit_tr
             row.observation.as_ref().unwrap().device_id().as_str(),
             DEVICE
         );
-        assert_eq!(fixture.writes(false), [GUI]);
-        assert!(fixture.writes(true).is_empty());
-        fixture.task.finish().await?;
-        let state = fixture.state.lock().unwrap();
+        let state = fixture.finish().await?;
+        assert_eq!(state.writes(false), [GUI]);
+        assert!(state.writes(true).is_empty());
         assert_eq!(state.listener["future"], 17);
         assert_eq!(state.listener["password"], KEY);
         assert!(!format!("{row:?}").contains(AFTER));
@@ -553,7 +558,7 @@ async fn changed_listener_and_different_connection_cannot_dispatch_a_preview() -
         report.steps[0].error,
         Some(Error::InvalidConfiguration { .. })
     ));
-    assert_eq!(before, replacement.state.lock().unwrap().requests.len());
+    assert_eq!(before, replacement.finish().await?.requests.len());
 
     let preview = client.preview_settings(&input).await?;
     let writer = fixture.connect(WRITER).await?;
@@ -570,10 +575,9 @@ async fn changed_listener_and_different_connection_cannot_dispatch_a_preview() -
     let report = client.commit_settings_preview(preview).await;
     assert_eq!(report.steps[0].fields[0].state, State::Conflict);
     assert!(report.steps[0].listener_receipt.is_none());
-    assert!(fixture.writes(false).is_empty());
-    assert_eq!(fixture.writes(true), [GUI]);
-    fixture.task.finish().await?;
-    replacement.task.finish().await?;
+    let state = fixture.finish().await?;
+    assert!(state.writes(false).is_empty());
+    assert_eq!(state.writes(true), [GUI]);
     Ok(())
 }
 
@@ -605,8 +609,9 @@ async fn a_canceled_clone_waits_outside_the_shared_write_lock() -> TestResult {
     fixture.continue_write.notify_one();
     let report = submit.await?;
     assert_eq!(report.steps[0].fields[0].state, State::Confirmed);
-    assert_eq!(fixture.writes(false), ["/rest/config/folders/test-a"]);
-    fixture.task.finish().await?;
+    let state = fixture.finish().await?;
+    assert_eq!(state.writes(false), ["/rest/config/folders/test-a"]);
+    assert!(state.writes(true).is_empty());
     Ok(())
 }
 
@@ -618,19 +623,19 @@ async fn package_consumer_requires_approval_before_one_scoped_write() -> TestRes
     };
     let executable = std::path::PathBuf::from(executable);
     assert!(executable.is_absolute() && executable.is_file());
-    let fixture = Fixture::start().await?;
-    let endpoint = fixture
-        .endpoint
-        .http_url()
-        .ok_or("test HTTP endpoint absent")?
-        .as_str();
-    let input = json!({
-        "connection": { "endpoint": endpoint, "api_key": KEY, "expected_device_id": DEVICE },
-        "folder": { "id": "test-a", "label": NEW_LABEL, "paused": true }
-    })
-    .to_string();
-
     for (approval, expected_writes) in [(false, 0), (true, 1)] {
+        let fixture = Fixture::start().await?;
+        let endpoint = fixture
+            .endpoint
+            .http_url()
+            .ok_or("test HTTP endpoint absent")?
+            .as_str();
+        let input = json!({
+            "connection": { "endpoint": endpoint, "api_key": KEY, "expected_device_id": DEVICE },
+            "folder": { "id": "test-a", "label": NEW_LABEL, "paused": true }
+        })
+        .to_string();
+
         let binary = executable.clone();
         let input = if approval {
             format!("{input}\napply\n")
@@ -645,8 +650,9 @@ async fn package_consumer_requires_approval_before_one_scoped_write() -> TestRes
             assert!(!rendered.contains(private));
         }
         assert!(rendered.contains("The preview sent no changes."));
-        assert_eq!(fixture.writes(false).len(), expected_writes);
-        let state = fixture.state.lock().unwrap();
+        let state = fixture.finish().await?;
+        assert_eq!(state.writes(false).len(), expected_writes);
+        assert!(state.writes(true).is_empty());
         let actual = &state.folder_items["test-a"];
         if approval {
             assert!(rendered.contains("The device reports the requested value."));
@@ -660,7 +666,6 @@ async fn package_consumer_requires_approval_before_one_scoped_write() -> TestRes
         }
         println!("p4 package consumer: approval={approval}, modifying_requests={expected_writes}, redacted_output=true");
     }
-    fixture.task.finish().await?;
     Ok(())
 }
 
@@ -703,3 +708,21 @@ fn run_consumer(executable: &std::path::Path, input: &str) -> TestResult<std::pr
 
 #[path = "common/http_wire.rs"]
 pub mod http_wire;
+
+#[tokio::test]
+async fn queued_duplicate_patches_are_visible_in_the_final_writer_trace() -> TestResult {
+    use std::io::Write;
+    let fixture = Fixture::start().await?;
+    let port = fixture.endpoint.http_url().unwrap().port().unwrap();
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let mut peer = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
+        write!(peer,"PATCH /rest/config/folders/test-a HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {KEY}\r\nContent-Length: 2\r\n\r\n{{}}")?;
+        peers.push(peer);
+    }
+    assert!(fixture.state.lock().unwrap().requests.is_empty());
+    let state = fixture.finish().await?;
+    assert_eq!(state.writes(false), ["/rest/config/folders/test-a"; 2]);
+    assert!(state.writes(true).is_empty());
+    Ok(())
+}

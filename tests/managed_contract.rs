@@ -121,9 +121,9 @@ fn strict_license_diagnostics_omit_settings_tokens_and_paths() -> mock_server::T
     let config = rmpv::Value::Map(vec![(
         "4".into(),
         rmpv::Value::Map(vec![
-            ("3".into(), "alpha".into()),
-            ("4".into(), "beta".into()),
-            ("6".into(), "gamma".into()),
+            ("3".into(), "startup".into()),
+            ("4".into(), "Pro".into()),
+            ("6".into(), "expired".into()),
         ]),
     )]);
     rmpv::encode::write_value(
@@ -131,9 +131,9 @@ fn strict_license_diagnostics_omit_settings_tokens_and_paths() -> mock_server::T
         &config,
     )?;
     let sentinels = [
-        "alpha",
-        "beta",
-        "gamma",
+        "startup",
+        "Pro",
+        "expired",
         "abcdefghijklmnopqrstuvwxyz",
         "/tmp/private",
         r"C:\private",

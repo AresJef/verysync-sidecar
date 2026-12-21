@@ -207,17 +207,44 @@ pub(super) fn checked_cleanup(
 }
 
 pub(super) fn run(command: &mut Command, timeout: Duration) -> TestResult<(String, Vec<u8>)> {
+    run_after_ready(command, None, timeout)
+}
+
+pub(super) fn run_after_ready(
+    command: &mut Command,
+    readiness: Option<(&Path, Duration)>,
+    timeout: Duration,
+) -> TestResult<(String, Vec<u8>)> {
     let mut owner = Owner::spawn(command)?;
     let out = capture(owner.child.stdout.take().ok_or("missing stdout")?);
     let err = capture(owner.child.stderr.take().ok_or("missing stderr")?);
     let start = Instant::now();
+    let mut phase_started = readiness.is_none().then_some(start);
     let mut exited_at = None;
     let reason = loop {
-        if start.elapsed() >= timeout {
+        if let Some((marker, limit)) = readiness.filter(|_| phase_started.is_none()) {
+            let exited = owner.exited()?;
+            if marker.try_exists()? {
+                phase_started = Some(Instant::now());
+            } else if start.elapsed() >= limit || exited {
+                break Some("case child readiness missing");
+            } else {
+                // Do not process an exit as a successful run before the marker.
+                std::thread::sleep(Duration::from_millis(15));
+                continue;
+            }
+        }
+        if phase_started.is_some_and(|ready| ready.elapsed() >= timeout) {
             break Some("case child watchdog timed out");
         }
         if exited_at.is_none() && owner.exited()? {
-            exited_at = Some(Instant::now());
+            let exit = Instant::now();
+            exited_at = Some(exit);
+            // Nested fixtures budget the post-exit drain independently. Other
+            // callers retain their original end-to-end watchdog.
+            if readiness.is_some() {
+                phase_started = Some(exit);
+            }
         }
         if let Some(exit) = exited_at {
             if out.is_finished() && err.is_finished() {

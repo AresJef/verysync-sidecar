@@ -38,6 +38,7 @@ struct ScriptState {
 
 struct Script {
     state: Mutex<ScriptState>,
+    request_seen: Notify,
     snapshot_started: Notify,
     release_snapshot: Notify,
 }
@@ -69,6 +70,7 @@ impl Origin {
         let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
         let script = Arc::new(Script {
             state: Mutex::new(ScriptState::default()),
+            request_seen: Notify::new(),
             snapshot_started: Notify::new(),
             release_snapshot: Notify::new(),
         });
@@ -88,7 +90,19 @@ impl Origin {
         })
     }
 
-    fn assert_requests(&self) {
+    async fn quiet_window(&self) -> TestResult<usize> {
+        self.task.drain().await?;
+        let count = self.script.reads().len();
+        let notified =
+            tokio::time::timeout(INTERVAL * 5, self.script.request_seen.notified()).await;
+        self.task.drain().await?;
+        if notified.is_ok() || self.script.reads().len() != count {
+            return Err("unexpected request during quiet polling window".into());
+        }
+        Ok(count)
+    }
+    async fn finish(self) -> TestResult<usize> {
+        self.task.finish().await?;
         let requests = self.script.reads();
         assert!(requests.iter().all(|request| {
             let path = request.split('?').next().unwrap();
@@ -113,6 +127,7 @@ impl Origin {
                     .1;
                 folder == SELECTED
             }));
+        Ok(requests.len())
     }
 
     fn folder_reads(&self) -> usize {
@@ -146,6 +161,7 @@ async fn serve(mut socket: TcpStream, bytes: Vec<u8>, script: Arc<Script>) -> Te
     };
     let (status, body, held) = {
         let mut state = script.state.lock().unwrap();
+        script.request_seen.notify_waiters();
         state.reads.push(if method == "GET" {
             target.to_owned()
         } else {
@@ -211,8 +227,16 @@ async fn serve(mut socket: TcpStream, bytes: Vec<u8>, script: Arc<Script>) -> Te
     }
     let body = serde_json::to_vec(&body)?;
     let response = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-    concurrent_http::cancellable(socket.write_all(response.as_bytes()).await)?;
-    concurrent_http::cancellable(socket.write_all(&body).await)?;
+    let sent = async {
+        socket.write_all(response.as_bytes()).await?;
+        socket.write_all(&body).await
+    }
+    .await;
+    if held || matches!(url.path(), "/rest/events" | "/rest/system/status") {
+        concurrent_http::cancellable(sent)?;
+    } else {
+        sent?;
+    }
     Ok(())
 }
 
@@ -276,10 +300,7 @@ async fn updates_during_snapshot_and_a_real_gap_preserve_the_consumed_positions(
     );
     assert_eq!(observer.snapshot().task_id(), None);
     wait_for_queue(&observer).await?;
-    origin.task.drain().await?;
-    let blocked_reads = origin.script.reads().len();
-    origin.task.drain().await?;
-    assert_eq!(origin.script.reads().len(), blocked_reads);
+    origin.quiet_window().await?;
     assert_eq!(observer.buffered_items(), 1);
     assert_eq!(observer.position().cursor().last_id, 1);
 
@@ -330,7 +351,7 @@ async fn updates_during_snapshot_and_a_real_gap_preserve_the_consumed_positions(
     assert!(matches!(next(&mut resumed).await?.item,
         EventStreamItem::Event(event) if event.cursor.last_id == 4));
     resumed.close().await?;
-    origin.assert_requests();
+    origin.finish().await?;
     println!(
         "folder controlled overlap evidence {}",
         json!({
@@ -345,7 +366,6 @@ async fn updates_during_snapshot_and_a_real_gap_preserve_the_consumed_positions(
             "mutation_requests": 0,
         })
     );
-    origin.task.finish().await?;
     Ok(())
 }
 
@@ -390,12 +410,8 @@ async fn cancellation_and_disconnect_do_not_discard_events_or_schedule_writes() 
         EventStreamItem::Event(event) if event.cursor.last_id == 3));
     observer.close().await?;
 
-    // Allow any request already accepted by the server to settle.
-    origin.task.drain().await?;
-    let count = origin.script.reads().len();
-    origin.task.drain().await?;
-    assert_eq!(origin.script.reads().len(), count);
-    origin.assert_requests();
+    let count = origin.quiet_window().await?;
+    assert_eq!(origin.finish().await?, count);
     println!(
         "folder controlled cancellation evidence {}",
         json!({
@@ -406,7 +422,6 @@ async fn cancellation_and_disconnect_do_not_discard_events_or_schedule_writes() 
             "mutation_requests": 0,
         })
     );
-    origin.task.finish().await?;
     Ok(())
 }
 
@@ -443,7 +458,7 @@ async fn resume_rejects_a_different_device_or_unscoped_cursor_before_reads() -> 
             .await,
         Err(Error::InvalidConfiguration { .. })
     ));
-    assert_eq!(origin.script.reads().len(), count);
+    assert_eq!(origin.finish().await?, count);
     println!(
         "folder controlled resume boundary evidence {}",
         json!({
@@ -451,7 +466,6 @@ async fn resume_rejects_a_different_device_or_unscoped_cursor_before_reads() -> 
             "unscoped_cursor_reads": 0,
         })
     );
-    origin.task.finish().await?;
     Ok(())
 }
 
@@ -551,7 +565,7 @@ async fn a_queued_event_cannot_replace_the_snapshot_with_another_engine_generati
     assert_eq!(reopened.position().cursor().last_id, 1);
     assert_eq!(reopened.snapshot().status.local_files, Some(100));
     reopened.close().await?;
-    origin.assert_requests();
+    origin.finish().await?;
     println!(
         "folder controlled engine generation evidence {}",
         json!({
@@ -564,9 +578,38 @@ async fn a_queued_event_cannot_replace_the_snapshot_with_another_engine_generati
             "mutation_requests": 0,
         })
     );
-    origin.task.finish().await?;
     Ok(())
 }
 
 #[path = "common/http_wire.rs"]
 pub mod http_wire;
+
+#[tokio::test]
+async fn quiet_window_detects_active_observer_and_delayed_full_queue_read() -> TestResult {
+    let origin = Origin::start().await?;
+    let observer = origin
+        .client
+        .folders()
+        .observe(&FolderId::parse(SELECTED)?, None, options()?)
+        .await?;
+    assert_eq!(
+        origin.quiet_window().await.unwrap_err().to_string(),
+        "unexpected request during quiet polling window"
+    );
+    origin.script.record(2, SELECTED, 2);
+    wait_for_queue(&observer).await?;
+    let (quiet, read) = tokio::join!(origin.quiet_window(), async {
+        tokio::time::sleep(INTERVAL).await;
+        origin.client.system_status().await
+    });
+    read?;
+    assert_eq!(
+        quiet.unwrap_err().to_string(),
+        "unexpected request during quiet polling window"
+    );
+    assert_eq!(observer.buffered_items(), 1);
+    observer.close().await?;
+    let count = origin.quiet_window().await?;
+    assert_eq!(origin.finish().await?, count);
+    Ok(())
+}
