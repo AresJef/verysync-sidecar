@@ -17,8 +17,40 @@ include = [
     "/Cargo.lock",
     "/src/**/*.rs",
     "/examples/**/*.rs",
-    "/tests/**/*.rs",
-    "/tests/fixtures/resource-protocol.json",
+    "/tests/admin_contract.rs",
+    "/tests/admin_contract/**/*.rs",
+    "/tests/cache.rs",
+    "/tests/client_contract.rs",
+    "/tests/control_contract.rs",
+    "/tests/control_contract/**/*.rs",
+    "/tests/delivery_constructor_allocations.rs",
+    "/tests/download.rs",
+    "/tests/local_api_contract.rs",
+    "/tests/local_api_contract/**/*.rs",
+    "/tests/managed_contract.rs",
+    "/tests/peer_contract.rs",
+    "/tests/peer_contract/**/*.rs",
+    "/tests/sync_contract.rs",
+    "/tests/sync_contract/**/*.rs",
+    "/tests/transport_contract.rs",
+    "/tests/transport_contract/**/*.rs",
+    "/tests/upgrade_receipt_contract.rs",
+    "/tests/common/concurrent_http.rs",
+    "/tests/common/control_fault_origin.rs",
+    "/tests/common/download_failure_diagnostics.rs",
+    "/tests/common/env.rs",
+    "/tests/common/ftp_events.rs",
+    "/tests/common/http_wire.rs",
+    "/tests/common/license_diagnostic.rs",
+    "/tests/common/mock_server.rs",
+    "/tests/common/net.rs",
+    "/tests/common/preferences.rs",
+    "/tests/common/private_match.rs",
+    "/tests/common/private_peer_process.rs",
+    "/tests/common/process_window.rs",
+    "/tests/common/ready.rs",
+    "/tests/common/step_err.rs",
+    "/tests/common/wait.rs",
     "/docs/public/**/*.md",
     "/releases/*.json",
     "/README.md",
@@ -97,16 +129,6 @@ path = "tests/managed_lifetime.rs"
 required-features = ["engine-tests"]
 
 [[test]]
-name = "events"
-path = "tests/events.rs"
-required-features = ["engine-tests"]
-
-[[test]]
-name = "example_control"
-path = "tests/example_control.rs"
-required-features = ["engine-tests"]
-
-[[test]]
 name = "lifetime_probes"
 path = "tests/lifetime_probes.rs"
 required-features = ["engine-tests"]
@@ -125,16 +147,6 @@ unsafe_code = "deny"
 
 [lints.clippy]
 all = "warn"
-
-[[test]]
-name = "operations"
-path = "tests/operations.rs"
-required-features = ["engine-tests"]
-
-[[test]]
-name = "sharing"
-path = "tests/sharing.rs"
-required-features = ["engine-tests"]
 
 [[test]]
 name = "download_engine"
@@ -157,21 +169,6 @@ path = "examples/cache_program.rs"
 required-features = ["download"]
 
 [[test]]
-name = "p2p_isolation"
-path = "tests/p2p_isolation.rs"
-required-features = ["engine-tests"]
-
-[[test]]
-name = "devices"
-path = "tests/devices.rs"
-required-features = ["engine-tests"]
-
-[[test]]
-name = "invitations"
-path = "tests/invitations.rs"
-required-features = ["engine-tests"]
-
-[[test]]
 name = "network"
 path = "tests/network.rs"
 required-features = ["engine-tests"]
@@ -179,11 +176,6 @@ required-features = ["engine-tests"]
 [[test]]
 name = "sync_observation"
 path = "tests/sync_observation.rs"
-required-features = ["engine-tests"]
-
-[[test]]
-name = "p2p_three_nodes"
-path = "tests/p2p_three_nodes.rs"
 required-features = ["engine-tests"]
 
 [[test]]
@@ -217,11 +209,6 @@ path = "tests/file_history_engine.rs"
 required-features = ["engine-tests"]
 
 [[test]]
-name = "file_mutation_engine"
-path = "tests/file_mutation_engine.rs"
-required-features = ["engine-tests"]
-
-[[test]]
 name = "maintenance_engine"
 path = "tests/maintenance_engine.rs"
 required-features = ["engine-tests", "download"]
@@ -229,41 +216,6 @@ required-features = ["engine-tests", "download"]
 [[test]]
 name = "local_sync_engine"
 path = "tests/local_sync_engine.rs"
-required-features = ["engine-tests"]
-
-[[test]]
-name = "local_sync_protocol_engine"
-path = "tests/local_sync_protocol_engine.rs"
-required-features = ["engine-tests"]
-
-[[test]]
-name = "local_sync_advanced_engine"
-path = "tests/local_sync_advanced_engine.rs"
-required-features = ["engine-tests"]
-
-[[test]]
-name = "local_sync_runtime_engine"
-path = "tests/local_sync_runtime_engine.rs"
-required-features = ["engine-tests"]
-
-[[test]]
-name = "local_sync_automation_engine"
-path = "tests/local_sync_automation_engine.rs"
-required-features = ["engine-tests"]
-
-[[test]]
-name = "local_sync_repair_engine"
-path = "tests/local_sync_repair_engine.rs"
-required-features = ["engine-tests"]
-
-[[test]]
-name = "local_sync_protocol_advanced_engine"
-path = "tests/local_sync_protocol_advanced_engine.rs"
-required-features = ["engine-tests"]
-
-[[test]]
-name = "local_sync_configuration_engine"
-path = "tests/local_sync_configuration_engine.rs"
 required-features = ["engine-tests"]
 
 [[test]]
@@ -305,3 +257,18 @@ required-features = ["download"]
 name = "prepare_engine"
 path = "tests/fixtures/prepare_engine.rs"
 required-features = ["engine-tests", "download"]
+
+[[test]]
+name = "runtime_engine"
+path = "tests/runtime_engine.rs"
+required-features = ["engine-tests"]
+
+[[test]]
+name = "control_workflows_engine"
+path = "tests/control_workflows_engine.rs"
+required-features = ["engine-tests"]
+
+[[test]]
+name = "peers_engine"
+path = "tests/peers_engine.rs"
+required-features = ["engine-tests"]

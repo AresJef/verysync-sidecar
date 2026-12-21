@@ -77,15 +77,15 @@ fn managed_https_is_explicit_and_requires_the_tls_feature() -> verysync_sidecar:
     Ok(())
 }
 
-#[path = "file_history_engine/ftp_events.rs"]
+#[path = "common/ftp_events.rs"]
 mod ftp_events;
-#[path = "managed_instance/license_diagnostic.rs"]
+#[path = "common/license_diagnostic.rs"]
 mod license_diagnostic;
 #[path = "common/mock_server.rs"]
 pub mod mock_server;
-#[path = "file_history_engine/private_match.rs"]
+#[path = "common/private_match.rs"]
 mod private_match;
-#[path = "file_history_engine/ready.rs"]
+#[path = "common/ready.rs"]
 mod ready;
 #[path = "common/step_err.rs"]
 mod step_err;

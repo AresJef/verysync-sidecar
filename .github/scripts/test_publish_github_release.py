@@ -272,6 +272,14 @@ class Archives(unittest.TestCase):
                     "checked_relative_links": getattr(self, "expected_links", 0),
                 })
 
+    def test_engine_test_exclusion(self):
+        self.files["tests/client_contract.rs"] = b"// Offline contract"
+        self.check_limits(self.archive())
+        for name in ("tests/network.rs", "tests/network/probe.rs", "tests/upgrade_engine.rs",
+                     "tests/upgrade_engine/receipt.rs", "tests/Network/child.rs"):
+            with self.subTest(name=name), patch.dict(self.files, {name: b"text"}):
+                self.check_limits(self.archive(), "engine test target")
+
     def test_private_members(self):
         for name in ("scripts/foo.py", "docs/capabilities.csv", "docs/platforms.csv",
                      "tests/common/control_loopback_capture.py", ".github/scripts/check.py"):

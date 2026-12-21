@@ -3,13 +3,13 @@
 mod archive_storage_service;
 #[path = "file_history_engine/ftp_archive_scope.rs"]
 mod ftp_archive_scope;
-#[path = "file_history_engine/ftp_events.rs"]
+#[path = "common/ftp_events.rs"]
 mod ftp_events;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
 #[path = "common/preferences.rs"]
 mod preferences;
-#[path = "file_history_engine/private_match.rs"]
+#[path = "common/private_match.rs"]
 mod private_match;
 #[path = "common/private_peer_process.rs"]
 pub mod private_peer_process;

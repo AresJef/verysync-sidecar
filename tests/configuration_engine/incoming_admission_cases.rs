@@ -1,5 +1,5 @@
 //! Saturated native request admission; unrelated heap and RSS are not measured.
-#[path = "admission_probe.rs"]
+#[path = "../common/admission_probe.rs"]
 mod admission_probe;
 use super::folder_concurrency_cases::wait;
 use super::managed_fixture::{options, TestResult};

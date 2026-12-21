@@ -12,7 +12,7 @@ mod managed_fixture;
 mod packet_qos_cases;
 #[path = "common/preferences.rs"]
 pub mod preferences;
-#[path = "file_history_engine/private_match.rs"]
+#[path = "common/private_match.rs"]
 mod private_match;
 #[path = "common/net.rs"]
 pub mod test_net;

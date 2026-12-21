@@ -9,7 +9,7 @@ pub mod http_wire;
 #[path = "common/setting_dat.rs"]
 pub mod setting_dat;
 pub use http_wire::net as test_net;
-#[path = "common/engine_fixture.rs"]
+#[path = "engine_control/engine_fixture.rs"]
 mod engine_fixture;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;

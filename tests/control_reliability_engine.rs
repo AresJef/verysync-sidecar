@@ -1,5 +1,4 @@
 //! Native listener migration exercised through independently built application processes.
-#![cfg(feature = "engine-tests")]
 
 #[path = "common/concurrent_http.rs"]
 pub mod concurrent_http;

@@ -246,7 +246,8 @@ class NativeShards(unittest.TestCase):
     def test_required_platform_witnesses_are_declared(self):
         cases = [c for shard in self.data["shards"] for c in self.cases(WINDOWS, shard["id"])]
         for case in cases:
-            if case["target"] in {"authentication_engine", "configuration_engine", "devices", "sync_observation"}:
+            if (case["target"] in {"authentication_engine", "configuration_engine", "sync_observation"}
+                    or case.get("test_filter") == "devices::"):
                 self.assertTrue(case["witnesses"], case["target"])
             if case["target"] == "configuration_engine":
                 self.assertIn("native_sleep_distinct_images_gone=true", case["witnesses"])
@@ -282,8 +283,11 @@ class NativeShards(unittest.TestCase):
                 self.assertEqual(c["env"].get("VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE"),
                                  None if platform["os"] == "windows" else "1")
             files = self.cases(package, "files-storage-p2p")
-            self.assertEqual(sum(c["target"].startswith("local_sync_") for c in files), 8)
-            self.assertEqual([c["expected_passed"] for c in files if c.get("check_cleanup")], [2, 5, 11, 4, 11])
+            local, = [c for c in files if c["target"] == "local_sync_engine"]
+            self.assertNotIn("test_filter", local)
+            self.assertTrue(local["check_cleanup"])
+            self.assertEqual(local["expected_passed"], 37)
+            self.assertEqual(len(local["child_summaries"]), 2)
             self.assertEqual(files[3]["kind"], "bounded_disk_full")
             self.assertEqual(files[-1]["test_filter"], "probe_pending_device_after_unknown_native_announcement"
                              if package == LINUX else "actual_")

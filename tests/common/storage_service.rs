@@ -1,7 +1,7 @@
 //! Explicit test-only protocol peer; never called by library code or Cargo build.
 #[path = "private_fixture_directory.rs"]
 pub(crate) mod private_fixture_directory;
-#[path = "../file_history_engine/ready.rs"]
+#[path = "ready.rs"]
 mod readiness;
 use crate::private_peer_process::{PrivateServiceProcess, TestResult};
 use private_fixture_directory as privacy;

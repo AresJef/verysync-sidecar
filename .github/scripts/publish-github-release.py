@@ -368,7 +368,21 @@ def check_package_links(files):
     return {"checked_markdown_files": len(documents), "checked_relative_links": links}
 
 
+def engine_test_paths():
+    with (Path(__file__).resolve().parents[2] / "Cargo.toml").open("rb") as source:
+        manifest = tomllib.load(source)
+    paths = set()
+    for test in manifest["test"]:
+        if "engine-tests" in test.get("required-features", []):
+            path = PurePosixPath(test.get("path", f'tests/{test["name"]}.rs'))
+            paths.add(path.as_posix().casefold())
+            paths.add(path.with_suffix("").as_posix().casefold())
+    require(paths, "missing engine test targets")
+    return paths
+
+
 def package_files(content, metadata=None):
+    excluded = engine_test_paths()
     prefix = f'{metadata["crate"]}-{metadata["version"]}/' if metadata else None
     files = {}
     for archive, member in archive_members(content, metadata):
@@ -376,6 +390,10 @@ def package_files(content, metadata=None):
             prefix = member.name.partition("/")[0] + "/"
         require(member.name.startswith(prefix), "unexpected archive member")
         raw = member.name.removeprefix(prefix)
+        relative = PurePosixPath(raw.casefold())
+        require(relative.as_posix() not in excluded
+                and all(parent.as_posix() not in excluded for parent in relative.parents),
+                "archive contains an engine test target")
         require(public_package_member(PurePosixPath(raw)), "archive member is outside the public package")
         with archive.extractfile(member) as file:
             data = file.read()
@@ -785,7 +803,10 @@ def main():
     mode.add_argument("--publish", action="store_true", help="create the recorded GitHub release from the authorized main-branch workflow")
     args = parser.parse_args()
     if args.check_archive_bounds:
-        print(json.dumps(check_archive_bounds(args.check_archive_bounds)))
+        bounds = check_archive_bounds(args.check_archive_bounds)
+        print(f"Unpacked archive uses {bounds['unpacked_bytes'] / PACKAGE_UNPACKED_LIMIT:.1%} of 8 MiB",
+              file=sys.stderr)
+        print(json.dumps(bounds))
         return
     if args.metadata:
         metadata = json.loads(args.metadata.read_text(encoding="utf-8"))

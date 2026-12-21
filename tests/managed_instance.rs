@@ -48,7 +48,7 @@ async fn start_checked(settings: ManagedOptions) -> verysync_sidecar::Result<Man
     start_checked_stage("managed_start", settings).await
 }
 
-#[path = "managed_instance/license_diagnostic.rs"]
+#[path = "common/license_diagnostic.rs"]
 mod license_diagnostic;
 #[path = "common/step_err.rs"]
 mod step_err;

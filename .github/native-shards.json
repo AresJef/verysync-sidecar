@@ -102,55 +102,15 @@
         },
         {
           "kind": "cargo_contract",
-          "target": "accounts_contract"
+          "target": "admin_contract"
         },
         {
           "kind": "cargo_contract",
-          "target": "preferences_http_contract"
+          "target": "sync_contract"
         },
         {
           "kind": "cargo_contract",
-          "target": "authentication_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "configuration_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "maintenance_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "file_history_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "resources_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "upgrades_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "folder_sync_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "connectivity_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "registration_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "files_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "local_sync_contract"
+          "target": "peer_contract"
         },
         {
           "kind": "cargo_contract",
@@ -159,30 +119,6 @@
         {
           "kind": "cargo_contract",
           "target": "managed_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "events_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "devices_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "invitations_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "network_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "sync_observation_contract"
-        },
-        {
-          "kind": "cargo_contract",
-          "target": "releases"
         },
         {
           "kind": "cargo_contract",
@@ -236,7 +172,8 @@
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "example_control"
+          "target": "runtime_engine",
+          "test_filter": "example_control::"
         },
         {
           "kind": "isolated_cargo_test",
@@ -336,11 +273,13 @@
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "events"
+          "target": "runtime_engine",
+          "test_filter": "events::"
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "operations"
+          "target": "runtime_engine",
+          "test_filter": "operations::"
         },
         {
           "kind": "isolated_cargo_test",
@@ -359,24 +298,27 @@
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "control_observation_engine",
+          "target": "control_workflows_engine",
           "unix_env": {
             "VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE": "1"
-          }
+          },
+          "test_filter": "control_observation_engine::"
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "control_preview_engine",
+          "target": "control_workflows_engine",
           "unix_env": {
             "VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE": "1"
-          }
+          },
+          "test_filter": "control_preview_engine::"
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "control_preflight_engine",
+          "target": "control_workflows_engine",
           "unix_env": {
             "VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE": "1"
-          }
+          },
+          "test_filter": "control_preflight_engine::"
         },
         {
           "kind": "lifetime_probe",
@@ -449,11 +391,13 @@
       "cases": [
         {
           "kind": "isolated_cargo_test",
-          "target": "files_engine"
+          "target": "files_engine",
+          "test_filter": "files_engine::"
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "file_mutation_engine"
+          "target": "files_engine",
+          "test_filter": "file_mutation_engine::"
         },
         {
           "kind": "isolated_cargo_test",
@@ -477,43 +421,31 @@
         {
           "kind": "isolated_cargo_test",
           "target": "local_sync_engine",
-          "expected_passed": 2,
-          "check_cleanup": true
-        },
-        {
-          "kind": "isolated_cargo_test",
-          "target": "local_sync_advanced_engine",
-          "expected_passed": 5,
-          "check_cleanup": true
-        },
-        {
-          "kind": "isolated_cargo_test",
-          "target": "local_sync_protocol_engine",
-          "expected_passed": 11,
+          "expected_passed": 37,
           "check_cleanup": true,
           "child_summaries": [
             {
-              "parent": "private_ca_https_webdav_trusted_chain_hostname_credentials_and_data_are_verified",
-              "child": "private_ca_https_webdav_trusted_chain_hostname_credentials_and_data_are_verified",
+              "parent": "local_sync_protocol_engine::private_ca_https_webdav_trusted_chain_hostname_credentials_and_data_are_verified",
+              "child": "local_sync_protocol_engine::private_ca_https_webdav_trusted_chain_hostname_credentials_and_data_are_verified",
               "status": "ok",
               "summary": [
                 1,
                 0,
                 0,
                 0,
-                10
+                "outer_minus_one"
               ]
             },
             {
-              "parent": "public_sftp_server_identity_reports_actual_wrong_and_matching_host_policies",
-              "child": "public_sftp_server_identity_reports_actual_wrong_and_matching_host_policies",
+              "parent": "local_sync_protocol_engine::public_sftp_server_identity_reports_actual_wrong_and_matching_host_policies",
+              "child": "local_sync_protocol_engine::public_sftp_server_identity_reports_actual_wrong_and_matching_host_policies",
               "status": "ok",
               "summary": [
                 1,
                 0,
                 0,
                 0,
-                10
+                "outer_minus_one"
               ]
             }
           ],
@@ -525,50 +457,31 @@
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "local_sync_protocol_advanced_engine",
-          "expected_passed": 4,
-          "check_cleanup": true
-        },
-        {
-          "kind": "isolated_cargo_test",
-          "target": "local_sync_runtime_engine",
-          "expected_passed": 11,
-          "check_cleanup": true
-        },
-        {
-          "kind": "isolated_cargo_test",
-          "target": "local_sync_automation_engine"
-        },
-        {
-          "kind": "isolated_cargo_test",
-          "target": "local_sync_configuration_engine"
-        },
-        {
-          "kind": "isolated_cargo_test",
-          "target": "local_sync_repair_engine"
-        },
-        {
-          "kind": "isolated_cargo_test",
-          "target": "devices",
+          "target": "peers_engine",
           "witnesses": [
-            "test actual_receipt_disconnect_and_remove_preserves_files ..."
-          ]
+            "test devices::actual_receipt_disconnect_and_remove_preserves_files ..."
+          ],
+          "test_filter": "devices::"
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "invitations"
+          "target": "peers_engine",
+          "test_filter": "invitations::"
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "sharing"
+          "target": "peers_engine",
+          "test_filter": "sharing::"
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "p2p_isolation"
+          "target": "peers_engine",
+          "test_filter": "p2p_isolation::"
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "p2p_three_nodes"
+          "target": "peers_engine",
+          "test_filter": "p2p_three_nodes::"
         },
         {
           "kind": "isolated_cargo_test",
