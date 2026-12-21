@@ -36,12 +36,12 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
         asset.archive_sha256()
     );
     let archive = asset.archive_filename().to_owned();
-    let listener = crate::http_proxy::bind().await?;
+    let listener = crate::http_wire::bind().await?;
     let url = url::Url::parse(&format!("http://{}/{}", listener.local_addr()?, archive))?;
     let requests = Arc::new(AtomicUsize::new(0));
     let counted = requests.clone();
     let file = Arc::new(file);
-    let server = crate::http_proxy::Server::streaming(listener, move |mut stream| {
+    let server = Server::streaming(listener, move |mut stream| {
         let (file, archive, counted) = (file.clone(), archive.clone(), counted.clone());
         async move {
             assert!(bounded_request_head(&mut stream)

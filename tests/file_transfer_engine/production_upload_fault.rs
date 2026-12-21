@@ -1,6 +1,7 @@
 //! Bounded lost-reply fixture directed only at the supplied native test core.
 
 use super::TestResult;
+use crate::concurrent_http::ConcurrentHttpServer as Server;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path, time::Duration};
@@ -19,7 +20,7 @@ pub(super) async fn run(
     selected_volume: &ResourcePath,
     staging: &Path,
 ) -> TestResult<Value> {
-    let listener = crate::http_proxy::bind().await?;
+    let listener = crate::http_wire::bind().await?;
     let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
     let owned = engine.client().endpoint();
     // The proxy uses the existing dedicated API key and origin; neither is logged.
@@ -53,7 +54,7 @@ pub(super) async fn run(
     };
     let writes = Arc::new(AtomicUsize::new(0));
     let claimed = writes.clone();
-    let server = crate::http_proxy::Server::start(listener, move |mut socket, frame| {
+    let server = Server::start(listener, move |mut socket, frame| {
         let (transport, origin, header) = (transport.clone(), origin.clone(), header.clone());
         let claimed = claimed.clone();
         async move {
@@ -134,7 +135,7 @@ fn incoming(
     frame: &[u8],
     key: &reqwest::header::HeaderValue,
 ) -> TestResult<(reqwest::Method, reqwest::Url, Vec<u8>)> {
-    let (text, body) = crate::http_proxy::parts(frame)?;
+    let (text, body) = crate::http_wire::parts(frame)?;
     let mut lines = text.lines();
     let mut request = lines
         .next()

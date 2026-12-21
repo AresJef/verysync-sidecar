@@ -1,5 +1,6 @@
 //! The fault injector and byte witness run outside the SDK.
 
+use crate::concurrent_http::ConcurrentHttpServer as Server;
 use std::{
     fs,
     io::{self, Read, Write},
@@ -44,7 +45,7 @@ struct DataRequest {
 struct TransferWitness {
     client: Client,
     records: Arc<Mutex<Vec<DataRequest>>>,
-    task: crate::http_proxy::Server,
+    task: Server,
 }
 
 impl TransferWitness {
@@ -54,7 +55,7 @@ impl TransferWitness {
         output_root: PathBuf,
         fault: FirstFault,
     ) -> TestResult<Self> {
-        let listener = crate::http_proxy::bind().await?;
+        let listener = crate::http_wire::bind().await?;
         let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
         let raw = core
             .client()
@@ -94,7 +95,7 @@ impl TransferWitness {
         let records = Arc::new(Mutex::new(Vec::new()));
         let observed = records.clone();
         let phase = Arc::new(tokio::sync::Mutex::new(0));
-        let task = crate::http_proxy::Server::with_timeout(
+        let task = Server::with_timeout(
             listener,
             Duration::from_secs(30),
             move |mut socket, frame| {
@@ -245,7 +246,7 @@ fn request(
     frame: &[u8],
     key: &reqwest::header::HeaderValue,
 ) -> TestResult<(reqwest::Url, Option<String>)> {
-    let (text, body) = crate::http_proxy::parts(frame)?;
+    let (text, body) = crate::http_wire::parts(frame)?;
     assert!(body.is_empty());
     let mut lines = text.lines();
     let mut first = lines.next().ok_or("missing request")?.split_whitespace();

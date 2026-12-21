@@ -24,14 +24,14 @@ async fn native_business_install_reports_verified_target_after_lost_reply() -> T
     let parsed = crate::setting_dat::read(settings.state_directory())?;
     let key = ApiKey::new(crate::setting_dat::credential(&parsed)?)?;
 
-    let listener = crate::http_proxy::bind().await?;
+    let listener = crate::http_wire::bind().await?;
     let proxy = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
     let armed = Arc::new(AtomicBool::new(false));
     let apply_faults = Arc::clone(&armed);
     let (requests, mut witnessed) = tokio::sync::mpsc::unbounded_channel();
     let versions = Arc::new(AtomicUsize::new(0));
     let claimed = Arc::new(AtomicBool::new(false));
-    let mut server = crate::http_proxy::Server::streaming(listener, move |mut stream| {
+    let mut server = Server::streaming(listener, move |mut stream| {
         let apply_faults = apply_faults.clone();
         let requests = requests.clone();
         let versions = versions.clone();

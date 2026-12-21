@@ -1,6 +1,7 @@
 //! Test-only response faults between a public Client and its exact owned fixture.
 
 use super::engine_fixture::{EngineFixture, TestResult};
+use crate::concurrent_http::ConcurrentHttpServer as Server;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -18,7 +19,7 @@ pub enum ResponseFault {
 
 pub struct ResponseProxy {
     endpoint: ManagementEndpoint,
-    task: crate::http_proxy::Server,
+    task: Server,
     applied: Arc<Notify>,
     release: Arc<Notify>,
     posts: Arc<AtomicUsize>,
@@ -39,7 +40,7 @@ impl ResponseProxy {
         fault: ResponseFault,
         native_link: bool,
     ) -> TestResult<Self> {
-        let listener = crate::http_proxy::bind().await?;
+        let listener = crate::http_wire::bind().await?;
         let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
         let builder = crate::http_proxy::upstream(Duration::from_secs(10));
         #[cfg(unix)]
@@ -57,11 +58,11 @@ impl ResponseProxy {
         let release = Arc::new(Notify::new());
         let posts = Arc::new(AtomicUsize::new(0));
         let (notify, resume, count) = (applied.clone(), release.clone(), posts.clone());
-        let task = crate::http_proxy::Server::start(listener, move |mut socket, bytes| {
+        let task = Server::start(listener, move |mut socket, bytes| {
             let (upstream, key, base) = (upstream.clone(), key.clone(), base.clone());
             let (notify, resume, count) = (notify.clone(), resume.clone(), count.clone());
             async move {
-                let (headers, body) = crate::http_proxy::parts(&bytes)?;
+                let (headers, body) = crate::http_wire::parts(&bytes)?;
                 let authorized =
                     headers
                         .lines()

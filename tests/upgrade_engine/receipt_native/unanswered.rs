@@ -63,7 +63,7 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
         .and_then(|url| url.port())
         .ok_or("private native port missing")?;
     let native = SocketAddr::from((Ipv4Addr::LOCALHOST, native_port));
-    let listener = crate::http_proxy::bind().await?;
+    let listener = crate::http_wire::bind().await?;
     let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
     let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
     let armed = Arc::new(AtomicBool::new(false));
@@ -74,7 +74,7 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
     let versions = Arc::new(AtomicUsize::new(0));
     let claimed = Arc::new(AtomicBool::new(false));
     let fixture_exit = Arc::new(fixture_exit);
-    let mut witness = crate::http_proxy::Server::streaming(listener, move |mut conn| {
+    let mut witness = Server::streaming(listener, move |mut conn| {
         let apply_faults = apply_faults.clone();
         let requests = requests.clone();
         let versions = versions.clone();

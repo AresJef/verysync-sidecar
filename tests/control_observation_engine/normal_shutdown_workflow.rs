@@ -1,5 +1,6 @@
 //! A private TCP witness observes exactly the SDK's single shutdown request.
 
+use crate::concurrent_http::ConcurrentHttpServer as Server;
 use std::{
     net::Ipv4Addr,
     path::Path,
@@ -60,19 +61,17 @@ async fn exercise_shutdown(late: bool) -> TestResult {
         .http_url()
         .and_then(|url| url.port())
         .ok_or("private native port missing")?;
-    let proxy = crate::http_proxy::bind().await?;
+    let proxy = crate::http_wire::bind().await?;
     let endpoint = ManagementEndpoint::http(&format!("http://{}/", proxy.local_addr()?))?;
     let requests = Arc::new(AtomicUsize::new(0));
     let forwarded = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&requests);
     let observed_forward = Arc::clone(&forwarded);
-    let mut server = crate::http_proxy::Server::with_timeout(
-        proxy,
-        Duration::from_secs(24),
-        move |mut source, frame| {
+    let mut server =
+        Server::with_timeout(proxy, Duration::from_secs(24), move |mut source, frame| {
             let (observed, observed_forward) = (observed.clone(), observed_forward.clone());
             async move {
-                let (request, body) = crate::http_proxy::parts(&frame)?;
+                let (request, body) = crate::http_wire::parts(&frame)?;
                 assert!(request.len() <= 8192 && body.is_empty());
                 let shutdown = request.starts_with("POST /rest/system/shutdown ");
                 if shutdown {
@@ -108,8 +107,7 @@ async fn exercise_shutdown(late: bool) -> TestResult {
                 }
                 Ok(())
             }
-        },
-    );
+        });
     core.reconnect_management(
         ConnectOptions::new(endpoint, key).expected_device_id(device.clone()),
     )

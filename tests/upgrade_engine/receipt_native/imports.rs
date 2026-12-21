@@ -1,4 +1,5 @@
 use super::{baseline_asset, bounded_request_head, exact_program_pids, options, upgrade_source};
+use crate::concurrent_http::ConcurrentHttpServer as Server;
 use crate::TestResult;
 use sha2::{Digest, Sha256};
 use std::{

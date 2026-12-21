@@ -1,8 +1,6 @@
 //! Real different-version transitions, not same-version reinstall evidence.
 #[path = "common/concurrent_http.rs"]
 pub mod concurrent_http;
-#[path = "common/http_proxy.rs"]
-pub mod http_proxy;
 #[path = "common/http_wire.rs"]
 pub mod http_wire;
 #[path = "common/setting_dat.rs"]
@@ -462,7 +460,10 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
                     .as_slice(),
                     old_sha
                 );
-                assert_eq!(crate::setting_dat::bytes(base.state_directory())?, config);
+                assert!(
+                    crate::setting_dat::bytes(base.state_directory())? == config,
+                    "private setting.dat changed unexpectedly"
+                );
                 assert_eq!(core.client().system_status().await?.device_id, identity);
                 assert_eq!(core.client().version().await?.version, "v2.33.1");
                 assert_eq!(
@@ -836,7 +837,7 @@ async fn failed_program_selection_stays_selected_until_explicit_reselection() ->
     let mut core = ManagedInstance::start(settings.clone()).await?;
     let original = core.program_info().clone();
     let identity = core.client().instance().device_id.clone();
-    let config = std::fs::read(core.state_directory().join("setting.dat"))?;
+    let config = crate::setting_dat::bytes(core.state_directory())?;
     let rejected_path = root.join(
         settings
             .program()
@@ -869,9 +870,9 @@ async fn failed_program_selection_stays_selected_until_explicit_reselection() ->
         Some(Error::ProgramRejected { .. })
     ));
     assert_eq!(core.selected_program().path(), rejected_path);
-    assert_eq!(
-        std::fs::read(core.state_directory().join("setting.dat"))?,
-        config
+    assert!(
+        crate::setting_dat::bytes(core.state_directory())? == config,
+        "private setting.dat changed unexpectedly"
     );
     let transition = core
         .restart(
@@ -1310,9 +1311,9 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
             assert_eq!(upgraded.code, Some(1));
             assert!(upgraded.tree_stopped);
             assert_eq!(Sha256::digest(std::fs::read(&program)?).as_slice(), old_sha);
-            assert_eq!(
-                crate::setting_dat::bytes(base.state_directory())?,
-                unchanged_config
+            assert!(
+                crate::setting_dat::bytes(base.state_directory())? == unchanged_config,
+                "private setting.dat changed unexpectedly"
             );
             crate::lifecycle::restart(&mut core).await?;
             assert_eq!(core.program_info().version, "v2.33.1");
@@ -1622,7 +1623,7 @@ async fn cancelled_new_version_start_retains_selection_and_releases_exact_tree()
 }
 
 async fn bounded_request_head(stream: &mut tokio::net::TcpStream) -> TestResult<String> {
-    Ok(crate::http_proxy::exact_headers(stream, 16384).await?)
+    Ok(crate::http_wire::exact_headers(stream, 16384).await?)
 }
 #[tokio::test]
 async fn cancelled_cli_download_stops_exact_helper_without_program_or_state_replacement(
@@ -1666,7 +1667,7 @@ async fn cancelled_cli_download_stops_exact_helper_without_program_or_state_repl
             e.raw_os_error()
         )
     })?;
-    let listener = crate::http_proxy::bind().await?;
+    let listener = crate::http_wire::bind().await?;
     let archive_name = baseline_asset()?.archive_filename().to_owned();
     let url = url::Url::parse(&format!(
         "http://{}/{}",
@@ -1736,13 +1737,13 @@ async fn cancelled_cli_download_stops_exact_helper_without_program_or_state_repl
         .as_slice(),
         sha
     );
-    assert_eq!(
+    assert!(
         crate::setting_dat::bytes(base.state_directory()).inspect_err(|e| eprintln!(
             "cancelled CLI IO stage: read-private-setting kind={:?} code={:?}",
             e.kind(),
             e.raw_os_error()
-        ))?,
-        config
+        ))? == config,
+        "private setting.dat changed unexpectedly"
     );
     crate::lifecycle::restart(&mut core).await?;
     assert_eq!(core.program_info().version, "v2.33.1");
@@ -1792,7 +1793,7 @@ async fn cancelled_streamed_upload_ends_actual_partial_request_without_program_r
     let config = crate::setting_dat::bytes(base.state_directory())?;
     let value = rmpv::decode::read_value(&mut std::io::Cursor::new(&config))?;
     let key = ApiKey::new(crate::setting_dat::credential(&value)?)?;
-    let listener = crate::http_proxy::bind().await?;
+    let listener = crate::http_wire::bind().await?;
     let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
     let (started, ready) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
@@ -1871,7 +1872,10 @@ async fn cancelled_streamed_upload_ends_actual_partial_request_without_program_r
     drop(pending);
     server.await??;
     assert_eq!(Sha256::digest(std::fs::read(&program)?).as_slice(), sha);
-    assert_eq!(crate::setting_dat::bytes(base.state_directory())?, config);
+    assert!(
+        crate::setting_dat::bytes(base.state_directory())? == config,
+        "private setting.dat changed unexpectedly"
+    );
     assert_eq!(core.client().system_status().await?.device_id, identity);
     assert_eq!(core.client().version().await?.version, "v2.33.1");
     let exit = crate::lifecycle::shutdown(&mut core).await?;

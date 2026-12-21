@@ -1,4 +1,5 @@
 //! Loopback-only HTTP witness for the control reliability tests.
+use crate::concurrent_http::ConcurrentHttpServer;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -233,7 +234,7 @@ impl Response {
 
 pub struct Origin {
     addr: SocketAddr,
-    task: crate::http_proxy::Server,
+    task: ConcurrentHttpServer,
 }
 
 impl Origin {
@@ -278,11 +279,11 @@ impl Origin {
         F: Fn(Phase, Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = TestResult<Response>> + Send + 'static,
     {
-        let listener = crate::http_proxy::bind().await?;
+        let listener = crate::http_wire::bind().await?;
         let addr = listener.local_addr()?;
         let claimed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let handle = Arc::new(handle);
-        let task = crate::http_proxy::Server::with_timeout(
+        let task = ConcurrentHttpServer::with_timeout(
             listener,
             IO_TIMEOUT,
             move |mut stream, bytes| {
@@ -351,7 +352,7 @@ impl Origin {
 }
 
 fn read_request(mut bytes: Vec<u8>) -> TestResult<Request> {
-    let (head, _) = crate::http_proxy::parts(&bytes)?;
+    let (head, _) = crate::http_wire::parts(&bytes)?;
     let head_end = head.len();
     let mut lines = head.split("\r\n");
     let mut first = lines

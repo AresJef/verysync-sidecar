@@ -241,7 +241,7 @@ async fn forward_upload_reply(mut source: TcpStream, target: SocketAddr, head: &
 async fn native_upgrade_reopen_after_three_real_initiator_exits() -> TestResult {
     for phase in ["before", "partial-reply", "after-reply"] {
         let root = tempfile::Builder::new().prefix("u31r").tempdir()?;
-        let native_port = crate::http_proxy::bind().await?;
+        let native_port = crate::http_wire::bind().await?;
         let native = native_port.local_addr()?;
         let settings = fixture_settings(root.path(), native)?;
         std::fs::copy(upgrade_source()?.path(), settings.program().path())?;
@@ -249,12 +249,12 @@ async fn native_upgrade_reopen_after_three_real_initiator_exits() -> TestResult 
         let retained = root.path().join("retained.txt");
         std::fs::write(&retained, b"synthetic retained native file")?;
         drop(native_port);
-        let proxy = crate::http_proxy::bind().await?;
+        let proxy = crate::http_wire::bind().await?;
         let proxy_address = proxy.local_addr()?;
         let (requests, mut captured) = tokio::sync::mpsc::unbounded_channel();
         let (upload, upload_seen) = tokio::sync::oneshot::channel();
         let upload = Arc::new(Mutex::new(Some(upload)));
-        let peer = crate::http_proxy::Server::streaming(proxy, move |mut wire| {
+        let peer = Server::streaming(proxy, move |mut wire| {
             let upload = upload.clone();
             let requests = requests.clone();
             async move {
@@ -323,7 +323,7 @@ async fn native_upgrade_reopen_after_three_real_initiator_exits() -> TestResult 
         }).await??;
         assert!(!root.path().join("finished.json").exists());
         let before = std::fs::read(root.path().join("before.json"))?;
-        let trap = crate::http_proxy::bind().await?;
+        let trap = crate::http_wire::bind().await?;
         let mut b = UpgradeActor::new(root.path(), "B", phase, native, trap.local_addr()?)?;
         let b_pid = b.child.id();
         assert_ne!(a_pid, b_pid);

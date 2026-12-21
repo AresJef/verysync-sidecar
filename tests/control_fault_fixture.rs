@@ -2,8 +2,6 @@
 
 #[path = "common/env.rs"]
 pub mod fixture_env;
-#[path = "common/http_proxy.rs"]
-pub mod http_proxy;
 #[path = "common/private_peer_process.rs"]
 pub mod private_peer_process;
 pub use http_wire::net as test_net;

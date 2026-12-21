@@ -111,3 +111,17 @@ async fn read_request(stream: &mut TcpStream, limit: usize) -> io::Result<Option
     stream.read_exact(&mut bytes[offset..]).await?;
     Ok(Some(bytes))
 }
+
+/// Split the validated HTTP frame at its first header boundary.
+pub fn parts(frame: &[u8]) -> std::io::Result<(&str, &[u8])> {
+    let invalid = std::io::ErrorKind::InvalidData;
+    let end = frame
+        .windows(4)
+        .position(|part| part == b"\r\n\r\n")
+        .ok_or(invalid)?
+        + 4;
+    Ok((
+        std::str::from_utf8(&frame[..end]).map_err(|_| invalid)?,
+        &frame[end..],
+    ))
+}

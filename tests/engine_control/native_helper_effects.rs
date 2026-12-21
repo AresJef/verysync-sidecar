@@ -108,7 +108,10 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
         .await?;
     assert!(!roots.paths.is_empty());
     assert_eq!(owner.client().system_status().await?.device_id, id);
-    assert_eq!(crate::setting_dat::bytes(&root.join("core"))?, config);
+    assert!(
+        crate::setting_dat::bytes(&root.join("core"))? == config,
+        "private setting.dat changed unexpectedly"
+    );
     assert_eq!(
         std::fs::read(paths.join("alpha.txt"))?,
         b"retained native completion bytes"
@@ -303,9 +306,9 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     assert_eq!(scanned_diagnostics.global.size, scanned.global.size);
 
     assert_eq!(owner.client().system_status().await?.device_id, id);
-    assert_eq!(
-        crate::setting_dat::bytes(&root.join("core"))?,
-        configuration
+    assert!(
+        crate::setting_dat::bytes(&root.join("core"))? == configuration,
+        "private setting.dat changed unexpectedly"
     );
     assert_eq!(std::fs::read(data.join("root.txt"))?, original);
     assert_eq!(
@@ -904,9 +907,9 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
         Some(3)
     );
     assert_eq!(owner.client().system_status().await?.device_id, identity);
-    assert_eq!(
-        crate::setting_dat::bytes(&root.join("core"))?,
-        configuration
+    assert!(
+        crate::setting_dat::bytes(&root.join("core"))? == configuration,
+        "private setting.dat changed unexpectedly"
     );
     for file in &files {
         assert_eq!(std::fs::read(data.join(file))?, payload);
@@ -961,7 +964,10 @@ async fn actual_native_core_log_text_retains_messages_filters_and_owned_state() 
         .text
         .contains(nonce));
     assert_eq!(owner.client().system_status().await?.device_id, identity);
-    assert_eq!(crate::setting_dat::bytes(&state)?, configuration);
+    assert!(
+        crate::setting_dat::bytes(&state)? == configuration,
+        "private setting.dat changed unexpectedly"
+    );
     assert_eq!(
         std::fs::read(&sentinel)?,
         b"text log reads retain synthetic bytes"
@@ -1001,7 +1007,10 @@ async fn actual_native_random_strings_preserve_requested_lengths_and_owned_state
     }
     assert_eq!(owner.client().system_status().await?.device_id, identity);
     assert!(owner.client().folders().list().await?.is_empty());
-    assert_eq!(crate::setting_dat::bytes(&state)?, configuration);
+    assert!(
+        crate::setting_dat::bytes(&state)? == configuration,
+        "private setting.dat changed unexpectedly"
+    );
     assert_eq!(
         std::fs::read(&sentinel)?,
         b"native generation retains synthetic data"
@@ -1300,7 +1309,10 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     );
     assert_eq!(owner.client().system_status().await?.device_id, id);
     assert!(!owner.client().admin().gui_preferences().await?.debugging);
-    assert_eq!(crate::setting_dat::bytes(&state)?, config);
+    assert!(
+        crate::setting_dat::bytes(&state)? == config,
+        "private setting.dat changed unexpectedly"
+    );
     assert_eq!(
         Sha256::digest(std::fs::read(data.join("sentinel.txt"))?),
         before
@@ -1371,7 +1383,10 @@ async fn actual_native_path_writeability_keeps_native_limit_and_owned_data() -> 
     std::fs::remove_file(oracle)?;
     assert_eq!(std::fs::read_dir(&target)?.count(), 1);
     assert_eq!(owner.client().system_status().await?.device_id, id);
-    assert_eq!(crate::setting_dat::bytes(&state)?, config);
+    assert!(
+        crate::setting_dat::bytes(&state)? == config,
+        "private setting.dat changed unexpectedly"
+    );
     for (name, hash) in ["key.pem", "cert.pem", ".verysync-sidecar-identity"]
         .into_iter()
         .zip(hashes)

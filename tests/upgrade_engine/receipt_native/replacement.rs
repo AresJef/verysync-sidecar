@@ -24,11 +24,11 @@ async fn native_same_attempt_observes_replacement_after_upload_reply_loss() -> T
     )?;
     let parsed = crate::setting_dat::read(settings.state_directory())?;
     let key = ApiKey::new(crate::setting_dat::credential(&parsed)?)?;
-    let listener = crate::http_proxy::bind().await?;
+    let listener = crate::http_wire::bind().await?;
     let proxy = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
     let requests = Arc::new(AtomicUsize::new(0));
     let counted = requests.clone();
-    let mut server = crate::http_proxy::Server::streaming(listener, move |stream| {
+    let mut server = Server::streaming(listener, move |stream| {
         let counted = counted.clone();
         async move {
             forwards_until_native_upload_reply(stream, native, counted.clone()).await?;

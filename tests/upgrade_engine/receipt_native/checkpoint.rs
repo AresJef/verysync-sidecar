@@ -17,11 +17,11 @@ async fn native_business_install_timed_out_checkpoint_cannot_replace_the_final_r
         .and_then(|url| url.port())
         .ok_or("private port missing")?;
     let native = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let proxy = crate::http_proxy::bind().await?;
+    let proxy = crate::http_wire::bind().await?;
     let endpoint = ManagementEndpoint::http(&format!("http://{}/", proxy.local_addr()?))?;
     let uploads = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&uploads);
-    let mut relay = crate::http_proxy::Server::streaming(proxy, move |mut stream| {
+    let mut relay = Server::streaming(proxy, move |mut stream| {
         let seen = seen.clone();
         async move {
             let head = bounded_request_head(&mut stream).await?;

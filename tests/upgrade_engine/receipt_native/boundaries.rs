@@ -18,7 +18,7 @@ async fn native_business_install_exercises_preflight_response_and_live_writer_bo
     ));
     let parsed = crate::setting_dat::read(settings.state_directory())?;
     let key = ApiKey::new(crate::setting_dat::credential(&parsed)?)?;
-    let listener = crate::http_proxy::bind().await?;
+    let listener = crate::http_wire::bind().await?;
     let proxy = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
     let intercepted_uploads = Arc::new(AtomicUsize::new(0));
     let uploads = intercepted_uploads.clone();
@@ -26,7 +26,7 @@ async fn native_business_install_exercises_preflight_response_and_live_writer_bo
     let counted_versions = held_versions.clone();
     let behavior = Arc::new(AtomicUsize::new(0));
     let selected = behavior.clone();
-    let service = crate::http_proxy::Server::streaming(listener, move |mut socket| {
+    let service = Server::streaming(listener, move |mut socket| {
         let selected = selected.clone();
         let counted_versions = counted_versions.clone();
         let uploads = uploads.clone();

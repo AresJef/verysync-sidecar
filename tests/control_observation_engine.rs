@@ -3,8 +3,6 @@
 
 #[path = "common/concurrent_http.rs"]
 pub mod concurrent_http;
-#[path = "common/http_proxy.rs"]
-pub mod http_proxy;
 #[path = "common/http_wire.rs"]
 pub mod http_wire;
 #[path = "common/setting_dat.rs"]
