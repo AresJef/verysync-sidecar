@@ -317,7 +317,7 @@ impl EventOptions {
             || cursor
                 .engine_started_at
                 .as_ref()
-                .is_some_and(String::is_empty)
+                .is_some_and(|value| !crate::client::valid_generation(value))
         {
             return Err(invalid_options());
         }
@@ -482,7 +482,12 @@ async fn head(client: &EventConnection, source: &EventSource) -> Result<EventCur
     let status = client.system_status().await?;
     let latest = client.event_wire(source, 0, 1).await?;
     let after = client.system_status().await?;
-    if status.start_time != after.start_time {
+    if status.start_time != after.start_time
+        || status
+            .start_time
+            .as_deref()
+            .is_some_and(|value| !crate::client::valid_generation(value))
+    {
         return Err(Error::EventGenerationChanged);
     }
     Ok(EventCursor {

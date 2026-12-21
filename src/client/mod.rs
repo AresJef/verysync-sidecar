@@ -234,13 +234,14 @@ struct Connection<Authorization = ApiKey> {
 /// An authenticated connection that does not own the engine process.
 ///
 /// Dropping or cloning this value never stops an engine. HTTP redirects and
-/// automatic retries are disabled; credentials stay on the explicit endpoint.
+/// transport-level retries are disabled. Credentials stay on the explicit endpoint.
+/// GUI changes can repeat a read-only verification once during listener reload.
 /// The default `tls` feature validates HTTPS certificates normally.
 #[derive(Clone)]
 pub struct Client {
     connection: Connection,
     instance: InstanceInfo,
-    transient_read_retries: bool,
+    pub(crate) transient_read_retries: bool,
     pub(crate) read_retry_budget: Arc<crate::internal::retry::ReadRetryBudget>,
     #[cfg(all(test, feature = "engine-tests"))]
     shutdown_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -249,6 +250,16 @@ pub struct Client {
 // Release verification audits the package-version expansion at this site.
 pub(crate) fn management_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().user_agent(concat!("verysync-sidecar/", env!("CARGO_PKG_VERSION")))
+}
+
+pub(crate) fn valid_generation(value: &str) -> bool {
+    !value.trim().is_empty()
+}
+
+impl SystemStatus {
+    fn into_generation(self) -> Option<String> {
+        self.start_time.filter(|value| valid_generation(value))
+    }
 }
 
 impl Client {

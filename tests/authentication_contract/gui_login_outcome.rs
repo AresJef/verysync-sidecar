@@ -468,7 +468,9 @@ async fn gui_credential_workflow_reauthenticates_only_an_eligible_read() -> Test
     };
     let normal = || engine_version("v2.33.2");
     let cases = [
-        (false, true, 0, ReadRetryDecision::Disabled),
+        (false, true, 0, ReadRetryDecision::Permitted),
+        (false, true, 401, ReadRetryDecision::CauseNotEligible),
+        (false, true, 500, ReadRetryDecision::CauseNotEligible),
         (true, false, 0, ReadRetryDecision::Disabled),
         (true, true, 403, ReadRetryDecision::CauseNotEligible),
         (true, true, 0, ReadRetryDecision::Permitted),

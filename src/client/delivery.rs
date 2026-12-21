@@ -199,7 +199,7 @@ impl Client {
         let start = self
             .system_status()
             .await?
-            .start_time
+            .into_generation()
             .ok_or_else(|| invalid("the receiving engine did not identify its start time"))?;
         let initial = self.delivery_folder_base(folder).await?;
         let mut records = Vec::with_capacity(batch.files.len());
@@ -333,7 +333,7 @@ impl crate::sync::SyncClient<'_> {
                 self.0
                     .system_status()
                     .await?
-                    .start_time
+                    .into_generation()
                     .ok_or_else(|| invalid("the source did not report its start time"))
             })
             .await?;

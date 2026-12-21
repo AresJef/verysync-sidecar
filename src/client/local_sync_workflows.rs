@@ -366,9 +366,14 @@ impl crate::sync::LocalSyncClient<'_> {
         let mut selected_before = None;
         let result = context
             .dispatch_write(self.0, &mut guard, RESOLVE, async {
-                let start = self.0.system_status().await?.start_time.ok_or_else(|| {
-                    invalid("the Local Sync instance did not report its start time")
-                })?;
+                let start = self
+                    .0
+                    .system_status()
+                    .await?
+                    .into_generation()
+                    .ok_or_else(|| {
+                        invalid("the Local Sync instance did not report its start time")
+                    })?;
                 let preview = self.preview(job).await?;
                 if &preview.id != expected {
                     return Err(invalid(
@@ -495,9 +500,14 @@ impl crate::sync::LocalSyncClient<'_> {
                 context.phase(OperationPhase::Checking);
                 let _guard = self.0.connection.mutation_lock.lock().await;
                 self.0.observe_control_identity().await?;
-                let generation = self.0.system_status().await?.start_time.ok_or_else(|| {
-                    invalid("the Local Sync instance did not report its start time")
-                })?;
+                let generation =
+                    self.0
+                        .system_status()
+                        .await?
+                        .into_generation()
+                        .ok_or_else(|| {
+                            invalid("the Local Sync instance did not report its start time")
+                        })?;
                 let status = self.0.exact_local_sync_operation(job, operation).await?;
                 let current = self.run(job).await?;
                 if &current.id != run || parse_rfc3339(&current.started).is_none() {
@@ -652,10 +662,12 @@ impl crate::sync::LocalSyncClient<'_> {
         let mut generation = None;
         let submission = context
             .dispatch_write(self.0, &mut guard, REGISTER, async {
-                let start =
-                    self.0.system_status().await?.start_time.ok_or_else(|| {
-                        invalid("the selected engine did not report its start time")
-                    })?;
+                let start = self
+                    .0
+                    .system_status()
+                    .await?
+                    .into_generation()
+                    .ok_or_else(|| invalid("the selected engine did not report its start time"))?;
                 for job in self.jobs().await? {
                     if !before.insert(job.job_id.as_str().to_owned()) {
                         return Err(invalid(
@@ -804,10 +816,12 @@ impl crate::sync::LocalSyncClient<'_> {
         let mut unchanged = None;
         let attempted = context
             .dispatch_write(self.0, &mut guard, SUBMIT, async {
-                let generation =
-                    self.0.system_status().await?.start_time.ok_or_else(|| {
-                        invalid("the selected engine did not report its start time")
-                    })?;
+                let generation = self
+                    .0
+                    .system_status()
+                    .await?
+                    .into_generation()
+                    .ok_or_else(|| invalid("the selected engine did not report its start time"))?;
                 let current = self.0.read_selected_local_sync_job(id).await?;
                 self.0.require_configuration_generation(&generation).await?;
                 let Some(current) = current else {
@@ -958,10 +972,12 @@ impl crate::sync::LocalSyncClient<'_> {
         let mut selected = None;
         let result = context
             .dispatch_write(self.0, &mut guard, REPAIR, async {
-                let generation =
-                    self.0.system_status().await?.start_time.ok_or_else(|| {
-                        invalid("the selected engine did not report its start time")
-                    })?;
+                let generation = self
+                    .0
+                    .system_status()
+                    .await?
+                    .into_generation()
+                    .ok_or_else(|| invalid("the selected engine did not report its start time"))?;
                 let current = self.0.local_sync_repair_snapshot(expected).await?;
                 self.0.require_configuration_generation(&generation).await?;
                 if Instant::now() >= context.dispatch_deadline() {
@@ -1102,7 +1118,15 @@ impl crate::sync::LocalSyncClient<'_> {
                         "the selected Local Sync actions exceed the result limit or are empty",
                     ));
                 }
+                // Older responses can omit the optional receipt generation.
                 let status = self.0.system_status().await?;
+                if status
+                    .start_time
+                    .as_deref()
+                    .is_some_and(|value| !super::valid_generation(value))
+                {
+                    return Err(invalid("the selected instance reported a blank start time"));
+                }
                 require_unexpired(&current)?;
                 let url = self.0.local_sync_url(&["jobs", job.as_str(), "run"], &[])?;
                 let body = serde_json::json!({"previewId":preview,"selection":selection});

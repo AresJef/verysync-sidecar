@@ -23,6 +23,11 @@ checks. These nonzero exits do not qualify for a clean backup or CLI upgrade.
 A refused launch reports `GoalNotMet`. A failed startup after an admitted exit
 reports `PartiallyCompleted` and preserves the startup error.
 
+After a GUI preference or credential change, the SDK now allows one extra
+read by default during a listener reload. Pass `OperationOptions::without_read_retry`
+for a single attempt. The SDK never repeats the write or login. Workflows that
+require a generation reject missing or blank engine start times before writing.
+
 ## Move imports and borrow a domain
 
 Before (published 0.1.1)

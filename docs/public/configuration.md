@@ -91,7 +91,12 @@ separate from the current document and the native application flag. It skips
 the write when the selected values already match.
 
 A GUI save can briefly interrupt the management listener while VerySync
-reloads it. If the original reply arrived and readback failed, query the
+reloads it. After a GUI preference PATCH, `change_preferences` can repeat
+readback once after 200 ms if the listener disconnects or refuses the
+connection. The operation deadline, cancellation and retry budget still apply.
+HTTP errors and invalid responses stop verification. Other preference sections
+use a single readback. Use `OperationOptions::without_read_retry` to opt out.
+If the original reply arrived and readback failed, query the
 configuration from the trusted management connection when it is ready. Use
 the listener or key-change workflow when the address or credentials change.
 

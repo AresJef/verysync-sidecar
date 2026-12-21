@@ -607,11 +607,23 @@ fn owner_thread(
     };
     shutdown_admission.retire();
     // Process status and upstream resource release are separate observations.
-    // Use the same final five-second cleanup window rather than extending it.
-    let cleanup_deadline = Instant::now() + Duration::from_secs(5);
-    let tree_stopped =
-        process.finish_before(cleanup_deadline).is_ok() && process.tree_stopped().unwrap_or(false);
-    let state_released = tree_stopped && lease.confirm_engine_released(cleanup_deadline).is_ok();
+    // Both checks share the caller budget, with a five-second cleanup floor.
+    let cleanup_started = Instant::now();
+    let mut deadline = shutdown_admission.cleanup_deadline(cleanup_started);
+    let (tree_stopped, state_released) = loop {
+        let tree_stopped =
+            process.finish_before(deadline).is_ok() && process.tree_stopped().unwrap_or(false);
+        let state_released = tree_stopped && lease.confirm_engine_released(deadline).is_ok();
+        if state_released || Instant::now() < deadline {
+            break (tree_stopped, state_released);
+        }
+        // A later force_stop can extend the budget while a check is blocked.
+        let extended = shutdown_admission.cleanup_deadline(cleanup_started);
+        if extended <= deadline {
+            break (tree_stopped, state_released);
+        }
+        deadline = extended;
+    };
     let _ = capture.seek(SeekFrom::Start(0));
     let mut diagnostic = Vec::new();
     let _ = Read::by_ref(&mut capture)

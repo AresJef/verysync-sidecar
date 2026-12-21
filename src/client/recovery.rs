@@ -195,7 +195,7 @@ impl crate::folders::FoldersClient<'_> {
         let mut before = None;
         let mut selected = None;
         let attempted = context.dispatch_write(self.0, &mut guard, RECOVER, async {
-            let generation = self.0.system_status().await?.start_time.ok_or(Error::InvalidConfiguration {
+            let generation = self.0.system_status().await?.into_generation().ok_or(Error::InvalidConfiguration {
                 reason: "the selected engine did not report its start time",
             })?;
             let config = self.get(folder).await?;
@@ -311,7 +311,7 @@ impl crate::folders::FoldersClient<'_> {
         let mut marker_present = None;
         let attempt = context
             .dispatch_write(self.0, &mut guarded, REPAIR, async {
-                let generation = self.0.system_status().await?.start_time.ok_or(
+                let generation = self.0.system_status().await?.into_generation().ok_or(
                     Error::InvalidConfiguration {
                         reason: "the selected instance did not report its start time",
                     },

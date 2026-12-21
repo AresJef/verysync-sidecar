@@ -1,5 +1,6 @@
 //! Single credential writes and explicit, bounded read-only reauthentication.
 use super::{workflow_write_result, Client};
+use crate::internal::retry::{FirstRead, ReadRetryExecutor};
 use crate::{
     ApiKey, ApiKeyRotation, ConnectOptions, Error, GuiAuthenticationConfig,
     GuiCredentialWorkflowReport, GuiLoginOptions, GuiSession, OperationOptions, OperationPhase,
@@ -158,8 +159,10 @@ impl crate::admin::AdminClient<'_> {
     /// This submits one credential update. A stored password or the existing
     /// username cannot establish a match to the supplied password. After the
     /// native reload, verify the selected device through the existing API key
-    /// before attempting a GUI login. A transient reauthentication may be
-    /// tried one additional time only on a client with safe reads enabled.
+    /// before attempting a GUI login. By default, a transient reload failure
+    /// permits one more read after 200 ms within the operation deadline.
+    /// Use [OperationOptions::without_read_retry] to disable it. Neither
+    /// the credential update nor the login is retried.
     /// Keep or explicitly close a returned session.
     pub async fn change_gui_credentials(
         self,
@@ -184,7 +187,7 @@ impl crate::admin::AdminClient<'_> {
         let mut selected = None;
         let attempted = context
             .dispatch_write(self.0, &mut guard, CHANGE, async {
-                let generation = self.0.system_status().await?.start_time.ok_or(
+                let generation = self.0.system_status().await?.into_generation().ok_or(
                     Error::InvalidConfiguration {
                         reason: "the selected instance did not report its start time",
                     },
@@ -230,42 +233,25 @@ impl crate::admin::AdminClient<'_> {
         };
         if let Some(generation) = selected.filter(|_| write.dispatched && !refused) {
             context.phase(OperationPhase::Verifying);
-            let enabled = context.read_retries_enabled(self.0.transient_read_retries);
-            let first_deadline = if enabled {
-                context
-                    .deadline
-                    .min(Instant::now() + Duration::from_secs(2))
-            } else {
-                context.deadline
-            };
-            let (headers, mut observed) = crate::internal::retry::FirstRead::observe(context.wait(
-                first_deadline,
-                READ,
-                async {
+            let first_deadline = ReadRetryExecutor::gui_first_deadline(self.0, &context);
+            let (headers, mut observed) =
+                FirstRead::observe(context.wait(first_deadline, READ, async {
                     report.reconnect_attempts = 1;
                     self.0
                         .read_changed_gui_credentials(&generation, credentials)
                         .await
-                },
-            ))
-            .await;
+                }))
+                .await;
             if let Err(error) = observed {
-                const BACKOFF: Duration = Duration::from_millis(200);
-                let reservation = crate::internal::retry::ReadRetryExecutor::reserve_gui_read(
-                    self.0,
-                    enabled,
-                    context.deadline,
-                    BACKOFF,
-                    headers,
-                    &error,
-                );
+                let reservation =
+                    ReadRetryExecutor::reserve_gui_read(self.0, &context, headers, &error);
                 observed = if let Ok(executor) = reservation {
                     report.retry_decision = Some(ReadRetryDecision::Permitted);
                     report.first_reconnect_error = Some(error);
                     context.phase(OperationPhase::WaitingToRetry);
                     context
                         .wait(context.deadline, READ, async {
-                            tokio::time::sleep(BACKOFF).await;
+                            tokio::time::sleep(ReadRetryExecutor::GUI_BACKOFF).await;
                             context.phase(OperationPhase::Verifying);
                             report.reconnect_attempts = 2;
                             executor.gui_configuration(&generation, credentials).await

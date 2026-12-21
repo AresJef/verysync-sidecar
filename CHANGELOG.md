@@ -6,6 +6,8 @@ Version 0.2.0 is the first public release to combine the capabilities developed
 for the unpublished 0.1.2 crate with the restructured 0.2.0 architecture and API.
 See the [migration guide](docs/public/migration-0.1-to-0.2.md) for breaking changes.
 
+- Retry GUI preference and credential readback once by default after a listener
+  disconnect. The original write and login remain single attempts.
 - Raise the minimum Rust version to 1.89. Replace `fs2` with standard file locks
   and relax exact dependency pins except for `libc = "=0.2.186"`.
 - Organize `src/` into 14 top-level entries. Share five internal foundations

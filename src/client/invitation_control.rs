@@ -210,7 +210,7 @@ impl crate::folders::FoldersClient<'_> {
             .wait(context.deadline, READ, async {
                 context.phase(OperationPhase::Checking);
                 self.0.observe_control_identity().await?;
-                let generation = self.0.system_status().await?.start_time.ok_or(
+                let generation = self.0.system_status().await?.into_generation().ok_or(
                     Error::InvalidConfiguration {
                         reason: "the selected instance did not report its start time",
                     },
@@ -311,7 +311,7 @@ impl crate::folders::FoldersClient<'_> {
         let mut already = None;
         let result = context
             .dispatch_write(self.0, &mut guard, CHANGE, async {
-                let start = self.0.system_status().await?.start_time.ok_or(
+                let start = self.0.system_status().await?.into_generation().ok_or(
                     Error::InvalidConfiguration {
                         reason: "the selected instance did not report its start time",
                     },

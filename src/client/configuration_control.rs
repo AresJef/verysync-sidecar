@@ -141,7 +141,7 @@ impl crate::admin::AdminClient<'_> {
         let mut configuration = None;
         let result = context
             .dispatch_write(self.0, &mut guard, SAVE, async {
-                let generation = self.0.system_status().await?.start_time.ok_or(
+                let generation = self.0.system_status().await?.into_generation().ok_or(
                     Error::InvalidConfiguration {
                         reason: "the selected instance did not report its start time",
                     },

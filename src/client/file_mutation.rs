@@ -42,7 +42,7 @@ impl Client {
                 let generation = self
                     .system_status()
                     .await?
-                    .start_time
+                    .into_generation()
                     .ok_or_else(|| rejected("VerySync did not report its start time"))?;
                 let file = self.files().resource_file_state(source).await?;
                 before = Some(file);
@@ -544,7 +544,7 @@ impl crate::files::FilesClient<'_> {
                     .0
                     .system_status()
                     .await?
-                    .start_time
+                    .into_generation()
                     .ok_or_else(|| rejected("VerySync did not report its start time"))?;
                 report.before = self.0.optional_resource(path).await?;
                 self.0.check_resource_generation(&start).await?;

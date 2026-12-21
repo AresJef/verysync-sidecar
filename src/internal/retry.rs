@@ -147,18 +147,38 @@ fn interrupted_read(error: &Error) -> bool {
 /// method, login, write callback or request factory crosses this boundary.
 pub(crate) struct ReadRetryExecutor<'a>(&'a Client);
 impl<'a> ReadRetryExecutor<'a> {
+    pub(crate) const GUI_BACKOFF: Duration = Duration::from_millis(200);
+
+    pub(crate) fn gui_first_deadline(client: &Client, context: &OperationContext) -> Instant {
+        if context.read_retries_enabled(client.transient_read_retries) {
+            context
+                .deadline
+                .min(Instant::now() + Duration::from_secs(2))
+        } else {
+            context.deadline
+        }
+    }
+
     pub(crate) fn reserve_gui_read(
         client: &'a Client,
-        enabled: bool,
-        deadline: Instant,
-        delay: Duration,
+        context: &OperationContext,
         first: FirstRead,
         error: &Error,
     ) -> std::result::Result<Self, ReadRetryDecision> {
-        Self::admit(client, enabled, deadline, delay, first, || {
-            retryable_connection(error, client.endpoint().socket_path().is_some())
-                || interrupted_read(error)
-        })
+        Self::admit(
+            client,
+            context.read_retries_enabled(true),
+            context.deadline,
+            Self::GUI_BACKOFF,
+            first,
+            || match error {
+                Error::Timeout { .. } => client.transient_read_retries,
+                _ => {
+                    retryable_connection(error, client.endpoint().socket_path().is_some())
+                        || interrupted_read(error)
+                }
+            },
+        )
     }
 
     pub(crate) fn reserve(
@@ -270,4 +290,56 @@ async fn missing_gui_socket_is_transient_only_during_socket_reload() {
     assert!(retryable_connection(&error, true));
     assert!(!retryable_read(&error));
     assert!(!interrupted_read(&error));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pooled_http_disconnect_before_headers_allows_an_idempotent_read_retry() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_get(stream: &mut BufReader<TcpStream>) {
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "GET / HTTP/1.1\r\n");
+        loop {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                return;
+            }
+        }
+    }
+
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = async {
+        let mut pooled = BufReader::new(listener.accept().await.unwrap().0);
+        read_get(&mut pooled).await;
+        pooled.write_all(OK).await.unwrap();
+        read_get(&mut pooled).await;
+        drop(pooled);
+        let mut retry = BufReader::new(listener.accept().await.unwrap().0);
+        read_get(&mut retry).await;
+        retry.write_all(OK).await.unwrap();
+    };
+    let reads = async {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .http1_only()
+            .retry(reqwest::retry::never())
+            .build()
+            .unwrap();
+        let get = || client.get(&url).send();
+        assert_eq!(get().await.unwrap().text().await.unwrap(), "ok");
+        let error = super::http::transport_error("read pooled response", get().await.unwrap_err());
+        assert!(interrupted_read(&error), "{error:?}");
+        assert_eq!(get().await.unwrap().text().await.unwrap(), "ok");
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server, reads)
+    })
+    .await
+    .unwrap();
 }

@@ -22,6 +22,7 @@ use crate::{
     OperationPhase, OperationSummary, Result,
 };
 
+const CONFIRM_EXIT: &str = "confirm the original instance has stopped";
 const SHUTDOWN: &str = crate::error::GRACEFUL_SHUTDOWN_OPERATION;
 
 /// The normal shutdown result and any later observation of the same owner.
@@ -211,10 +212,28 @@ impl ShutdownRequestTracking {
 #[derive(Default)]
 pub(crate) struct ShutdownAdmission {
     retired: AtomicBool,
+    caller_deadline: EvidenceMutex<Option<Instant>>,
     dispatch: Arc<Mutex<()>>,
 }
 
 impl ShutdownAdmission {
+    fn extend_cleanup(&self, deadline: tokio::time::Instant) {
+        let mut caller = self
+            .caller_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *caller = (*caller).max(Some(deadline.into_std()));
+    }
+
+    pub(super) fn cleanup_deadline(&self, now: Instant) -> Instant {
+        let floor = now + Duration::from_secs(5);
+        let caller = self
+            .caller_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        caller.map_or(floor, |deadline| deadline.max(floor))
+    }
+
     pub(crate) async fn admit(&self) -> Option<OwnedMutexGuard<()>> {
         let guard = Arc::clone(&self.dispatch).lock_owned().await;
         (!self.is_retired()).then_some(guard)
@@ -248,6 +267,15 @@ pub(super) fn deadline(timeout: Duration) -> Result<tokio::time::Instant> {
         .map(tokio::time::Instant::from_std)
         .ok_or(Error::InvalidConfiguration {
             reason: "owned lifecycle deadline is not representable",
+        })
+}
+
+fn observation_limit(deadline: tokio::time::Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or(Error::Timeout {
+            operation: CONFIRM_EXIT,
         })
 }
 
@@ -289,6 +317,7 @@ impl ManagedInstance {
         context: &OperationContext,
         deadline: tokio::time::Instant,
     ) -> ManagedShutdownReport {
+        self.shutdown_admission.extend_cleanup(deadline);
         let generation = self.control_generation();
         let initial_limit =
             (deadline.duration_since(context.started) / 2).min(Duration::from_secs(10));
@@ -307,18 +336,11 @@ impl ManagedInstance {
         ) {
             Some(
                 context
-                    .wait(
-                        deadline,
-                        "confirm the original instance has stopped",
-                        async {
-                            context.phase(OperationPhase::Verifying);
-                            self.observe_control_exit(
-                                &generation,
-                                deadline.saturating_duration_since(tokio::time::Instant::now()),
-                            )
+                    .wait(deadline, CONFIRM_EXIT, async {
+                        context.phase(OperationPhase::Verifying);
+                        self.observe_control_exit(&generation, observation_limit(deadline)?)
                             .await
-                        },
-                    )
+                    })
                     .await,
             )
         } else {
@@ -347,6 +369,7 @@ impl ManagedInstance {
     /// undo an already delivered termination request.
     pub async fn force_stop(&mut self, timeout: Duration) -> Result<ManagedExit> {
         let deadline = deadline(timeout)?;
+        self.shutdown_admission.extend_cleanup(deadline);
         let forced = async {
             if self.exit_snapshot().is_none() {
                 // A closed control channel can mean that normal exit won
@@ -366,6 +389,34 @@ impl ManagedInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn elapsed_observation_is_a_timeout_but_zero_input_is_invalid() {
+        assert!(matches!(
+            observation_limit(tokio::time::Instant::now()),
+            Err(Error::Timeout { .. })
+        ));
+        assert!(matches!(
+            deadline(Duration::ZERO),
+            Err(Error::InvalidConfiguration { .. })
+        ));
+    }
+
+    #[test]
+    fn cleanup_uses_the_longest_caller_deadline_with_a_five_second_floor() {
+        let admission = ShutdownAdmission::default();
+        let now = Instant::now();
+        let long = now + Duration::from_secs(24);
+        let short = now + Duration::from_secs(1);
+        admission.extend_cleanup(short.into());
+        assert_eq!(
+            admission.cleanup_deadline(now),
+            now + Duration::from_secs(5)
+        );
+        admission.extend_cleanup(long.into());
+        admission.extend_cleanup(short.into());
+        assert_eq!(admission.cleanup_deadline(now), long);
+    }
 
     #[tokio::test]
     async fn owned_shutdown_retirement_drains_admitted_work_and_refuses_new_work() {

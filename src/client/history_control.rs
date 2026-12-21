@@ -420,9 +420,16 @@ impl crate::files::FilesClient<'_> {
         let mut observations = Vec::new();
         let attempted = context
             .dispatch_write(self.0, &mut guard, WRITE, async {
-                let generation = self.0.system_status().await?.start_time.ok_or_else(|| {
-                    restore_precondition("the selected instance did not report its start time")
-                })?;
+                let generation =
+                    self.0
+                        .system_status()
+                        .await?
+                        .into_generation()
+                        .ok_or_else(|| {
+                            restore_precondition(
+                                "the selected instance did not report its start time",
+                            )
+                        })?;
                 let config = self.0.folders().get(folder).await?;
                 if config.paused {
                     return Err(Error::FolderPaused { id: folder.clone() });
@@ -791,7 +798,7 @@ impl crate::files::FilesClient<'_> {
         let mut unchanged = None;
         let attempted = context
             .dispatch_write(self.0, &mut guard, CHANGE, async {
-                let generation = self.0.system_status().await?.start_time.ok_or(
+                let generation = self.0.system_status().await?.into_generation().ok_or(
                     Error::InvalidConfiguration {
                         reason: "the selected engine did not report its start time",
                     },

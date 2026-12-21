@@ -61,10 +61,12 @@ impl crate::admin::AdminClient<'_> {
         let mut unchanged = None;
         let result = context
             .dispatch_write(self.0, &mut guard, CHANGE, async {
-                let generation =
-                    self.0.system_status().await?.start_time.ok_or_else(|| {
-                        invalid("the selected engine did not report its start time")
-                    })?;
+                let generation = self
+                    .0
+                    .system_status()
+                    .await?
+                    .into_generation()
+                    .ok_or_else(|| invalid("the selected engine did not report its start time"))?;
                 match change {
                     CoreLogChange::Record { .. } => {
                         let before = self.core_errors().await?;

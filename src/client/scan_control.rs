@@ -201,7 +201,7 @@ impl crate::sync::SyncClient<'_> {
                     .0
                     .system_status()
                     .await?
-                    .start_time
+                    .into_generation()
                     .ok_or(Error::ScanObservationLost)?;
                 let initial = self.0.scan_configurations(&scope).await?;
                 for (id, entry) in &initial {

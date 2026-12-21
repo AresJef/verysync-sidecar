@@ -1161,3 +1161,25 @@ async fn filtered_event_sources_keep_independent_ids_and_canonical_query_masks()
 
 #[path = "common/http_wire.rs"]
 pub mod http_wire;
+
+#[tokio::test]
+async fn blank_generations_cannot_be_minted_or_resumed() -> TestResult {
+    let server = Server::start().await?;
+    let client = server.client().await?;
+    for blank in ["", " \t "] {
+        *server.state.generation.lock().unwrap() = blank.into();
+        assert!(matches!(
+            client.subscribe_events(fast()?).await,
+            Err(Error::EventGenerationChanged)
+        ));
+        assert!(fast()?
+            .resume_from(EventCursor {
+                source: EventSource::Standard,
+                device_id: DeviceId::parse(ID)?,
+                engine_started_at: Some(blank.into()),
+                last_id: 1,
+            })
+            .is_err());
+    }
+    server.finish().await
+}

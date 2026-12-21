@@ -9,7 +9,6 @@ use crate::{
 use reqwest::Method;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
-use std::time::Duration;
 use tokio::time::Instant;
 const READ: &str = "verify the selected preferences";
 
@@ -126,6 +125,9 @@ impl crate::admin::AdminClient<'_> {
     /// If the fields already match, skip the PATCH. Keep the original reply,
     /// observed state and any live status separate. Requests never replay a
     /// preference edit, restart a service, probe a network or log in to LDAP.
+    /// GUI readback alone can retry once after 200 ms on a transient reload
+    /// failure within the operation deadline. Disable that default with
+    /// [OperationOptions::without_read_retry].
     pub async fn change_preferences(
         self,
         change: PreferenceChange<'_>,
@@ -164,7 +166,7 @@ impl crate::admin::AdminClient<'_> {
         let mut unchanged = None;
         let attempted = boxed_phase(|| {
             context.dispatch_write(self.0, &mut guard, WRITE, async {
-                let generation = self.0.system_status().await?.start_time.ok_or(
+                let generation = self.0.system_status().await?.into_generation().ok_or(
                     Error::InvalidConfiguration {
                         reason: "the selected instance did not report its start time",
                     },
@@ -217,14 +219,8 @@ impl crate::admin::AdminClient<'_> {
             if write.dispatched {
                 let verified = if matches!(section, Section::Gui) {
                     boxed_phase(async || {
-                        let enabled = context.read_retries_enabled(self.0.transient_read_retries);
-                        let first_deadline = if enabled {
-                            context
-                                .deadline
-                                .min(Instant::now() + Duration::from_secs(2))
-                        } else {
-                            context.deadline
-                        };
+                        let first_deadline =
+                            ReadRetryExecutor::gui_first_deadline(self.0, &context);
                         let (headers, first) = FirstRead::observe(context.wait(
                             first_deadline,
                             READ,
@@ -234,19 +230,14 @@ impl crate::admin::AdminClient<'_> {
                         match first {
                             Ok(value) => Ok(value),
                             Err(error) => {
-                                const BACKOFF: Duration = Duration::from_millis(200);
                                 if let Ok(retry) = ReadRetryExecutor::reserve_gui_read(
-                                    self.0,
-                                    enabled,
-                                    context.deadline,
-                                    BACKOFF,
-                                    headers,
-                                    &error,
+                                    self.0, &context, headers, &error,
                                 ) {
                                     context.phase(OperationPhase::WaitingToRetry);
                                     context
                                         .wait(context.deadline, READ, async {
-                                            tokio::time::sleep(BACKOFF).await;
+                                            tokio::time::sleep(ReadRetryExecutor::GUI_BACKOFF)
+                                                .await;
                                             context.phase(OperationPhase::Verifying);
                                             retry
                                                 .gui_preferences(&generation, &mut report.client)

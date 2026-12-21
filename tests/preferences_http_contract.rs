@@ -227,6 +227,7 @@ generation_status(),
 Reply::json(serde_json::json!({"enabled":true,"authMode":"static","user":"","password":"","apiKey":KEY,"metricsWithoutAuth":false,"theme":"default","debugging":false,"insecureAdminAccess":false,"insecureSkipHostcheck":false,"insecureAllowFrameLoading":false,"sendBasicAuthPrompt":false,"sessionCookieDurationS":0,"sessionCookiePath":"/"})),
 generation_status(),
 Reply::json(serde_json::json!({})),
+Reply::status(0),
 version(),
 identity()]; replies.extend(preference_observation(Reply::json(gui),0,true));replies})
     .await?;
@@ -669,5 +670,93 @@ async fn ldap_and_gui_mode_invalid_changes_are_rejected_before_any_write() -> Te
         Err(Error::InvalidConfiguration { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn blank_generation_stops_preference_writes() -> TestResult {
+    use verysync_sidecar::admin::{PreferenceChange, SystemPreferencesPatch};
+    for blank in ["", " \t "] {
+        let server = ScriptedServer::start(vec![
+            linux_version(),
+            identity(),
+            linux_version(),
+            identity(),
+            Reply::json(serde_json::json!({"myID":ID,"startTime":blank})),
+        ])
+        .await?;
+        let client = Client::connect(server.options()?).await?;
+        let report = client
+            .admin()
+            .change_preferences(
+                PreferenceChange::System(&SystemPreferencesPatch::default().proxy_enabled(true)),
+                verysync_sidecar::OperationOptions::new(Duration::from_secs(3)),
+            )
+            .await?;
+        assert!(matches!(
+            report.original,
+            Err(Error::InvalidConfiguration { .. })
+        ));
+        assert!(!report.write.dispatched);
+        assert!(server
+            .finish()
+            .await?
+            .iter()
+            .all(|request| request.starts_with("GET ")));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_gui_readback_retries_and_stops_after_one_disconnect_retry() -> TestResult {
+    use verysync_sidecar::admin::{GuiPreferencesPatch, PreferenceChange, SystemPreferencesPatch};
+    for gui in [false, true] {
+        let current = if gui {
+            serde_json::json!({"enabled":true,"authMode":"static","user":"","password":"","apiKey":KEY,"metricsWithoutAuth":false,"theme":"default","debugging":false,"insecureAdminAccess":false,"insecureSkipHostcheck":false,"insecureAllowFrameLoading":false,"sendBasicAuthPrompt":false,"sessionCookieDurationS":0,"sessionCookiePath":"/"})
+        } else {
+            serde_json::json!({"auditEnabled":false,"auditFile":"","thumnailEnabled":false,"thumnailCacheDir":"","userProxyEnabled":false,"userProxyAddress":"before.invalid:1080"})
+        };
+        let mut replies = vec![
+            linux_version(),
+            identity(),
+            linux_version(),
+            identity(),
+            generation_status(),
+            Reply::json(current),
+            generation_status(),
+            Reply::status(200),
+            Reply::status(0),
+        ];
+        if gui {
+            replies.push(Reply::status(0));
+        }
+        let server = ScriptedServer::start(replies).await?;
+        let client = Client::connect(server.options()?).await?;
+        let gui_patch = GuiPreferencesPatch::default().theme("changed");
+        let system_patch = SystemPreferencesPatch::default().proxy_enabled(true);
+        let change = if gui {
+            PreferenceChange::Gui(&gui_patch)
+        } else {
+            PreferenceChange::System(&system_patch)
+        };
+        let report = client
+            .admin()
+            .change_preferences(
+                change,
+                verysync_sidecar::OperationOptions::new(Duration::from_secs(3)),
+            )
+            .await?;
+        assert!(matches!(report.original, Ok(Some(_))));
+        assert!(matches!(
+            report.observation_error,
+            Some(Error::Transport { .. })
+        ));
+        let requests = server.finish().await?;
+        assert_eq!(requests.len(), 9 + usize::from(gui));
+        assert_eq!(
+            requests.iter().filter(|r| r.starts_with("PATCH ")).count(),
+            1
+        );
+    }
     Ok(())
 }
