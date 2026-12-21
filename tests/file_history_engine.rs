@@ -28,6 +28,120 @@ use verysync_sidecar::{
     OperationOptions, TargetPath,
 };
 
+#[derive(Default)]
+struct HistoryFixture {
+    first: HistoryOwner,
+    second: HistoryOwner,
+    peer: Option<archive_storage_service::Service>,
+}
+
+#[derive(Default)]
+struct HistoryOwner {
+    state: Option<std::path::PathBuf>,
+    instance: Option<ManagedInstance>,
+}
+
+impl HistoryOwner {
+    async fn start(
+        &mut self,
+        settings: verysync_sidecar::ManagedOptions,
+    ) -> TestResult<&mut ManagedInstance> {
+        self.state = Some(settings.state_directory().to_owned());
+        Ok(self
+            .instance
+            .insert(ManagedInstance::start(settings).await?))
+    }
+
+    async fn cleanup(self, errors: &mut Vec<String>) {
+        if let Some(mut instance) = self.instance {
+            match instance.force_stop(Duration::from_secs(20)).await {
+                Ok(exit) if exit.tree_stopped && exit.state_released => return,
+                Ok(_) => errors.push("owned tree or state release unconfirmed".into()),
+                Err(error) => errors.push(format!("owned termination failed: {error}")),
+            }
+        }
+        // Startup can return an error while its private owner still holds the lease.
+        if let Some(state) = self.state {
+            if let Err(error) = wait_for_release(&state).await {
+                errors.push(format!("state lease release failed: {error}"));
+            }
+        }
+    }
+}
+
+async fn wait_for_release(state: &Path) -> TestResult {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !release_observed(state)? {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("private state is still in use".into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+fn release_observed(state: &Path) -> std::io::Result<bool> {
+    use std::fs::{OpenOptions, TryLockError};
+    use std::io::ErrorKind;
+    let lease = state.join(".verysync-sidecar-lease");
+    match OpenOptions::new().read(true).write(true).open(lease) {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => file.unlock()?,
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(error)) => return Err(error),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // The owner closes its diagnostic handle just after the lease. On Windows
+    // that handle denies deletion until it closes, even after the lease unlocks.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        let capture = state.join(".verysync-sidecar-core.log");
+        match OpenOptions::new().read(true).share_mode(0).open(capture) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+                return Ok(false)
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+impl HistoryFixture {
+    async fn finish(self, root: tempfile::TempDir, result: TestResult) -> TestResult {
+        let Err(original) = result else {
+            drop(self);
+            return Ok(root.close()?);
+        };
+        let mut errors = Vec::new();
+        self.second.cleanup(&mut errors).await;
+        self.first.cleanup(&mut errors).await;
+        if let Some(mut peer) = self.peer {
+            if let Err(error) = peer.stop() {
+                errors.push(format!("peer stop failed: {error}"));
+            }
+        }
+        if errors.is_empty() {
+            if let Err(error) = root.close() {
+                errors.push(format!("fixture removal failed: {error}"));
+            }
+        } else {
+            // Never remove state that could still have a writer.
+            drop(root.keep());
+            errors.push("fixture preserved because cleanup was not confirmed".into());
+        }
+        if errors.is_empty() {
+            return Err(original);
+        }
+        Err(format!("{original}; cleanup error: {}", errors.join("; ")).into())
+    }
+}
+
 #[tokio::test]
 async fn public_remote_sftp_archive_location_retains_and_restores_versions() -> TestResult {
     remote_archive_case(verysync_sidecar::sync::StorageProtocol::Sftp, false).await
@@ -119,16 +233,35 @@ async fn remote_archive_case(
     protocol: verysync_sidecar::sync::StorageProtocol,
     key_auth: bool,
 ) -> TestResult {
-    use verysync_sidecar::files::VersionArchiveLocation;
     let root_dir = tempfile::Builder::new().prefix("varc-").tempdir()?;
     let root = root_dir.path();
-    let mut peer = if key_auth {
-        archive_storage_service::Service::start_key_only_sftp(&root.join("peer"))?
-    } else if protocol == verysync_sidecar::sync::StorageProtocol::Ftp {
-        archive_storage_service::Service::start_observed_ftp(&root.join("peer"))?
-    } else {
-        archive_storage_service::Service::start(protocol, &root.join("peer"), Duration::ZERO)?
-    };
+    let mut fixture = HistoryFixture::default();
+    let result = async {
+        let peer = fixture.peer.insert(if key_auth {
+            archive_storage_service::Service::start_key_only_sftp(&root.join("peer"))?
+        } else if protocol == verysync_sidecar::sync::StorageProtocol::Ftp {
+            archive_storage_service::Service::start_observed_ftp(&root.join("peer"))?
+        } else {
+            archive_storage_service::Service::start(protocol, &root.join("peer"), Duration::ZERO)?
+        });
+        let a = fixture.first.start(options(&root.join("a"))?).await?;
+        let b = fixture.second.start(options(&root.join("b"))?).await?;
+        remote_versions(a, b, peer, protocol, key_auth, root).await
+    }
+    .await;
+    fixture.finish(root_dir, result).await
+}
+
+async fn remote_versions(
+    a: &mut ManagedInstance,
+    b: &mut ManagedInstance,
+    peer: &mut archive_storage_service::Service,
+    protocol: verysync_sidecar::sync::StorageProtocol,
+    key_auth: bool,
+    root: &Path,
+) -> TestResult {
+    use verysync_sidecar::files::VersionArchiveLocation;
+
     let archive = peer.share.join("archive");
     let key_file = root.join("peer").join("key 路径 %.pem");
     let mut key_bytes = None;
@@ -161,8 +294,7 @@ async fn remote_archive_case(
             .append_pair("sftpChannels", "2")
             .append_pair("connectTimeout", "6");
     }
-    let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
-    let mut b = ManagedInstance::start(options(&root.join("b"))?).await?;
+
     let source = root.join("source");
     let receive = root.join("receive");
     std::fs::create_dir(&source)?;
@@ -174,7 +306,7 @@ async fn remote_archive_case(
     let old = b"retained original archive bytes";
     let new = b"new remote content with a different length";
     std::fs::write(source.join(name), old)?;
-    let (af, bf) = register(&a, &b, &source, &receive).await?;
+    let (af, bf) = register(a, b, &source, &receive).await?;
     b.client()
         .files()
         .set_folder_versioning(
@@ -221,7 +353,7 @@ async fn remote_archive_case(
             ),
             "wrong key requires an actual native response, not a timeout"
         );
-        let (accepted, rejected, sessions) = sftp_peer_auth(&peer)?;
+        let (accepted, rejected, sessions) = sftp_peer_auth(peer)?;
         assert_eq!(accepted, 0);
         assert!(sessions.is_empty());
         assert!(
@@ -272,7 +404,7 @@ async fn remote_archive_case(
             .await?
             .0
             .is_empty());
-        let (_, _, one_connection) = sftp_peer_auth(&peer)?;
+        let (_, _, one_connection) = sftp_peer_auth(peer)?;
         assert_eq!(
             one_connection.len(),
             1,
@@ -303,7 +435,7 @@ async fn remote_archive_case(
             .await?
             .0
             .is_empty());
-        let (_, _, two_connections) = sftp_peer_auth(&peer)?;
+        let (_, _, two_connections) = sftp_peer_auth(peer)?;
         assert_eq!(
             two_connections.difference(&one_connection).count(),
             2,
@@ -327,8 +459,8 @@ async fn remote_archive_case(
     a.client().folders().request_scan(&af.id).await?;
     with_peers(
         "initial_sync",
-        &a,
-        &b,
+        a,
+        b,
         &af.id,
         &bf.id,
         data(&receive.join(name), old),
@@ -340,8 +472,8 @@ async fn remote_archive_case(
     // The refusal check requires both exact artifacts and their observed scope.
     let refusal_profile = if protocol == verysync_sidecar::sync::StorageProtocol::Ftp {
         match (
-            ftp_archive_scope::observed_refusal_profile(&a),
-            ftp_archive_scope::observed_refusal_profile(&b),
+            ftp_archive_scope::observed_refusal_profile(a),
+            ftp_archive_scope::observed_refusal_profile(b),
         ) {
             (Some(first), Some(second)) if first == second => Some(first),
             _ => None,
@@ -350,7 +482,7 @@ async fn remote_archive_case(
         None
     };
     if let Some(profile) = refusal_profile {
-        let refusal = with_peers("ftp_refusal", &a, &b, &af.id, &bf.id, async {
+        let refusal = with_peers("ftp_refusal", a, b, &af.id, &bf.id, async {
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let errors = b
@@ -375,7 +507,7 @@ async fn remote_archive_case(
         })
         .await;
         if let Err(error) = refusal {
-            match ftp_peer_events(&peer) {
+            match ftp_peer_events(peer) {
                 Ok((authenticated, commands)) => eprintln!(
                     "FTP authenticated={authenticated} command_count={}",
                     commands.len()
@@ -399,13 +531,13 @@ async fn remote_archive_case(
             std::fs::read(source.join(name))? == new,
             "file contents mismatch"
         );
-        let exit = crate::lifecycle::shutdown(&mut a).await?;
+        let exit = crate::lifecycle::shutdown(a).await?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
-        let exit = crate::lifecycle::shutdown(&mut b).await?;
+        let exit = crate::lifecycle::shutdown(b).await?;
         assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
         peer.stop()?;
         assert_eq!(std::fs::read_dir(&archive)?.count(), 0);
-        let (authenticated, commands) = ftp_peer_events(&peer)?;
+        let (authenticated, commands) = ftp_peer_events(peer)?;
         assert!(
             authenticated,
             "owned FTP peer did not record accepted authentication"
@@ -415,10 +547,6 @@ async fn remote_archive_case(
             .any(|command| command == "STOR" || command == "APPE"));
         assert!(commands.iter().any(|command| command == "USER"));
         assert!(commands.iter().any(|command| command == "PASS"));
-        drop(b);
-        drop(a);
-        drop(peer);
-        root_dir.close()?;
         println!(
             "public native FTP archive refusal evidence: {}",
             serde_json::json!({
@@ -442,8 +570,8 @@ async fn remote_archive_case(
     }
     if let Err(error) = with_peers(
         "archive_update",
-        &a,
-        &b,
+        a,
+        b,
         &af.id,
         &bf.id,
         data(&receive.join(name), new),
@@ -466,7 +594,7 @@ async fn remote_archive_case(
             "remote_archive_entries":std::fs::read_dir(&archive).ok().map(|v|v.count()),
             "original_data_deadline_retained":true,
             "ftp_authentication_observed":if protocol == verysync_sidecar::sync::StorageProtocol::Ftp {
-                ftp_peer_events(&peer).ok().map(|value| value.0)
+                ftp_peer_events(peer).ok().map(|value| value.0)
             } else { None }})
         );
         return Err(error);
@@ -487,9 +615,9 @@ async fn remote_archive_case(
         .version_time
         .clone();
     eprintln!("private remote archive stage: real bytes archived and listed");
-    let exit = crate::lifecycle::shutdown(&mut a).await?;
+    let exit = crate::lifecycle::shutdown(a).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
-    past_archive_generation(&b, &stamp).await?;
+    past_archive_generation(b, &stamp).await?;
     let report = b
         .client()
         .files()
@@ -508,12 +636,12 @@ async fn remote_archive_case(
         "file contents mismatch"
     );
     if key_auth {
-        let (accepted, rejected, _) = sftp_peer_auth(&peer)?;
+        let (accepted, rejected, _) = sftp_peer_auth(peer)?;
         assert!(accepted > 0 && rejected > 0);
     }
-    let exit = crate::lifecycle::shutdown(&mut b).await?;
+    let exit = crate::lifecycle::shutdown(b).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
-    crate::lifecycle::restart(&mut b).await?;
+    crate::lifecycle::restart(b).await?;
     private_match::require(
         b.client()
             .files()
@@ -544,17 +672,13 @@ async fn remote_archive_case(
         .map(|x| x.and_then(|v| std::fs::read(v.path()).map(|bytes| (v.file_name(), bytes))))
         .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
     assert!(retained == unchanged, "retained archive mismatch");
-    let exit = crate::lifecycle::shutdown(&mut b).await?;
+    let exit = crate::lifecycle::shutdown(b).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     if let Some(bytes) = key_bytes {
         private_match::require(std::fs::read(&key_file)? == bytes, "SFTP key mismatch")?;
     }
     peer.stop()?;
-    let filesystem_type = peer.endpoint.filesystem_type().to_owned();
-    drop(b);
-    drop(a);
-    drop(peer);
-    root_dir.close()?;
+    let filesystem_type = peer.endpoint.filesystem_type();
     println!(
         "public remote version archive evidence: {}",
         serde_json::json!({
@@ -637,10 +761,21 @@ async fn past_archive_generation(core: &ManagedInstance, stamp: &str) -> TestRes
 #[tokio::test]
 async fn public_same_second_restore_refusal_preserves_selected_old_archive_and_current_bytes(
 ) -> TestResult {
-    use sha2::{Digest, Sha256};
-    use verysync_sidecar::{files::DirectoryVersionOrder, files::VersionedDirectory, Error};
     let root_dir = tempfile::Builder::new().prefix("vguard-").tempdir()?;
     let root = root_dir.path();
+    let mut fixture = HistoryFixture::default();
+    let result = async {
+        let core = fixture.first.start(options(&root.join("c"))?).await?;
+        same_second_restore(root, core).await
+    }
+    .await;
+    fixture.finish(root_dir, result).await
+}
+
+async fn same_second_restore(root: &Path, core: &mut ManagedInstance) -> TestResult {
+    use sha2::{Digest, Sha256};
+    use verysync_sidecar::{files::DirectoryVersionOrder, files::VersionedDirectory, Error};
+
     let data_dir = root.join("data");
     std::fs::create_dir(&data_dir)?;
     let old = b"selected old archive bytes";
@@ -649,7 +784,7 @@ async fn public_same_second_restore_refusal_preserves_selected_old_archive_and_c
     for name in ["same.txt", "older.txt"] {
         std::fs::write(data_dir.join(name), new)?;
     }
-    let mut core = ManagedInstance::start(options(&root.join("c"))?).await?;
+
     let share = core.client().folders().generate_share().await?;
     let key = core
         .client()
@@ -722,7 +857,7 @@ async fn public_same_second_restore_refusal_preserves_selected_old_archive_and_c
         );
         Ok((stamp, tag))
     }
-    let (stamp, tag) = fresh_tag(&core).await?;
+    let (stamp, tag) = fresh_tag(core).await?;
     let archive = data_dir.join(".verysync").join("Archive");
     std::fs::create_dir_all(&archive)?;
     let same_archive = archive.join(format!("same~{tag}.txt"));
@@ -756,7 +891,7 @@ async fn public_same_second_restore_refusal_preserves_selected_old_archive_and_c
     assert!(
         std::fs::read(&same_archive)? == old && std::fs::read(data_dir.join("same.txt"))? == new
     );
-    let (stamp, tag) = fresh_tag(&core).await?;
+    let (stamp, tag) = fresh_tag(core).await?;
     let directory_archive = archive.join(format!("same~{tag}.txt"));
     std::fs::rename(&same_archive, &directory_archive)?;
     let same_archive = directory_archive;
@@ -836,14 +971,12 @@ async fn public_same_second_restore_refusal_preserves_selected_old_archive_and_c
         std::fs::read(&same_archive)? == old,
         "file contents mismatch"
     );
-    let exit = crate::lifecycle::shutdown(&mut core).await?;
+    let exit = crate::lifecycle::shutdown(core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     eprintln!(
         "public archive collision guard evidence: {}",
         serde_json::json!({"actual_same_native_second":true,"actual_file_restore_refused":true,"actual_directory_restore_refused":true,"actual_old_archive_bytes_and_sha_preserved":true,"actual_current_bytes_and_sha_preserved":true,"actual_explicit_older_restore_works":true,"actual_unselected_archive_preserved":true,"actual_normal_owned_tree_exit":true})
     );
-    drop(core);
-    root_dir.close()?;
     Ok(())
 }
 async fn listener(core: &ManagedInstance) -> TestResult<String> {
@@ -992,8 +1125,26 @@ async fn register(
 async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() -> TestResult {
     let root_dir = tempfile::Builder::new().prefix("vfh-").tempdir()?;
     let root = root_dir.path();
-    let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
-    let mut b = ManagedInstance::start(options(&root.join("b"))?).await?;
+    let mut fixture = HistoryFixture::default();
+    let result = async {
+        let a = fixture.first.start(options(&root.join("a"))?).await?;
+        let b = fixture.second.start(options(&root.join("b"))?).await?;
+        version_policy(root, a, b).await
+    }
+    .await;
+    fixture.finish(root_dir, result).await?;
+    println!(
+        "public version history evidence: {}",
+        serde_json::json!({"actual_remote_disk_change_events":4,"actual_default_disabled":true,"whole_version_inventory_empty_and_actual_two_archives":true,"whole_inventory_retains_exact_browse_records":true,"paused_versioner_error_not_empty":true,"actual_simple_configuration":true,"actual_archive_location_preserved":true,"actual_remote_old_to_new_update":true,"actual_keep_two_after_three_remote_updates":true,"actual_file_prefix_observes_empty_descendants":true,"actual_nonempty_versions_and_original_size":true,"actual_source_stopped_before_restore":true,"actual_exact_old_bytes_restored":true,"typed_restore_verified_bytes":true,"already_matching_zero_write":true,"actual_restored_sha256":true,"actual_stopped_source_new_bytes_preserved":true,"actual_disable_preserves_archives":true,"actual_normal_both_owned_tree_exits":true})
+    );
+    Ok(())
+}
+
+async fn version_policy(
+    root: &Path,
+    a: &mut ManagedInstance,
+    b: &mut ManagedInstance,
+) -> TestResult {
     let source = root.join("source");
     let receive = root.join("receive");
     std::fs::create_dir(&source)?;
@@ -1002,7 +1153,7 @@ async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() 
     let middle = b"third retained archived version bytes";
     let new = b"second distinct synthetic replacement version bytes";
     std::fs::write(source.join("version-sample.bin"), initial_bytes)?;
-    let (af, bf) = register(&a, &b, &source, &receive).await?;
+    let (af, bf) = register(a, b, &source, &receive).await?;
     assert!(matches!(
         b.client().files().folder_version_inventory(&bf.id).await,
         Err(verysync_sidecar::Error::Http { response }) if response.status()==500
@@ -1194,7 +1345,7 @@ async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() 
         std::fs::read(source.join("version-sample.bin"))? == new,
         "file contents mismatch"
     );
-    let exit = crate::lifecycle::shutdown(&mut a).await?;
+    let exit = crate::lifecycle::shutdown(a).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let restore = [FileVersionRestore::new(
         TargetPath::local("version-sample.bin"),
@@ -1297,15 +1448,8 @@ async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() 
         .await?
         .0
         .is_empty());
-    let exit = crate::lifecycle::shutdown(&mut b).await?;
+    let exit = crate::lifecycle::shutdown(b).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
-    drop(b);
-    drop(a);
-    root_dir.close()?;
-    println!(
-        "public version history evidence: {}",
-        serde_json::json!({"actual_remote_disk_change_events":4,"actual_default_disabled":true,"whole_version_inventory_empty_and_actual_two_archives":true,"whole_inventory_retains_exact_browse_records":true,"paused_versioner_error_not_empty":true,"actual_simple_configuration":true,"actual_archive_location_preserved":true,"actual_remote_old_to_new_update":true,"actual_keep_two_after_three_remote_updates":true,"actual_file_prefix_observes_empty_descendants":true,"actual_nonempty_versions_and_original_size":true,"actual_source_stopped_before_restore":true,"actual_exact_old_bytes_restored":true,"typed_restore_verified_bytes":true,"already_matching_zero_write":true,"actual_restored_sha256":true,"actual_stopped_source_new_bytes_preserved":true,"actual_disable_preserves_archives":true,"actual_normal_both_owned_tree_exits":true})
-    );
     Ok(())
 }
 
@@ -1313,8 +1457,30 @@ async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() 
 async fn public_trashcan_restores_the_last_remotely_deleted_file() -> TestResult {
     let root_dir = tempfile::Builder::new().prefix("vfht-").tempdir()?;
     let root = root_dir.path();
-    let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
-    let mut b = ManagedInstance::start(options(&root.join("b"))?).await?;
+    let mut fixture = HistoryFixture::default();
+    let result = async {
+        let a = fixture.first.start(options(&root.join("a"))?).await?;
+        let b = fixture.second.start(options(&root.join("b"))?).await?;
+        trashcan_restore(root, a, b).await
+    }
+    .await;
+    fixture.finish(root_dir, result).await?;
+    println!(
+        "public trashcan version evidence: {}",
+        serde_json::json!({
+        "actual_trashcan_policy":true,"actual_remote_overwrite_archive":true,"actual_remote_file_delete":true,
+        "actual_latest_deleted_bytes_retained":true,"actual_single_recycle_version":true,
+        "actual_deleted_file_restored":true,"actual_restored_sha256":true,"actual_stopped_source_stays_deleted":true,
+        "actual_unicode_literal_percent_path":true,"actual_both_normal_owned_tree_exits":true})
+    );
+    Ok(())
+}
+
+async fn trashcan_restore(
+    root: &Path,
+    a: &mut ManagedInstance,
+    b: &mut ManagedInstance,
+) -> TestResult {
     let source = root.join("source");
     let receive = root.join("receive");
     std::fs::create_dir(&source)?;
@@ -1322,7 +1488,7 @@ async fn public_trashcan_restores_the_last_remotely_deleted_file() -> TestResult
     let old = b"old before actual remote replacement";
     let new = b"last synthetic bytes before deletion";
     std::fs::write(source.join(relative), old)?;
-    let (af, bf) = register(&a, &b, &source, &receive).await?;
+    let (af, bf) = register(a, b, &source, &receive).await?;
     let update = b
         .client()
         .files()
@@ -1371,9 +1537,9 @@ async fn public_trashcan_restores_the_last_remotely_deleted_file() -> TestResult
     let history = b.client().files().folder_versions(&bf.id, None).await?;
     assert_eq!(history.0[key].len(), 1);
     assert_eq!(history.0[key][0].size, new.len() as u64);
-    let exit = crate::lifecycle::shutdown(&mut a).await?;
+    let exit = crate::lifecycle::shutdown(a).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
-    past_archive_generation(&b, &history.0[key][0].version_time).await?;
+    past_archive_generation(b, &history.0[key][0].version_time).await?;
     let report = b
         .client()
         .files()
@@ -1393,28 +1559,32 @@ async fn public_trashcan_restores_the_last_remotely_deleted_file() -> TestResult
         Sha256::digest(new)
     );
     assert!(!source.join(relative).exists());
-    let exit = crate::lifecycle::shutdown(&mut b).await?;
+    let exit = crate::lifecycle::shutdown(b).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
-    drop(b);
-    drop(a);
-    root_dir.close()?;
-    println!(
-        "public trashcan version evidence: {}",
-        serde_json::json!({
-        "actual_trashcan_policy":true,"actual_remote_overwrite_archive":true,"actual_remote_file_delete":true,
-        "actual_latest_deleted_bytes_retained":true,"actual_single_recycle_version":true,
-        "actual_deleted_file_restored":true,"actual_restored_sha256":true,"actual_stopped_source_stays_deleted":true,
-        "actual_unicode_literal_percent_path":true,"actual_both_normal_owned_tree_exits":true})
-    );
     Ok(())
 }
 
 #[tokio::test]
 async fn public_free_audit_settings_report_unretained_enable_and_empty_pages() -> TestResult {
-    use verysync_sidecar::files::AuditHistorySettings;
     let root_dir = tempfile::Builder::new().prefix("vfha-").tempdir()?;
     let root = root_dir.path();
-    let mut core = ManagedInstance::start(options(&root.join("c"))?).await?;
+    let mut fixture = HistoryFixture::default();
+    let result = async {
+        let core = fixture.first.start(options(&root.join("c"))?).await?;
+        free_audit(core).await
+    }
+    .await;
+    fixture.finish(root_dir, result).await?;
+    println!(
+        "public free audit history evidence: {}",
+        serde_json::json!({"actual_default_recording_disabled":true,"actual_enable_not_retained_in_readback":true,"actual_two_explicit_empty_pages":true,"actual_empty_reset_acknowledgement":true,"actual_empty_total_after_reset":true,"actual_normal_owned_tree_exit":true,"scope":"free-instance settings/readback/empty response only; no licensed recording or nonempty history removal claim"})
+    );
+    Ok(())
+}
+
+async fn free_audit(core: &mut ManagedInstance) -> TestResult {
+    use verysync_sidecar::files::AuditHistorySettings;
+
     let initial = core.client().files().audit_history_settings().await?;
     assert!(!initial.enabled);
     let update = core
@@ -1438,24 +1608,37 @@ async fn public_free_audit_settings_report_unretained_enable_and_empty_pages() -
         core.client().files().reset_audit_history().await,
     )?;
     assert_eq!(core.client().files().audit_history(1, 10).await?.total, 0);
-    let exit = crate::lifecycle::shutdown(&mut core).await?;
+    let exit = crate::lifecycle::shutdown(core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
-    drop(core);
-    root_dir.close()?;
-    println!(
-        "public free audit history evidence: {}",
-        serde_json::json!({"actual_default_recording_disabled":true,"actual_enable_not_retained_in_readback":true,"actual_two_explicit_empty_pages":true,"actual_empty_reset_acknowledgement":true,"actual_empty_total_after_reset":true,"actual_normal_owned_tree_exit":true,"scope":"free-instance settings/readback/empty response only; no licensed recording or nonempty history removal claim"})
-    );
     Ok(())
 }
 
 #[tokio::test]
 async fn public_directory_restore_selects_nested_and_explicit_root_versions() -> TestResult {
-    use verysync_sidecar::{files::DirectoryVersionOrder, files::VersionedDirectory};
     let root_dir = tempfile::Builder::new().prefix("vfhd-").tempdir()?;
     let root = root_dir.path();
-    let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
-    let mut b = ManagedInstance::start(options(&root.join("b"))?).await?;
+    let mut fixture = HistoryFixture::default();
+    let result = async {
+        let a = fixture.first.start(options(&root.join("a"))?).await?;
+        let b = fixture.second.start(options(&root.join("b"))?).await?;
+        directory_restore(root, a, b).await
+    }
+    .await;
+    fixture.finish(root_dir, result).await?;
+    println!(
+        "public directory version restore evidence: {}",
+        serde_json::json!({"actual_three_remote_archived_paths":true,"actual_nested_oldest_restore":true,"typed_restore_verified_whole_inventory":true,"incomplete_inventory_zero_write":true,"actual_deeper_descendant_restored":true,"actual_unselected_root_file_unchanged":true,"actual_nested_newest_restore":true,"actual_explicit_dot_root_oldest_restore":true,"actual_all_restored_sha256":true,"actual_stopped_source_new_bytes_unchanged":true,"actual_unicode_percent_nested_path":true,"actual_both_owned_normal_tree_exits":true})
+    );
+    Ok(())
+}
+
+async fn directory_restore(
+    root: &Path,
+    a: &mut ManagedInstance,
+    b: &mut ManagedInstance,
+) -> TestResult {
+    use verysync_sidecar::{files::DirectoryVersionOrder, files::VersionedDirectory};
+
     let source = root.join("source");
     let receive = root.join("receive");
     let relative = [
@@ -1469,7 +1652,7 @@ async fn public_directory_restore_selects_nested_and_explicit_root_versions() ->
         std::fs::create_dir_all(source.join(p).parent().ok_or("synthetic file parent")?)?;
         std::fs::write(source.join(p), old)?;
     }
-    let (af, bf) = register(&a, &b, &source, &receive).await?;
+    let (af, bf) = register(a, b, &source, &receive).await?;
     assert!(
         b.client()
             .files()
@@ -1521,7 +1704,7 @@ async fn public_directory_restore_selects_nested_and_explicit_root_versions() ->
         .0
         .values()
         .any(|versions| !versions.is_empty()));
-    let exit = crate::lifecycle::shutdown(&mut a).await?;
+    let exit = crate::lifecycle::shutdown(a).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     // Native archive names have one-second precision. Restoring a selected
     // archive while archiving the current file in that same second can replace
@@ -1635,25 +1818,32 @@ async fn public_directory_restore_selects_nested_and_explicit_root_versions() ->
             "file contents mismatch"
         );
     }
-    let exit = crate::lifecycle::shutdown(&mut b).await?;
+    let exit = crate::lifecycle::shutdown(b).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
-    drop(b);
-    drop(a);
-    root_dir.close()?;
-    println!(
-        "public directory version restore evidence: {}",
-        serde_json::json!({"actual_three_remote_archived_paths":true,"actual_nested_oldest_restore":true,"typed_restore_verified_whole_inventory":true,"incomplete_inventory_zero_write":true,"actual_deeper_descendant_restored":true,"actual_unselected_root_file_unchanged":true,"actual_nested_newest_restore":true,"actual_explicit_dot_root_oldest_restore":true,"actual_all_restored_sha256":true,"actual_stopped_source_new_bytes_unchanged":true,"actual_unicode_percent_nested_path":true,"actual_both_owned_normal_tree_exits":true})
-    );
     Ok(())
 }
 
 #[tokio::test]
 async fn public_staggered_external_and_archive_locations_preserve_actual_versions() -> TestResult {
-    use verysync_sidecar::{files::ExternalVersioningCommand, files::VersionArchiveLocation};
     let root_dir = tempfile::Builder::new().prefix("vhu-").tempdir()?;
     let root = root_dir.path();
-    let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
-    let mut b = ManagedInstance::start(options(&root.join("b"))?).await?;
+    let mut fixture = HistoryFixture::default();
+    let result = async {
+        let a = fixture.first.start(options(&root.join("a"))?).await?;
+        let b = fixture.second.start(options(&root.join("b"))?).await?;
+        staggered_external(root, a, b).await
+    }
+    .await;
+    fixture.finish(root_dir, result).await
+}
+
+async fn staggered_external(
+    root: &Path,
+    a: &mut ManagedInstance,
+    b: &mut ManagedInstance,
+) -> TestResult {
+    use verysync_sidecar::{files::ExternalVersioningCommand, files::VersionArchiveLocation};
+
     let source = root.join("source");
     let receive = root.join("receive");
     let archive = root.join("explicit archive");
@@ -1664,7 +1854,7 @@ async fn public_staggered_external_and_archive_locations_preserve_actual_version
     let new = b"new version with distinct length";
     let last = b"final external version data";
     std::fs::write(source.join(name), old)?;
-    let (af, bf) = register(&a, &b, &source, &receive).await?;
+    let (af, bf) = register(a, b, &source, &receive).await?;
     let location = VersionArchiveLocation::BasicDirectory(TargetPath::local(&archive));
     let changed = b
         .client()
@@ -1904,7 +2094,7 @@ shutil.move(str(source),str(destination/'kept.bin'))
     assert!(files
         .iter()
         .any(|p| std::fs::read(p).ok().as_deref() == Some(old.as_slice())));
-    for core in [&mut b, &mut a] {
+    for core in [b, a] {
         let exit = crate::lifecycle::shutdown(core).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
@@ -1916,9 +2106,6 @@ shutil.move(str(source),str(destination/'kept.bin'))
         "public extended versioner evidence: {}",
         serde_json::json!({"actual_staggered_native_policy_and_zero_age":true,"actual_explicit_basic_archive_location":true,"actual_old_bytes_in_selected_archive":true,"actual_default_archive_initially_empty":true,"actual_native_browse_from_selected_location":true,"actual_external_command_native_readback":true,"actual_external_callback_folder_and_file_arguments":true,"actual_external_callback_archives_old_bytes":true,"actual_explicit_default_location_restored":true,"actual_default_location_archives_next_remote_change":true,"actual_positive_native_age_cleanup_removes_observed_archive":true,"actual_previous_location_archive_not_migrated_or_cleaned":true,"actual_external_archived_bytes_retained":true,"actual_current_source_and_receiver_bytes_retained":true,"actual_private_command_and_location_debug":true,"actual_both_normal_owned_tree_exits":true,"actual_failed_external_callback_invoked":true,"actual_native_pull_error_after_callback_exit_seven":true,"actual_failed_callback_preserves_existing_receiver_bytes":true,"actual_failed_callback_preserves_new_source_bytes":true,"actual_failed_callback_preserves_both_previous_archives":true})
     );
-    drop(b);
-    drop(a);
-    root_dir.close()?;
     Ok(())
 }
 

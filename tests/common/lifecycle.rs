@@ -42,7 +42,7 @@ pub fn confirmed_exit_stage(
             Some(Err(_)) => "error",
             Some(Ok(observation)) => match observation.outcome {
                 ManagedExitObservationOutcome::Exited(_) => "exited",
-                ManagedExitObservationOutcome::TimedOut => "running",
+                ManagedExitObservationOutcome::TimedOut => "timed_out",
                 _ => "error",
             },
         };
