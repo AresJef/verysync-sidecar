@@ -94,10 +94,10 @@ jobs:
                 grep -Fx "test $test_name ... ok" "$log"
                 grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
               }
-              run_consumer_test control_preview_contract \
-                package_consumer_requires_approval_before_one_scoped_write
+              run_consumer_test control_contract \
+                control_preview_contract::package_consumer_requires_approval_before_one_scoped_write
               for expected in 'approval=false, modifying_requests=0' 'approval=true, modifying_requests=1'; do
-                grep -F "p4 package consumer: $expected, redacted_output=true" "$proof/control_preview_contract.log"
+                grep -F "p4 package consumer: $expected, redacted_output=true" "$proof/control_contract.log"
               done
               run_consumer_test control_reliability_engine \
                 package_consumer_distinguishes_acknowledgement_loss_and_later_changes --features engine-tests

@@ -3,13 +3,14 @@ use crate::http_wire;
 use std::{future::Future, io, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::JoinSet,
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Own the accept loop and all active connections.
 pub struct ConcurrentHttpServer {
+    accepted: watch::Receiver<usize>,
     commands: mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
     owner: JoinSet<Result<usize>>,
 }
@@ -63,6 +64,7 @@ impl ConcurrentHttpServer {
         handler: impl Fn(TcpStream) -> F + Send + Sync + 'static,
     ) -> Self {
         let (commands, mut rx) = mpsc::channel::<tokio::sync::oneshot::Sender<()>>(1);
+        let (accepted_tx, accepted) = watch::channel(0);
         let mut owner = JoinSet::new();
         owner.spawn(async move {
             let mut active = JoinSet::<Result<usize>>::new();
@@ -75,6 +77,7 @@ impl ConcurrentHttpServer {
                 }
                 let handler = handler.clone();
                 active.spawn(async move { handler(stream).await });
+                accepted_tx.send_modify(|count| *count += 1);
                 Ok(())
             };
             loop {
@@ -105,7 +108,37 @@ impl ConcurrentHttpServer {
                 }
             }
         });
-        Self { commands, owner }
+        Self {
+            accepted,
+            commands,
+            owner,
+        }
+    }
+
+    /// Queue two writes before the current-thread runtime can process either request.
+    pub async fn queue_duplicate_requests(
+        &self,
+        port: u16,
+        request: &[u8],
+    ) -> Result<[std::net::TcpStream; 2]> {
+        use std::io::Write;
+        let address = (std::net::Ipv4Addr::LOCALHOST, port);
+        let mut peers = [
+            std::net::TcpStream::connect(address)?,
+            std::net::TcpStream::connect(address)?,
+        ];
+        // A successful client connect can precede entry into the listener's accept queue.
+        // Synchronize on the server before writing, then leave both handlers for finish().
+        let mut accepted = self.accepted.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            accepted.wait_for(|count| *count >= peers.len()),
+        )
+        .await??;
+        for peer in &mut peers {
+            peer.write_all(request)?;
+        }
+        Ok(peers)
     }
 
     /// Wait for accepted requests to settle.
@@ -129,6 +162,7 @@ impl ConcurrentHttpServer {
         let Self {
             commands,
             mut owner,
+            ..
         } = self;
         drop(commands);
         owner

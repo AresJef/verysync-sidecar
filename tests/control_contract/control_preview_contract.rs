@@ -709,15 +709,13 @@ use crate::http_wire;
 
 #[tokio::test]
 async fn queued_duplicate_patches_are_visible_in_the_final_writer_trace() -> TestResult {
-    use std::io::Write;
     let fixture = Fixture::start().await?;
     let port = fixture.endpoint.http_url().unwrap().port().unwrap();
-    let mut peers = Vec::new();
-    for _ in 0..2 {
-        let mut peer = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
-        write!(peer,"PATCH /rest/config/folders/test-a HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {KEY}\r\nContent-Length: 2\r\n\r\n{{}}")?;
-        peers.push(peer);
-    }
+    let request = format!("PATCH /rest/config/folders/test-a HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {KEY}\r\nContent-Length: 2\r\n\r\n{{}}");
+    let _peers = fixture
+        .task
+        .queue_duplicate_requests(port, request.as_bytes())
+        .await?;
     assert!(fixture.state.lock().unwrap().requests.is_empty());
     let state = fixture.finish().await?;
     assert_eq!(state.writes(false), ["/rest/config/folders/test-a"; 2]);

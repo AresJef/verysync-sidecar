@@ -1193,15 +1193,13 @@ async fn blank_generations_cannot_be_minted_or_resumed() -> TestResult {
 
 #[tokio::test]
 async fn queued_duplicate_scans_reach_the_final_counter() -> TestResult {
-    use std::io::Write;
     let server = Server::start().await?;
     let port = server.endpoint.http_url().unwrap().port().unwrap();
-    let mut peers = Vec::new();
-    for _ in 0..2 {
-        let mut peer = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
-        write!(peer,"POST /rest/db/scan?folder=scan-contract HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {KEY}\r\nContent-Length: 0\r\n\r\n")?;
-        peers.push(peer);
-    }
+    let request = format!("POST /rest/db/scan?folder=scan-contract HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {KEY}\r\nContent-Length: 0\r\n\r\n");
+    let _peers = server
+        .task
+        .queue_duplicate_requests(port, request.as_bytes())
+        .await?;
     assert_eq!(server.state.scan_requests.load(Ordering::SeqCst), 0);
     server.finish_with_scans(2).await
 }
