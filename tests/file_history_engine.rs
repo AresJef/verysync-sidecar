@@ -30,6 +30,7 @@ use verysync_sidecar::{
 
 #[derive(Default)]
 struct HistoryFixture {
+    root: Option<tempfile::TempDir>,
     first: HistoryOwner,
     second: HistoryOwner,
     peer: Option<archive_storage_service::Service>,
@@ -52,30 +53,35 @@ impl HistoryOwner {
             .insert(ManagedInstance::start(settings).await?))
     }
 
-    async fn cleanup(self, errors: &mut Vec<String>) {
-        if let Some(mut instance) = self.instance {
+    async fn cleanup(&mut self, errors: &mut Vec<String>) {
+        if let Some(instance) = self.instance.as_mut() {
             match instance.force_stop(Duration::from_secs(20)).await {
-                Ok(exit) if exit.tree_stopped && exit.state_released => return,
+                Ok(exit) if exit.tree_stopped && exit.state_released => {}
                 Ok(_) => errors.push("owned tree or state release unconfirmed".into()),
                 Err(error) => errors.push(format!("owned termination failed: {error}")),
             }
         }
-        // Startup can return an error while its private owner still holds the lease.
-        if let Some(state) = self.state {
-            if let Err(error) = wait_for_release(&state).await {
+        drop(self.instance.take());
+        // A failed restart can leave the old exit snapshot while a new owner
+        // still holds the same lease. Always check the attempted state.
+        if let Some(state) = &self.state {
+            if let Err(error) = wait_for_release(state).await {
                 errors.push(format!("state lease release failed: {error}"));
             }
         }
     }
 }
 
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+const RELEASE_POLL: Duration = Duration::from_millis(20);
+
 async fn wait_for_release(state: &Path) -> TestResult {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + RELEASE_TIMEOUT;
     while !release_observed(state)? {
         if tokio::time::Instant::now() >= deadline {
             return Err("private state is still in use".into());
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(RELEASE_POLL).await;
     }
     Ok(())
 }
@@ -84,7 +90,7 @@ fn release_observed(state: &Path) -> std::io::Result<bool> {
     use std::fs::{OpenOptions, TryLockError};
     use std::io::ErrorKind;
     let lease = state.join(".verysync-sidecar-lease");
-    match OpenOptions::new().read(true).write(true).open(lease) {
+    match OpenOptions::new().read(true).write(true).open(&lease) {
         Ok(file) => match file.try_lock() {
             Ok(()) => file.unlock()?,
             Err(TryLockError::WouldBlock) => return Ok(false),
@@ -93,39 +99,58 @@ fn release_observed(state: &Path) -> std::io::Result<bool> {
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    // The owner closes its diagnostic handle just after the lease. On Windows
-    // that handle denies deletion until it closes, even after the lease unlocks.
+    // Windows handles can deny deletion even after unlock. The lease and
+    // directory can outlive a failed startup that never opened a capture.
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        use windows_sys::Win32::{
+            Foundation::ERROR_SHARING_VIOLATION,
+            Storage::FileSystem::{DELETE, FILE_FLAG_BACKUP_SEMANTICS},
+        };
         let capture = state.join(".verysync-sidecar-core.log");
-        match OpenOptions::new().read(true).share_mode(0).open(capture) {
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
-                return Ok(false)
+        for path in [lease.as_path(), capture.as_path(), state] {
+            let mut options = OpenOptions::new();
+            if path == state {
+                // Request delete access without setting a deletion disposition.
+                options
+                    .access_mode(DELETE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            } else {
+                options.read(true).share_mode(0);
             }
-            Err(error) => return Err(error),
+            match options.open(path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+                    return Ok(false)
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(true)
 }
 
 impl HistoryFixture {
-    async fn finish(self, root: tempfile::TempDir, result: TestResult) -> TestResult {
+    async fn finish(mut self, result: TestResult) -> TestResult {
         let Err(original) = result else {
+            let root = self.root.take().ok_or("missing history fixture root")?;
             drop(self);
             return Ok(root.close()?);
         };
         let mut errors = Vec::new();
         self.second.cleanup(&mut errors).await;
         self.first.cleanup(&mut errors).await;
-        if let Some(mut peer) = self.peer {
+        if let Some(mut peer) = self.peer.take() {
             if let Err(error) = peer.stop() {
                 errors.push(format!("peer stop failed: {error}"));
             }
         }
+        // Keep the guard armed across every await, including cancellation.
+        let Some(root) = self.root.take() else {
+            return Err(format!("{original}; missing history fixture root").into());
+        };
         if errors.is_empty() {
             if let Err(error) = root.close() {
                 errors.push(format!("fixture removal failed: {error}"));
@@ -139,6 +164,45 @@ impl HistoryFixture {
             return Err(original);
         }
         Err(format!("{original}; cleanup error: {}", errors.join("; ")).into())
+    }
+}
+
+impl Drop for HistoryFixture {
+    fn drop(&mut self) {
+        let Some(root) = self.root.take() else {
+            return;
+        };
+        // An assertion or cancelled future bypassed finish. Wake both owners
+        // before waiting, without depending on a running Tokio executor.
+        drop(self.second.instance.take());
+        drop(self.first.instance.take());
+        let mut cleanup_ok = true;
+        if let Some(mut peer) = self.peer.take() {
+            cleanup_ok = peer.stop().is_ok();
+        }
+        for state in [self.second.state.take(), self.first.state.take()]
+            .into_iter()
+            .flatten()
+        {
+            let started = std::time::Instant::now();
+            loop {
+                match release_observed(&state) {
+                    Ok(true) => break,
+                    Ok(false) if started.elapsed() < RELEASE_TIMEOUT => {
+                        std::thread::sleep(RELEASE_POLL)
+                    }
+                    _ => {
+                        cleanup_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if cleanup_ok {
+            let _ = root.close();
+        } else {
+            drop(root.keep());
+        }
     }
 }
 
@@ -233,9 +297,11 @@ async fn remote_archive_case(
     protocol: verysync_sidecar::sync::StorageProtocol,
     key_auth: bool,
 ) -> TestResult {
-    let root_dir = tempfile::Builder::new().prefix("varc-").tempdir()?;
-    let root = root_dir.path();
     let mut fixture = HistoryFixture::default();
+    let root_dir = fixture
+        .root
+        .insert(tempfile::Builder::new().prefix("varc-").tempdir()?);
+    let root = root_dir.path();
     let result = async {
         let peer = fixture.peer.insert(if key_auth {
             archive_storage_service::Service::start_key_only_sftp(&root.join("peer"))?
@@ -249,7 +315,7 @@ async fn remote_archive_case(
         remote_versions(a, b, peer, protocol, key_auth, root).await
     }
     .await;
-    fixture.finish(root_dir, result).await
+    fixture.finish(result).await
 }
 
 async fn remote_versions(
@@ -761,15 +827,17 @@ async fn past_archive_generation(core: &ManagedInstance, stamp: &str) -> TestRes
 #[tokio::test]
 async fn public_same_second_restore_refusal_preserves_selected_old_archive_and_current_bytes(
 ) -> TestResult {
-    let root_dir = tempfile::Builder::new().prefix("vguard-").tempdir()?;
-    let root = root_dir.path();
     let mut fixture = HistoryFixture::default();
+    let root_dir = fixture
+        .root
+        .insert(tempfile::Builder::new().prefix("vguard-").tempdir()?);
+    let root = root_dir.path();
     let result = async {
         let core = fixture.first.start(options(&root.join("c"))?).await?;
         same_second_restore(root, core).await
     }
     .await;
-    fixture.finish(root_dir, result).await
+    fixture.finish(result).await
 }
 
 async fn same_second_restore(root: &Path, core: &mut ManagedInstance) -> TestResult {
@@ -1123,16 +1191,18 @@ async fn register(
 }
 #[tokio::test]
 async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() -> TestResult {
-    let root_dir = tempfile::Builder::new().prefix("vfh-").tempdir()?;
-    let root = root_dir.path();
     let mut fixture = HistoryFixture::default();
+    let root_dir = fixture
+        .root
+        .insert(tempfile::Builder::new().prefix("vfh-").tempdir()?);
+    let root = root_dir.path();
     let result = async {
         let a = fixture.first.start(options(&root.join("a"))?).await?;
         let b = fixture.second.start(options(&root.join("b"))?).await?;
         version_policy(root, a, b).await
     }
     .await;
-    fixture.finish(root_dir, result).await?;
+    fixture.finish(result).await?;
     println!(
         "public version history evidence: {}",
         serde_json::json!({"actual_remote_disk_change_events":4,"actual_default_disabled":true,"whole_version_inventory_empty_and_actual_two_archives":true,"whole_inventory_retains_exact_browse_records":true,"paused_versioner_error_not_empty":true,"actual_simple_configuration":true,"actual_archive_location_preserved":true,"actual_remote_old_to_new_update":true,"actual_keep_two_after_three_remote_updates":true,"actual_file_prefix_observes_empty_descendants":true,"actual_nonempty_versions_and_original_size":true,"actual_source_stopped_before_restore":true,"actual_exact_old_bytes_restored":true,"typed_restore_verified_bytes":true,"already_matching_zero_write":true,"actual_restored_sha256":true,"actual_stopped_source_new_bytes_preserved":true,"actual_disable_preserves_archives":true,"actual_normal_both_owned_tree_exits":true})
@@ -1455,16 +1525,18 @@ async fn version_policy(
 
 #[tokio::test]
 async fn public_trashcan_restores_the_last_remotely_deleted_file() -> TestResult {
-    let root_dir = tempfile::Builder::new().prefix("vfht-").tempdir()?;
-    let root = root_dir.path();
     let mut fixture = HistoryFixture::default();
+    let root_dir = fixture
+        .root
+        .insert(tempfile::Builder::new().prefix("vfht-").tempdir()?);
+    let root = root_dir.path();
     let result = async {
         let a = fixture.first.start(options(&root.join("a"))?).await?;
         let b = fixture.second.start(options(&root.join("b"))?).await?;
         trashcan_restore(root, a, b).await
     }
     .await;
-    fixture.finish(root_dir, result).await?;
+    fixture.finish(result).await?;
     println!(
         "public trashcan version evidence: {}",
         serde_json::json!({
@@ -1566,15 +1638,17 @@ async fn trashcan_restore(
 
 #[tokio::test]
 async fn public_free_audit_settings_report_unretained_enable_and_empty_pages() -> TestResult {
-    let root_dir = tempfile::Builder::new().prefix("vfha-").tempdir()?;
-    let root = root_dir.path();
     let mut fixture = HistoryFixture::default();
+    let root_dir = fixture
+        .root
+        .insert(tempfile::Builder::new().prefix("vfha-").tempdir()?);
+    let root = root_dir.path();
     let result = async {
         let core = fixture.first.start(options(&root.join("c"))?).await?;
         free_audit(core).await
     }
     .await;
-    fixture.finish(root_dir, result).await?;
+    fixture.finish(result).await?;
     println!(
         "public free audit history evidence: {}",
         serde_json::json!({"actual_default_recording_disabled":true,"actual_enable_not_retained_in_readback":true,"actual_two_explicit_empty_pages":true,"actual_empty_reset_acknowledgement":true,"actual_empty_total_after_reset":true,"actual_normal_owned_tree_exit":true,"scope":"free-instance settings/readback/empty response only; no licensed recording or nonempty history removal claim"})
@@ -1615,16 +1689,18 @@ async fn free_audit(core: &mut ManagedInstance) -> TestResult {
 
 #[tokio::test]
 async fn public_directory_restore_selects_nested_and_explicit_root_versions() -> TestResult {
-    let root_dir = tempfile::Builder::new().prefix("vfhd-").tempdir()?;
-    let root = root_dir.path();
     let mut fixture = HistoryFixture::default();
+    let root_dir = fixture
+        .root
+        .insert(tempfile::Builder::new().prefix("vfhd-").tempdir()?);
+    let root = root_dir.path();
     let result = async {
         let a = fixture.first.start(options(&root.join("a"))?).await?;
         let b = fixture.second.start(options(&root.join("b"))?).await?;
         directory_restore(root, a, b).await
     }
     .await;
-    fixture.finish(root_dir, result).await?;
+    fixture.finish(result).await?;
     println!(
         "public directory version restore evidence: {}",
         serde_json::json!({"actual_three_remote_archived_paths":true,"actual_nested_oldest_restore":true,"typed_restore_verified_whole_inventory":true,"incomplete_inventory_zero_write":true,"actual_deeper_descendant_restored":true,"actual_unselected_root_file_unchanged":true,"actual_nested_newest_restore":true,"actual_explicit_dot_root_oldest_restore":true,"actual_all_restored_sha256":true,"actual_stopped_source_new_bytes_unchanged":true,"actual_unicode_percent_nested_path":true,"actual_both_owned_normal_tree_exits":true})
@@ -1825,16 +1901,18 @@ async fn directory_restore(
 
 #[tokio::test]
 async fn public_staggered_external_and_archive_locations_preserve_actual_versions() -> TestResult {
-    let root_dir = tempfile::Builder::new().prefix("vhu-").tempdir()?;
-    let root = root_dir.path();
     let mut fixture = HistoryFixture::default();
+    let root_dir = fixture
+        .root
+        .insert(tempfile::Builder::new().prefix("vhu-").tempdir()?);
+    let root = root_dir.path();
     let result = async {
         let a = fixture.first.start(options(&root.join("a"))?).await?;
         let b = fixture.second.start(options(&root.join("b"))?).await?;
         staggered_external(root, a, b).await
     }
     .await;
-    fixture.finish(root_dir, result).await
+    fixture.finish(result).await
 }
 
 async fn staggered_external(
