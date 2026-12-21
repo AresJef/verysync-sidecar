@@ -93,9 +93,11 @@ to check which request was sent.
 
 ## Run from an unpacked package
 
-The packaged guides contain focused Rust examples. The package also includes
-public-API integration tests. The independent consumer helper copies those
-tests into a new Cargo project and uses the verified, separately unpacked
-crate as its library dependency. See [CI acceptance](ci-acceptance.md) for
-engine selection, isolated fixtures and replay. Do not point these examples
-or test fixtures at an existing instance with user data.
+The package includes guides, runnable examples and offline API contracts.
+Independent consumers link the verified, unpacked crate as a library dependency.
+For live-engine checks, CI copies only the required test targets and helpers
+from a clean repository checkout matching the package commit. It records the
+Git tree and verifies the locked dependencies before building the workload.
+See [CI acceptance](ci-acceptance.md) for engine selection, isolated fixtures
+and replay. Do not point examples or fixtures at an existing instance with
+user data.

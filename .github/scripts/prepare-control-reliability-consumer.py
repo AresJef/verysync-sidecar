@@ -1,13 +1,13 @@
 """Compile an independent example consumer using the actual candidate archive."""
 import argparse
-from hashlib import file_digest
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import tarfile
 import tomllib
+
+from consumer_harness import checkout, sha256, unpack, write_manifest
 
 EXAMPLES = {
     "manage_owned": "VERYSYNC_TEST_MANAGED_EXAMPLE",
@@ -16,15 +16,6 @@ EXAMPLES = {
     "preview_control": "VERYSYNC_TEST_PREVIEW_EXAMPLE",
     "preflight_control": "VERYSYNC_TEST_PREFLIGHT_EXAMPLE",
 }
-
-
-def read_git(source, *args):
-    return subprocess.check_output(["git", "-C", str(source), *args], text=True, timeout=20).strip()
-
-
-def checksum(path):
-    with path.open("rb") as source:
-        return file_digest(source, "sha256").hexdigest()
 
 
 def checked(command, cwd, log):
@@ -42,9 +33,7 @@ def prepare(args):
     root.mkdir(mode=0o700)
     proof = args.evidence.resolve()
     proof.mkdir(mode=0o700, parents=True)
-    identity = read_git(source, "rev-parse", "HEAD", "HEAD^{tree}").splitlines()
-    if read_git(source, "status", "--porcelain"):
-        raise ValueError("build the external consumer from a clean candidate checkout")
+    identity = checkout(source)
     manifest = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))
     package = manifest["package"]
     crate_name, version = package["name"], package["version"]
@@ -59,14 +48,14 @@ def prepare(args):
     cargo = [str(Path(cargo_path).absolute()), "+" + args.toolchain]
     managed_helper = Path("examples/common/owned_shutdown.rs")
     source_record = {
-        "owned_shutdown_example_helper_sha256": checksum(source / managed_helper),
+        "owned_shutdown_example_helper_sha256": sha256(source / managed_helper),
         "source": identity[0],
         "tree": identity[1],
         "version": version,
-        "locked_source_dependencies_sha256": checksum(source / "Cargo.lock"),
-        "example_source_sha256": checksum(source / "examples/gui_listener_recovery.rs"),
+        "locked_source_dependencies_sha256": sha256(source / "Cargo.lock"),
+        "example_source_sha256": sha256(source / "examples/gui_listener_recovery.rs"),
         "example_sources_sha256": {
-            name: checksum(source / "examples" / f"{name}.rs") for name in examples
+            name: sha256(source / "examples" / f"{name}.rs") for name in examples
         },
     }
     if args.candidate is None:
@@ -78,61 +67,43 @@ def prepare(args):
         archive = args.candidate.resolve(strict=True)
     package_record = {
         **source_record,
-        "candidate_crate_sha256": checksum(archive),
+        "candidate_crate_sha256": sha256(archive),
         "candidate_crate_bytes": archive.stat().st_size,
     }
     if args.candidate_identity is not None:
         frozen = json.loads(args.candidate_identity.read_text(encoding="utf-8"))
         if frozen != package_record:
             raise ValueError("candidate artifact does not match the frozen package and checkout")
+    candidate = unpack(archive, root / "unpacked", package_record)
     if args.package_only:
-        shutil.copyfile(archive, proof / "candidate.crate")
+        frozen_archive = proof / "candidate.crate"
+        shutil.copyfile(archive, frozen_archive)
+        if sha256(frozen_archive) != package_record["candidate_crate_sha256"]:
+            raise ValueError("the frozen archive differs from the verified package")
         (proof / "package.json").write_text(json.dumps(package_record, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(package_record))
         return
 
-    unpacked = root / "unpacked"
-    unpacked.mkdir()
-    with tarfile.open(archive, "r:gz") as package_file:
-        package_file.extractall(unpacked, filter="data")
-    candidate = unpacked / f"{crate_name}-{version}"
-    stamp = json.loads((candidate / ".cargo_vcs_info.json").read_text(encoding="utf-8"))["git"]
-    if stamp["sha1"] != identity[0] or stamp.get("dirty", False):
-        raise ValueError("external crate archive identifies a different source")
     fixture = root / "consumer"
     (fixture / "src").mkdir(parents=True)
     (fixture / "src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
     (fixture / "examples").mkdir()
     for name, expected in source_record["example_sources_sha256"].items():
         source_example = candidate / "examples" / f"{name}.rs"
-        if checksum(source_example) != expected:
+        if sha256(source_example) != expected:
             raise ValueError(f"packaged example differs from the candidate source: {name}")
         shutil.copyfile(source_example, fixture / "examples" / source_example.name)
-    if checksum(candidate / managed_helper) != source_record["owned_shutdown_example_helper_sha256"]:
+    if sha256(candidate / managed_helper) != source_record["owned_shutdown_example_helper_sha256"]:
         raise ValueError("packaged shutdown helper differs from the checked-out version")
     (fixture / managed_helper.parent).mkdir()
     shutil.copyfile(candidate / managed_helper, fixture / managed_helper)
-    candidate_path = json.dumps(str(candidate), ensure_ascii=False)
     options = {
         "default": "",
         "minimal": ", default-features = false",
         "all": ", features = " + json.dumps(sorted(set(manifest["features"]) - {"default"})),
     }[args.profile]
-    external_manifest = f'''[package]
-name = "listener-recovery-candidate-consumer"
-version = "0.0.0"
-edition = "2021"
-rust-version = "1.89"
-resolver = "3"
-
-[dependencies]
-verysync-sidecar = {{ path = {candidate_path}, version = "={version}"{options} }}
-serde = {{ version = "1.0.229", features = ["derive"] }}
-serde_json = "1.0.154"
-tempfile = "3.27.0"
-tokio = {{ version = "1.54.1", features = ["macros", "rt-multi-thread"] }}
-'''
-    (fixture / "Cargo.toml").write_text(external_manifest, encoding="utf-8")
+    write_manifest(source, fixture, candidate, "listener-recovery-candidate-consumer",
+                   ("serde", "serde_json", "tempfile", "tokio"), options=options)
     consumer_target = root / "consumer-target"
     checked([*cargo, "generate-lockfile", "--offline"], fixture, proof / "consumer-lock.log")
     checked([*cargo, "build", "--locked", "--offline", "--target-dir", str(consumer_target),
@@ -143,10 +114,10 @@ tokio = {{ version = "1.54.1", features = ["macros", "rt-multi-thread"] }}
     }
     result = {
         **package_record,
-        "consumer_lock_sha256": checksum(fixture / "Cargo.lock"),
-        "example_executable_sha256": checksum(executables["gui_listener_recovery"]),
+        "consumer_lock_sha256": sha256(fixture / "Cargo.lock"),
+        "example_executable_sha256": sha256(executables["gui_listener_recovery"]),
         "example_executables_sha256": {
-            name: checksum(executable) for name, executable in executables.items()
+            name: sha256(executable) for name, executable in executables.items()
         },
         "consumer_feature_profile": args.profile,
         "consumer_uses_independently_unpacked_candidate": True,
