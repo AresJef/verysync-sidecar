@@ -204,7 +204,7 @@ async fn compiled_owned_example_persists_reconnects_stops_and_reuses_identity() 
     let address = state.join("gui.sock").into_os_string();
     #[cfg(windows)]
     let address = {
-        let socket = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let socket = crate::test_net::bind_loopback_excluding_default()?;
         std::ffi::OsString::from(format!("http://{}/", socket.local_addr()?))
     };
     let container = Container::new()?;

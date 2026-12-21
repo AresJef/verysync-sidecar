@@ -2,17 +2,10 @@
 #[path = "net.rs"]
 pub mod net;
 use std::{io, time::Duration};
-use tokio::{
-    io::AsyncReadExt,
-    net::{TcpListener, TcpStream},
-};
+use tokio::{io::AsyncReadExt, net::TcpStream};
 
 /// Return an already bound asynchronous listener.
-pub async fn bind() -> io::Result<TcpListener> {
-    let socket = net::bind_loopback_excluding_default()?;
-    socket.set_nonblocking(true)?;
-    TcpListener::from_std(socket)
-}
+pub use net::bind_loopback_excluding_default_async as bind;
 
 async fn read_head(
     stream: &mut TcpStream,

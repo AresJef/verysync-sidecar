@@ -10,8 +10,14 @@ mod managed_fixture;
 mod management_transport_cases;
 #[path = "common/preferences.rs"]
 pub mod preferences;
+#[path = "common/private_peer_process.rs"]
+pub mod private_peer_process;
 #[path = "common/private_redial.rs"]
 mod private_redial;
+#[path = "common/setting_dat.rs"]
+pub mod setting_dat;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{
@@ -38,9 +44,8 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
         &sentinel,
         b"caller bytes survive explicit native Local-API startup",
     )?;
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let address = listener.local_addr()?;
-    assert_ne!(address.port(), 18886);
     drop(listener);
     let endpoint = ManagementEndpoint::http(&format!("http://{address}/"))?;
     let program = options(&state)?.program().clone();
@@ -427,9 +432,8 @@ async fn native_tunnel_permissions_negative_probe_and_restart_preserve_owned_dat
     std::fs::write(&sentinel, b"remote configuration keeps caller bytes")?;
     let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
     let b_default = options(&root.join("b"))?;
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let b_addr = listener.local_addr()?;
-    assert_ne!(b_addr.port(), 18886);
     drop(listener);
     let b_options = ManagedOptions::new(
         b_default.program().clone(),

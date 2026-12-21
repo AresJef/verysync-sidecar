@@ -1,6 +1,15 @@
 //! Read-only continued observation of an isolated, fixed native program.
 #![cfg(feature = "engine-tests")]
 
+#[path = "common/concurrent_http.rs"]
+pub mod concurrent_http;
+#[path = "common/http_proxy.rs"]
+pub mod http_proxy;
+#[path = "common/http_wire.rs"]
+pub mod http_wire;
+#[path = "common/setting_dat.rs"]
+pub mod setting_dat;
+pub use http_wire::net as test_net;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
 #[path = "control_observation_engine/normal_shutdown_workflow.rs"]
@@ -230,7 +239,7 @@ async fn run_packed_observer(
 
 #[tokio::test]
 async fn packed_observer_stops_and_resumes_in_an_independent_process() -> TestResult {
-    use std::{ffi::OsStr, net::TcpListener, path::PathBuf};
+    use std::{ffi::OsStr, path::PathBuf};
     use verysync_sidecar::{ManagedOptions, ManagementEndpoint};
 
     let executable = PathBuf::from(std::env::var_os("VERYSYNC_TEST_OBSERVATION_EXAMPLE").ok_or(
@@ -239,7 +248,7 @@ async fn packed_observer_stops_and_resumes_in_an_independent_process() -> TestRe
     assert!(executable.is_absolute() && executable.is_file());
     let root = private_root()?;
     let fixture = managed_fixture::options(&root.path().join("state"))?;
-    let reserved = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let reserved = crate::test_net::bind_loopback_excluding_default()?;
     let address = format!("http://{}/", reserved.local_addr()?);
     let options = ManagedOptions::new(
         fixture.program().clone(),

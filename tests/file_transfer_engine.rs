@@ -1,4 +1,11 @@
 //! Actual file payloads through public APIs, independent of raw characterization.
+#[path = "common/concurrent_http.rs"]
+pub mod concurrent_http;
+#[path = "common/http_proxy.rs"]
+pub mod http_proxy;
+#[path = "common/http_wire.rs"]
+pub mod http_wire;
+pub use http_wire::net as test_net;
 #[path = "common/download_failure_diagnostics.rs"]
 mod download_failure_diagnostics;
 #[path = "file_transfer_engine/file_only_download.rs"]

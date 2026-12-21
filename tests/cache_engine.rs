@@ -1,4 +1,8 @@
 //! Fixed archive cache effects, actual running-program preservation and native callers.
+#[path = "common/setting_dat.rs"]
+pub mod setting_dat;
+#[path = "common/net.rs"]
+pub mod test_net;
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
@@ -10,7 +14,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
     task::JoinHandle,
 };
 use verysync_sidecar::{
@@ -68,7 +71,7 @@ impl Drop for Mirror {
 }
 impl Mirror {
     async fn new(data: Arc<Vec<u8>>) -> TestResult<Self> {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = crate::test_net::bind_loopback_excluding_default_async().await?;
         let url = format!("http://{}/fixed", listener.local_addr()?).parse()?;
         let requests = Arc::new(AtomicUsize::new(0));
         let stall_next = Arc::new(AtomicBool::new(false));
@@ -254,7 +257,7 @@ async fn shared_preparation_offline_hit_and_corrupt_index_repair_preserve_a_runn
     let endpoint = ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
     #[cfg(windows)]
     let endpoint = {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let listener = crate::test_net::bind_loopback_excluding_default()?;
         ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?
     };
     let mut instance = ManagedInstance::start(
@@ -647,7 +650,7 @@ async fn persistent_cache_test_child() -> TestResult {
     let endpoint = ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
     #[cfg(windows)]
     let endpoint = {
-        let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let probe = crate::test_net::bind_loopback_excluding_default()?;
         ManagementEndpoint::http(&format!("http://{}/", probe.local_addr()?))?
     };
     let instance = ManagedInstance::start(
@@ -733,12 +736,8 @@ async fn verify_cache_after_owner_exit(
     #[cfg(windows)]
     let endpoint =
         ManagementEndpoint::http(note["http"].as_str().ok_or("missing private endpoint")?)?;
-    let settings = rmpv::decode::read_value(&mut std::fs::File::open(state.join("setting.dat"))?)?;
-    let key = ApiKey::new(
-        settings["4"]["6"]
-            .as_str()
-            .ok_or("missing private test key")?,
-    )?;
+    let settings = crate::setting_dat::read(&state)?;
+    let key = ApiKey::new(crate::setting_dat::credential(&settings)?)?;
     let id: DeviceId = serde_json::from_value(note["device"].clone())?;
     let client =
         Client::connect(ConnectOptions::new(endpoint, key).expected_device_id(id.clone())).await?;

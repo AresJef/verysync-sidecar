@@ -4,11 +4,7 @@ use super::TestResult;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::oneshot,
-};
+use tokio::io::AsyncWriteExt;
 use verysync_sidecar::{
     files::ResourcePath, files::ResourceUploadConflict, files::VerifiedUploadOutcome, Client,
     ConnectOptions, ManagedInstance, ManagementEndpoint, OperationOptions,
@@ -23,8 +19,7 @@ pub(super) async fn run(
     selected_volume: &ResourcePath,
     staging: &Path,
 ) -> TestResult<Value> {
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    assert_ne!(listener.local_addr()?.port(), 18886);
+    let listener = crate::http_proxy::bind().await?;
     let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
     let owned = engine.client().endpoint();
     // The proxy uses the existing dedicated API key and origin; neither is logged.
@@ -43,11 +38,7 @@ pub(super) async fn run(
     let key = verysync_sidecar::ApiKey::new(text)?;
     let mut header = reqwest::header::HeaderValue::from_str(text)?;
     header.set_sensitive(true);
-    let builder = reqwest::Client::builder()
-        .no_proxy()
-        .retry(reqwest::retry::never())
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5));
+    let builder = crate::http_proxy::upstream(Duration::from_secs(5));
     #[cfg(unix)]
     let (builder, origin) = (
         builder.unix_socket(owned.socket_path().ok_or("private socket required")?),
@@ -56,24 +47,22 @@ pub(super) async fn run(
     #[cfg(windows)]
     let origin = owned.http_url().ok_or("private endpoint required")?.clone();
     let transport = builder.build()?;
-    let (stop, mut stopping) = oneshot::channel();
-    let server = tokio::spawn(async move {
-        let mut writes = 0usize;
-        let mut reads = 0usize;
-        loop {
-            let (mut socket, _) = tokio::select! {
-                _ = &mut stopping => return TestResult::Ok((writes, reads)),
-                accepted = listener.accept() => accepted?,
-            };
-            let (method, path, body) = incoming(&mut socket, &header).await?;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let writes = Arc::new(AtomicUsize::new(0));
+    let claimed = writes.clone();
+    let server = crate::http_proxy::Server::start(listener, move |mut socket, frame| {
+        let (transport, origin, header) = (transport.clone(), origin.clone(), header.clone());
+        let claimed = claimed.clone();
+        async move {
+            let (method, path, body) = incoming(&frame, &header)?;
             let mutation = method == reqwest::Method::POST;
-            let query = path.query().map(str::to_owned);
-            let mut url = origin.clone();
-            url.set_path(path.path());
-            url.set_query(query.as_deref());
-            let request = transport
-                .request(method, url)
-                .header("X-API-Key", header.clone());
+            if mutation && claimed.fetch_add(1, Ordering::SeqCst) != 0 {
+                return Err("unexpected repeated upload".into());
+            }
+            let request = crate::http_proxy::forward(&transport, &origin, method, &path, &header);
             let request = if mutation {
                 request
                     .header("Content-Type", "application/octet-stream")
@@ -85,18 +74,17 @@ pub(super) async fn run(
             let status = response.status().as_u16();
             let bytes = response.bytes().await?;
             if mutation {
-                writes += 1;
                 assert_eq!(status, 200);
                 assert_eq!(&bytes[..], b"200 OK\n");
                 // The native write already finished. Deliver no reply to the SDK.
             } else {
-                reads += 1;
                 assert!(bytes.len() <= 64 * 1024);
                 let head = format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n", bytes.len());
                 socket.write_all(head.as_bytes()).await?;
                 socket.write_all(&bytes).await?;
             }
-            socket.shutdown().await?;
+            crate::test_net::shutdown_best_effort(socket.shutdown().await)?;
+            Ok(())
         }
     });
     let client = Client::connect(
@@ -119,8 +107,9 @@ pub(super) async fn run(
             OperationOptions::new(Duration::from_secs(15)),
         )
         .await?;
-    let _ = stop.send(());
-    let (writes, reads) = tokio::time::timeout(Duration::from_secs(5), server).await???;
+    let total = tokio::time::timeout(Duration::from_secs(5), server.finish()).await??;
+    let writes = writes.load(Ordering::SeqCst);
+    let reads = total.checked_sub(writes).ok_or("missing upload witness")?;
     assert_eq!((writes, reads), (1, 7));
     assert_eq!(receipt.outcome, VerifiedUploadOutcome::CurrentMatches);
     assert!(receipt.write.dispatched && !receipt.write.response_complete);
@@ -141,23 +130,11 @@ pub(super) async fn run(
     )
 }
 
-async fn incoming(
-    socket: &mut TcpStream,
+fn incoming(
+    frame: &[u8],
     key: &reqwest::header::HeaderValue,
 ) -> TestResult<(reqwest::Method, reqwest::Url, Vec<u8>)> {
-    let mut bytes = Vec::new();
-    let end = loop {
-        if let Some(offset) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-            break offset + 4;
-        }
-        let mut block = [0; 1024];
-        let count = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut block)).await??;
-        if count == 0 || bytes.len() + count > 16 * 1024 {
-            return Err("bounded production test request ended early".into());
-        }
-        bytes.extend_from_slice(&block[..count]);
-    };
-    let text = std::str::from_utf8(&bytes[..end])?;
+    let (text, body) = crate::http_proxy::parts(frame)?;
     let mut lines = text.lines();
     let mut request = lines
         .next()
@@ -195,14 +172,6 @@ async fn incoming(
             0
         }
     );
-    let mut body = vec![0; length];
-    let remainder = &bytes[end..];
-    assert!(remainder.len() <= length);
-    body[..remainder.len()].copy_from_slice(remainder);
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        socket.read_exact(&mut body[remainder.len()..]),
-    )
-    .await??;
-    Ok((method, url, body))
+    assert_eq!(body.len(), length);
+    Ok((method, url, body.to_vec()))
 }

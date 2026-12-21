@@ -1,5 +1,14 @@
 //! Public management API tests and explicitly separated fixture contracts.
 
+#[path = "common/concurrent_http.rs"]
+pub mod concurrent_http;
+#[path = "common/http_proxy.rs"]
+pub mod http_proxy;
+#[path = "common/http_wire.rs"]
+pub mod http_wire;
+#[path = "common/setting_dat.rs"]
+pub mod setting_dat;
+pub use http_wire::net as test_net;
 #[path = "common/engine_fixture.rs"]
 mod engine_fixture;
 #[path = "common/managed_fixture.rs"]
@@ -1044,7 +1053,7 @@ mod isolated_fixture_contracts {
             if std::env::var_os(SLOW_LEAF).is_some() {
                 std::thread::sleep(Duration::from_millis(6800));
             }
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = crate::test_net::bind_loopback_excluding_default().unwrap();
             let ready = marker.with_extension("tmp");
             fs::write(
                 &ready,

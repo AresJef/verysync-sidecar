@@ -3,12 +3,13 @@
 
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/net.rs"]
+pub mod test_net;
 
 use managed_fixture::{options, TestResult};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -207,9 +208,8 @@ async fn check_package_consumer(endpoint: &ManagementEndpoint, device: &str) -> 
 async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -> TestResult {
     let root = tempfile::Builder::new().prefix("vss-p5-").tempdir()?;
     let state = root.path().join("state");
-    let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let reserved = crate::test_net::bind_loopback_excluding_default()?;
     let address = reserved.local_addr()?;
-    assert_ne!(address.port(), 18886);
     drop(reserved);
     let endpoint = ManagementEndpoint::http(&format!("http://{address}/"))?;
     let mut core = ManagedInstance::start(

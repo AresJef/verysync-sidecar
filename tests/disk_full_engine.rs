@@ -5,6 +5,8 @@ mod managed_fixture;
 mod resource_faults;
 #[path = "common/resource_fixture.rs"]
 mod resource_fixture;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use std::{path::PathBuf, time::Duration};
 use verysync_sidecar::{files::ResourceTransferOptions, Error, ManagedInstance};

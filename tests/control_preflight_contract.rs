@@ -45,7 +45,6 @@ impl Witness {
     async fn start(expected_key: bool, replies: Vec<Reply>) -> Self {
         let listener = http_wire::bind().await.unwrap();
         let address = listener.local_addr().unwrap();
-        assert_ne!(address.port(), 18886);
         let stalled = Arc::new(Notify::new());
         let signal = Arc::clone(&stalled);
         let task = tokio::spawn(async move {

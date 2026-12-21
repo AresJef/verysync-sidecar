@@ -3,8 +3,7 @@ use super::*;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 
 fn reserve() -> TestResult<TcpListener> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    assert_ne!(listener.local_addr()?.port(), 18886);
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     Ok(listener)
 }
 

@@ -7,7 +7,7 @@ use std::{
     },
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     sync::oneshot,
     task::{JoinHandle, JoinSet},
 };
@@ -39,7 +39,7 @@ impl PeerProxy {
                 "only exact private loopback peer is allowed",
             ));
         }
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = crate::test_net::bind_loopback_excluding_default_async().await?;
         let address = listener.local_addr()?;
         let counts = Arc::new(Counts::default());
         let shared = counts.clone();

@@ -1,8 +1,12 @@
 //! Actual full scoped storage configuration and explicit destructive mirror effects.
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/private_peer_process.rs"]
+pub mod private_peer_process;
 #[path = "common/storage_service.rs"]
 mod storage_service;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{

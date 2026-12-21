@@ -2,7 +2,7 @@
 
 use super::{lifecycle_root, options, source, start_checked, TestResult};
 use sha2::{Digest, Sha256};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ impl StartupCase {
         if Sha256::digest(std::fs::read(&binary)?).as_slice() != sha {
             return Err("cancel-engine digest mismatch".into());
         }
-        let blocker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let blocker = crate::test_net::bind_loopback_excluding_default()?;
         let endpoint = ManagementEndpoint::http(&format!("http://{}", blocker.local_addr()?))?;
         let state = root.join("state");
         let settings = ManagedOptions::new(

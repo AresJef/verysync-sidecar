@@ -1,5 +1,7 @@
 //! Public cache admission, offline and fixed identity contracts.
 #![cfg(feature = "download")]
+#[path = "common/net.rs"]
+pub mod test_net;
 use verysync_sidecar::{managed::CachePolicy, releases::official_programs, Error, ProgramCache};
 
 #[tokio::test]
@@ -42,7 +44,7 @@ async fn an_explicit_empty_private_root_can_be_initialized_without_a_timed_marke
         .mode(0o700)
         .create(&directory)
         .unwrap();
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+    let listener = crate::test_net::bind_loopback_excluding_default_async()
         .await
         .unwrap();
     let source = format!("http://{}/fixed", listener.local_addr().unwrap())

@@ -19,6 +19,12 @@ REQUIRED = {
 RESOURCE = REQUIRED | {
     "releases/verysync-v2.33.2.json",  # Also consumed directly by engine preparation.
     "tests/resource_usage_engine.rs",
+    "tests/common/managed_fixture.rs",
+    "tests/common/env.rs",
+    "tests/common/lifecycle.rs",
+    "tests/common/net.rs",
+    "tests/common/resource_faults.rs",
+    "tests/common/resource_fixture.rs",
     "scripts/measure-native-resources.py", "scripts/collect-native-resources.py",
     "scripts/preflight-native-resources.py", "scripts/report-native-resources.py",
     "scripts/check-native-resource-profile.py", "scripts/darwin-owned-sample.c",
@@ -33,7 +39,7 @@ RESOURCE = REQUIRED | {
     ".github/scripts/resource-test-requirements.txt",
     "tests/fixtures/prepare_engine.rs", "releases/verysync-upgrade-test-source-v2.33.1.json",
 }
-RESOURCE_PREFIXES = ("src/", "tests/common/", ".github/resource-intel-bounds/")
+RESOURCE_PREFIXES = ("src/", ".github/resource-intel-bounds/")
 
 
 def snapshot(root, ref):

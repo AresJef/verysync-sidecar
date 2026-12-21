@@ -1,6 +1,15 @@
 //! Native listener migration exercised through independently built application processes.
 #![cfg(feature = "engine-tests")]
 
+#[path = "common/concurrent_http.rs"]
+pub mod concurrent_http;
+#[path = "common/http_proxy.rs"]
+pub mod http_proxy;
+#[path = "common/http_wire.rs"]
+pub mod http_wire;
+#[path = "common/private_peer_process.rs"]
+pub mod private_peer_process;
+pub use http_wire::net as test_net;
 #[path = "common/control_fault_origin.rs"]
 mod control_fault_origin;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -23,7 +32,7 @@ use control_fault_origin::{
 };
 use serde_json::{json, Value};
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
@@ -161,12 +170,7 @@ async fn launch_app(
 }
 
 fn forward_http() -> TestResult<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(SHORT_WAIT)
-        .build()?)
+    Ok(crate::http_proxy::upstream(SHORT_WAIT).build()?)
 }
 
 async fn forward_to_owned(
@@ -224,13 +228,7 @@ async fn forward_to_owned(
     Ok(Response::forwarded(status, data))
 }
 
-fn reserved() -> TestResult<TcpListener> {
-    let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    if reserved.local_addr()?.port() == 18886 {
-        return Err("test must avoid the default port".into());
-    }
-    Ok(reserved)
-}
+use crate::test_net::bind_loopback_excluding_default as reserved;
 
 fn endpoint(address: SocketAddr) -> verysync_sidecar::Result<ManagementEndpoint> {
     ManagementEndpoint::http(&format!("http://{address}/"))
@@ -367,6 +365,7 @@ async fn native_migration_keeps_one_submission_and_new_process_recovers_read_onl
         assert_eq!(submitted.code, 2, "loss case must report uncertainty");
         assert_eq!(submitted.output["submission"], "possibly_submitted");
         let operation_id = submitted.operation_id()?.to_owned();
+        old_gate.finish().await?;
         let first_evidence = witness.rows()?;
         let native_writes: Vec<_> = first_evidence
             .iter()
@@ -446,6 +445,7 @@ async fn native_migration_keeps_one_submission_and_new_process_recovers_read_onl
         })).await?;
         check_recovered(&witnessed_b, &operation_id)?;
         assert_eq!(std::fs::read(&receipt_file)?, saved);
+        b_gate.finish().await?;
         let rows = witness.rows()?;
         let recovery: Vec<_> = rows
             .iter()
@@ -722,6 +722,8 @@ async fn package_consumer_distinguishes_acknowledgement_loss_and_later_changes()
         .await?;
         check_observation(&observed, operation, submission, apply && !external_change)?;
         assert_eq!(std::fs::read(journal.join("receipt.json"))?, saved);
+        first.finish().await?;
+        second.finish().await?;
         let rows = witness.rows()?;
         let patches: Vec<_> = rows
             .iter()
@@ -815,6 +817,7 @@ async fn package_consumer_rejects_input_without_sending_a_new_change() -> TestRe
             .tcp_authority(),
         Some(CONTROLLED_BEFORE)
     );
+    first.finish().await?;
     let requests = witness.rows()?;
     assert_read_only(&requests[initial_requests.len()..])?;
     println!(
@@ -876,6 +879,7 @@ async fn package_consumer_preserves_uncertainty_for_wrong_and_unreachable_target
     assert_application_failure(&rejected, "identity_mismatch");
     assert_eq!(rejected.operation_id()?, operation);
     assert_eq!(rejected.output["submission"], "possibly_submitted");
+    wrong.finish().await?;
     let before = witness.rows()?;
     let reads: Vec<_> = before
         .iter()
@@ -904,7 +908,7 @@ async fn package_consumer_preserves_uncertainty_for_wrong_and_unreachable_target
     }
     assert_eq!(witness.rows()?.len(), before.len());
     assert_eq!(std::fs::read(journal.join("receipt.json"))?, saved);
-    drop(old);
+    old.finish().await?;
     println!(
         "control reliability controlled evidence {}",
         json!({
@@ -950,6 +954,7 @@ async fn package_consumer_refuses_wrong_tls_name_before_sending_http_credentials
         .rows()?
         .iter()
         .all(|row| row.phase == Phase::Submission));
+    backend.finish().await?;
     tls.stop()?;
     println!(
         "control reliability controlled evidence {}",
@@ -1024,6 +1029,7 @@ async fn native_old_owner_generation_cannot_shutdown_restarted_same_device() -> 
         assert_eq!(owned.device_id(), &device);
         assert_eq!(owned.process_generation(), Some(&new_generation));
         assert_eq!(core.process_id(), restarted_pid);
+        observing_gate.finish().await?;
         let rows = witness.rows()?;
         assert_read_only(&rows)?;
         Ok(json!({
@@ -1202,6 +1208,7 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
             assert_eq!(observation["modifications_received"], 0);
         }
         stage.set("check_request_and_file_witnesses");
+        origin.finish().await?;
         let rows = witness.rows()?;
         let changes = rows
             .iter()
@@ -1323,6 +1330,7 @@ async fn native_shutdown_once_observes_late_exit_or_expiry_of_the_same_generatio
         };
         // A live-case proxy handler is deliberately still pending after the
         // observation. Wait for its witness before the independent teardown.
+        origin.finish().await?;
         let rows = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if let Ok(rows) = witness.rows() {

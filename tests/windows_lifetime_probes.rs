@@ -5,6 +5,10 @@
 #[allow(dead_code)]
 #[path = "common/engine_fixture.rs"]
 mod engine_fixture;
+#[path = "common/setting_dat.rs"]
+pub mod setting_dat;
+#[path = "common/net.rs"]
+pub mod test_net;
 
 #[cfg(not(windows))]
 #[test]

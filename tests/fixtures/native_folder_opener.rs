@@ -1,4 +1,6 @@
 //! Short-lived engine-test opener capture. Never opens a desktop application.
+#[path = "../common/net.rs"]
+pub mod test_net;
 use std::{
     env,
     fs::OpenOptions,
@@ -20,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             return Err("exact test-only runtime probe argument required".into());
         }
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let listener = crate::test_net::bind_loopback_excluding_default()?;
         assert!(listener.local_addr()?.ip().is_loopback());
         println!(
             "{{\"owned_opener_runtime_probe\":true,\"target_arch\":\"{}\",\"pointer_bits\":{},\"loopback_bind\":true}}",

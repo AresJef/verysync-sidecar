@@ -1,4 +1,6 @@
 //! Explicit official transfer followed by real isolated public managed operations.
+#[path = "common/net.rs"]
+pub mod test_net;
 use std::time::Duration;
 use verysync_sidecar::{
     releases::official_programs, releases::BuildVariant, releases::ProgramArchitecture,
@@ -63,7 +65,7 @@ async fn official_fixed_archive_prepares_and_runs_the_exact_native_program(
     let endpoint = ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
     #[cfg(windows)]
     let endpoint = {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let listener = crate::test_net::bind_loopback_excluding_default()?;
         ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?
     };
     let options = ManagedOptions::new(prepared.program().clone(), &state, endpoint)?

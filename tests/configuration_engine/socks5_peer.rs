@@ -34,11 +34,8 @@ impl Socks5Peer {
         if upstream.ip() != Ipv4Addr::LOCALHOST || matches!(upstream.port(), 0 | 18886) {
             return Err("only the exact task-owned loopback core can be forwarded".into());
         }
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = crate::test_net::bind_loopback_excluding_default_async().await?;
         let address = listener.local_addr()?;
-        if address.port() == 18886 {
-            return Err("reserved live-instance port refused".into());
-        }
         Ok(Self::serve_listener(listener, address, upstream))
     }
 

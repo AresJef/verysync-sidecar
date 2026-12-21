@@ -1,18 +1,12 @@
 //! Explicit test-only LDAP peer with an exact retained child and private account.
 #[path = "private_fixture_directory.rs"]
 pub(crate) mod private_fixture_directory;
+use crate::private_peer_process::{PrivateServiceProcess, TestResult};
 use private_fixture_directory as privacy;
-use std::{
-    io::{BufRead, BufReader, Read, Write},
-    path::Path,
-    process::{Child, Command, Stdio},
-    sync::mpsc,
-    time::Duration,
-};
+use std::{path::Path, process::Command};
 use verysync_sidecar::admin::GuiCredentials;
-type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub struct LdapService {
-    child: Option<Child>,
+    child: Option<PrivateServiceProcess>,
     pub ca_cert: Option<std::path::PathBuf>,
     pub ca_sha256: Option<String>,
     pub leaf_sha256: Option<String>,
@@ -100,12 +94,10 @@ impl LdapService {
         getrandom::fill(&mut random).map_err(|_| "private LDAP randomness failed")?;
         let password: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let credentials = GuiCredentials::new("ldap-test-user", password.clone())?;
-        let child = Command::new(python)
-            .arg(crate::test_scripts::directory().join("ldap-test-service.py"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(root.join("private-ldap-peer.log"))?)
-            .spawn()?;
+        let child = PrivateServiceProcess::spawn(
+            Command::new(python).arg(crate::test_scripts::directory().join("ldap-test-service.py")),
+            &root.join("private-ldap-peer.log"),
+        )?;
         let mut service = Self {
             child: Some(child),
             ca_cert: None,
@@ -117,46 +109,17 @@ impl LdapService {
             observations: root.join("ldap-observations.jsonl"),
             password,
         };
-        let child = service.child.as_mut().ok_or("LDAP peer owner absent")?;
-        let mut input = child.stdin.take().ok_or("LDAP peer input absent")?;
-        serde_json::to_writer(
-            &mut input,
-            &serde_json::json!({"root":root,"dn":"uid=ldap-test-user,dc=example,dc=test","password":service.password,"transport":transport,"public_tls_manifest":public_manifest,"private_ca":private,"private_ca_dir":shared}),
-        )?;
-        input.write_all(b"\n")?;
-        drop(input);
-        let output = child.stdout.take().ok_or("LDAP peer readiness absent")?;
-        let (sender, receiver) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            let mut line = Vec::new();
-            let result = BufReader::new(output.take(8193))
-                .read_until(b'\n', &mut line)
-                .map(|_| line);
-            let _ = sender.send(result);
-        });
-        let line = match receiver.recv_timeout(Duration::from_secs(12)) {
-            Ok(result) => result?,
-            Err(_) => {
-                service.stop()?;
-                let _ = reader.join();
-                return Err("private LDAP peer readiness timed out".into());
-            }
-        };
-        reader.join().map_err(|_| "LDAP readiness reader failed")?;
-        if line.len() > 8192 || !line.ends_with(b"\n") {
-            return Err("bounded LDAP readiness required".into());
-        }
-        let ready: serde_json::Value = serde_json::from_slice(&line)?;
+        let configuration = serde_json::json!({"root":root,"dn":"uid=ldap-test-user,dc=example,dc=test","password":service.password,"transport":transport,"public_tls_manifest":public_manifest,"private_ca":private,"private_ca_dir":shared});
+        let ready = service
+            .child
+            .as_mut()
+            .ok_or("LDAP peer owner absent")?
+            .ready(&configuration, "ldap")?;
         let port = ready["port"]
             .as_u64()
             .filter(|p| *p > 0 && *p <= 65535 && *p != 18886)
             .ok_or("LDAP peer port invalid")?;
-        if ready["ready"] != true
-            || ready["loopback_only"] != true
-            || ready["protocol"] != "ldap"
-            || ready["transport"] != transport
-            || ready["public_ca"] != public_manifest.is_some()
-        {
+        if ready["transport"] != transport || ready["public_ca"] != public_manifest.is_some() {
             return Err("private LDAP readiness contract failed".into());
         }
         privacy::verify_private_directory(root)?;
@@ -205,25 +168,13 @@ impl LdapService {
         )?)
     }
     pub fn observations(&self) -> TestResult<Vec<serde_json::Value>> {
-        let text = std::fs::read_to_string(&self.observations)?;
-        text.lines()
-            .map(|line| Ok(serde_json::from_str(line)?))
-            .collect()
+        crate::private_peer_process::observations(&self.observations)
     }
     pub fn stop(&mut self) -> TestResult<()> {
-        if let Some(child) = self.child.as_mut() {
-            if child.try_wait()?.is_none() {
-                child.kill()?;
-            }
-            child.wait()?;
-            self.child = None;
+        if let Some(child) = &mut self.child {
+            child.stop()?;
         }
         Ok(())
-    }
-}
-impl Drop for LdapService {
-    fn drop(&mut self) {
-        let _ = self.stop();
     }
 }
 

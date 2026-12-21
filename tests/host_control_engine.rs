@@ -14,6 +14,8 @@ mod packet_qos_cases;
 pub mod preferences;
 #[path = "file_history_engine/private_match.rs"]
 mod private_match;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 #[cfg(target_os = "linux")]
 use std::path::Path;

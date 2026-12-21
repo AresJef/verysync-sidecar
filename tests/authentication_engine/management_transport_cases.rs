@@ -15,9 +15,8 @@ async fn trusted_management_tls_and_explicit_proxies_preserve_authentication_and
         .tempdir()?
         .keep();
     let defaults = options(&root.join("core"))?;
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let address = listener.local_addr()?;
-    assert_ne!(address.port(), 18886);
     drop(listener);
     let mut core = ManagedInstance::start(
         ManagedOptions::new(
@@ -237,9 +236,8 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
         .tempdir()?
         .keep();
     let base = options(&root.join("core"))?;
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let initial = listener.local_addr()?;
-    assert_ne!(initial.port(), 18886);
     drop(listener);
     let selected = ManagedOptions::new(
         base.program().clone(),
@@ -278,9 +276,8 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     )?;
     certificates.stop()?;
     crate::lifecycle::restart(&mut core).await?;
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let changed = listener.local_addr()?;
-    assert_ne!(changed.port(), 18886);
     drop(listener);
     let tls_patch = GuiListenerPatch::default()
         .address(GuiListenAddress::tcp(&changed.to_string())?)
@@ -499,17 +496,7 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(passive_samples > 0);
-    let persisted = {
-        use std::io::Read;
-        let file = std::fs::File::open(core.state_directory().join("setting.dat"))?;
-        let mut bytes = Vec::new();
-        file.take(1_048_577).read_to_end(&mut bytes)?;
-        assert!(
-            bytes.len() <= 1_048_576,
-            "native configuration exceeds observation bound"
-        );
-        rmpv::decode::read_value(&mut std::io::Cursor::new(bytes))?
-    };
+    let persisted = crate::setting_dat::read(core.state_directory())?;
     assert_eq!(persisted["4"]["1"].as_bool(), Some(false));
     let owner_exit_ready = {
         use std::{future::Future, task::Poll};
@@ -678,9 +665,8 @@ async fn owned_https_adoption_restart_and_existing_connection_retain_identity_an
         .tempdir()?
         .keep();
     let base = options(&root.join("core"))?;
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let initial = listener.local_addr()?;
-    assert_ne!(initial.port(), 18886);
     drop(listener);
     let base = ManagedOptions::new(
         base.program().clone(),

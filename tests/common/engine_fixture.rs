@@ -295,12 +295,11 @@ impl EngineFixture {
         };
         #[cfg(windows)]
         let (builder, management_address, base) = {
-            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-            let address = listener.local_addr()?;
+            let port = crate::test_net::allocate_ephemeral_port_excluding_default()?;
+            let address = format!("127.0.0.1:{port}");
             // The engine cannot inherit this listener. Verify the generated device
             // identity before issuing any mutating request after this reservation.
-            drop(listener);
-            (builder, address.to_string(), format!("http://{address}"))
+            (builder, address.clone(), format!("http://{address}"))
         };
         let client = builder.build()?;
         let api_key = configure_state(state.path(), &management_address)?;
@@ -406,12 +405,11 @@ impl EngineFixture {
                 text = text.replace(secret, "[REDACTED]");
             }
         }
-        if let Ok(bytes) = fs::read(self.state.path().join("setting.dat")) {
-            if let Ok(value) = rmpv::decode::read_value(&mut io::Cursor::new(bytes)) {
-                if let Some(hash) = value["4"]["4"].as_str().filter(|s| !s.is_empty()) {
-                    text = text.replace(hash, "[REDACTED]");
-                }
-            }
+        let Ok(value) = crate::setting_dat::read(self.state.path()) else {
+            return "private configuration unavailable for log redaction".to_owned();
+        };
+        if let Some(hash) = value["4"]["4"].as_str().filter(|s| !s.is_empty()) {
+            text = text.replace(hash, "[REDACTED]");
         }
         text
     }
@@ -629,7 +627,7 @@ fn set(value: &mut Value, key: &str, replacement: Value) -> TestResult {
 
 fn configure_state(home: &Path, address: &str) -> TestResult<String> {
     let path = home.join("setting.dat");
-    let bytes = fs::read(&path)?;
+    let bytes = crate::setting_dat::bytes(home)?;
     let mut cursor = io::Cursor::new(&bytes);
     let mut root = rmpv::decode::read_value(&mut cursor)?;
     if cursor.position() != bytes.len() as u64 || root["1"].as_i64() != Some(54) {

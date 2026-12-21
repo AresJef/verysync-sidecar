@@ -8,6 +8,10 @@ mod engine_fixture;
 #[cfg(target_os = "linux")]
 #[path = "probes/linux_process_ownership.rs"]
 mod linux_process_ownership;
+#[path = "common/setting_dat.rs"]
+pub mod setting_dat;
+#[path = "common/net.rs"]
+pub mod test_net;
 
 #[cfg(not(target_os = "macos"))]
 #[test]

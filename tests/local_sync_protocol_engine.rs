@@ -1,12 +1,16 @@
 //! Actual native protocol traffic and data effects, with synthetic owned peers.
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/private_peer_process.rs"]
+pub mod private_peer_process;
 #[path = "local_sync_protocol_engine/sftp_identity_cases.rs"]
 mod sftp_identity_cases;
 #[path = "common/storage_diagnostic.rs"]
 mod storage_diagnostic;
 #[path = "common/storage_service.rs"]
 mod storage_service;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{

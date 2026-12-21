@@ -1,10 +1,14 @@
 //! Per-protocol reverse, bidirectional conflict and selected real data effects.
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/private_peer_process.rs"]
+pub mod private_peer_process;
 #[path = "common/storage_diagnostic.rs"]
 mod storage_diagnostic;
 #[path = "common/storage_service.rs"]
 mod storage_service;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use std::{
     fs::{File, FileTimes},

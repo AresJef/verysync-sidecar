@@ -20,6 +20,48 @@ impl ConcurrentHttpServer {
         listener: TcpListener,
         handler: impl Fn(TcpStream, Vec<u8>) -> F + Send + Sync + 'static,
     ) -> Self {
+        Self::with_timeout(listener, Duration::from_secs(10), handler)
+    }
+
+    /// Bound each handler independently of the request framing deadline.
+    pub fn with_timeout<F: Future<Output = Result> + Send + 'static>(
+        listener: TcpListener,
+        timeout: Duration,
+        handler: impl Fn(TcpStream, Vec<u8>) -> F + Send + Sync + 'static,
+    ) -> Self {
+        let handler = std::sync::Arc::new(handler);
+        Self::serve(listener, move |mut stream| {
+            let handler = handler.clone();
+            async move {
+                let request = http_wire::request(&mut stream, 16384, Duration::from_secs(5));
+                let Some(bytes) = request.await? else {
+                    return Ok(0);
+                };
+                tokio::time::timeout(timeout, handler(stream, bytes)).await??;
+                Ok(1)
+            }
+        })
+    }
+
+    /// Preserve streaming bodies for scenarios which control the upload boundary.
+    pub fn streaming<F: Future<Output = Result> + Send + 'static>(
+        listener: TcpListener,
+        handler: impl Fn(TcpStream) -> F + Send + Sync + 'static,
+    ) -> Self {
+        let handler = std::sync::Arc::new(handler);
+        Self::serve(listener, move |stream| {
+            let handler = handler.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(60), handler(stream)).await??;
+                Ok(1)
+            }
+        })
+    }
+
+    fn serve<F: Future<Output = Result<usize>> + Send + 'static>(
+        listener: TcpListener,
+        handler: impl Fn(TcpStream) -> F + Send + Sync + 'static,
+    ) -> Self {
         let (commands, mut rx) = mpsc::channel::<tokio::sync::oneshot::Sender<()>>(1);
         let mut owner = JoinSet::new();
         owner.spawn(async move {
@@ -27,19 +69,12 @@ impl ConcurrentHttpServer {
             let mut count = 0;
             let mut listener = listener;
             let handler = std::sync::Arc::new(handler);
-            let serve = |active: &mut JoinSet<Result<usize>>, mut stream: TcpStream| -> Result {
+            let serve = |active: &mut JoinSet<Result<usize>>, stream: TcpStream| -> Result {
                 if active.len() >= 32 {
                     return Err("fixture connection bound exceeded".into());
                 }
                 let handler = handler.clone();
-                active.spawn(async move {
-                    let request = http_wire::request(&mut stream, 16384, Duration::from_secs(5));
-                    let Some(bytes) = request.await? else {
-                        return Ok(0);
-                    };
-                    tokio::time::timeout(Duration::from_secs(10), handler(stream, bytes)).await??;
-                    Ok(1)
-                });
+                active.spawn(async move { handler(stream).await });
                 Ok(())
             };
             loop {
@@ -81,10 +116,25 @@ impl ConcurrentHttpServer {
         Ok(())
     }
 
+    /// Surface a failed handler while a scenario is still awaiting its operation.
+    pub async fn stopped(&mut self) -> Result<usize> {
+        self.owner
+            .join_next()
+            .await
+            .ok_or("HTTP witness already joined")??
+    }
+
     /// Stop accepting and return the completed request count.
-    pub async fn finish(mut self) -> Result<usize> {
-        drop(self.commands);
-        self.owner.join_next().await.unwrap()?
+    pub async fn finish(self) -> Result<usize> {
+        let Self {
+            commands,
+            mut owner,
+        } = self;
+        drop(commands);
+        owner
+            .join_next()
+            .await
+            .ok_or("HTTP witness already joined")??
     }
 }
 

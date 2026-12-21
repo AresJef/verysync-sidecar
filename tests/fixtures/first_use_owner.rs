@@ -17,7 +17,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let mut core = ManagedInstance::start(options).await?;
     let owned: Result<(), Box<dyn std::error::Error>> = async {
-        let settings = rmpv::decode::read_value(&mut fs::File::open(state.join("setting.dat"))?)?;
+        // verify-first-success copies this source alone into an independent crate.
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        fs::File::open(state.join("setting.dat"))?.take(1_048_577).read_to_end(&mut bytes)?;
+        if bytes.len() > 1_048_576 {
+            return Err("fixture configuration exceeds observation bound".into());
+        }
+        let settings = rmpv::decode::read_value(&mut bytes.as_slice())?;
         let key = settings["4"]["6"].as_str().ok_or("fixture key missing")?;
         let pending = ready.with_extension("pending");
         let mut options = fs::OpenOptions::new();

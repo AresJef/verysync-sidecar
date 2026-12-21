@@ -1,5 +1,9 @@
 //! Actual public managed startup, isolated state reuse and conflict protection.
 
+#[path = "common/setting_dat.rs"]
+pub mod setting_dat;
+#[path = "common/net.rs"]
+pub mod test_net;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -8,7 +12,9 @@ use verysync_sidecar::{
     ManagedInstance, ManagedOptions, ManagementEndpoint, OperationCompletion, OperationOptions,
 };
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+#[path = "common/env.rs"]
+mod fixture_env;
+use fixture_env::TestResult;
 
 #[path = "managed_instance/managed_startup.rs"]
 mod managed_startup;
@@ -23,13 +29,7 @@ fn source() -> TestResult<LocalProgram> {
 
 fn expected_sha256() -> TestResult<[u8; 32]> {
     let hex = std::env::var("VERYSYNC_TEST_BINARY_SHA256")?;
-    if hex.len() != 64 {
-        return Err("explicit executable SHA-256 is required".into());
-    }
-    let mut sha = [0; 32];
-    for (index, byte) in sha.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)?;
-    }
+    let sha = fixture_env::decode_sha256(&hex)?;
     Ok(sha)
 }
 
@@ -38,7 +38,7 @@ fn options(program: LocalProgram, path: &std::path::Path) -> TestResult<ManagedO
     let endpoint = ManagementEndpoint::unix_socket(path.join("gui.sock"))?;
     #[cfg(windows)]
     let endpoint = {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let listener = crate::test_net::bind_loopback_excluding_default()?;
         ManagementEndpoint::http(&format!("http://{}", listener.local_addr()?))?
     };
     Ok(ManagedOptions::new(program, path, endpoint)?.startup_timeout(Duration::from_secs(25))?)
@@ -424,13 +424,11 @@ async fn shutdown_management_failure_does_not_force_the_owned_instance() -> Test
     // GUI reload can close the connection before its response is complete.
     // Never retry this write or infer application from an unknown outcome.
     // Independently reconcile the exact synthetic key in this private state.
-    let configured = instance.state_directory().join("setting.dat");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let applied = std::fs::read(&configured).ok().is_some_and(|bytes| {
-            rmpv::decode::read_value(&mut std::io::Cursor::new(bytes))
-                .ok()
-                .is_some_and(|config| config["4"]["6"].as_str() == gui["apiKey"].as_str())
+        let applied = crate::setting_dat::read(instance.state_directory()).is_ok_and(|config| {
+            crate::setting_dat::credential(&config)
+                .is_ok_and(|key| Some(key) == gui["apiKey"].as_str())
         });
         if applied {
             break;
@@ -758,7 +756,7 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
     let selected = source()?;
     std::fs::copy(selected.path(), &copy)?;
     let checksum: [u8; 32] = Sha256::digest(std::fs::read(&copy)?).into();
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let address = listener.local_addr()?;
     let endpoint = ManagementEndpoint::http(&format!("http://{address}"))?;
     drop(listener);

@@ -4,7 +4,7 @@ use super::managed_fixture::{options, TestResult};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use verysync_sidecar::{
@@ -76,9 +76,8 @@ impl Canaries {
             tasks: Vec::new(),
         };
         for _ in 0..3 {
-            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+            let listener = crate::test_net::bind_loopback_excluding_default_async().await?;
             let address = listener.local_addr()?;
-            assert_ne!(address.port(), 18886);
             this.addresses.push(format!("tcp://{address}"));
             let counts = this.counts.clone();
             let mut stopped = this.stop.subscribe();

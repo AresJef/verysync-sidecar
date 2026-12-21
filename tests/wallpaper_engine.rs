@@ -1,6 +1,8 @@
 //! Explicit native external wallpaper-resource investigation.
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 
 use verysync_sidecar::{admin::NativeWallpaperStatus, Error, ManagedInstance};

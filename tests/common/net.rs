@@ -37,3 +37,31 @@ pub fn shutdown_best_effort(result: io::Result<()>) -> io::Result<()> {
         other => other,
     }
 }
+
+/// Convert the bound socket without releasing its port.
+pub async fn bind_loopback_excluding_default_async() -> io::Result<tokio::net::TcpListener> {
+    let socket = bind_loopback_excluding_default()?;
+    socket.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(socket)
+}
+
+/// Only for child processes that cannot inherit a listener.
+pub fn allocate_ephemeral_port_excluding_default() -> io::Result<u16> {
+    Ok(bind_loopback_excluding_default()?.local_addr()?.port())
+}
+
+/// Only for child processes that cannot inherit a listener.
+pub async fn allocate_ephemeral_port_excluding_default_async() -> io::Result<u16> {
+    allocate_ephemeral_port_excluding_default()
+}
+
+/// Exclude both management and discovery defaults.
+pub fn bind_udp_loopback() -> io::Result<std::net::UdpSocket> {
+    for _ in 0..16 {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        if !matches!(socket.local_addr()?.port(), 18886 | 21027) {
+            return Ok(socket);
+        }
+    }
+    Err(io::ErrorKind::AddrNotAvailable.into())
+}

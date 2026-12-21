@@ -2,6 +2,8 @@
 #![cfg(any(target_os = "macos", target_os = "linux", windows))]
 #![allow(unsafe_code)]
 
+#[path = "common/net.rs"]
+pub mod test_net;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -21,7 +23,9 @@ mod owned_example;
 #[path = "common/windows_fixture.rs"]
 mod windows_fixture;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+#[path = "common/env.rs"]
+mod fixture_env;
+use fixture_env::TestResult;
 const HOST_MODE: &str = "VERYSYNC_OWNED_TEST_HOST_MODE";
 const HOST_ROOT: &str = "VERYSYNC_OWNED_TEST_HOST_ROOT";
 #[cfg(unix)]
@@ -39,11 +43,7 @@ fn require(value: bool, message: &'static str) -> TestResult {
 
 fn program(path: &Path) -> TestResult<LocalProgram> {
     let expected = std::env::var("VERYSYNC_TEST_BINARY_SHA256")?;
-    require(expected.len() == 64, "explicit fixture checksum required")?;
-    let mut digest = [0; 32];
-    for (index, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&expected[index * 2..index * 2 + 2], 16)?;
-    }
+    let digest = fixture_env::decode_sha256(&expected)?;
     Ok(LocalProgram::new(path)?.expected_sha256(digest))
 }
 
@@ -52,7 +52,7 @@ fn settings(binary: &Path, state: &Path) -> TestResult<ManagedOptions> {
     let endpoint = ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
     #[cfg(windows)]
     let endpoint = {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let listener = crate::test_net::bind_loopback_excluding_default()?;
         ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?
     };
     Ok(ManagedOptions::new(program(binary)?, state, endpoint)?
@@ -939,7 +939,7 @@ async fn persistent_exercise(mode: &'static str) -> TestResult {
         let retained=ManagedOptions::new(program(&binary)?,&state,endpoint.clone())?;
         // A nonexistent program proves reconnection never executes or inspects it.
         let read_only=ManagedOptions::new(LocalProgram::new(root.join("not-executed"))?,&state,endpoint)?;
-        let listener=std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0))?;
+        let listener=crate::test_net::bind_loopback_excluding_default()?;
         let wrong=ManagedOptions::new(LocalProgram::new(root.join("not-executed"))?,&state,ManagementEndpoint::http(&format!("http://{}/",listener.local_addr()?))?)?;
         require(matches!(wrong.connect_existing().await,Err(verysync_sidecar::Error::InvalidConfiguration{..})),"wrong saved endpoint was not rejected before connection")?;
         listener.set_nonblocking(true)?;

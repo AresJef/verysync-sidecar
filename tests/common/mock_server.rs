@@ -10,6 +10,15 @@ pub use verysync_sidecar::{
     ApiKey, Client, ConnectOptions, Error, ManagementEndpoint, VersionCompatibility, VersionPolicy,
 };
 
+// Return false only for a peer that abandoned its response.
+fn wrote(result: std::io::Result<()>) -> std::io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if http_wire::net::is_client_disconnect(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Result shared by synthetic clients and server tasks.
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Synthetic management credential.
@@ -293,7 +302,11 @@ impl ScriptedServer {
                     let service_wire = service_wire.clone();
                     deferred_tasks.spawn(async move {
                         tokio::time::timeout(Duration::from_secs(5), release).await??;
-                        stream.write_all(head.as_bytes()).await?;
+                        if !wrote(stream.write_all(head.as_bytes()).await)? {
+                            service_wire
+                                .record(body_index, |row| row.response_complete = Some(false));
+                            return Ok(());
+                        }
                         service_wire
                             .record(body_index, |row| row.status_written = Some(reply.status));
                         let result = service_wire
@@ -305,12 +318,12 @@ impl ScriptedServer {
                                     && row.declared_body_bytes == Some(row.written_body_bytes),
                             )
                         });
-                        result?;
+                        wrote(result)?;
                         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
                     });
                     continue;
                 }
-                let header_ok = stream.write_all(head.as_bytes()).await.is_ok();
+                let header_ok = wrote(stream.write_all(head.as_bytes()).await)?;
                 service_wire.record(body_index, |row| {
                     row.status_written = header_ok.then_some(reply.status);
                     row.response_complete = Some(false);
@@ -321,9 +334,11 @@ impl ScriptedServer {
                 {
                     let (_, ready, competitor) = body_gate.take().ok_or("body gate absent")?;
                     let split = reply.body.len() / 2;
-                    service_wire
-                        .write_body(body_index, &mut stream, &reply.body[..split])
-                        .await?;
+                    let prefix_ok = wrote(
+                        service_wire
+                            .write_body(body_index, &mut stream, &reply.body[..split])
+                            .await,
+                    )?;
                     let _ = ready.send(());
                     tokio::time::timeout(Duration::from_secs(5), competitor).await??;
                     // This is a bounded transport ordering assertion, not a
@@ -344,11 +359,12 @@ impl ScriptedServer {
                     service_wire.record(body_index, |row| {
                         row.response_complete = Some(
                             header_ok
+                                && prefix_ok
                                 && result.is_ok()
                                 && row.declared_body_bytes == Some(row.written_body_bytes),
                         )
                     });
-                    result?;
+                    wrote(result)?;
                 } else {
                     let result = service_wire
                         .write_body(body_index, &mut stream, &reply.body)
@@ -360,6 +376,7 @@ impl ScriptedServer {
                                 && row.declared_body_bytes == Some(row.written_body_bytes),
                         )
                     });
+                    wrote(result)?;
                 }
             }
             while let Some(observed) = deferred_tasks.join_next().await {

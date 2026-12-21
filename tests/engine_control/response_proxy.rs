@@ -6,10 +6,8 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::{watch, Notify};
-use tokio::task::JoinHandle;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Notify;
 use verysync_sidecar::ManagementEndpoint;
 
 #[derive(Clone, Copy)]
@@ -20,8 +18,7 @@ pub enum ResponseFault {
 
 pub struct ResponseProxy {
     endpoint: ManagementEndpoint,
-    task: Option<JoinHandle<TestResult<()>>>,
-    stop: watch::Sender<bool>,
+    task: crate::http_proxy::Server,
     applied: Arc<Notify>,
     release: Arc<Notify>,
     posts: Arc<AtomicUsize>,
@@ -42,16 +39,9 @@ impl ResponseProxy {
         fault: ResponseFault,
         native_link: bool,
     ) -> TestResult<Self> {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        if listener.local_addr()?.port() == 18886 {
-            return Err("reserved live-instance port refused".into());
-        }
+        let listener = crate::http_proxy::bind().await?;
         let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
-        let builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(10));
+        let builder = crate::http_proxy::upstream(Duration::from_secs(10));
         #[cfg(unix)]
         let (builder, base) = (
             builder.unix_socket(instance.state_dir().join("gui.sock")),
@@ -62,31 +52,16 @@ impl ResponseProxy {
         let upstream = builder.build()?;
         let mut key = reqwest::header::HeaderValue::from_str(instance.api_key())?;
         key.set_sensitive(true);
-        let (stop, mut stopped) = watch::channel(false);
+
         let applied = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let posts = Arc::new(AtomicUsize::new(0));
         let (notify, resume, count) = (applied.clone(), release.clone(), posts.clone());
-        let task = tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = tokio::select! {
-                    changed = stopped.changed() => { let _ = changed; break; },
-                    incoming = listener.accept() => incoming?,
-                };
-                let mut bytes = Vec::new();
-                let end = loop {
-                    if let Some(offset) = bytes.windows(4).position(|p| p == b"\r\n\r\n") {
-                        break offset + 4;
-                    }
-                    let mut buffer = [0; 1024];
-                    let n = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buffer))
-                        .await??;
-                    if n == 0 || bytes.len() + n > 16 * 1024 {
-                        return Err("invalid bounded fault-proxy request".into());
-                    }
-                    bytes.extend_from_slice(&buffer[..n]);
-                };
-                let headers = std::str::from_utf8(&bytes[..end])?;
+        let task = crate::http_proxy::Server::start(listener, move |mut socket, bytes| {
+            let (upstream, key, base) = (upstream.clone(), key.clone(), base.clone());
+            let (notify, resume, count) = (notify.clone(), resume.clone(), count.clone());
+            async move {
+                let (headers, body) = crate::http_proxy::parts(&bytes)?;
                 let authorized =
                     headers
                         .lines()
@@ -121,32 +96,13 @@ impl ResponseProxy {
                 {
                     return Err("fault proxy received an unapproved fixture route".into());
                 }
-                let length = headers
-                    .lines()
-                    .filter_map(|line| line.split_once(':'))
-                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                    .map(|(_, v)| v.trim().parse::<usize>())
-                    .transpose()?
-                    .unwrap_or(0);
-                if end + length > 16 * 1024 {
-                    return Err("fault-proxy request body exceeds its bound".into());
-                }
-                while bytes.len() < end + length {
-                    let mut buffer = [0; 1024];
-                    let n = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buffer))
-                        .await??;
-                    if n == 0 {
-                        return Err("fault-proxy request ended early".into());
-                    }
-                    bytes.extend_from_slice(&buffer[..n]);
-                }
                 let mutation = if native_link {
                     method == "GET" && route == "/rest/svc/link/await"
                 } else {
                     method == "POST" && route == "/rest/config/folders"
                 };
-                if mutation {
-                    count.fetch_add(1, Ordering::SeqCst);
+                if mutation && count.fetch_add(1, Ordering::SeqCst) != 0 {
+                    return Err("unexpected repeated proxy mutation".into());
                 }
                 let mut request = upstream
                     .request(
@@ -154,10 +110,10 @@ impl ResponseProxy {
                         format!("{base}{route}"),
                     )
                     .header("X-API-Key", key.clone());
-                if length > 0 {
+                if !body.is_empty() {
                     request = request
                         .header("Content-Type", "application/json")
-                        .body(bytes[end..end + length].to_vec());
+                        .body(body.to_vec());
                 }
                 let mut response = request.send().await?;
                 let status = response.status().as_u16();
@@ -174,11 +130,8 @@ impl ResponseProxy {
                     }
                     notify.notify_one();
                     match fault {
-                        ResponseFault::DropAfterApply => continue,
-                        ResponseFault::HoldAfterApply => tokio::select! {
-                            _=resume.notified()=>(),
-                            changed=stopped.changed()=>{let _=changed;break;},
-                        },
+                        ResponseFault::DropAfterApply => return Ok(()),
+                        ResponseFault::HoldAfterApply => resume.notified().await,
                     }
                 }
                 let head = format!(
@@ -186,15 +139,14 @@ impl ResponseProxy {
                     body.len()
                 );
                 // Timeout/cancellation may have closed this owned client socket.
-                let _ = socket.write_all(head.as_bytes()).await;
-                let _ = socket.write_all(&body).await;
+                crate::concurrent_http::cancellable(socket.write_all(head.as_bytes()).await)?;
+                crate::concurrent_http::cancellable(socket.write_all(&body).await)?;
+                Ok(())
             }
-            Ok(())
         });
         Ok(Self {
             endpoint,
-            task: Some(task),
-            stop,
+            task,
             applied,
             release,
             posts,
@@ -215,26 +167,12 @@ impl ResponseProxy {
     pub fn mutation_count(&self) -> usize {
         self.posts.load(Ordering::SeqCst)
     }
-    pub async fn finish(mut self) -> TestResult<()> {
-        let _ = self.stop.send(true);
-        let mut task = self.task.take().ok_or("fault proxy already joined")?;
-        match tokio::time::timeout(Duration::from_secs(10), &mut task).await {
-            Ok(joined) => joined??,
-            Err(_) => {
-                task.abort();
-                let _ = task.await;
-                return Err(
-                    "fault proxy shutdown deadline exceeded; task aborted and joined".into(),
-                );
-            }
+    pub async fn finish(self) -> TestResult<()> {
+        self.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), self.task.finish()).await??;
+        if self.posts.load(Ordering::SeqCst) > 1 {
+            return Err("unexpected repeated proxy mutation".into());
         }
         Ok(())
-    }
-}
-impl Drop for ResponseProxy {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
     }
 }

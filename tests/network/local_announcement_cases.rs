@@ -1,9 +1,6 @@
 //! Native-to-native local discovery on an explicitly isolated CI VM only.
 use super::*;
-use std::{
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
-    path::Path,
-};
+use std::{net::SocketAddr, path::Path};
 use verysync_sidecar::{folders::JoinFolderOptions, TargetPath};
 
 async fn restart_normal(core: &mut ManagedInstance, state: &Path, peer: &DeviceId) -> TestResult {
@@ -92,9 +89,8 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
         std::env::var("VERYSYNC_TEST_LOCAL_ANNOUNCEMENT").as_deref(),
         Ok("github-actions-isolated-vm")
     );
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let socket = crate::test_net::bind_udp_loopback()?;
     let port = socket.local_addr()?.port();
-    assert!(!matches!(port, 0 | 18886 | 21027));
     drop(socket);
     let multicast = format!("[ff12::5653:{port:x}]:{port}");
     let root = tempfile::Builder::new()
@@ -224,10 +220,8 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
         std::env::var("VERYSYNC_TEST_LOCAL_ANNOUNCEMENT").as_deref(),
         Ok("github-actions-isolated-vm")
     );
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let socket = crate::test_net::bind_udp_loopback()?;
     let port = socket.local_addr()?.port();
-    assert_ne!(port, 18886);
-    assert_ne!(port, 21027);
     drop(socket);
     let multicast = format!("[ff12::5653:{port:x}]:{port}");
     let root = tempfile::Builder::new()

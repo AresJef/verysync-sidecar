@@ -3,8 +3,12 @@
 mod backend_outage_cases;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/private_peer_process.rs"]
+pub mod private_peer_process;
 #[path = "common/storage_service.rs"]
 mod storage_service;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path, time::Duration};

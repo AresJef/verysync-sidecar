@@ -1,5 +1,12 @@
 //! Calibrate the witness independently of the new public control operations.
 
+#[path = "common/env.rs"]
+pub mod fixture_env;
+#[path = "common/http_proxy.rs"]
+pub mod http_proxy;
+#[path = "common/private_peer_process.rs"]
+pub mod private_peer_process;
+pub use http_wire::net as test_net;
 #[path = "common/control_fault_origin.rs"]
 mod control_fault_origin;
 use control_fault_origin::{
@@ -94,6 +101,7 @@ async fn independent_witness_separates_single_drop_and_readback_results() -> Tes
                 .tcp_authority(),
             Some(if apply { AFTER } else { BEFORE })
         );
+        origin.finish().await?;
         let rows = witness.rows()?;
         let writes: Vec<_> = rows
             .iter()
@@ -140,6 +148,7 @@ async fn independent_witness_detects_an_extra_write_and_a_get_with_side_effects(
             .await?;
         assert_eq!(response.status(), 405);
     }
+    origin.finish().await?;
     let watched = witness.rows()?;
     assert_eq!(watched.len(), 2);
     assert!(watched
@@ -163,7 +172,6 @@ async fn bounded_frame_failures_and_idle_disconnects_are_distinct() -> TestResul
     use std::{io::ErrorKind, time::Duration};
     use tokio::{io::AsyncWriteExt, net::TcpStream};
     let listener = http_wire::bind().await?;
-    assert_ne!(listener.local_addr()?.port(), 18886);
     for (frame, expected) in [
         ("", None),
         ("GET /", Some(ErrorKind::UnexpectedEof)),
@@ -300,4 +308,39 @@ Path(sys.argv[2]).write_bytes(factory(admitted=admitted, waiting=waiting, cap=ca
     std::fs::write(&archive, b"not a ZIP")?;
     assert!(probe().await.is_err());
     Ok(())
+}
+
+#[test]
+fn private_peer_rejects_mismatched_or_unbounded_input() -> private_peer_process::TestResult {
+    use private_peer_process::{observations, read_ready, OBSERVATION_LIMIT};
+    let message = b"{\"protocol\":\"ldap\",\"ready\":true,\"loopback_only\":true}";
+    assert!(read_ready(message.as_slice(), "ldap").is_err());
+    let mut line = message.to_vec();
+    line.resize(8191, b' ');
+    line.push(b'\n');
+    assert!(read_ready(line.as_slice(), "management").is_err());
+    read_ready(line.as_slice(), "ldap")?;
+    line.insert(0, b' ');
+    assert!(read_ready(line.as_slice(), "ldap").is_err());
+    let log = tempfile::NamedTempFile::new()?;
+    log.as_file().set_len(OBSERVATION_LIMIT + 1)?;
+    assert!(observations(log.path())
+        .unwrap_err()
+        .to_string()
+        .contains("exceeded"));
+    Ok(())
+}
+
+#[test]
+fn fixture_digest_requires_exact_ascii_hex() {
+    use fixture_env::decode_sha256;
+    assert_eq!(decode_sha256(&"aB".repeat(32)).unwrap(), [0xab; 32]);
+    for invalid in [
+        "0".repeat(63),
+        "1".repeat(65),
+        "zz".repeat(32),
+        format!("0é{}", "0".repeat(61)),
+    ] {
+        assert!(decode_sha256(&invalid).is_err());
+    }
 }

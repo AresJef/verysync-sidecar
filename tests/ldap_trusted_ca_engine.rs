@@ -6,6 +6,10 @@ mod ldap_service;
 mod managed_fixture;
 #[path = "common/preferences.rs"]
 pub mod preferences;
+#[path = "common/private_peer_process.rs"]
+pub mod private_peer_process;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use std::{path::PathBuf, time::Duration};
 use verysync_sidecar::{

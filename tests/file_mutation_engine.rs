@@ -3,6 +3,8 @@
 mod managed_fixture;
 #[path = "common/resource_fixture.rs"]
 mod resource_fixture;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{

@@ -3,6 +3,10 @@
 #[path = "common/engine_fixture.rs"]
 #[allow(dead_code)] // This execution target intentionally uses a subset of the shared fixture API.
 mod engine_fixture;
+#[path = "common/setting_dat.rs"]
+pub mod setting_dat;
+#[path = "common/net.rs"]
+pub mod test_net;
 
 use engine_fixture::{EngineFixture, TestResult};
 use std::ffi::OsString;

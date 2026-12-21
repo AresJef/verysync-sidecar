@@ -11,10 +11,14 @@ mod managed_fixture;
 mod preferences;
 #[path = "file_history_engine/private_match.rs"]
 mod private_match;
+#[path = "common/private_peer_process.rs"]
+pub mod private_peer_process;
 #[path = "common/private_redial.rs"]
 mod private_redial;
 #[path = "common/sync_diagnostics.rs"]
 mod sync_diagnostics;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use std::{path::Path, time::Duration};
 use verysync_sidecar::{

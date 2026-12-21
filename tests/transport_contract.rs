@@ -1,5 +1,6 @@
 //! Synthetic transport contracts.
 
+use mock_server::http_wire::net as test_net;
 #[path = "common/mock_server.rs"]
 pub mod mock_server;
 use mock_server::*;
@@ -90,7 +91,7 @@ async fn reflected_credentials_are_redacted_in_version_errors_and_client_debug()
 
 #[tokio::test]
 async fn redirects_are_not_followed_and_response_diagnostics_are_not_logged() -> TestResult {
-    let destination = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let destination = crate::test_net::bind_loopback_excluding_default()?;
     destination.set_nonblocking(true)?;
     let redirect = Reply {
         status: 302,
@@ -282,7 +283,7 @@ async fn body_deadline_and_post_write_readback_failure_are_not_success_or_retry(
 #[tokio::test]
 async fn raw_request_preserves_error_binary_headers_and_selected_origin() -> TestResult {
     use verysync_sidecar::{raw::RawMethod, raw::RawRequest, raw::RequestEffect};
-    let destination = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let destination = crate::test_net::bind_loopback_excluding_default()?;
     destination.set_nonblocking(true)?;
     let mut binary = vec![0, 255, 1];
     binary.extend_from_slice(KEY.as_bytes());

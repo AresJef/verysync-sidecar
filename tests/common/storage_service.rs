@@ -3,20 +3,17 @@
 pub(crate) mod private_fixture_directory;
 #[path = "../file_history_engine/ready.rs"]
 mod readiness;
+use crate::private_peer_process::{PrivateServiceProcess, TestResult};
 use private_fixture_directory as privacy;
 use std::{
-    fs::File,
-    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::mpsc,
+    process::Command,
     time::Duration,
 };
 use verysync_sidecar::{sync::StorageEndpoint, sync::StorageProtocol};
-type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct Service {
-    child: Option<Child>,
+    child: PrivateServiceProcess,
     pub ca_cert: Option<std::path::PathBuf>,
     pub ca_sha256: Option<String>,
     pub leaf_sha256: Option<String>,
@@ -185,15 +182,14 @@ impl Service {
             ),
         )?;
         let observation_log = root.join("private-service.log");
-        let child = Command::new(python)
-            .arg(crate::test_scripts::directory().join("storage-test-services.py"))
-            .args(["--protocol", name])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(File::create(&observation_log)?)
-            .spawn()?;
+        let child = PrivateServiceProcess::spawn(
+            Command::new(python)
+                .arg(crate::test_scripts::directory().join("storage-test-services.py"))
+                .args(["--protocol", name]),
+            &observation_log,
+        )?;
         let mut service = Self {
-            child: Some(child),
+            child,
             ca_cert: None,
             ca_sha256: None,
             leaf_sha256: None,
@@ -203,11 +199,6 @@ impl Service {
             observation_log,
             python_platform: String::new(),
         };
-        let child = service
-            .child
-            .as_mut()
-            .ok_or("private service owner absent")?;
-        let mut input = child.stdin.take().ok_or("private service stdin absent")?;
         let mut configuration = serde_json::json!({"root":service.share,"user":user,"password":password,"write_delay_ms":write_delay.as_millis(),"tls":tls,"smb_auth":smb_auth});
         if tls {
             configuration["tls_dir"] = serde_json::to_value(&tls_dir)?;
@@ -222,33 +213,7 @@ impl Service {
         if sftp_key_only {
             configuration["sftp_key_only"] = true.into();
         }
-        serde_json::to_writer(&mut input, &configuration)?;
-        input.write_all(b"\n")?;
-        drop(input);
-        let output = child.stdout.take().ok_or("private service stdout absent")?;
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let reader = std::thread::spawn(move || {
-            let mut line = Vec::new();
-            let result = BufReader::new(output.take(8193))
-                .read_until(b'\n', &mut line)
-                .map(|_| line);
-            let _ = sender.send(result);
-        });
-        let line = match receiver.recv_timeout(Duration::from_secs(12)) {
-            Ok(result) => result?,
-            Err(_) => {
-                service.stop()?;
-                let _ = reader.join();
-                return Err("private service readiness timed out".into());
-            }
-        };
-        reader
-            .join()
-            .map_err(|_| "private readiness reader panicked")?;
-        if line.len() > 8192 || !line.ends_with(b"\n") {
-            return Err("private service readiness exceeds bound".into());
-        }
-        let ready: serde_json::Value = serde_json::from_slice(&line)?;
+        let ready = service.child.ready(&configuration, name)?;
         let port = ready["port"]
             .as_u64()
             .filter(|p| *p > 0 && *p <= 65535 && *p != 18886)
@@ -331,18 +296,6 @@ impl Service {
         Ok(service)
     }
     pub fn stop(&mut self) -> TestResult<()> {
-        if let Some(child) = self.child.as_mut() {
-            if child.try_wait()?.is_none() {
-                child.kill()?;
-            }
-            child.wait()?;
-            self.child = None;
-        }
-        Ok(())
-    }
-}
-impl Drop for Service {
-    fn drop(&mut self) {
-        let _ = self.stop();
+        self.child.stop()
     }
 }

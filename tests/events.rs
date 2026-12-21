@@ -1,18 +1,20 @@
 //! Actual public event subscriptions against private fixed-baseline engines.
+#[path = "common/setting_dat.rs"]
+pub mod setting_dat;
+#[path = "common/net.rs"]
+pub mod test_net;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
-use managed_fixture::options;
+use managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{
     folders::CreateFolderOptions, folders::FolderPatch, sync::EventCursor, sync::EventGapReason,
     sync::EventKind, sync::EventOptions, sync::EventSource, sync::EventStreamItem,
     sync::EventSubscription, Client, FolderId, ManagedInstance, TargetPath,
 };
-
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn fast() -> TestResult<EventOptions> {
     Ok(EventOptions::default().poll_interval(Duration::from_millis(20))?)
@@ -23,13 +25,8 @@ async fn next(stream: &mut EventSubscription) -> TestResult<EventStreamItem> {
         .ok_or("event stream ended")??)
 }
 fn credential(state: &Path) -> TestResult<String> {
-    let config = rmpv::decode::read_value(&mut std::io::Cursor::new(std::fs::read(
-        state.join("setting.dat"),
-    )?))?;
-    Ok(config["4"]["6"]
-        .as_str()
-        .ok_or("private test credential missing")?
-        .to_owned())
+    let config = crate::setting_dat::read(state)?;
+    Ok(crate::setting_dat::credential(&config)?.to_owned())
 }
 fn identity_hashes(state: &Path) -> TestResult<Vec<Vec<u8>>> {
     ["key.pem", "cert.pem", ".verysync-sidecar-identity"]

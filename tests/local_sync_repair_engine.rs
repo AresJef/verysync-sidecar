@@ -1,6 +1,8 @@
 //! Actual missing-marker and incompatible two-way baseline recovery.
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use std::{path::Path, time::Duration};
 use verysync_sidecar::{

@@ -3,6 +3,8 @@
 mod managed_fixture;
 #[path = "sharing/native_folder_registration_ids.rs"]
 mod native_folder_registration_ids;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use serde_json::json;
 use std::time::Duration;

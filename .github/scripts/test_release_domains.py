@@ -111,7 +111,7 @@ class ReleaseDomains(unittest.TestCase):
             "Cargo.toml": MANIFEST + '[dependencies]\nother = "1"\n',
             "Cargo.lock": LOCK.replace("1.0.0", "1.0.1"),
             BINARY: "new", PROTOCOL: "new", DOMAIN: "new",
-            "tests/resource_usage_engine.rs": "new", "tests/common/helper.rs": "new",
+            "tests/resource_usage_engine.rs": "new", "tests/common/resource_fixture.rs": "new",
             "scripts/measure-native-resources.py": "new", ".github/resource-intel-bounds/x": "new",
         }
         full_only = {"docs/capabilities.csv", ".github/workflows/quality.yml",
@@ -132,12 +132,23 @@ class ReleaseDomains(unittest.TestCase):
         self.assertNotEqual(before["input_digest"], after["input_digest"])
         self.assertEqual(before["resource_input_digest"], after["resource_input_digest"])
 
+    def test_resource_common_dependencies(self):
+        required = {"managed_fixture", "env", "lifecycle", "net", "resource_faults", "resource_fixture"}
+        unrelated = {"mock_server", "http_wire", "concurrent_http", "ldap_service",
+                     "storage_service", "http_proxy", "setting_dat", "wait", "engine_fixture"}
+        for name in sorted(required | unrelated):
+            path = f"tests/common/{name}.rs"
+            with self.subTest(path=path):
+                changed = compute_release_digest(self.repo, self.commit({path: "changed"}))
+                self.assertEqual(changed["resource_input_digest"] !=
+                                 self.original["resource_input_digest"], name in required)
+
     def test_resource_include_dependencies(self):
         for source, target, macro, resource in [
             ("src/releases.rs", "releases/verysync-v2.33.2.json", "include_str", True),
             ("src/other.rs", "assets/new.bin", "include_bytes", True),
             ("tests/resource_usage_engine.rs", "other/fixture.csv", "include_str", True),
-            ("tests/common/input.rs", "assets/new.bin", "include_bytes", True),
+            ("tests/common/managed_fixture.rs", "assets/new.bin", "include_bytes", True),
             ("tests/ordinary.rs", "other/fixture.csv", "include_str", False),
             ("examples/demo.rs", "assets/new.bin", "include_bytes", False),
         ]:

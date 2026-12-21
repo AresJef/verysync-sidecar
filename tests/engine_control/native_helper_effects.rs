@@ -29,7 +29,7 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
     std::fs::write(paths.join("alpha.txt"), b"retained native completion bytes")?;
     let mut owner = ManagedInstance::start(options(&root.join("core"))?).await?;
     let id = owner.client().instance().device_id.clone();
-    let config = std::fs::read(root.join("core").join("setting.dat"))?;
+    let config = crate::setting_dat::bytes(&root.join("core"))?;
     let prefix = TargetPath::local(paths.join("al"));
     let options = TargetPathBrowseOptions::default().current(prefix);
     let observed = owner.client().admin().browse_target_paths(&options).await?;
@@ -108,10 +108,7 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
         .await?;
     assert!(!roots.paths.is_empty());
     assert_eq!(owner.client().system_status().await?.device_id, id);
-    assert_eq!(
-        std::fs::read(root.join("core").join("setting.dat"))?,
-        config
-    );
+    assert_eq!(crate::setting_dat::bytes(&root.join("core"))?, config);
     assert_eq!(
         std::fs::read(paths.join("alpha.txt"))?,
         b"retained native completion bytes"
@@ -171,7 +168,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
         }
     })
     .await??;
-    let configuration = std::fs::read(root.join("core").join("setting.dat"))?;
+    let configuration = crate::setting_dat::bytes(&root.join("core"))?;
     let file = owner
         .client()
         .sync()
@@ -307,7 +304,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
 
     assert_eq!(owner.client().system_status().await?.device_id, id);
     assert_eq!(
-        std::fs::read(root.join("core").join("setting.dat"))?,
+        crate::setting_dat::bytes(&root.join("core"))?,
         configuration
     );
     assert_eq!(std::fs::read(data.join("root.txt"))?, original);
@@ -773,7 +770,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
         }
     })
     .await??;
-    let configuration = std::fs::read(root.join("core").join("setting.dat"))?;
+    let configuration = crate::setting_dat::bytes(&root.join("core"))?;
     // A newly created but unscanned file proves that this reads native index
     // knowledge rather than performing a controller or target filesystem listing.
     std::fs::write(data.join("not-indexed.txt"), b"unindexed retained bytes")?;
@@ -908,7 +905,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
     );
     assert_eq!(owner.client().system_status().await?.device_id, identity);
     assert_eq!(
-        std::fs::read(root.join("core").join("setting.dat"))?,
+        crate::setting_dat::bytes(&root.join("core"))?,
         configuration
     );
     for file in &files {
@@ -936,7 +933,7 @@ async fn actual_native_core_log_text_retains_messages_filters_and_owned_state() 
     std::fs::write(&sentinel, b"text log reads retain synthetic bytes")?;
     let mut owner = ManagedInstance::start(options(&state)?).await?;
     let identity = owner.client().instance().device_id.clone();
-    let configuration = std::fs::read(state.join("setting.dat"))?;
+    let configuration = crate::setting_dat::bytes(&state)?;
     let nonce = "synthetic-private-text-log-message 二 %";
     owner.client().admin().record_core_error(nonce).await?;
     let all = owner.client().admin().core_log_text(None).await?;
@@ -964,7 +961,7 @@ async fn actual_native_core_log_text_retains_messages_filters_and_owned_state() 
         .text
         .contains(nonce));
     assert_eq!(owner.client().system_status().await?.device_id, identity);
-    assert_eq!(std::fs::read(state.join("setting.dat"))?, configuration);
+    assert_eq!(crate::setting_dat::bytes(&state)?, configuration);
     assert_eq!(
         std::fs::read(&sentinel)?,
         b"text log reads retain synthetic bytes"
@@ -987,7 +984,7 @@ async fn actual_native_random_strings_preserve_requested_lengths_and_owned_state
     std::fs::write(&sentinel, b"native generation retains synthetic data")?;
     let mut owner = ManagedInstance::start(options(&state)?).await?;
     let identity = owner.client().instance().device_id.clone();
-    let configuration = std::fs::read(state.join("setting.dat"))?;
+    let configuration = crate::setting_dat::bytes(&state)?;
     for (length, expected) in [
         (None, 32),
         (Some(0), 32),
@@ -1004,7 +1001,7 @@ async fn actual_native_random_strings_preserve_requested_lengths_and_owned_state
     }
     assert_eq!(owner.client().system_status().await?.device_id, identity);
     assert!(owner.client().folders().list().await?.is_empty());
-    assert_eq!(std::fs::read(state.join("setting.dat"))?, configuration);
+    assert_eq!(crate::setting_dat::bytes(&state)?, configuration);
     assert_eq!(
         std::fs::read(&sentinel)?,
         b"native generation retains synthetic data"
@@ -1213,7 +1210,7 @@ async fn actual_native_support_bundle_contains_valid_private_archive_and_preserv
         .folders()
         .create(&CreateFolderOptions::new(folder, TargetPath::local(&data)).paused(true))
         .await?;
-    let config = std::fs::read(state.join("setting.dat"))?;
+    let config = crate::setting_dat::bytes(&state)?;
     let before = Sha256::digest(std::fs::read(data.join("sentinel.txt"))?);
     let hashes = ["key.pem", "cert.pem", ".verysync-sidecar-identity"]
         .into_iter()
@@ -1291,9 +1288,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     };
     println!("native support archive validation: {}", validation.trim());
     let decoded = rmpv::decode::read_value(&mut std::io::Cursor::new(&config))?;
-    let key = decoded["4"]["6"]
-        .as_str()
-        .ok_or("private credential missing")?;
+    let key = crate::setting_dat::credential(&decoded)?;
     let small = Client::connect(
         ConnectOptions::new(endpoint, ApiKey::new(key)?)
             .expected_device_id(id.clone())
@@ -1305,7 +1300,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     );
     assert_eq!(owner.client().system_status().await?.device_id, id);
     assert!(!owner.client().admin().gui_preferences().await?.debugging);
-    assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
+    assert_eq!(crate::setting_dat::bytes(&state)?, config);
     assert_eq!(
         Sha256::digest(std::fs::read(data.join("sentinel.txt"))?),
         before
@@ -1342,7 +1337,7 @@ async fn actual_native_path_writeability_keeps_native_limit_and_owned_data() -> 
     let state = root.join("core");
     let mut owner = ManagedInstance::start(options(&state)?).await?;
     let id = owner.client().instance().device_id.clone();
-    let config = std::fs::read(state.join("setting.dat"))?;
+    let config = crate::setting_dat::bytes(&state)?;
     let hashes = ["key.pem", "cert.pem", ".verysync-sidecar-identity"]
         .map(|name| std::fs::read(state.join(name)).map(|b| Sha256::digest(b).to_vec()))
         .into_iter()
@@ -1376,7 +1371,7 @@ async fn actual_native_path_writeability_keeps_native_limit_and_owned_data() -> 
     std::fs::remove_file(oracle)?;
     assert_eq!(std::fs::read_dir(&target)?.count(), 1);
     assert_eq!(owner.client().system_status().await?.device_id, id);
-    assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
+    assert_eq!(crate::setting_dat::bytes(&state)?, config);
     for (name, hash) in ["key.pem", "cert.pem", ".verysync-sidecar-identity"]
         .into_iter()
         .zip(hashes)
@@ -1580,9 +1575,8 @@ async fn actual_native_folder_open_requests_capture_exact_owned_target_dispatch(
 async fn actual_native_helpers_consume_nonempty_link_inbox_without_following_or_registering(
 ) -> TestResult {
     let root = tempfile::Builder::new().prefix("vslink-").tempdir()?.keep();
-    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let address = listener.local_addr()?;
-    assert_ne!(address.port(), 18886);
     listener.set_nonblocking(true)?;
     let sentinel = root.join("caller-sentinel");
     std::fs::write(&sentinel, b"native link caller bytes")?;
@@ -1757,9 +1751,8 @@ async fn actual_native_helpers_consume_official_add_url_before_native_start_refu
         }
     }
     let root = tempfile::Builder::new().prefix("vslcli-").tempdir()?.keep();
-    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let address = listener.local_addr()?;
-    assert_ne!(address.port(), 18886);
     listener.set_nonblocking(true)?;
     let sentinel = root.join("caller-sentinel");
     std::fs::write(&sentinel, b"official link producer keeps caller bytes")?;

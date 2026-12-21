@@ -2,18 +2,16 @@
 #[allow(clippy::duplicate_mod)] // Also compiled without LDAP by the control reliability target.
 #[path = "private_fixture_directory.rs"]
 mod privacy;
+use crate::private_peer_process::{PrivateServiceProcess, TestResult};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::Read,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::mpsc,
-    time::Duration,
+    process::Command,
 };
 use verysync_sidecar::{ManagementEndpoint, ManagementProxy};
-type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct ManagementService {
-    child: Option<Child>,
+    child: PrivateServiceProcess,
     root: PathBuf,
     origin_port: u16,
     proxy_port: u16,
@@ -42,16 +40,13 @@ impl ManagementService {
         let mut random = [0; 24];
         getrandom::fill(&mut random).map_err(|_| "management fixture entropy failed")?;
         let password: String = random.iter().map(|v| format!("{v:02x}")).collect();
-        let child = Command::new(python)
-            .arg(crate::test_scripts::directory().join("management-test-service.py"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(
-                root.join("private-management-peer.log"),
-            )?)
-            .spawn()?;
+        let child = PrivateServiceProcess::spawn(
+            Command::new(python)
+                .arg(crate::test_scripts::directory().join("management-test-service.py")),
+            &root.join("private-management-peer.log"),
+        )?;
         let mut service = Self {
-            child: Some(child),
+            child,
             root: root.into(),
             origin_port: 0,
             proxy_port: 0,
@@ -59,53 +54,19 @@ impl ManagementService {
             password,
             python_platform: String::new(),
         };
-        let child = service
-            .child
-            .as_mut()
-            .ok_or("management peer owner absent")?;
-        let mut input = child.stdin.take().ok_or("management peer input absent")?;
-        serde_json::to_writer(
-            &mut input,
-            &serde_json::json!({"root":root,"backend_port":backend_port,
+        let configuration = serde_json::json!({"root":root,"backend_port":backend_port,
             "username":"isolated-proxy-user","password":service.password,
-            "native_tls_ca_for_lost_gui_reply":native_ca}),
-        )?;
-        input.write_all(b"\n")?;
-        drop(input);
-        let output = child.stdout.take().ok_or("management peer output absent")?;
-        let (sender, receiver) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            let mut line = Vec::new();
-            let result = BufReader::new(output.take(8193))
-                .read_until(b'\n', &mut line)
-                .map(|_| line);
-            let _ = sender.send(result);
-        });
-        let line = match receiver.recv_timeout(Duration::from_secs(12)) {
-            Ok(result) => result?,
-            Err(_) => {
-                eprintln!("{}", service.startup_diagnostic());
-                service.stop()?;
-                let _ = reader.join();
-                return Err("management peer readiness timed out".into());
-            }
-        };
-        reader
-            .join()
-            .map_err(|_| "management readiness reader failed")?;
-        if line.len() > 8192 || !line.ends_with(b"\n") {
-            return Err("bounded management readiness required".into());
-        }
-        let ready: serde_json::Value = serde_json::from_slice(&line)?;
+            "native_tls_ca_for_lost_gui_reply":native_ca});
+        let ready = service
+            .child
+            .ready(&configuration, "management")
+            .inspect_err(|_| eprintln!("{}", service.startup_diagnostic()))?;
         let port = |key| -> TestResult<u16> {
             Ok(ready[key]
                 .as_u64()
                 .filter(|v| *v > 0 && *v <= 65535 && *v != 18886)
                 .ok_or("management fixture port invalid")? as u16)
         };
-        if ready["ready"] != true || ready["loopback_only"] != true {
-            return Err("management peer readiness differs".into());
-        }
         privacy::verify_private_directory(root)?;
         privacy::verify_private_file(&root.join("server.key"))?;
         service.python_platform = ready["python_platform"]
@@ -117,7 +78,7 @@ impl ManagementService {
         service.tls_proxy_port = port("tls_proxy_port")?;
         Ok(service)
     }
-    fn startup_diagnostic(&mut self) -> serde_json::Value {
+    fn startup_diagnostic(&self) -> serde_json::Value {
         let mut bytes = Vec::new();
         let state = std::fs::File::open(self.root.join("management-startup.json"))
             .ok()
@@ -143,11 +104,7 @@ impl ManagementService {
         let elapsed_millis = state
             .as_ref()
             .and_then(|value| value["elapsed_millis"].as_u64());
-        let child_exited = self
-            .child
-            .as_mut()
-            .and_then(|child| child.try_wait().ok())
-            .map(|status| status.is_some());
+        let child_exited = self.child.exited();
         let private_stderr_bytes = std::fs::metadata(self.root.join("private-management-peer.log"))
             .ok()
             .map(|metadata| metadata.len());
@@ -192,24 +149,9 @@ impl ManagementService {
         Ok(std::fs::read(self.root.join("ca.der"))?)
     }
     pub fn observations(&self) -> TestResult<Vec<serde_json::Value>> {
-        std::fs::read_to_string(self.root.join("management-observations.jsonl"))?
-            .lines()
-            .map(|line| Ok(serde_json::from_str(line)?))
-            .collect()
+        crate::private_peer_process::observations(&self.root.join("management-observations.jsonl"))
     }
     pub fn stop(&mut self) -> TestResult<()> {
-        if let Some(child) = self.child.as_mut() {
-            if child.try_wait()?.is_none() {
-                child.kill()?;
-            }
-            child.wait()?;
-            self.child = None;
-        }
-        Ok(())
-    }
-}
-impl Drop for ManagementService {
-    fn drop(&mut self) {
-        let _ = self.stop();
+        self.child.stop()
     }
 }

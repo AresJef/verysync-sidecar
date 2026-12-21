@@ -29,6 +29,8 @@ mod ownership_cases;
 pub mod preferences;
 #[path = "configuration_engine/process_priority.rs"]
 mod process_priority;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{
@@ -62,9 +64,8 @@ async fn native_whole_section_gui_migration_changes_credentials_and_adopts_expli
         .await?
         .api_key()?;
     let key = ApiKey::generate()?;
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let address = listener.local_addr()?;
-    assert_ne!(address.port(), 18886);
     drop(listener);
     let endpoint = ManagementEndpoint::http(&format!("http://{address}/"))?;
     let credentials = GuiCredentials::new("whole-gui-new-user", "whole-gui-new-password")?;
@@ -373,9 +374,8 @@ async fn native_system_preferences_write_real_event_audit_and_preserve_target_se
     let cache = root.join("native thumbnail cache");
     let sentinel = root.join("sentinel.bin");
     std::fs::write(&sentinel, b"unrelated native preference sentinel")?;
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let address = listener.local_addr()?;
-    assert_ne!(address.port(), 18886);
     let proxy = address.to_string();
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     let before = core.client().admin().configuration().await?;
@@ -516,9 +516,8 @@ async fn native_crash_preferences_preserve_fixed_usage_fields_and_survive_restar
         .prefix("vs-crash-preferences-")
         .tempdir()?
         .keep();
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let address = listener.local_addr()?;
-    assert_ne!(address.port(), 18886);
     let url = format!("http://{address}/synthetic-crash-collector");
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     let original = core.client().admin().configuration().await?;

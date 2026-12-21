@@ -1,10 +1,10 @@
 //! Bounded synthetic files and independent retained-prefix verification.
+use crate::managed_fixture::TestResult;
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
     path::Path,
 };
-type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub fn write_pattern(path: &Path, bytes: u64) -> TestResult<(Vec<u8>, [u8; 32])> {
     let pattern: Vec<u8> = (0..65536).map(|n| (n % 251) as u8).collect();

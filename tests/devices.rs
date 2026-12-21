@@ -7,6 +7,8 @@ mod managed_fixture;
 pub mod preferences;
 #[path = "common/private_redial.rs"]
 mod private_redial;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use serde_json::{json, Value};
 use std::time::Duration;

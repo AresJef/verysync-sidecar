@@ -1,6 +1,8 @@
 //! Public native Local Sync effects use one independent synthetic state root.
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{

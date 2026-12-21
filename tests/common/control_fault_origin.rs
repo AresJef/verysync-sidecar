@@ -1,16 +1,13 @@
 //! Loopback-only HTTP witness for the control reliability tests.
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::io::AsyncWriteExt;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const MAX_REQUEST: usize = 16 * 1024;
 const MAX_ROWS: usize = 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -108,7 +105,6 @@ pub struct Event {
 struct Book {
     phase: Phase,
     rows: Vec<Event>,
-    fault: bool,
 }
 
 /// Counts before forwarding so even a rejected or unanswered write is visible.
@@ -120,7 +116,6 @@ impl Witness {
         Self(Arc::new(Mutex::new(Book {
             phase: Phase::Submission,
             rows: Vec::new(),
-            fault: false,
         })))
     }
 
@@ -139,11 +134,10 @@ impl Witness {
 
     pub fn rows(&self) -> TestResult<Vec<Event>> {
         let book = self.0.lock().map_err(|_| "fixture witness lock poisoned")?;
-        if book.fault
-            || book
-                .rows
-                .iter()
-                .any(|row| row.delivery == Delivery::InFlight)
+        if book
+            .rows
+            .iter()
+            .any(|row| row.delivery == Delivery::InFlight)
         {
             return Err("fixture request evidence is incomplete".into());
         }
@@ -239,7 +233,7 @@ impl Response {
 
 pub struct Origin {
     addr: SocketAddr,
-    task: JoinHandle<()>,
+    task: crate::http_proxy::Server,
 }
 
 impl Origin {
@@ -284,27 +278,39 @@ impl Origin {
         F: Fn(Phase, Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = TestResult<Response>> + Send + 'static,
     {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = crate::http_proxy::bind().await?;
         let addr = listener.local_addr()?;
-        if addr.port() == 18886 {
-            return Err("fixture may not use the default management port".into());
-        }
-        let task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let result = tokio::time::timeout(IO_TIMEOUT, async {
-                    let request = read_request(&mut stream).await?;
+        let claimed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = Arc::new(handle);
+        let task = crate::http_proxy::Server::with_timeout(
+            listener,
+            IO_TIMEOUT,
+            move |mut stream, bytes| {
+                let witness = witness.clone();
+                let selected_peer = selected_peer.clone();
+                let handle = handle.clone();
+                let claimed = claimed.clone();
+                async move {
+                    let request = read_request(bytes)?;
                     let (index, phase) = witness.record(name, &request)?;
-                    let permitted_read = request.method == Method::Get && match request.route {
-                        Route::Version | Route::Identity | Route::Gui => true,
-                        Route::RegistrationConfig => selected_peer.is_some(),
-                        _ => false,
-                    };
-                    let permitted_write = phase == Phase::Submission && (
-                        request.method == Method::Patch && request.route == Route::Gui
-                        || allow_shutdown && request.method == Method::Post && request.route == Route::Shutdown
-                        || matches!(request.method, Method::Patch | Method::Delete)
-                            && selected_peer.as_ref().is_some_and(|peer| request.peer.as_ref() == Some(peer))
-                    );
+                    let permitted_read = request.method == Method::Get
+                        && match request.route {
+                            Route::Version | Route::Identity | Route::Gui => true,
+                            Route::RegistrationConfig => selected_peer.is_some(),
+                            _ => false,
+                        };
+                    let permitted_write = phase == Phase::Submission
+                        && (request.method == Method::Patch && request.route == Route::Gui
+                            || allow_shutdown
+                                && request.method == Method::Post
+                                && request.route == Route::Shutdown
+                            || matches!(request.method, Method::Patch | Method::Delete)
+                                && selected_peer
+                                    .as_ref()
+                                    .is_some_and(|peer| request.peer.as_ref() == Some(peer)));
+                    if permitted_write && claimed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return Err("repeated control write".into());
+                    }
                     let mut response = if permitted_read || permitted_write {
                         handle(phase, request).await?
                     } else {
@@ -312,23 +318,22 @@ impl Origin {
                     };
                     if let Some(status) = response.status {
                         let head = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.body.len());
-                        if stream.write_all(head.as_bytes()).await.is_err()
-                            || stream.write_all(&response.body).await.is_err()
-                        {
-                            response.delivery = Delivery::DownstreamClosed;
+                        for bytes in [head.as_bytes(), &response.body] {
+                            if let Err(error) = stream.write_all(bytes).await {
+                                if !crate::test_net::is_client_disconnect(&error) {
+                                    return Err(error.into());
+                                }
+                                response.delivery = Delivery::DownstreamClosed;
+                                break;
+                            }
                         }
                     }
                     // Record the disposition before dropping the client stream.
                     witness.complete(index, &response)?;
                     Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-                }).await;
-                if !matches!(result, Ok(Ok(()))) {
-                    if let Ok(mut book) = witness.0.lock() {
-                        book.fault = true;
-                    }
                 }
-            }
-        });
+            },
+        );
         Ok(Self { addr, task })
     }
 
@@ -339,25 +344,15 @@ impl Origin {
     pub fn address(&self) -> SocketAddr {
         self.addr
     }
-}
-
-impl Drop for Origin {
-    fn drop(&mut self) {
-        self.task.abort();
+    pub async fn finish(self) -> TestResult {
+        self.task.finish().await?;
+        Ok(())
     }
 }
 
-async fn read_request(stream: &mut TcpStream) -> TestResult<Request> {
-    let mut bytes = Vec::new();
-    let mut buffer = [0; 1024];
-    let head_end = loop {
-        if let Some(start) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-            break start + 4;
-        }
-        read_more(stream, &mut bytes, &mut buffer).await?;
-    };
-    let head =
-        std::str::from_utf8(&bytes[..head_end]).map_err(|_| "invalid fixture request encoding")?;
+fn read_request(mut bytes: Vec<u8>) -> TestResult<Request> {
+    let (head, _) = crate::http_proxy::parts(&bytes)?;
+    let head_end = head.len();
     let mut lines = head.split("\r\n");
     let mut first = lines
         .next()
@@ -373,36 +368,22 @@ async fn read_request(stream: &mut TcpStream) -> TestResult<Request> {
     if first.next() != Some("HTTP/1.1") || first.next().is_some() {
         return Err("fixture requires an HTTP/1.1 request line".into());
     }
-    let mut length = None;
     let mut credential = None;
     for line in lines.filter(|line| !line.is_empty()) {
         let (name, value) = line
             .split_once(':')
             .ok_or("invalid fixture request header")?;
         match name.to_ascii_lowercase().as_str() {
-            "content-length" if length.is_none() => {
-                length = Some(value.trim().parse::<usize>()?);
-            }
             "x-api-key" if credential.is_none() => {
                 let mut value = reqwest::header::HeaderValue::from_str(value.trim())?;
                 value.set_sensitive(true);
                 credential = Some(value);
             }
-            "content-length" | "transfer-encoding" | "x-api-key" => {
+            "x-api-key" => {
                 return Err("unsupported fixture request framing".into());
             }
             _ => {}
         }
-    }
-    let end = head_end
-        .checked_add(length.unwrap_or(0))
-        .filter(|size| *size <= MAX_REQUEST)
-        .ok_or("fixture request exceeded its bound")?;
-    while bytes.len() < end {
-        read_more(stream, &mut bytes, &mut buffer).await?;
-    }
-    if bytes.len() != end {
-        return Err("fixture received unexpected pipelined data".into());
     }
     Ok(Request {
         method,
@@ -411,19 +392,6 @@ async fn read_request(stream: &mut TcpStream) -> TestResult<Request> {
         body: bytes.split_off(head_end),
         peer,
     })
-}
-
-async fn read_more(
-    stream: &mut TcpStream,
-    bytes: &mut Vec<u8>,
-    buffer: &mut [u8; 1024],
-) -> TestResult {
-    let count = stream.read(buffer).await?;
-    if count == 0 || bytes.len() + count > MAX_REQUEST {
-        return Err("fixture request ended early or exceeded its bound".into());
-    }
-    bytes.extend_from_slice(&buffer[..count]);
-    Ok(())
 }
 
 pub fn assert_read_only(rows: &[Event]) -> TestResult {

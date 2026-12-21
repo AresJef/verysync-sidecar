@@ -169,14 +169,8 @@ async fn upgrade_receipt_child() -> TestResult {
     let pid = core.process_id();
     write_atomic(&root.join("engine-ready.txt"), pid.to_string().as_bytes())?;
     let identity = core.client().instance().device_id.clone();
-    let value = rmpv::decode::read_value(&mut std::fs::File::open(
-        settings.state_directory().join("setting.dat"),
-    )?)?;
-    let key = ApiKey::new(
-        value["4"]["6"]
-            .as_str()
-            .ok_or("missing synthetic API key")?,
-    )?;
+    let value = crate::setting_dat::read(settings.state_directory())?;
+    let key = ApiKey::new(crate::setting_dat::credential(&value)?)?;
     core.reconnect_management(
         ConnectOptions::new(ManagementEndpoint::http(&format!("http://{proxy}/"))?, key)
             .expected_device_id(identity)
@@ -239,7 +233,7 @@ async fn forward_upload_reply(mut source: TcpStream, target: SocketAddr, head: &
         reply.len() <= 65_536 && text.starts_with("HTTP/1.1 200 ") && text.contains("restarting")
     );
     source.write_all(&reply).await?;
-    source.shutdown().await?;
+    crate::test_net::shutdown_best_effort(source.shutdown().await)?;
     Ok(())
 }
 
@@ -247,7 +241,7 @@ async fn forward_upload_reply(mut source: TcpStream, target: SocketAddr, head: &
 async fn native_upgrade_reopen_after_three_real_initiator_exits() -> TestResult {
     for phase in ["before", "partial-reply", "after-reply"] {
         let root = tempfile::Builder::new().prefix("u31r").tempdir()?;
-        let native_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let native_port = crate::http_proxy::bind().await?;
         let native = native_port.local_addr()?;
         let settings = fixture_settings(root.path(), native)?;
         std::fs::copy(upgrade_source()?.path(), settings.program().path())?;
@@ -255,14 +249,15 @@ async fn native_upgrade_reopen_after_three_real_initiator_exits() -> TestResult 
         let retained = root.path().join("retained.txt");
         std::fs::write(&retained, b"synthetic retained native file")?;
         drop(native_port);
-        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let proxy = crate::http_proxy::bind().await?;
         let proxy_address = proxy.local_addr()?;
         let (requests, mut captured) = tokio::sync::mpsc::unbounded_channel();
         let (upload, upload_seen) = tokio::sync::oneshot::channel();
-        let mut upload = Some(upload);
-        let peer = tokio::spawn(async move {
-            loop {
-                let (mut wire, _) = proxy.accept().await?;
+        let upload = Arc::new(Mutex::new(Some(upload)));
+        let peer = crate::http_proxy::Server::streaming(proxy, move |mut wire| {
+            let upload = upload.clone();
+            let requests = requests.clone();
+            async move {
                 let head = bounded_request_head(&mut wire).await?;
                 let route = head.lines().next().ok_or("empty wire request")?;
                 requests.send(route.to_owned())?;
@@ -271,6 +266,11 @@ async fn native_upgrade_reopen_after_three_real_initiator_exits() -> TestResult 
                         .await?;
                 } else {
                     assert!(route.starts_with("POST /rest/system/upgrade/upload "));
+                    let upload = upload
+                        .lock()
+                        .map_err(|_| "upload witness poisoned")?
+                        .take()
+                        .ok_or("unexpected second upload")?;
                     if phase == "after-reply" {
                         forward_upload_reply(wire, native, &head).await?;
                     } else {
@@ -280,17 +280,12 @@ async fn native_upgrade_reopen_after_three_real_initiator_exits() -> TestResult 
                                 .await?,
                             body
                         );
-                        upload
-                            .take()
-                            .ok_or("unexpected second upload")?
-                            .send(())
-                            .map_err(|_| "no upload observer")?;
+                        upload.send(()).map_err(|_| "no upload observer")?;
                         let _ = wire.read_u8().await;
                     }
                 }
+                Ok(())
             }
-            #[allow(unreachable_code)]
-            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
         });
         let scenario: TestResult = async {
         let mut a = UpgradeActor::new(root.path(), "A", phase, native, proxy_address)?;
@@ -328,7 +323,7 @@ async fn native_upgrade_reopen_after_three_real_initiator_exits() -> TestResult 
         }).await??;
         assert!(!root.path().join("finished.json").exists());
         let before = std::fs::read(root.path().join("before.json"))?;
-        let trap = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let trap = crate::http_proxy::bind().await?;
         let mut b = UpgradeActor::new(root.path(), "B", phase, native, trap.local_addr()?)?;
         let b_pid = b.child.id();
         assert_ne!(a_pid, b_pid);
@@ -375,8 +370,7 @@ async fn native_upgrade_reopen_after_three_real_initiator_exits() -> TestResult 
         }
         Ok(())
         }.await;
-        peer.abort();
-        let peer_result = peer.await;
+        let peer_result = peer.finish().await;
         if !exact_program_pids(&program).await?.is_empty() {
             let cleanup: TestResult = async {
                 settings
@@ -406,9 +400,7 @@ async fn native_upgrade_reopen_after_three_real_initiator_exits() -> TestResult 
         }
         root.close()?;
         scenario?;
-        if !peer_result.is_err_and(|error| error.is_cancelled()) {
-            return Err("the private upgrade request observer ended unexpectedly".into());
-        }
+        peer_result?;
     }
     Ok(())
 }

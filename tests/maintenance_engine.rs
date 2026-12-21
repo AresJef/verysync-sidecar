@@ -1,6 +1,8 @@
 //! Actual core-side logs and diagnostic metadata through public Rust APIs.
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use std::{collections::BTreeMap, time::Duration};
 use verysync_sidecar::{admin::CoreLogLevel, ManagedInstance};
@@ -1004,7 +1006,7 @@ async fn actual_native_completion_instructions_keep_private_text_and_owned_profi
     let endpoint = verysync_sidecar::ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
     #[cfg(windows)]
     let endpoint = {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let listener = crate::test_net::bind_loopback_excluding_default()?;
         verysync_sidecar::ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?
     };
     let opts = ManagedOptions::new(

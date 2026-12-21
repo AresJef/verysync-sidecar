@@ -3,10 +3,11 @@
 
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/net.rs"]
+pub mod test_net;
 
 use managed_fixture::TestResult;
 use std::{
-    net::{Ipv4Addr, TcpListener},
     path::Path,
     time::{Duration, Instant},
 };
@@ -20,14 +21,7 @@ use verysync_sidecar::{
 const WAIT: Duration = Duration::from_secs(10);
 const SAMPLE: &[u8] = b"the synthetic file remains byte-for-byte unchanged\n";
 
-fn loopback_listener() -> std::io::Result<TcpListener> {
-    loop {
-        let binding = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        if binding.local_addr()?.port() != 18886 {
-            return Ok(binding);
-        }
-    }
-}
+use crate::test_net::bind_loopback_excluding_default as loopback_listener;
 
 async fn await_listener(options: ConnectOptions) -> TestResult<ConnectOptions> {
     let deadline = Instant::now() + WAIT;

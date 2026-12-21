@@ -7,6 +7,8 @@ mod managed_fixture;
 pub mod preferences;
 #[path = "common/private_redial.rs"]
 mod private_redial;
+#[path = "common/net.rs"]
+pub mod test_net;
 #[path = "p2p_three_nodes/three_node_diagnostic.rs"]
 mod three_node_diagnostic;
 use managed_fixture::{options, TestResult};
@@ -616,7 +618,7 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     assert!(samples.iter().all(|(name, _)| !blank.join(name).exists()));
 
     phase.set("prepare-wrong-address-negative");
-    let rejector = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let rejector = crate::test_net::bind_loopback_excluding_default_async().await?;
     let rejected_address = format!("tcp://{}", rejector.local_addr()?);
     associate(b.client(), &bf.configuration.id, &c_id, &c_address, true).await?;
     associate(

@@ -9,6 +9,8 @@ pub mod preferences;
 mod private_redial;
 #[path = "sync_observation/shutdown_diagnostic.rs"]
 mod shutdown_diagnostic;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use serde_json::json;
 #[cfg(unix)]

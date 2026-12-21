@@ -1,5 +1,7 @@
 //! Public value-type contracts; these do not establish engine functionality.
 
+#[path = "common/net.rs"]
+pub mod test_net;
 use verysync_sidecar::{
     ApiKey, Client, ConnectOptions, DeviceId, EndpointKind, Error, ManagementEndpoint, PathStyle,
     TargetPath,
@@ -73,7 +75,7 @@ fn capabilities_catalog_records_native_peer_encryption_and_introduction() {
 
 #[test]
 fn connection_without_a_tokio_runtime_returns_an_error() -> Result<(), Box<dyn std::error::Error>> {
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let endpoint = ManagementEndpoint::http(&format!("http://{}", listener.local_addr()?))?;
     let mut future = Box::pin(Client::connect(ConnectOptions::new(
         endpoint,

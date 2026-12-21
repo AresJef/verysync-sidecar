@@ -1,16 +1,17 @@
 //! Public explicit program preparation contracts.
 #![cfg(feature = "download")]
 
+#[path = "common/net.rs"]
+pub mod test_net;
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
     task::JoinHandle,
 };
 use verysync_sidecar::{releases::official_programs, DownloadOptions, Error};
 
 async fn source(status: u16, length: u64, stall: bool) -> (url::Url, JoinHandle<()>) {
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+    let listener = crate::test_net::bind_loopback_excluding_default_async()
         .await
         .unwrap();
     let url = format!("http://{}/fixed-archive", listener.local_addr().unwrap())

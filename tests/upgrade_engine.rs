@@ -1,4 +1,13 @@
 //! Real different-version transitions, not same-version reinstall evidence.
+#[path = "common/concurrent_http.rs"]
+pub mod concurrent_http;
+#[path = "common/http_proxy.rs"]
+pub mod http_proxy;
+#[path = "common/http_wire.rs"]
+pub mod http_wire;
+#[path = "common/setting_dat.rs"]
+pub mod setting_dat;
+pub use http_wire::net as test_net;
 #[path = "upgrade_engine/full_index_upgrade_cases.rs"]
 mod full_index_upgrade_cases;
 #[path = "common/managed_fixture.rs"]
@@ -28,13 +37,7 @@ fn upgrade_source() -> TestResult<LocalProgram> {
             .ok_or("explicit older upgrade-source program required")?,
     );
     let hex = std::env::var("VERYSYNC_TEST_UPGRADE_SOURCE_SHA256")?;
-    if hex.len() != 64 {
-        return Err("explicit older program SHA-256 required".into());
-    }
-    let mut sha = [0; 32];
-    for (i, v) in sha.iter_mut().enumerate() {
-        *v = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)?;
-    }
+    let sha = managed_fixture::fixture_env::decode_sha256(&hex)?;
     Ok(LocalProgram::new(path)?.expected_sha256(sha))
 }
 
@@ -251,7 +254,7 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
     .into();
     let base = options(&root.join("c"))?;
     let endpoint = if use_local_api {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let listener = crate::test_net::bind_loopback_excluding_default()?;
         let addr = listener.local_addr()?;
         ManagementEndpoint::http(&format!("http://{addr}/"))?
     } else {
@@ -418,7 +421,7 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
                     (std::env::consts::OS, std::env::consts::ARCH),
                     ("windows", "aarch64")
                 );
-                let config = std::fs::read(base.state_directory().join("setting.dat"))?;
+                let config = crate::setting_dat::bytes(base.state_directory())?;
                 let release_unavailable = if detailed {
                     let attempt = core
                         .client()
@@ -459,10 +462,7 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
                     .as_slice(),
                     old_sha
                 );
-                assert_eq!(
-                    std::fs::read(base.state_directory().join("setting.dat"))?,
-                    config
-                );
+                assert_eq!(crate::setting_dat::bytes(base.state_directory())?, config);
                 assert_eq!(core.client().system_status().await?.device_id, identity);
                 assert_eq!(core.client().version().await?.version, "v2.33.1");
                 assert_eq!(
@@ -756,7 +756,7 @@ async fn offline_backup_restore_preserves_old_index_and_rejects_corruption() -> 
         verysync_sidecar::ManagementEndpoint::unix_socket(restored.join("gui.sock"))?,
         #[cfg(windows)]
         {
-            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            let listener = crate::test_net::bind_loopback_excluding_default()?;
             verysync_sidecar::ManagementEndpoint::http(&format!(
                 "http://{}/",
                 listener.local_addr()?
@@ -994,8 +994,7 @@ async fn actual_2331_to_baseline_switch_preserves_index_identity_and_credentials
         .get("secretKey")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|s| !s.is_empty()));
-    let config_before = std::fs::read(base.state_directory().join("setting.dat"))?;
-    let old_config = rmpv::decode::read_value(&mut std::io::Cursor::new(config_before))?;
+    let old_config = crate::setting_dat::read(base.state_directory())?;
     let db = std::fs::read(base.state_directory().join("index-v2").join("main.db"))?;
     assert!(db.starts_with(b"SQLite format 3\0"));
     let stopped = core
@@ -1041,9 +1040,7 @@ async fn actual_2331_to_baseline_switch_preserves_index_identity_and_credentials
     for field in ["secretKey", "readOnlySecret", "readWriteSecret"] {
         assert!(before.extra.get(field) == after.extra.get(field));
     }
-    let new_config = rmpv::decode::read_value(&mut std::io::Cursor::new(std::fs::read(
-        base.state_directory().join("setting.dat"),
-    )?))?;
+    let new_config = crate::setting_dat::read(base.state_directory())?;
     for field in ["3", "4", "6"] {
         assert!(old_config["4"][field] == new_config["4"][field]);
     }
@@ -1131,9 +1128,7 @@ async fn actual_2331_to_baseline_switch_preserves_index_identity_and_credentials
     for field in ["secretKey", "readOnlySecret", "readWriteSecret"] {
         assert!(rolled.extra.get(field) == before.extra.get(field));
     }
-    let rolled_config = rmpv::decode::read_value(&mut std::io::Cursor::new(std::fs::read(
-        restored.join("setting.dat"),
-    )?))?;
+    let rolled_config = crate::setting_dat::read(&restored)?;
     for field in ["3", "4", "6"] {
         assert!(rolled_config["4"][field] == old_config["4"][field]);
     }
@@ -1256,7 +1251,7 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
         crate::lifecycle::restart(&mut core).await?;
         let exit = crate::lifecycle::shutdown(&mut core).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
-        let unchanged_config = std::fs::read(base.state_directory().join("setting.dat"))?;
+        let unchanged_config = crate::setting_dat::bytes(base.state_directory())?;
         let command = if provider {
             KernelUpgradeCommand::Provider
         } else {
@@ -1316,7 +1311,7 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
             assert!(upgraded.tree_stopped);
             assert_eq!(Sha256::digest(std::fs::read(&program)?).as_slice(), old_sha);
             assert_eq!(
-                std::fs::read(base.state_directory().join("setting.dat"))?,
+                crate::setting_dat::bytes(base.state_directory())?,
                 unchanged_config
             );
             crate::lifecycle::restart(&mut core).await?;
@@ -1627,15 +1622,7 @@ async fn cancelled_new_version_start_retains_selection_and_releases_exact_tree()
 }
 
 async fn bounded_request_head(stream: &mut tokio::net::TcpStream) -> TestResult<String> {
-    use tokio::io::AsyncReadExt;
-    let mut bytes = Vec::new();
-    while !bytes.ends_with(b"\r\n\r\n") {
-        if bytes.len() >= 16384 {
-            return Err("private request header exceeded bound".into());
-        }
-        bytes.push(stream.read_u8().await?);
-    }
-    Ok(String::from_utf8(bytes)?)
+    Ok(crate::http_proxy::exact_headers(stream, 16384).await?)
 }
 #[tokio::test]
 async fn cancelled_cli_download_stops_exact_helper_without_program_or_state_replacement(
@@ -1672,14 +1659,14 @@ async fn cancelled_cli_download_stops_exact_helper_without_program_or_state_repl
     let identity = core.client().system_status().await?.device_id;
     let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
-    let config = std::fs::read(base.state_directory().join("setting.dat")).inspect_err(|e| {
+    let config = crate::setting_dat::bytes(base.state_directory()).inspect_err(|e| {
         eprintln!(
             "cancelled CLI IO stage: read-private-setting kind={:?} code={:?}",
             e.kind(),
             e.raw_os_error()
         )
     })?;
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let listener = crate::http_proxy::bind().await?;
     let archive_name = baseline_asset()?.archive_filename().to_owned();
     let url = url::Url::parse(&format!(
         "http://{}/{}",
@@ -1750,7 +1737,7 @@ async fn cancelled_cli_download_stops_exact_helper_without_program_or_state_repl
         sha
     );
     assert_eq!(
-        std::fs::read(base.state_directory().join("setting.dat")).inspect_err(|e| eprintln!(
+        crate::setting_dat::bytes(base.state_directory()).inspect_err(|e| eprintln!(
             "cancelled CLI IO stage: read-private-setting kind={:?} code={:?}",
             e.kind(),
             e.raw_os_error()
@@ -1790,7 +1777,7 @@ async fn cancelled_streamed_upload_ends_actual_partial_request_without_program_r
     let program = root.join(old.path().file_name().ok_or("program basename missing")?);
     std::fs::copy(old.path(), &program)?;
     let sha: [u8; 32] = Sha256::digest(std::fs::read(&program)?).into();
-    let reservation = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let reservation = crate::test_net::bind_loopback_excluding_default()?;
     let address = reservation.local_addr()?;
     drop(reservation);
     let base = options(&root.join("c"))?;
@@ -1802,10 +1789,10 @@ async fn cancelled_streamed_upload_ends_actual_partial_request_without_program_r
     .version_policy(VersionPolicy::AllowUnverified);
     let mut core = ManagedInstance::start(settings).await?;
     let identity = core.client().system_status().await?.device_id;
-    let config = std::fs::read(base.state_directory().join("setting.dat"))?;
+    let config = crate::setting_dat::bytes(base.state_directory())?;
     let value = rmpv::decode::read_value(&mut std::io::Cursor::new(&config))?;
-    let key = ApiKey::new(value["4"]["6"].as_str().ok_or("private API key missing")?)?;
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let key = ApiKey::new(crate::setting_dat::credential(&value)?)?;
+    let listener = crate::http_proxy::bind().await?;
     let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
     let (started, ready) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
@@ -1884,10 +1871,7 @@ async fn cancelled_streamed_upload_ends_actual_partial_request_without_program_r
     drop(pending);
     server.await??;
     assert_eq!(Sha256::digest(std::fs::read(&program)?).as_slice(), sha);
-    assert_eq!(
-        std::fs::read(base.state_directory().join("setting.dat"))?,
-        config
-    );
+    assert_eq!(crate::setting_dat::bytes(base.state_directory())?, config);
     assert_eq!(core.client().system_status().await?.device_id, identity);
     assert_eq!(core.client().version().await?.version, "v2.33.1");
     let exit = crate::lifecycle::shutdown(&mut core).await?;

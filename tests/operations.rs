@@ -1,6 +1,8 @@
 //! Real next-scan observations, separate from command acknowledgement.
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use serde_json::json;
 use sha2::{Digest, Sha256};

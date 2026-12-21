@@ -13,6 +13,8 @@ mod network_limit_effects;
 pub mod preferences;
 #[path = "common/resource_fixture.rs"]
 mod resource_fixture;
+#[path = "common/net.rs"]
+pub mod test_net;
 #[path = "network/tracker_observation_cases.rs"]
 mod tracker_observation_cases;
 use managed_fixture::{options, TestResult};
@@ -250,9 +252,8 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
     let original = a.client().network().network_configuration().await?;
     assert!(!original.global_announce_enabled && !original.local_announce_enabled);
     assert!(a.client().network().discovery_cache().await?.is_empty());
-    let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let port = crate::test_net::bind_loopback_excluding_default()?;
     let selected = port.local_addr()?;
-    assert_ne!(selected.port(), 18886);
     drop(port);
     let selected = format!("tcp://{selected}");
     let updated = a
@@ -348,9 +349,8 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
     b.client().devices().set_paused(&a_id, true).await?;
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
-    let wrong = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let wrong = crate::test_net::bind_loopback_excluding_default_async().await?;
     let address = wrong.local_addr()?;
-    assert_ne!(address.port(), 18886);
     assert!(
         a.client()
             .devices()
@@ -530,9 +530,8 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
         let status = instance.client().network().transport_status().await?;
         assert_eq!(status.tracker.connection_state, "disabled");
         assert_eq!(status.nat_type, "unknown");
-        let reservation = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let reservation = crate::test_net::bind_udp_loopback()?;
         let port = reservation.local_addr()?.port();
-        assert_ne!(port, 18886);
         drop(reservation);
         crate::preferences::assert_completed(
             &instance
@@ -655,9 +654,10 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
     b.client().devices().set_paused(&a_id, true).await?;
     connection(a.client(), &b_id, false).await?;
     connection(b.client(), &a_id, false).await?;
-    let rejector = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let socket = crate::test_net::bind_udp_loopback()?;
+    socket.set_nonblocking(true)?;
+    let rejector = tokio::net::UdpSocket::from_std(socket)?;
     let rejected = rejector.local_addr()?;
-    assert_ne!(rejected.port(), 18886);
     assert!(
         a.client()
             .devices()
@@ -787,12 +787,10 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
         .relay_rate_samples()
         .await?
         .is_empty());
-    let first = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-    let second = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let first = crate::test_net::bind_loopback_excluding_default()?;
+    let second = crate::test_net::bind_loopback_excluding_default()?;
     let listen = first.local_addr()?;
     let status = second.local_addr()?;
-    assert_ne!(listen.port(), 18886);
-    assert_ne!(status.port(), 18886);
     drop(first);
     drop(second);
     let patch = RelayServerPatch::default()

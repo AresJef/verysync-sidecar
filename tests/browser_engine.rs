@@ -1,4 +1,6 @@
 //! Real pinned browser CLI with an explicitly owned desktop replacement.
+#[path = "common/net.rs"]
+pub mod test_net;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -11,7 +13,9 @@ use verysync_sidecar::{
     managed::NativeBrowserOutcome, LocalProgram, ManagedInstance, ManagedOptions,
     ManagementEndpoint,
 };
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+#[path = "common/env.rs"]
+mod fixture_env;
+use fixture_env::TestResult;
 
 struct Capture(PathBuf);
 impl Capture {
@@ -147,13 +151,7 @@ fn private_program(root: &Path) -> TestResult<(PathBuf, [u8; 32])> {
         std::env::var_os("VERYSYNC_TEST_BINARY").ok_or("fixed official program required")?,
     );
     let hex = std::env::var("VERYSYNC_TEST_BINARY_SHA256")?;
-    if hex.len() != 64 {
-        return Err("explicit pinned digest required".into());
-    }
-    let mut expected = [0; 32];
-    for (i, b) in expected.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)?;
-    }
+    let expected = fixture_env::decode_sha256(&hex)?;
     assert_eq!(
         <[u8; 32]>::from(Sha256::digest(fs::read(&source)?)),
         expected
@@ -185,9 +183,8 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
     let capture = Capture::new()?;
     let root = tempfile::Builder::new().prefix("vbrowser-").tempdir()?;
     let (program, expected) = private_program(root.path())?;
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let url = format!("http://{}/", listener.local_addr()?);
-    assert_ne!(listener.local_addr()?.port(), 18886);
     let endpoint = ManagementEndpoint::http(&url)?;
     drop(listener);
     let state = root.path().join("primary");
@@ -478,8 +475,7 @@ async fn actual_windows_native_browser_preserves_data_and_cancels_observed_owned
         .prefix("vbrowser-windows-")
         .tempdir()?;
     let (program, expected) = private_program(root.path())?;
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-    assert_ne!(listener.local_addr()?.port(), 18886);
+    let listener = crate::test_net::bind_loopback_excluding_default()?;
     let url = format!("http://{}/", listener.local_addr()?);
     drop(listener);
     let state = root.path().join("primary");

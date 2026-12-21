@@ -9,6 +9,8 @@ pub mod preferences;
 mod private_redial;
 #[path = "common/sync_diagnostics.rs"]
 mod sync_diagnostics;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, time::Duration};

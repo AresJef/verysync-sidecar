@@ -247,7 +247,7 @@ origin = start("origin", True)
 proxy = start("http_proxy", False)
 tls_proxy = start("https_proxy", True)
 startup_phase("ready")
-print(json.dumps({"ready": True, "loopback_only": True, "origin_port": origin.server_port,
+print(json.dumps({"protocol": "management", "ready": True, "loopback_only": True, "origin_port": origin.server_port,
                   "proxy_port": proxy.server_port, "tls_proxy_port": tls_proxy.server_port,
                   "python_platform": sysconfig.get_platform()}), flush=True)
 threading.Event().wait()

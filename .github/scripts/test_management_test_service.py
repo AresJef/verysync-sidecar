@@ -28,6 +28,15 @@ def forwarding_code():
 
 
 class ManagementBindingTests(unittest.TestCase):
+    def test_ready_identifies_management_protocol(self):
+        source = Path(__file__).with_name("management-test-service.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        ready, = [node for node in ast.walk(tree) if isinstance(node, ast.Dict)
+                  and any(isinstance(key, ast.Constant) and key.value == "ready"
+                          for key in node.keys)]
+        fields = dict(zip(map(ast.literal_eval, ready.keys), ready.values))
+        self.assertEqual(ast.literal_eval(fields["protocol"]), "management")
+
     def test_native_tls_dials_ipv4_with_localhost_identity(self):
         connection = forwarding_code()["LoopbackHTTPSConnection"]("localhost", 12345, timeout=8)
         with mock.patch("socket.create_connection") as dial, mock.patch.object(connection._context, "wrap_socket") as wrap:

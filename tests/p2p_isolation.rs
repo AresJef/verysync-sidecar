@@ -1,6 +1,8 @@
 //! Actual auxiliary listener isolation, independently observed without connecting.
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/net.rs"]
+pub mod test_net;
 use managed_fixture::{options, TestResult};
 use std::{process::Command, time::Duration};
 use verysync_sidecar::{raw::RawMethod, raw::RawRequest, raw::RequestEffect, ManagedInstance};
@@ -59,9 +61,8 @@ async fn fresh_core_uses_independent_tunnel_address_and_only_owned_loopback_list
         .ok_or("owned PID snapshot missing")?
         .is_empty());
     let identity = instance.client().instance().device_id.clone();
-    let reserved = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let reserved = crate::test_net::bind_loopback_excluding_default()?;
     let address = reserved.local_addr()?;
-    assert_ne!(address.port(), 18886);
     drop(reserved);
     let response = instance
         .client()

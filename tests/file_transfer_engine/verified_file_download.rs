@@ -12,8 +12,7 @@ use super::{mount, options, resource_faults, TestResult};
 use serde::Serialize;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::oneshot,
+    net::TcpStream,
 };
 use verysync_sidecar::{
     files::ResourceArchiveFormat, files::ResourceTransferOptions, files::VerifiedDownloadOptions,
@@ -45,8 +44,7 @@ struct DataRequest {
 struct TransferWitness {
     client: Client,
     records: Arc<Mutex<Vec<DataRequest>>>,
-    stop: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<TestResult>,
+    task: crate::http_proxy::Server,
 }
 
 impl TransferWitness {
@@ -56,8 +54,7 @@ impl TransferWitness {
         output_root: PathBuf,
         fault: FirstFault,
     ) -> TestResult<Self> {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        assert_ne!(listener.local_addr()?.port(), 18886);
+        let listener = crate::http_proxy::bind().await?;
         let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
         let raw = core
             .client()
@@ -75,11 +72,7 @@ impl TransferWitness {
         let key = verysync_sidecar::ApiKey::new(key_text)?;
         let mut authorized = reqwest::header::HeaderValue::from_str(key_text)?;
         authorized.set_sensitive(true);
-        let builder = reqwest::Client::builder()
-            .no_proxy()
-            .retry(reqwest::retry::never())
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30));
+        let builder = crate::http_proxy::upstream(Duration::from_secs(30));
         #[cfg(unix)]
         let (builder, origin) = (
             builder.unix_socket(
@@ -100,123 +93,136 @@ impl TransferWitness {
         let transport = builder.build()?;
         let records = Arc::new(Mutex::new(Vec::new()));
         let observed = records.clone();
-        let (stop, mut stopped) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            let mut phase = 0;
-            loop {
-                let (mut socket, _) = tokio::select! {
-                    _ = &mut stopped => return Ok(()),
-                    incoming = listener.accept() => incoming?,
-                };
-                let (route, range) = request(&mut socket, &authorized).await?;
-                let mut url = origin.clone();
-                url.set_path(route.path());
-                url.set_query(route.query());
-                let is_data = route.path().starts_with("/rest/f/api/raw/");
-                if is_data || route.path().starts_with("/rest/f/api/resources/") {
-                    assert!(route.path().ends_with(SOURCE), "unexpected fixture file");
-                    if is_data {
-                        assert_eq!(route.query(), Some("algo=none"));
-                    } else {
-                        assert_eq!(route.query(), Some("checksum=sha256"));
-                        if phase == 1 && matches!(fault, FirstFault::AlterPrefix) {
-                            let dir = fs::read_dir(&output_root)?
-                                .filter_map(std::result::Result::ok)
-                                .find(|e| {
-                                    e.file_name()
-                                        .to_string_lossy()
-                                        .starts_with(".verysync-download-")
-                                })
-                                .ok_or("private file was not staged")?;
-                            let mut file = fs::OpenOptions::new()
-                                .write(true)
-                                .open(dir.path().join("download.part"))?;
-                            file.write_all(b"corrupted prefix")?;
-                            file.sync_all()?;
-                            phase = 2;
+        let phase = Arc::new(tokio::sync::Mutex::new(0));
+        let task = crate::http_proxy::Server::with_timeout(
+            listener,
+            Duration::from_secs(30),
+            move |mut socket, frame| {
+                let (phase, observed) = (phase.clone(), observed.clone());
+                let (source, output_root) = (source.clone(), output_root.clone());
+                let (transport, origin, authorized) =
+                    (transport.clone(), origin.clone(), authorized.clone());
+                async move {
+                    let (route, range) = request(&frame, &authorized)?;
+                    // Serialize the staged file edits with the response they belong to.
+                    let mut phase = phase.lock().await;
+                    let is_data = route.path().starts_with("/rest/f/api/raw/");
+                    if is_data || route.path().starts_with("/rest/f/api/resources/") {
+                        assert!(route.path().ends_with(SOURCE), "unexpected fixture file");
+                        if is_data {
+                            assert_eq!(route.query(), Some("algo=none"));
+                        } else {
+                            assert_eq!(route.query(), Some("checksum=sha256"));
+                            if *phase == 1 && matches!(fault, FirstFault::AlterPrefix) {
+                                let dir = fs::read_dir(&output_root)?
+                                    .filter_map(std::result::Result::ok)
+                                    .find(|e| {
+                                        e.file_name()
+                                            .to_string_lossy()
+                                            .starts_with(".verysync-download-")
+                                    })
+                                    .ok_or("private file was not staged")?;
+                                let mut file = fs::OpenOptions::new()
+                                    .write(true)
+                                    .open(dir.path().join("download.part"))?;
+                                file.write_all(b"corrupted prefix")?;
+                                file.sync_all()?;
+                                *phase = 2;
+                            }
                         }
+                    } else if !matches!(
+                        route.path(),
+                        "/rest/system/status" | "/rest/system/version"
+                    ) {
+                        return Err("unexpected route for the owned transfer fixture".into());
                     }
-                } else if !matches!(route.path(), "/rest/system/status" | "/rest/system/version") {
-                    return Err("unexpected route for the owned transfer fixture".into());
-                }
-                let mut outgoing = transport.get(url).header("X-API-Key", authorized.clone());
-                if let Some(range) = &range {
-                    outgoing = outgoing.header("Range", range);
-                }
-                let mut head = outgoing.send().await?;
-                let native_status = head.status().as_u16();
-                let native_range = head
-                    .headers()
-                    .get("content-range")
-                    .map(|h| h.to_str().map(str::to_owned))
-                    .transpose()?;
-                let length = head
-                    .content_length()
-                    .ok_or("native fixture did not report content length")?;
-                let mut headers = format!(
+                    let mut outgoing = crate::http_proxy::forward(
+                        &transport,
+                        &origin,
+                        reqwest::Method::GET,
+                        &route,
+                        &authorized,
+                    );
+                    if let Some(range) = &range {
+                        outgoing = outgoing.header("Range", range);
+                    }
+                    let mut head = outgoing.send().await?;
+                    let native_status = head.status().as_u16();
+                    let native_range = head
+                        .headers()
+                        .get("content-range")
+                        .map(|h| h.to_str().map(str::to_owned))
+                        .transpose()?;
+                    let length = head
+                        .content_length()
+                        .ok_or("native fixture did not report content length")?;
+                    let mut headers = format!(
                     "HTTP/1.1 {native_status} Fixture\r\nConnection: close\r\nContent-Length: {length}\r\n"
                 );
-                if let Some(value) = head.headers().get("content-type") {
-                    headers.push_str(&format!("Content-Type: {}\r\n", value.to_str()?));
-                }
-                if let Some(value) = &native_range {
-                    if matches!(fault, FirstFault::WrongSuffix) {
-                        headers.push_str(&format!(
-                            "Content-Range: bytes {CUT}-{}/{}\r\n",
-                            TOTAL - 1,
-                            TOTAL + 1
-                        ));
-                    } else {
-                        headers.push_str(&format!("Content-Range: {value}\r\n"));
+                    if let Some(value) = head.headers().get("content-type") {
+                        headers.push_str(&format!("Content-Type: {}\r\n", value.to_str()?));
                     }
-                }
-                headers.push_str("\r\n");
-                socket.write_all(headers.as_bytes()).await?;
-                let truncate = is_data && phase == 0;
-                let limit = if truncate { CUT } else { length };
-                let offered =
-                    if is_data && matches!(fault, FirstFault::WrongSuffix) && range.is_some() {
-                        0
-                    } else {
-                        forward(&mut socket, &mut head, limit, is_data).await?
-                    };
-                if truncate {
-                    assert_eq!(offered, CUT);
-                    phase = 1;
-                    if matches!(fault, FirstFault::Replace) {
-                        let original_time = fs::metadata(&source)?.modified()?;
-                        let mut replacement = fs::OpenOptions::new()
-                            .write(true)
-                            .truncate(true)
-                            .open(&source)?;
-                        io::copy(&mut io::repeat(249).take(TOTAL), &mut replacement)?;
-                        replacement.set_times(fs::FileTimes::new().set_modified(original_time))?;
-                        replacement.sync_all()?;
-                        assert_eq!(replacement.metadata()?.len(), TOTAL);
-                        assert_eq!(replacement.metadata()?.modified()?, original_time);
+                    if let Some(value) = &native_range {
+                        if matches!(fault, FirstFault::WrongSuffix) {
+                            headers.push_str(&format!(
+                                "Content-Range: bytes {CUT}-{}/{}\r\n",
+                                TOTAL - 1,
+                                TOTAL + 1
+                            ));
+                        } else {
+                            headers.push_str(&format!("Content-Range: {value}\r\n"));
+                        }
                     }
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    headers.push_str("\r\n");
+                    socket.write_all(headers.as_bytes()).await?;
+                    let truncate = is_data && *phase == 0;
+                    let limit = if truncate { CUT } else { length };
+                    let offered =
+                        if is_data && matches!(fault, FirstFault::WrongSuffix) && range.is_some() {
+                            0
+                        } else {
+                            forward(&mut socket, &mut head, limit, is_data).await?
+                        };
+                    if truncate {
+                        assert_eq!(offered, CUT);
+                        *phase = 1;
+                        if matches!(fault, FirstFault::Replace) {
+                            let original_time = fs::metadata(&source)?.modified()?;
+                            let mut replacement = fs::OpenOptions::new()
+                                .write(true)
+                                .truncate(true)
+                                .open(&source)?;
+                            io::copy(&mut io::repeat(249).take(TOTAL), &mut replacement)?;
+                            replacement
+                                .set_times(fs::FileTimes::new().set_modified(original_time))?;
+                            replacement.sync_all()?;
+                            assert_eq!(replacement.metadata()?.len(), TOTAL);
+                            assert_eq!(replacement.metadata()?.modified()?, original_time);
+                        }
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                    if is_data {
+                        observed.lock().unwrap().push(DataRequest {
+                            requested_range: range,
+                            native_status,
+                            native_range,
+                            forwarded_bytes: offered,
+                        });
+                    }
+                    if truncate && matches!(fault, FirstFault::HoldUntilDeadline) {
+                        // The response remains incomplete until the caller's deadline closes it.
+                        let mut byte = [0; 1];
+                        assert_eq!(
+                            tokio::time::timeout(Duration::from_secs(8), socket.read(&mut byte))
+                                .await??,
+                            0
+                        );
+                    }
+                    crate::test_net::shutdown_best_effort(socket.shutdown().await)?;
+                    Ok(())
                 }
-                if is_data {
-                    observed.lock().unwrap().push(DataRequest {
-                        requested_range: range,
-                        native_status,
-                        native_range,
-                        forwarded_bytes: offered,
-                    });
-                }
-                if truncate && matches!(fault, FirstFault::HoldUntilDeadline) {
-                    // The response remains incomplete until the caller's deadline closes it.
-                    let mut byte = [0; 1];
-                    assert_eq!(
-                        tokio::time::timeout(Duration::from_secs(8), socket.read(&mut byte))
-                            .await??,
-                        0
-                    );
-                }
-                socket.shutdown().await?;
-            }
-        });
+            },
+        );
         let client = Client::connect(
             ConnectOptions::new(endpoint, key)
                 .expected_device_id(core.client().instance().device_id.clone()),
@@ -225,35 +231,23 @@ impl TransferWitness {
         Ok(Self {
             client,
             records,
-            stop,
             task,
         })
     }
 
     async fn finish(self) -> TestResult<Vec<DataRequest>> {
-        let _ = self.stop.send(());
-        tokio::time::timeout(Duration::from_secs(5), self.task).await???;
+        tokio::time::timeout(Duration::from_secs(5), self.task.finish()).await??;
         Ok(std::mem::take(&mut *self.records.lock().unwrap()))
     }
 }
 
-async fn request(
-    socket: &mut TcpStream,
+fn request(
+    frame: &[u8],
     key: &reqwest::header::HeaderValue,
 ) -> TestResult<(reqwest::Url, Option<String>)> {
-    let mut bytes = Vec::new();
-    loop {
-        let mut block = [0; 1024];
-        let size = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut block)).await??;
-        if size == 0 || bytes.len() + size > 16 * 1024 {
-            return Err("bounded fixture request ended before the header boundary".into());
-        }
-        bytes.extend_from_slice(&block[..size]);
-        if bytes.ends_with(b"\r\n\r\n") {
-            break;
-        }
-    }
-    let mut lines = std::str::from_utf8(&bytes)?.lines();
+    let (text, body) = crate::http_proxy::parts(frame)?;
+    assert!(body.is_empty());
+    let mut lines = text.lines();
     let mut first = lines.next().ok_or("missing request")?.split_whitespace();
     assert_eq!(first.next(), Some("GET"));
     let route = first.next().ok_or("missing request target")?;
