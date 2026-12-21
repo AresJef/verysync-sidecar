@@ -150,3 +150,90 @@ async fn independent_witness_detects_an_extra_write_and_a_get_with_side_effects(
     }
     Ok(())
 }
+
+#[path = "common/concurrent_http.rs"]
+pub mod concurrent_http;
+#[path = "common/http_wire.rs"]
+pub mod http_wire;
+#[path = "common/wait.rs"]
+mod wait;
+
+#[tokio::test]
+async fn bounded_frame_failures_and_idle_disconnects_are_distinct() -> TestResult {
+    use std::{io::ErrorKind, time::Duration};
+    use tokio::{io::AsyncWriteExt, net::TcpStream};
+    let listener = http_wire::bind().await?;
+    assert_ne!(listener.local_addr()?.port(), 18886);
+    for (frame, expected) in [
+        ("", None),
+        ("GET /", Some(ErrorKind::UnexpectedEof)),
+        (
+            "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nx",
+            Some(ErrorKind::UnexpectedEof),
+        ),
+        (
+            "GET / HTTP/1.1\r\nbroken\r\n\r\n",
+            Some(ErrorKind::InvalidData),
+        ),
+        (
+            "POST / HTTP/1.1\r\nContent-Length: 9000\r\n\r\n",
+            Some(ErrorKind::InvalidData),
+        ),
+        ("GET", Some(ErrorKind::TimedOut)),
+    ] {
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (mut server, _) = listener.accept().await?;
+        client.write_all(frame.as_bytes()).await?;
+        if expected != Some(ErrorKind::TimedOut) {
+            client.shutdown().await?;
+        }
+        let result = http_wire::request(&mut server, 128, Duration::from_millis(100)).await;
+        match expected {
+            None => assert!(result?.is_none()),
+            Some(kind) => assert_eq!(result.unwrap_err().kind(), kind),
+        }
+    }
+    http_wire::net::shutdown_best_effort(Err(ErrorKind::NotConnected.into()))?;
+    assert!(http_wire::net::shutdown_best_effort(Err(ErrorKind::BrokenPipe.into())).is_err());
+    let result = wait::wait_until(
+        tokio::time::Instant::now() + Duration::from_millis(10),
+        Duration::from_secs(1),
+        "deadline",
+        async || TestResult::Ok(None::<()>),
+    )
+    .await;
+    assert_eq!(result.unwrap_err().to_string(), "deadline");
+    Ok(())
+}
+
+#[tokio::test]
+async fn finish_surfaces_handler_panic_and_malformed_frame() -> TestResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for request in ["GET / HTTP/1.1\r\n\r\n", "bad\r\n\r\n"] {
+        let listener = http_wire::bind().await?;
+        let address = listener.local_addr()?;
+        let server = concurrent_http::ConcurrentHttpServer::start(listener, |_, _| async {
+            panic!("synthetic handler panic")
+        });
+        let mut client = tokio::net::TcpStream::connect(address).await?;
+        client.write_all(request.as_bytes()).await?;
+        // Local write completion does not prove the server has received a frame.
+        // Keep the peer open until rejection closes the connection.
+        let ended =
+            tokio::time::timeout(std::time::Duration::from_secs(3), client.read_u8()).await?;
+        assert!(ended
+            .as_ref()
+            .is_err_and(http_wire::net::is_client_disconnect));
+        let failure = server.finish().await.unwrap_err();
+        if request.starts_with("GET ") {
+            assert!(failure
+                .downcast_ref::<tokio::task::JoinError>()
+                .is_some_and(|e| e.is_panic()));
+        } else {
+            assert!(failure
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidData));
+        }
+    }
+    Ok(())
+}

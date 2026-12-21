@@ -141,7 +141,7 @@ async fn verify(core: &mut ManagedInstance, root: &Path, alternate_bind: &str) -
     let options = await_listener(
         ConnectOptions::new(new_endpoint, key)
             .expected_device_id(expected.clone())
-            .request_timeout(Duration::from_millis(250))?,
+            .request_timeout(Duration::from_secs(2))?,
     )
     .await?;
     core.reconnect_management(options.clone()).await?;

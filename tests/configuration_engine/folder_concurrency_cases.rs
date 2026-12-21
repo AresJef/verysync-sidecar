@@ -1,4 +1,6 @@
 //! Concurrency is derived from one continuous native event sequence, not two reads.
+#[path = "../common/wait.rs"]
+pub(super) mod wait;
 use super::managed_fixture::{options, TestResult};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -352,8 +354,17 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
         )?;
         let mut source_index_observations = Vec::new();
         for (index, pair) in pairs.iter().enumerate() {
-            let indexed = pair.sender.client().folders().status(&pair.a).await?;
-            assert_eq!(indexed.local_files, Some(u64::try_from(phase + 1)?));
+            let expected = u64::try_from(phase + 1)?;
+            let indexed = wait::wait_until(
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                Duration::from_millis(25),
+                "source index incomplete",
+                async || {
+                    let status = pair.sender.client().folders().status(&pair.a).await?;
+                    TestResult::Ok((status.local_files == Some(expected)).then_some(status))
+                },
+            )
+            .await?;
             source_index_observations.push(serde_json::json!({
                 "folder_index":index,"expected_local_files":phase+1,
                 "actual_local_files":indexed.local_files,

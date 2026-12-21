@@ -12,6 +12,8 @@ mod managed_fixture;
 mod packet_qos_cases;
 #[path = "common/preferences.rs"]
 pub mod preferences;
+#[path = "file_history_engine/private_match.rs"]
+mod private_match;
 use managed_fixture::{options, TestResult};
 #[cfg(target_os = "linux")]
 use std::path::Path;
@@ -87,7 +89,10 @@ async fn native_host_watch_limit_preserves_noop_refusal_and_private_state() -> T
                 .await,
             Err(verysync_sidecar::Error::UnmanagedState)
         ));
-        assert_eq!(std::fs::read(&outside)?, b"outside host action state");
+        assert!(
+            std::fs::read(&outside)? == b"outside host action state",
+            "outside host state mismatch"
+        );
         std::fs::remove_file(alias)?;
     }
     #[cfg(target_os = "linux")]
@@ -132,11 +137,14 @@ async fn native_host_watch_limit_preserves_noop_refusal_and_private_state() -> T
         assert_eq!(receipt.after, O::NotAvailableOnHost);
     }
     for (name, bytes) in names.iter().zip(&before) {
-        assert_eq!(&std::fs::read(core.state_directory().join(name))?, bytes);
+        private_match::require(
+            &std::fs::read(core.state_directory().join(name))? == bytes,
+            "private host state mismatch",
+        )?;
     }
-    assert_eq!(
-        std::fs::read(root.join("sample.txt"))?,
-        b"host actions retain synthetic bytes"
+    assert!(
+        std::fs::read(root.join("sample.txt"))? == b"host actions retain synthetic bytes",
+        "host sample mismatch"
     );
     std::fs::remove_dir_all(root)?;
     println!("native_host_watch_limit_noop_or_unsupported_observed=true zero_exit_not_assumed_applied=true invalid_inputs_and_state_alias_refused=true private_bytes_retained=true normal_owned_core_exit=true");
@@ -193,9 +201,9 @@ async fn privileged_native_watch_limit_is_raised_then_independently_restored() -
     )?;
     assert_eq!(kernel_limit()?, original);
     restore.armed = false;
-    assert_eq!(
-        std::fs::read(root.join("sample.txt"))?,
-        b"host actions retain synthetic bytes"
+    assert!(
+        std::fs::read(root.join("sample.txt"))? == b"host actions retain synthetic bytes",
+        "host sample mismatch"
     );
     std::fs::remove_dir_all(root)?;
     println!("native_host_actual_kernel_raised_by_one=true independently_read_before_after=true exact_original_kernel_limit_restored=true private_sample_retained=true normal_owned_core_exit=true no_service_or_persistent_configuration=true");

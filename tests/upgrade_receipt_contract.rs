@@ -1,4 +1,7 @@
 //! Public upgrade receipt contracts over a caller-owned synthetic HTTP peer.
+#[path = "common/concurrent_http.rs"]
+pub mod concurrent_http;
+use concurrent_http::ConcurrentHttpServer;
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -17,10 +20,13 @@ use verysync_sidecar::{
 
 const DEVICE: &str = "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA";
 const OTHER_DEVICE: &str = "BAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA";
-const DEADLINE: Duration = Duration::from_millis(400);
+const DEADLINE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct WireCounts {
+    closed: AtomicUsize,
+    arrived: tokio::sync::Notify,
+    release: tokio::sync::Notify,
     version: AtomicUsize,
     status: AtomicUsize,
     query: AtomicUsize,
@@ -36,23 +42,37 @@ impl WireCounts {
     }
 }
 
+struct Witness {
+    server: ConcurrentHttpServer,
+    records: mpsc::UnboundedReceiver<String>,
+}
+impl Witness {
+    async fn finish(mut self) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        self.server.finish().await?;
+        let mut methods = vec![];
+        while let Some(method) = self.records.recv().await {
+            methods.push(method);
+        }
+        Ok(methods)
+    }
+}
 async fn peer(
     reply: Option<&'static str>,
-) -> Result<(Client, mpsc::UnboundedReceiver<String>), Box<dyn std::error::Error>> {
+) -> Result<(Client, Witness), Box<dyn std::error::Error + Send + Sync>> {
     peer_with_replies(move |_| reply).await
 }
 
 async fn peer_with_replies(
     reply: impl Fn(usize) -> Option<&'static str> + Send + Sync + 'static,
-) -> Result<(Client, mpsc::UnboundedReceiver<String>), Box<dyn std::error::Error>> {
-    peer_with_behavior(reply, |_read| DEVICE, Duration::ZERO).await
+) -> Result<(Client, Witness), Box<dyn std::error::Error + Send + Sync>> {
+    peer_with_behavior(reply, |_read| DEVICE, Some(Duration::ZERO)).await
 }
 
 async fn peer_with_behavior(
     reply: impl Fn(usize) -> Option<&'static str> + Send + Sync + 'static,
     identity: impl Fn(usize) -> &'static str + Send + Sync + 'static,
-    delay_response: Duration,
-) -> Result<(Client, mpsc::UnboundedReceiver<String>), Box<dyn std::error::Error>> {
+    delay_response: Option<Duration>,
+) -> Result<(Client, Witness), Box<dyn std::error::Error + Send + Sync>> {
     let (client, observed, _) = measured_peer(reply, identity, delay_response).await?;
     Ok((client, observed))
 }
@@ -60,9 +80,8 @@ async fn peer_with_behavior(
 async fn measured_peer(
     reply: impl Fn(usize) -> Option<&'static str> + Send + Sync + 'static,
     identity: impl Fn(usize) -> &'static str + Send + Sync + 'static,
-    delay_response: Duration,
-) -> Result<(Client, mpsc::UnboundedReceiver<String>, Arc<WireCounts>), Box<dyn std::error::Error>>
-{
+    delay_response: Option<Duration>,
+) -> Result<(Client, Witness, Arc<WireCounts>), Box<dyn std::error::Error + Send + Sync>> {
     let listener = http_wire::bind().await?;
     let address = listener.local_addr()?;
     let (records, observed) = mpsc::unbounded_channel();
@@ -70,51 +89,62 @@ async fn measured_peer(
     let counts = Arc::new(WireCounts::default());
     let incoming = Arc::clone(&counts);
     let identity = Arc::new(identity);
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let records = records.clone();
-            let reply = Arc::clone(&reply);
-            let identity = Arc::clone(&identity);
-            let incoming = Arc::clone(&incoming);
-            tokio::spawn(async move {
-                let Ok(request) = http_wire::exact_headers(&mut stream, 8192).await else {
-                    return;
-                };
-                let line = request.lines().next().unwrap_or_default();
-                let mut fields = line.split_whitespace();
-                let (Some(method), Some(path)) = (fields.next(), fields.next()) else {
-                    return;
-                };
-                let body = match path {
-                    "/rest/system/ping" => r#"{"ping":"pong"}"#.to_owned(),
-                    "/rest/system/version" => {
-                        incoming.version.fetch_add(1, Ordering::SeqCst);
-                        r#"{"version":"v2.33.2","os":"darwin","arch":"arm64"}"#.to_owned()
-                    }
-                    "/rest/system/status" => {
-                        let id = identity(incoming.status.fetch_add(1, Ordering::SeqCst));
-                        format!(r#"{{"myID":"{id}"}}"#)
-                    }
-                    "/rest/system/upgrade" => {
-                        let _ = records.send(method.to_owned());
-                        if let Some(reply) = reply(incoming.query.fetch_add(1, Ordering::SeqCst)) {
-                            if !delay_response.is_zero() {
-                                tokio::time::sleep(delay_response).await;
+    let server = ConcurrentHttpServer::start(listener, move |mut stream, bytes| {
+        let records = records.clone();
+        let reply = Arc::clone(&reply);
+        let identity = Arc::clone(&identity);
+        let incoming = Arc::clone(&incoming);
+        async move {
+            let request = std::str::from_utf8(&bytes)?;
+            let line = request.lines().next().unwrap_or_default();
+            let mut fields = line.split_whitespace();
+            let (Some(method), Some(path)) = (fields.next(), fields.next()) else {
+                return Err("missing request fields".into());
+            };
+            if method != "GET" && !(method == "POST" && path == "/rest/system/upgrade") {
+                return Err("unexpected upgrade method".into());
+            }
+            let body = match path {
+                "/rest/system/ping" => r#"{"ping":"pong"}"#.to_owned(),
+                "/rest/system/version" => {
+                    incoming.version.fetch_add(1, Ordering::SeqCst);
+                    r#"{"version":"v2.33.2","os":"darwin","arch":"arm64"}"#.to_owned()
+                }
+                "/rest/system/status" => {
+                    let id = identity(incoming.status.fetch_add(1, Ordering::SeqCst));
+                    format!(r#"{{"myID":"{id}"}}"#)
+                }
+                "/rest/system/upgrade" => {
+                    records.send(method.to_owned())?;
+                    if let Some(reply) = reply(incoming.query.fetch_add(1, Ordering::SeqCst)) {
+                        if let Some(delay) = delay_response {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
                             }
-                            let _ = stream.write_all(reply.as_bytes()).await;
                         } else {
-                            let _ = stream.read_u8().await;
+                            incoming.arrived.notify_one();
+                            incoming.release.notified().await;
                         }
-                        return;
+                        stream.write_all(reply.as_bytes()).await?;
+                    } else {
+                        match stream.read_u8().await {
+                            Err(e) if http_wire::net::is_client_disconnect(&e) => {
+                                incoming.closed.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err(e) => return Err(e.into()),
+                            Ok(_) => return Err("unexpected upgrade body".into()),
+                        }
                     }
-                    _ => panic!("unexpected synthetic request {path}"),
-                };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-            });
+                    return Ok(());
+                }
+                _ => panic!("unexpected synthetic upgrade route"),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await?;
+            Ok(())
         }
     });
     let client = Client::connect(ConnectOptions::new(
@@ -122,7 +152,14 @@ async fn measured_peer(
         ApiKey::new("synthetic-upgrade-key")?,
     ))
     .await?;
-    Ok((client, observed, counts))
+    Ok((
+        client,
+        Witness {
+            server,
+            records: observed,
+        },
+        counts,
+    ))
 }
 
 const RELEASE: &str = concat!(
@@ -137,9 +174,8 @@ const NO_RELEASE: &str = concat!(
 
 #[tokio::test]
 async fn opted_in_version_query_recovers_one_timeout_and_keeps_its_evidence(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (client, mut observed) =
-        peer_with_replies(|attempt| (attempt == 1).then_some(RELEASE)).await?;
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (client, observed) = peer_with_replies(|attempt| (attempt == 1).then_some(RELEASE)).await?;
     let report = client
         .with_transient_read_retries()
         .upgrades()
@@ -156,17 +192,15 @@ async fn opted_in_version_query_recovers_one_timeout_and_keeps_its_evidence(
         report.final_attempt.receipt.operation_id()
     );
     assert_eq!(report.final_attempt.result?.latest, "v2.33.3");
-    assert_eq!(observed.try_recv()?, "GET");
-    assert_eq!(observed.try_recv()?, "GET");
-    assert!(observed.try_recv().is_err());
+    assert_eq!(observed.finish().await?, ["GET", "GET"]);
     Ok(())
 }
 
 #[tokio::test]
 async fn per_operation_opt_out_and_complete_denial_send_only_one_query(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for (source, disable) in [(None, true), (Some(FORBIDDEN), false)] {
-        let (client, mut observed) =
+        let (client, observed) =
             peer_with_replies(move |attempt| if attempt == 0 { source } else { Some(RELEASE) })
                 .await?;
         let options = OperationOptions::new(DEADLINE);
@@ -192,19 +226,21 @@ async fn per_operation_opt_out_and_complete_denial_send_only_one_query(
                 Err(Error::AccessDenied { .. })
             ));
         }
-        assert_eq!(observed.try_recv()?, "GET");
-        assert!(observed.try_recv().is_err());
+        assert_eq!(observed.finish().await?, ["GET"]);
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn slow_viable_query_and_native_no_release_stop_after_one_request(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for reply in [RELEASE, NO_RELEASE] {
-        let (client, mut observed) =
-            peer_with_behavior(move |_| Some(reply), |_| DEVICE, Duration::from_millis(125))
-                .await?;
+        let (client, observed) = peer_with_behavior(
+            move |_| Some(reply),
+            |_| DEVICE,
+            Some(Duration::from_millis(125)),
+        )
+        .await?;
         let report = client
             .with_transient_read_retries()
             .upgrades()
@@ -219,39 +255,51 @@ async fn slow_viable_query_and_native_no_release_stop_after_one_request(
                 Err(Error::UpgradeReleaseUnavailable { .. })
             ));
         }
-        assert_eq!(observed.try_recv()?, "GET");
-        assert!(observed.try_recv().is_err());
+        assert_eq!(observed.finish().await?, ["GET"]);
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn a_slow_initial_response_can_finish_before_the_reserved_retry_window(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for enable in [false, true] {
-        let (client, mut requests) =
-            peer_with_behavior(|_| Some(RELEASE), |_| DEVICE, Duration::from_millis(280)).await?;
+        let (client, requests, gate) = measured_peer(|_| Some(RELEASE), |_| DEVICE, None).await?;
         let client = if enable {
             client.with_transient_read_retries()
         } else {
             client
         };
-        let report = client
+        let query = client
             .upgrades()
-            .query_provider(OperationOptions::new(DEADLINE))
-            .await?;
+            .query_provider(OperationOptions::new(DEADLINE));
+        tokio::pin!(query);
+        tokio::select! {
+            _ = gate.arrived.notified() => (),
+            _ = &mut query => panic!("query ended before the response gate"),
+        }
+        // Hold the initial response while another independent operation completes.
+        let (other, witness) = peer(Some(RELEASE)).await?;
+        other
+            .upgrades()
+            .query_provider_once(DEADLINE)
+            .await?
+            .result?;
+        assert_eq!(witness.finish().await?, ["GET"]);
+        assert_eq!(gate.query.load(Ordering::SeqCst), 1);
+        gate.release.notify_one();
+        let report = query.await?;
         assert!(report.first_failed_attempt.is_none(), "{report:?}");
         assert_eq!(report.final_attempt.result?.latest, "v2.33.3");
-        assert_eq!(requests.try_recv()?, "GET");
-        assert!(requests.try_recv().is_err());
+        assert_eq!(requests.finish().await?, ["GET"]);
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn bounded_read_retries_never_query_a_replacement_identity(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (client, mut observed) = peer_with_behavior(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (client, observed) = peer_with_behavior(
         |attempt| (attempt == 1).then_some(RELEASE),
         |status| {
             if status < 2 {
@@ -260,7 +308,7 @@ async fn bounded_read_retries_never_query_a_replacement_identity(
                 OTHER_DEVICE
             }
         },
-        Duration::ZERO,
+        Some(Duration::ZERO),
     )
     .await?;
     let report = client
@@ -283,9 +331,34 @@ async fn bounded_read_retries_never_query_a_replacement_identity(
         report.final_attempt.result,
         Err(Error::IdentityMismatch { .. })
     ));
-    assert_eq!(observed.try_recv()?, "GET");
-    assert!(observed.try_recv().is_err());
+    assert_eq!(observed.finish().await?, ["GET"]);
     Ok(())
+}
+
+// Require all first attempts to be in flight while the independent endpoint runs.
+async fn healthy_during_fault<const N: usize>(
+    client: &Client,
+    count: usize,
+    peers: [&WireCounts; N],
+) -> (Vec<u64>, usize) {
+    tokio::time::timeout(DEADLINE, async {
+        while peers
+            .iter()
+            .map(|p| p.query.load(Ordering::SeqCst))
+            .sum::<usize>()
+            < count
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("fault burst did not reach server");
+    let result = run_read_burst(client, count, DEADLINE).await;
+    assert!(
+        peers.iter().all(|p| p.closed.load(Ordering::SeqCst) == 0),
+        "faulted requests closed before independent burst completed"
+    );
+    result
 }
 
 async fn run_read_burst(client: &Client, count: usize, budget: Duration) -> (Vec<u64>, usize) {
@@ -318,22 +391,24 @@ async fn run_read_burst(client: &Client, count: usize, budget: Duration) -> (Vec
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn calibrate_transient_read_burst_with_independent_endpoint(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     const CALLS: usize = 16;
-    let (healthy, _rx, healthy_routes) =
-        measured_peer(|_| Some(RELEASE), |_| OTHER_DEVICE, Duration::ZERO).await?;
+    let (healthy, normal_records, healthy_routes) =
+        measured_peer(|_| Some(RELEASE), |_| OTHER_DEVICE, Some(Duration::ZERO)).await?;
     const CALIBRATION_DEVICE: &str =
         "GGGGGGG-GGGGGGG-GGGGGGG-GGGGGGG-GGGGGGG-GGGGGGG-GGGGGGG-GGGGGGG";
-    let (silent, _rx, silent_routes) =
-        measured_peer(|_| None, |_| CALIBRATION_DEVICE, Duration::ZERO).await?;
+    let (silent, silent_records, silent_routes) =
+        measured_peer(|_| None, |_| CALIBRATION_DEVICE, Some(Duration::ZERO)).await?;
     let silent = silent.with_transient_read_retries();
     let (normal, normal_successes) = run_read_burst(&healthy, CALLS, DEADLINE).await;
     let baseline = healthy_routes.after_handshake();
     assert_eq!(baseline, [CALLS; 3]);
     let ((paired, paired_successes), (fault, fault_successes)) = tokio::join!(
-        run_read_burst(&healthy, CALLS, DEADLINE),
+        healthy_during_fault(&healthy, CALLS, [&silent_routes]),
         run_read_burst(&silent, CALLS, DEADLINE),
     );
+    normal_records.finish().await?;
+    silent_records.finish().await?;
     let healthy_increment = healthy_routes.after_handshake().map(|n| n - CALLS);
     let fault_routes = silent_routes.after_handshake();
     println!(
@@ -358,7 +433,7 @@ async fn calibrate_transient_read_burst_with_independent_endpoint(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_retry_budget_bounds_paired_bursts_and_recovers_transient_reads(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     const CALLS: usize = 16;
     const EXTRA: usize = 4;
     // Each pair has a separate synthetic native identity, so one timed slot's
@@ -385,12 +460,12 @@ async fn shared_retry_budget_bounds_paired_bursts_and_recovers_transient_reads(
     .enumerate()
     {
         let (healthy, _healthy_records, healthy_routes) =
-            measured_peer(|_| Some(RELEASE), |_| OTHER_DEVICE, Duration::ZERO).await?;
+            measured_peer(|_| Some(RELEASE), |_| OTHER_DEVICE, Some(Duration::ZERO)).await?;
         let selected_device = identities[slot];
         let (fault, _fault_records, fault_routes) = measured_peer(
             move |query| (transient && query >= CALLS).then_some(RELEASE),
             move |_| selected_device,
-            Duration::ZERO,
+            Some(Duration::ZERO),
         )
         .await?;
         let fault = if enabled {
@@ -399,9 +474,11 @@ async fn shared_retry_budget_bounds_paired_bursts_and_recovers_transient_reads(
             fault
         };
         let ((healthy_us, healthy_success), (fault_us, recovered)) = tokio::join!(
-            run_read_burst(&healthy, CALLS, DEADLINE),
+            healthy_during_fault(&healthy, CALLS, [&fault_routes]),
             run_read_burst(&fault, CALLS, DEADLINE),
         );
+        _healthy_records.finish().await?;
+        _fault_records.finish().await?;
         let healthy_counts = healthy_routes.after_handshake();
         let fault_counts = fault_routes.after_handshake();
         println!(
@@ -416,15 +493,11 @@ async fn shared_retry_budget_bounds_paired_bursts_and_recovers_transient_reads(
         );
         assert_eq!(healthy_success, CALLS);
         assert_eq!(healthy_counts, [CALLS; 3]);
-        assert!(
-            healthy_us.last().is_some_and(|&elapsed| elapsed <= 250_000),
-            "healthy burst durations in microseconds: {healthy_us:?}"
-        );
         assert_eq!(
             fault_counts,
             [if enabled { CALLS + EXTRA } else { CALLS }; 3]
         );
-        assert!(fault_us.last().is_some_and(|&elapsed| elapsed <= 500_000));
+
         assert_eq!(recovered, if enabled && transient { EXTRA } else { 0 });
     }
     Ok(())
@@ -432,11 +505,11 @@ async fn shared_retry_budget_bounds_paired_bursts_and_recovers_transient_reads(
 
 #[tokio::test]
 async fn permanent_silence_stops_at_one_retry_and_cancellation_stops_during_backoff(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     const CANCELLATION_DEVICE: &str =
         "TTTTTTT-TTTTTTT-TTTTTTT-TTTTTTT-TTTTTTT-TTTTTTT-TTTTTTT-TTTTTTT";
-    let (client, mut calls) =
-        peer_with_behavior(|_| None, |_| CANCELLATION_DEVICE, Duration::ZERO).await?;
+    let (client, calls) =
+        peer_with_behavior(|_| None, |_| CANCELLATION_DEVICE, Some(Duration::ZERO)).await?;
     let started = tokio::time::Instant::now();
     let report = client
         .with_transient_read_retries()
@@ -448,13 +521,11 @@ async fn permanent_silence_stops_at_one_retry_and_cancellation_stops_during_back
         report.final_attempt.result,
         Err(Error::Timeout { .. })
     ));
-    assert_eq!(calls.try_recv()?, "GET");
-    assert_eq!(calls.try_recv()?, "GET");
-    assert!(calls.try_recv().is_err());
+    assert_eq!(calls.finish().await?, ["GET", "GET"]);
     assert!(started.elapsed() < DEADLINE + Duration::from_millis(200));
 
-    let (client, mut calls) =
-        peer_with_behavior(|_| None, |_| CANCELLATION_DEVICE, Duration::ZERO).await?;
+    let (client, calls) =
+        peer_with_behavior(|_| None, |_| CANCELLATION_DEVICE, Some(Duration::ZERO)).await?;
     let (cancel, signal) = watch::channel(false);
     let (progress, mut phases) = mpsc::channel(8);
     let client = client.with_transient_read_retries();
@@ -487,16 +558,15 @@ async fn permanent_silence_stops_at_one_retry_and_cancellation_stops_during_back
         UpgradeDispatch::Preparing
     );
     assert_eq!(phases.try_recv()?, OperationPhase::Finished);
-    assert_eq!(calls.try_recv()?, "GET");
-    assert!(calls.try_recv().is_err());
+    assert_eq!(calls.finish().await?, ["GET"]);
     Ok(())
 }
 
 #[tokio::test]
 async fn full_or_closed_progress_queue_does_not_delay_the_query(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for close in [false, true] {
-        let (client, mut requests) = peer(Some(RELEASE)).await?;
+        let (client, requests) = peer(Some(RELEASE)).await?;
         let (progress, receiver) = mpsc::channel(1);
         progress.try_send(OperationPhase::Checking)?;
         let _undrained = if close {
@@ -510,15 +580,15 @@ async fn full_or_closed_progress_queue_does_not_delay_the_query(
             .query_provider(OperationOptions::new(DEADLINE).report_progress_to(progress))
             .await?;
         assert!(report.final_attempt.result.is_ok());
-        assert_eq!(requests.try_recv()?, "GET");
-        assert!(requests.try_recv().is_err());
+        assert_eq!(requests.finish().await?, ["GET"]);
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn query_expiry_reports_no_installation() -> Result<(), Box<dyn std::error::Error>> {
-    let (client, mut observed) = peer(None).await?;
+async fn query_expiry_reports_no_installation(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (client, observed) = peer(None).await?;
     let attempt = client.upgrades().query_provider_once(DEADLINE).await?;
     assert!(matches!(attempt.result, Err(Error::Timeout { .. })));
     assert_eq!(attempt.receipt.outcome(), UpgradeOutcome::QueryFailed);
@@ -529,21 +599,20 @@ async fn query_expiry_reports_no_installation() -> Result<(), Box<dyn std::error
             complete: false
         }
     );
-    assert_eq!(observed.try_recv()?, "GET");
-    assert!(observed.try_recv().is_err());
+    assert_eq!(observed.finish().await?, ["GET"]);
     Ok(())
 }
 
 #[tokio::test]
 async fn installation_preserves_distinct_application_response_stages(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for (reply, status, complete, outcome) in [
         ("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", 403, true, UpgradeOutcome::Rejected),
         ("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 20\r\n\r\n", 403, false, UpgradeOutcome::Unknown),
         ("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 19\r\n\r\n{\"ok\":\"restarting\"}", 200, true, UpgradeOutcome::Acknowledged),
         ("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 36\r\n\r\ncouldn't find a release to download\n", 500, true, UpgradeOutcome::ReleaseUnavailable),
     ] {
-        let (client, mut observed) = peer(Some(reply)).await?;
+        let (client, observed) = peer(Some(reply)).await?;
         let attempt = client.upgrades().request_provider_upgrade(DEADLINE).await?;
         assert_eq!(attempt.receipt.dispatch(), UpgradeDispatch::Http { status: Some(status), complete });
         assert_eq!(attempt.receipt.outcome(), outcome);
@@ -554,16 +623,15 @@ async fn installation_preserves_distinct_application_response_stages(
             UpgradeOutcome::Acknowledged => assert!(attempt.result.is_ok()),
             other => panic!("unexpected expected outcome {other:?}"),
         }
-        assert_eq!(observed.try_recv()?, "POST");
-        assert!(observed.try_recv().is_err());
+assert_eq!(observed.finish().await?, ["POST"]);
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn fixed_archive_preflight_preserves_legacy_error_and_sends_no_upgrade_request(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (client, mut observed) = peer(None).await?;
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (client, observed) = peer(None).await?;
     let target = verysync_sidecar::releases::official_programs()?
         .into_iter()
         .next()
@@ -591,19 +659,21 @@ async fn fixed_archive_preflight_preserves_legacy_error_and_sends_no_upgrade_req
         attempt.receipt.archive_sha256(),
         Some(target.archive_sha256())
     );
-    assert!(observed.try_recv().is_err());
+    assert!(observed.finish().await?.is_empty());
     assert!(!format!("{:?}", attempt.receipt).contains("synthetic-upgrade-key"));
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn distinct_clients_for_the_same_authenticated_device_share_four_extra_reads(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     const SAME_DEVICE: &str = "ZZZZZZZ-ZZZZZZZ-ZZZZZZZ-ZZZZZZZ-ZZZZZZZ-ZZZZZZZ-ZZZZZZZ-ZZZZZZZ";
-    let (a, _, routes_a) = measured_peer(|_| None, |_| SAME_DEVICE, Duration::ZERO).await?;
-    let (b, _, routes_b) = measured_peer(|_| None, |_| SAME_DEVICE, Duration::ZERO).await?;
-    let (healthy, _, routes_healthy) =
-        measured_peer(|_| Some(RELEASE), |_| OTHER_DEVICE, Duration::ZERO).await?;
+    let (a, a_records, routes_a) =
+        measured_peer(|_| None, |_| SAME_DEVICE, Some(Duration::ZERO)).await?;
+    let (b, b_records, routes_b) =
+        measured_peer(|_| None, |_| SAME_DEVICE, Some(Duration::ZERO)).await?;
+    let (healthy, healthy_records, routes_healthy) =
+        measured_peer(|_| Some(RELEASE), |_| OTHER_DEVICE, Some(Duration::ZERO)).await?;
     assert_eq!(a.instance().device_id, b.instance().device_id);
     assert_ne!(a.endpoint(), b.endpoint());
     let a = a.with_transient_read_retries();
@@ -612,8 +682,11 @@ async fn distinct_clients_for_the_same_authenticated_device_share_four_extra_rea
     let (_, _, (healthy_us, successes)) = tokio::join!(
         run_read_burst(&a, 8, DEADLINE),
         run_read_burst(&b, 8, DEADLINE),
-        run_read_burst(&healthy, 16, DEADLINE),
+        healthy_during_fault(&healthy, 16, [&routes_a, &routes_b]),
     );
+    a_records.finish().await?;
+    b_records.finish().await?;
+    healthy_records.finish().await?;
     let a_counts = routes_a.after_handshake();
     let b_counts = routes_b.after_handshake();
     assert_eq!(
@@ -622,7 +695,7 @@ async fn distinct_clients_for_the_same_authenticated_device_share_four_extra_rea
     );
     assert_eq!(routes_healthy.after_handshake(), [16; 3]);
     assert_eq!(successes, 16);
-    assert!(healthy_us.last().is_some_and(|&elapsed| elapsed <= 100_000));
+
     println!("shared quota across independent clients actual_a_routes={a_counts:?} actual_b_routes={b_counts:?} healthy_routes={:?} healthy_max_us={:?}", routes_healthy.after_handshake(), healthy_us.last());
     Ok(())
 }

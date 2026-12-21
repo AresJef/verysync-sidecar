@@ -3,10 +3,12 @@
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
-use tokio::task::{JoinHandle, JoinSet};
+#[path = "common/concurrent_http.rs"]
+pub mod concurrent_http;
+use concurrent_http::ConcurrentHttpServer;
 use verysync_sidecar::{
     folders::FolderState, operation::FolderObservation, operation::FolderObservationPosition,
     operation::FolderObservationRefresh, sync::EventGapReason, sync::EventOptions,
@@ -58,7 +60,7 @@ impl Script {
 struct Origin {
     script: Arc<Script>,
     client: Client,
-    task: JoinHandle<TestResult>,
+    task: ConcurrentHttpServer,
 }
 
 impl Origin {
@@ -72,19 +74,8 @@ impl Origin {
         });
         script.record(1, SELECTED, 1);
         let server_state = Arc::clone(&script);
-        let task = tokio::spawn(async move {
-            let mut active = JoinSet::new();
-            loop {
-                tokio::select! {
-                    ready = active.join_next(), if !active.is_empty() => {
-                        ready.ok_or("request was absent")???;
-                    }
-                    accepted = listener.accept() => {
-                        let (socket, _) = accepted?;
-                        active.spawn(serve(socket, Arc::clone(&server_state)));
-                    }
-                }
-            }
+        let task = ConcurrentHttpServer::start(listener, move |socket, bytes| {
+            serve(socket, bytes, server_state.clone())
         });
         let options = ConnectOptions::new(endpoint, ApiKey::new(KEY)?)
             .expected_device_id(DeviceId::parse(ID)?)
@@ -133,25 +124,7 @@ impl Origin {
     }
 }
 
-impl Drop for Origin {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-async fn serve(mut socket: TcpStream, script: Arc<Script>) -> TestResult {
-    let mut bytes = Vec::new();
-    while !bytes.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-        let mut buffer = [0; 1024];
-        let n = socket.read(&mut buffer).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        bytes.extend_from_slice(&buffer[..n]);
-        if bytes.len() > 8192 {
-            return Err("fixture request exceeded its bound".into());
-        }
-    }
+async fn serve(mut socket: TcpStream, bytes: Vec<u8>, script: Arc<Script>) -> TestResult {
     let headers = std::str::from_utf8(&bytes)?;
     let request = headers.lines().next().ok_or("request is empty")?;
     let mut fields = request.split_ascii_whitespace();
@@ -229,7 +202,7 @@ async fn serve(mut socket: TcpStream, script: Arc<Script>) -> TestResult {
                     false,
                 )
             }
-            _ => (404, json!({}), false),
+            _ => return Err("unexpected observation request".into()),
         }
     };
     if held {
@@ -238,9 +211,8 @@ async fn serve(mut socket: TcpStream, script: Arc<Script>) -> TestResult {
     }
     let body = serde_json::to_vec(&body)?;
     let response = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-    if socket.write_all(response.as_bytes()).await.is_ok() {
-        let _ = socket.write_all(&body).await;
-    }
+    concurrent_http::cancellable(socket.write_all(response.as_bytes()).await)?;
+    concurrent_http::cancellable(socket.write_all(&body).await)?;
     Ok(())
 }
 
@@ -304,9 +276,9 @@ async fn updates_during_snapshot_and_a_real_gap_preserve_the_consumed_positions(
     );
     assert_eq!(observer.snapshot().task_id(), None);
     wait_for_queue(&observer).await?;
-    tokio::time::sleep(INTERVAL * 3).await;
+    origin.task.drain().await?;
     let blocked_reads = origin.script.reads().len();
-    tokio::time::sleep(INTERVAL * 3).await;
+    origin.task.drain().await?;
     assert_eq!(origin.script.reads().len(), blocked_reads);
     assert_eq!(observer.buffered_items(), 1);
     assert_eq!(observer.position().cursor().last_id, 1);
@@ -373,6 +345,7 @@ async fn updates_during_snapshot_and_a_real_gap_preserve_the_consumed_positions(
             "mutation_requests": 0,
         })
     );
+    origin.task.finish().await?;
     Ok(())
 }
 
@@ -418,9 +391,9 @@ async fn cancellation_and_disconnect_do_not_discard_events_or_schedule_writes() 
     observer.close().await?;
 
     // Allow any request already accepted by the server to settle.
-    tokio::time::sleep(INTERVAL * 3).await;
+    origin.task.drain().await?;
     let count = origin.script.reads().len();
-    tokio::time::sleep(INTERVAL * 5).await;
+    origin.task.drain().await?;
     assert_eq!(origin.script.reads().len(), count);
     origin.assert_requests();
     println!(
@@ -433,6 +406,7 @@ async fn cancellation_and_disconnect_do_not_discard_events_or_schedule_writes() 
             "mutation_requests": 0,
         })
     );
+    origin.task.finish().await?;
     Ok(())
 }
 
@@ -448,7 +422,7 @@ async fn resume_rejects_a_different_device_or_unscoped_cursor_before_reads() -> 
     let mut saved = serde_json::to_value(observer.position())?;
     let ordinary = observer.position().cursor().clone();
     observer.close().await?;
-    tokio::time::sleep(INTERVAL * 2).await;
+    origin.task.drain().await?;
     let count = origin.script.reads().len();
 
     saved["cursor"]["device_id"] = json!(PEER);
@@ -477,6 +451,7 @@ async fn resume_rejects_a_different_device_or_unscoped_cursor_before_reads() -> 
             "unscoped_cursor_reads": 0,
         })
     );
+    origin.task.finish().await?;
     Ok(())
 }
 
@@ -589,6 +564,7 @@ async fn a_queued_event_cannot_replace_the_snapshot_with_another_engine_generati
             "mutation_requests": 0,
         })
     );
+    origin.task.finish().await?;
     Ok(())
 }
 

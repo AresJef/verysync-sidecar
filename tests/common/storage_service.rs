@@ -1,6 +1,8 @@
 //! Explicit test-only protocol peer; never called by library code or Cargo build.
 #[path = "private_fixture_directory.rs"]
 pub(crate) mod private_fixture_directory;
+#[path = "../file_history_engine/ready.rs"]
+mod readiness;
 use private_fixture_directory as privacy;
 use std::{
     fs::File,
@@ -251,9 +253,7 @@ impl Service {
             .as_u64()
             .filter(|p| *p > 0 && *p <= 65535 && *p != 18886)
             .ok_or("invalid private service port")?;
-        if ready["ready"] != true || ready["loopback_only"] != true || ready["tls"] != tls {
-            return Err("service has no explicit private readiness".into());
-        }
+        readiness::validate(&ready, name, tls)?;
         if tls {
             privacy::verify_private_directory(&tls_dir)?;
             privacy::verify_private_file(&tls_dir.join("synthetic-webdav-key.pem"))?;

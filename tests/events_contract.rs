@@ -9,8 +9,10 @@ use std::sync::{
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, Notify};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::Notify;
+#[path = "common/concurrent_http.rs"]
+pub mod concurrent_http;
+use concurrent_http::ConcurrentHttpServer;
 use verysync_sidecar::{
     sync::EventCursor, sync::EventFilter, sync::EventGapReason, sync::EventKind,
     sync::EventOptions, sync::EventSource, sync::EventStreamItem, sync::EventSubscription, ApiKey,
@@ -51,8 +53,7 @@ struct State {
 struct Server {
     state: Arc<State>,
     endpoint: ManagementEndpoint,
-    stop: Option<oneshot::Sender<()>>,
-    task: Option<JoinHandle<TestResult>>,
+    task: ConcurrentHttpServer,
 }
 fn consume_failure(counter: &AtomicUsize) -> bool {
     let mut current = counter.load(Ordering::SeqCst);
@@ -98,27 +99,14 @@ impl Server {
             snapshots_held: AtomicUsize::new(0),
             released: Notify::new(),
         });
-        let (stop, mut stopped) = oneshot::channel();
         let worker = state.clone();
-        let task = tokio::spawn(async move {
-            let mut requests = JoinSet::new();
-            loop {
-                tokio::select! {
-                    _ = &mut stopped => { requests.abort_all(); while requests.join_next().await.is_some() {} return Ok(()); },
-                    completed = requests.join_next(), if !requests.is_empty() => { completed.ok_or("request join disappeared")???; },
-                    incoming = listener.accept() => {
-                        let (socket, _) = incoming?;
-                        if requests.len() >= 32 { return Err("synthetic connection bound exceeded".into()); }
-                        requests.spawn(serve(socket, worker.clone()));
-                    },
-                }
-            }
+        let task = ConcurrentHttpServer::start(listener, move |socket, bytes| {
+            serve(socket, bytes, worker.clone())
         });
         Ok(Self {
             state,
             endpoint,
-            stop: Some(stop),
-            task: Some(task),
+            task,
         })
     }
     async fn client(&self) -> TestResult<Client> {
@@ -132,25 +120,23 @@ impl Server {
     fn replace(&self, events: Vec<Value>) {
         *self.state.events.lock().unwrap() = events;
     }
-    async fn finish(mut self) -> TestResult {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(task) = self.task.take() {
-            task.await??;
-        }
+    async fn finish(self) -> TestResult {
+        self.task.finish().await?;
         Ok(())
     }
 }
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(task) = &self.task {
-            task.abort();
+async fn cancelled(socket: &mut TcpStream, release: &Notify) -> TestResult<bool> {
+    tokio::select! {
+        _ = release.notified() => Ok(false),
+        ended = socket.read_u8() => match ended {
+            Err(error) if http_wire::net::is_client_disconnect(&error) => Ok(true),
+            Err(error) => Err(error.into()),
+            Ok(_) => Err("unexpected request body".into()),
         }
     }
 }
-async fn serve(mut socket: TcpStream, state: Arc<State>) -> TestResult {
-    let bytes = http_wire::headers(&mut socket, 8192, Duration::from_secs(2)).await?;
+
+async fn serve(mut socket: TcpStream, bytes: Vec<u8>, state: Arc<State>) -> TestResult {
     let header = std::str::from_utf8(&bytes)?;
     if !header
         .lines()
@@ -165,6 +151,9 @@ async fn serve(mut socket: TcpStream, state: Arc<State>) -> TestResult {
         .and_then(|v| v.split_whitespace().nth(1))
         .ok_or("missing route")?;
     let url = url::Url::parse(&format!("http://127.0.0.1{route}"))?;
+    if url.path() != "/rest/db/scan" && !header.starts_with("GET ") {
+        return Err("unexpected event method".into());
+    }
     let value = match url.path() {
         "/rest/system/version" => {
             json!({"version":"v2.33.2","longVersion":"synthetic","os":"linux","arch":"amd64"})
@@ -194,10 +183,9 @@ async fn serve(mut socket: TcpStream, state: Arc<State>) -> TestResult {
             }
             if state.hold.load(Ordering::SeqCst) {
                 state.held.fetch_add(1, Ordering::SeqCst);
-                let mut byte = [0; 1];
-                tokio::select! {
-                    _=state.released.notified()=>(),
-                    ended=socket.read(&mut byte)=> { if ended?==0 { state.cancelled.fetch_add(1,Ordering::SeqCst); return Ok(()); } return Err("unexpected event request body".into()); },
+                if cancelled(&mut socket, &state.released).await? {
+                    state.cancelled.fetch_add(1, Ordering::SeqCst);
+                    return Ok(());
                 }
             }
             let query: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
@@ -230,10 +218,8 @@ async fn serve(mut socket: TcpStream, state: Arc<State>) -> TestResult {
         "/rest/db/status" => {
             if state.hold_snapshot.load(Ordering::SeqCst) {
                 state.snapshots_held.fetch_add(1, Ordering::SeqCst);
-                let mut byte = [0; 1];
-                tokio::select! {
-                    _=state.released.notified()=>(),
-                    ended=socket.read(&mut byte)=>{if ended?==0 {return Ok(());}return Err("unexpected snapshot body".into());},
+                if cancelled(&mut socket, &state.released).await? {
+                    return Ok(());
                 }
             }
             json!({"state":state.folder_state.lock().unwrap().clone(),"localFiles":17})
@@ -287,8 +273,8 @@ async fn serve(mut socket: TcpStream, state: Arc<State>) -> TestResult {
         "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let _ = socket.write_all(head.as_bytes()).await;
-    let _ = socket.write_all(&body).await;
+    concurrent_http::cancellable(socket.write_all(head.as_bytes()).await)?;
+    concurrent_http::cancellable(socket.write_all(&body).await)?;
     Ok(())
 }
 fn fast() -> TestResult<EventOptions> {
@@ -362,7 +348,12 @@ async fn slow_consumers_have_a_bound_and_cursors_never_acknowledge_unconsumed_it
     let client = server.client().await?;
     let mut stream = client.subscribe_events(fast()?.queue_capacity(2)?).await?;
     server.replace((1..=80).map(|id| event(id, "FutureType")).collect());
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while stream.buffered_items() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
     assert_eq!(stream.buffered_items(), 2);
     assert_eq!(stream.cursor().last_id, 1);
     let EventStreamItem::Event(first) = next(&mut stream).await? else {
@@ -1025,9 +1016,10 @@ async fn disk_event_initial_transport_failure_returns_without_retry_or_task() ->
         Err(Error::Transport { .. })
     ));
     assert_eq!(server.state.disk_reads.load(Ordering::SeqCst), 1);
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    assert_eq!(server.state.disk_reads.load(Ordering::SeqCst), 1);
-    server.finish().await
+    let state = server.state.clone();
+    server.finish().await?;
+    assert_eq!(state.disk_reads.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[test]

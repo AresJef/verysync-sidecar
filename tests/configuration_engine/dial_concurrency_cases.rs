@@ -1,4 +1,5 @@
 //! Pending TLS dials to one selected device, distinct from admitted connections.
+use super::folder_concurrency_cases::wait;
 use super::managed_fixture::{options, TestResult};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -255,24 +256,32 @@ async fn native_dial_concurrency_limits_one_device_pending_targets_and_recovers_
             .is_some_and(|age| age < Duration::from_secs(5)));
         let began = Instant::now();
         let mut samples = 0;
-        while began.elapsed() < Duration::from_secs(1) {
-            let (active, peak, hellos, errors, _) = canaries.snapshot()?;
-            assert_eq!(active, limit as usize);
-            assert_eq!(peak, limit as usize);
-            assert_eq!(hellos, limit as usize);
-            assert_eq!(errors, 0);
-            assert!(!a
-                .client()
-                .network()
-                .connections()
-                .await?
-                .connections
-                .get(&bid)
-                .is_some_and(|p| p.connected));
-            samples += 1;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(samples > 0);
+        wait::wait_until(
+            tokio::time::Instant::now() + Duration::from_secs(4),
+            Duration::from_millis(20),
+            "dial observation incomplete",
+            async || {
+                let (active, peak, hellos, errors, _) = canaries.snapshot()?;
+                assert_eq!(active, limit as usize);
+                assert_eq!(peak, limit as usize);
+                assert_eq!(hellos, limit as usize);
+                assert_eq!(errors, 0);
+                assert!(!a
+                    .client()
+                    .network()
+                    .connections()
+                    .await?
+                    .connections
+                    .get(&bid)
+                    .is_some_and(|p| p.connected));
+                samples += 1;
+                TestResult::Ok(
+                    (began.elapsed() >= Duration::from_secs(1) && samples >= 2).then_some(()),
+                )
+            },
+        )
+        .await?;
+        assert!(samples >= 2);
         assert!(
             a.client()
                 .devices()

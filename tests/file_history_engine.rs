@@ -3,8 +3,18 @@
 mod archive_storage_service;
 #[path = "file_history_engine/ftp_archive_scope.rs"]
 mod ftp_archive_scope;
+#[path = "file_history_engine/ftp_events.rs"]
+mod ftp_events;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/preferences.rs"]
+mod preferences;
+#[path = "file_history_engine/private_match.rs"]
+mod private_match;
+#[path = "common/private_redial.rs"]
+mod private_redial;
+#[path = "common/sync_diagnostics.rs"]
+mod sync_diagnostics;
 use managed_fixture::{options, TestResult};
 use std::{path::Path, time::Duration};
 use verysync_sidecar::{
@@ -48,20 +58,7 @@ fn ftp_peer_events(peer: &archive_storage_service::Service) -> TestResult<(bool,
             return Err("owned FTP observation disclosed a credential".into());
         }
     }
-    let mut authenticated = false;
-    let mut commands = Vec::new();
-    for line in text.lines() {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-            if value["owned_ftp_event"] == "authenticated" {
-                authenticated = true;
-            } else if value["owned_ftp_event"] == "command" {
-                if let Some(command) = value["command"].as_str() {
-                    commands.push(command.to_owned());
-                }
-            }
-        }
-    }
-    Ok((authenticated, commands))
+    Ok(ftp_events::parse(text)?)
 }
 
 fn sftp_peer_auth(
@@ -227,7 +224,10 @@ async fn remote_archive_case(
             "peer must observe actual wrong public key rejection"
         );
         assert_eq!(std::fs::read_dir(&archive)?.count(), 0);
-        assert_eq!(std::fs::read(source.join(name))?, old);
+        assert!(
+            std::fs::read(source.join(name))? == old,
+            "file contents mismatch"
+        );
         eprintln!("private remote archive stage: wrong key rejected by actual key-only peer");
     }
     let location = VersionArchiveLocation::remote_uri(uri.as_str())?;
@@ -249,7 +249,10 @@ async fn remote_archive_case(
         }
     }
     assert_eq!(observed.filesystem_type, peer.endpoint.filesystem_type());
-    assert_eq!(observed.filesystem_path, uri.as_str());
+    private_match::require(
+        observed.filesystem_path == uri.as_str(),
+        "archive URI mismatch",
+    )?;
     assert_eq!(observed.params, prior.params);
     assert_eq!(
         observed.cleanup_interval_seconds,
@@ -302,10 +305,30 @@ async fn remote_archive_case(
             "explicit two-connection pool must create two real authenticated peer sessions"
         );
     }
-    a.client().folders().set_paused(&af.id, false).await?;
-    b.client().folders().set_paused(&bf.id, false).await?;
+    assert!(
+        a.client()
+            .folders()
+            .set_paused(&af.id, false)
+            .await?
+            .requested_fields_match
+    );
+    assert!(
+        b.client()
+            .folders()
+            .set_paused(&bf.id, false)
+            .await?
+            .requested_fields_match
+    );
     a.client().folders().request_scan(&af.id).await?;
-    data(&receive.join(name), old).await?;
+    with_peers(
+        "initial_sync",
+        &a,
+        &b,
+        &af.id,
+        &bf.id,
+        data(&receive.join(name), old),
+    )
+    .await?;
     tokio::time::sleep(Duration::from_millis(1100)).await;
     std::fs::write(source.join(name), new)?;
     a.client().folders().request_scan(&af.id).await?;
@@ -322,26 +345,40 @@ async fn remote_archive_case(
         None
     };
     if let Some(profile) = refusal_profile {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let errors = b
-                    .client()
-                    .sync()
-                    .folder_errors(&bf.id, verysync_sidecar::sync::ListPage::new(1, 10)?)
-                    .await?;
-                if errors.errors.as_ref().is_some_and(|rows| {
-                    rows.iter().any(|e| {
-                        e.path == name
-                            && e.error
-                                .contains("simple versioner: archive: file does not exist")
-                    })
-                }) {
-                    return Ok::<_, verysync_sidecar::Error>(());
+        let refusal = with_peers("ftp_refusal", &a, &b, &af.id, &bf.id, async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let errors = b
+                        .client()
+                        .sync()
+                        .folder_errors(&bf.id, verysync_sidecar::sync::ListPage::new(1, 10)?)
+                        .await?;
+                    if errors.errors.as_ref().is_some_and(|rows| {
+                        rows.iter().any(|e| {
+                            e.path == name
+                                && e.error
+                                    .contains("simple versioner: archive: file does not exist")
+                        })
+                    }) {
+                        return Ok::<_, verysync_sidecar::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            })
+            .await??;
+            Ok(())
         })
-        .await??;
+        .await;
+        if let Err(error) = refusal {
+            match ftp_peer_events(&peer) {
+                Ok((authenticated, commands)) => eprintln!(
+                    "FTP authenticated={authenticated} command_count={}",
+                    commands.len()
+                ),
+                Err(_) => eprintln!("FTP evidence unavailable or malformed"),
+            }
+            return Err(error);
+        }
         assert!(b
             .client()
             .folders()
@@ -349,8 +386,19 @@ async fn remote_archive_case(
             .await?
             .pull_errors
             .is_some_and(|n| n > 0));
-        assert_eq!(std::fs::read(receive.join(name))?, old);
-        assert_eq!(std::fs::read(source.join(name))?, new);
+        assert!(
+            std::fs::read(receive.join(name))? == old,
+            "file contents mismatch"
+        );
+        assert!(
+            std::fs::read(source.join(name))? == new,
+            "file contents mismatch"
+        );
+        let exit = crate::lifecycle::shutdown(&mut a).await?;
+        assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
+        let exit = crate::lifecycle::shutdown(&mut b).await?;
+        assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
+        peer.stop()?;
         assert_eq!(std::fs::read_dir(&archive)?.count(), 0);
         let (authenticated, commands) = ftp_peer_events(&peer)?;
         assert!(
@@ -362,11 +410,6 @@ async fn remote_archive_case(
             .any(|command| command == "STOR" || command == "APPE"));
         assert!(commands.iter().any(|command| command == "USER"));
         assert!(commands.iter().any(|command| command == "PASS"));
-        let exit = crate::lifecycle::shutdown(&mut a).await?;
-        assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
-        let exit = crate::lifecycle::shutdown(&mut b).await?;
-        assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
-        peer.stop()?;
         std::fs::remove_dir_all(root)?;
         println!(
             "public native FTP archive refusal evidence: {}",
@@ -389,7 +432,16 @@ async fn remote_archive_case(
         );
         return Ok(());
     }
-    if let Err(error) = data(&receive.join(name), new).await {
+    if let Err(error) = with_peers(
+        "archive_update",
+        &a,
+        &b,
+        &af.id,
+        &bf.id,
+        data(&receive.join(name), new),
+    )
+    .await
+    {
         let errors = b
             .client()
             .sync()
@@ -443,7 +495,10 @@ async fn remote_archive_case(
         .await?;
     assert_eq!(report.error_count(), 0);
     data(&receive.join(name), old).await?;
-    assert_eq!(std::fs::read(source.join(name))?, new);
+    assert!(
+        std::fs::read(source.join(name))? == new,
+        "file contents mismatch"
+    );
     if key_auth {
         let (accepted, rejected, _) = sftp_peer_auth(&peer)?;
         assert!(accepted > 0 && rejected > 0);
@@ -451,14 +506,15 @@ async fn remote_archive_case(
     let exit = crate::lifecycle::shutdown(&mut b).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     crate::lifecycle::restart(&mut b).await?;
-    assert_eq!(
+    private_match::require(
         b.client()
             .files()
             .folder_versioning(&bf.id)
             .await?
-            .filesystem_path,
-        uri.as_str()
-    );
+            .filesystem_path
+            == uri.as_str(),
+        "restarted archive URI mismatch",
+    )?;
     assert!(!b
         .client()
         .files()
@@ -479,11 +535,11 @@ async fn remote_archive_case(
     let unchanged = std::fs::read_dir(&archive)?
         .map(|x| x.and_then(|v| std::fs::read(v.path()).map(|bytes| (v.file_name(), bytes))))
         .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
-    assert_eq!(retained, unchanged);
+    assert!(retained == unchanged, "retained archive mismatch");
     let exit = crate::lifecycle::shutdown(&mut b).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     if let Some(bytes) = key_bytes {
-        assert_eq!(std::fs::read(&key_file)?, bytes);
+        private_match::require(std::fs::read(&key_file)? == bytes, "SFTP key mismatch")?;
     }
     peer.stop()?;
     std::fs::remove_dir_all(root)?;
@@ -617,37 +673,43 @@ async fn public_same_second_restore_refusal_preserves_selected_old_archive_and_c
         Ok::<_, verysync_sidecar::Error>(())
     })
     .await??;
-    let first = core
-        .client()
-        .system_status()
-        .await?
-        .now_time
-        .ok_or("native clock absent")?;
-    let stamp = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let next = core
-                .client()
-                .system_status()
-                .await?
-                .now_time
-                .ok_or("native clock absent")?;
-            if next != first {
-                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(next);
+    async fn fresh_tag(core: &ManagedInstance) -> TestResult<(String, String)> {
+        let first = core
+            .client()
+            .system_status()
+            .await?
+            .now_time
+            .ok_or("native clock absent")?;
+        let stamp = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let next = core
+                    .client()
+                    .system_status()
+                    .await?
+                    .now_time
+                    .ok_or("native clock absent")?;
+                if next.parse::<jiff::Timestamp>()?.as_second()
+                    > first.parse::<jiff::Timestamp>()?.as_second()
+                {
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(next);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
-    assert!(stamp.is_ascii() && stamp.len() >= 19);
-    let tag = format!(
-        "{}{}{}-{}{}{}",
-        &stamp[0..4],
-        &stamp[5..7],
-        &stamp[8..10],
-        &stamp[11..13],
-        &stamp[14..16],
-        &stamp[17..19]
-    );
+        })
+        .await??;
+        assert!(stamp.is_ascii() && stamp.len() >= 19);
+        let tag = format!(
+            "{}{}{}-{}{}{}",
+            &stamp[0..4],
+            &stamp[5..7],
+            &stamp[8..10],
+            &stamp[11..13],
+            &stamp[14..16],
+            &stamp[17..19]
+        );
+        Ok((stamp, tag))
+    }
+    let (stamp, tag) = fresh_tag(&core).await?;
     let archive = data_dir.join(".verysync").join("Archive");
     std::fs::create_dir_all(&archive)?;
     let same_archive = archive.join(format!("same~{tag}.txt"));
@@ -668,6 +730,23 @@ async fn public_same_second_restore_refusal_preserves_selected_old_archive_and_c
             .await,
         Err(Error::ArchiveRestorePrecondition { .. })
     ));
+    let now = core
+        .client()
+        .system_status()
+        .await?
+        .now_time
+        .ok_or("native clock absent")?;
+    assert_eq!(
+        stamp.parse::<jiff::Timestamp>()?.as_second(),
+        now.parse::<jiff::Timestamp>()?.as_second()
+    );
+    assert!(
+        std::fs::read(&same_archive)? == old && std::fs::read(data_dir.join("same.txt"))? == new
+    );
+    let (stamp, tag) = fresh_tag(&core).await?;
+    let directory_archive = archive.join(format!("same~{tag}.txt"));
+    std::fs::rename(&same_archive, &directory_archive)?;
+    let same_archive = directory_archive;
     assert!(matches!(
         core.client()
             .files()
@@ -686,12 +765,18 @@ async fn public_same_second_restore_refusal_preserves_selected_old_archive_and_c
         .now_time
         .ok_or("native clock absent")?;
     assert_eq!(
-        &stamp[..19],
-        &now[..19],
+        stamp.parse::<jiff::Timestamp>()?.as_second(),
+        now.parse::<jiff::Timestamp>()?.as_second(),
         "same-second fixture crossed a target clock boundary"
     );
-    assert_eq!(std::fs::read(&same_archive)?, old);
-    assert_eq!(std::fs::read(data_dir.join("same.txt"))?, new);
+    assert!(
+        std::fs::read(&same_archive)? == old,
+        "file contents mismatch"
+    );
+    assert!(
+        std::fs::read(data_dir.join("same.txt"))? == new,
+        "file contents mismatch"
+    );
     assert_eq!(
         Sha256::digest(std::fs::read(&same_archive)?),
         Sha256::digest(old)
@@ -706,7 +791,7 @@ async fn public_same_second_restore_refusal_preserves_selected_old_archive_and_c
         ("strictly older archive", side_path.clone(), side.as_slice()),
     ] {
         let received = std::fs::read(&path)?;
-        assert_eq!(received.as_slice(), expected);
+        assert!(received.as_slice() == expected, "archive content mismatch");
         assert_eq!(Sha256::digest(&received), Sha256::digest(expected));
         println!(
             "after both refusals: {label} bytes={} SHA256={:x}",
@@ -734,7 +819,10 @@ async fn public_same_second_restore_refusal_preserves_selected_old_archive_and_c
         restored.len(),
         Sha256::digest(&restored)
     );
-    assert_eq!(std::fs::read(&same_archive)?, old);
+    assert!(
+        std::fs::read(&same_archive)? == old,
+        "file contents mismatch"
+    );
     let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     eprintln!(
@@ -772,14 +860,56 @@ async fn listener(core: &ManagedInstance) -> TestResult<String> {
 async fn data(path: &Path, expected: &[u8]) -> TestResult {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if std::fs::read(path).ok().as_deref() == Some(expected) {
-                break;
+            match std::fs::read(path) {
+                Ok(bytes) if bytes == expected => return TestResult::Ok(()),
+                Ok(_) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await?;
-    Ok(())
+    .await?
+}
+
+async fn with_peers<T>(
+    stage: &'static str,
+    a: &ManagedInstance,
+    b: &ManagedInstance,
+    af: &verysync_sidecar::FolderId,
+    bf: &verysync_sidecar::FolderId,
+    work: impl std::future::Future<Output = TestResult<T>>,
+) -> TestResult<T> {
+    let monitor = async |core: &ManagedInstance| -> TestResult<T> {
+        let generation = core.control_generation();
+        loop {
+            let observed = core
+                .observe_control_exit(&generation, Duration::from_secs(30))
+                .await?;
+            if matches!(
+                observed.outcome,
+                verysync_sidecar::managed::ManagedExitObservationOutcome::Exited(_)
+            ) {
+                return Err("owned peer exited before sync completed".into());
+            }
+        }
+    };
+    let result = tokio::select! {
+        result = work => result,
+        result = monitor(a) => result,
+        result = monitor(b) => result,
+    };
+    if result.is_err() {
+        sync_diagnostics::report(
+            stage,
+            &[
+                (a, af, &b.client().instance().device_id),
+                (b, bf, &a.client().instance().device_id),
+            ],
+        )
+        .await;
+    }
+    result
 }
 async fn register(
     a: &ManagedInstance,
@@ -790,6 +920,8 @@ async fn register(
     verysync_sidecar::folders::FolderConfig,
     verysync_sidecar::folders::FolderConfig,
 )> {
+    private_redial::configure(a.client()).await?;
+    private_redial::configure(b.client()).await?;
     let keys = a.client().folders().generate_share().await?;
     let rw = a
         .client()
@@ -823,12 +955,22 @@ async fn register(
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
+                        .paused(true)
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp]),
                 ),
             )
             .await?;
         core.client().folders().share_with(folder, peer).await?;
+    }
+    for (core, peer) in [(a, &bid), (b, &aid)] {
+        assert!(
+            core.client()
+                .devices()
+                .set_paused(peer, false)
+                .await?
+                .requested_fields_match
+        );
     }
     Ok((af, bf))
 }
@@ -876,7 +1018,10 @@ async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() 
     let actual = configured
         .current
         .ok_or("versioning configuration not observed")?;
-    assert_eq!(actual.filesystem_path, initial.filesystem_path);
+    assert!(
+        actual.filesystem_path == initial.filesystem_path,
+        "archive location mismatch"
+    );
     assert_eq!(actual.filesystem_type, initial.filesystem_type);
     // Establish the separate lazy native disk buffer before real peer changes.
     match b
@@ -891,8 +1036,20 @@ async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() 
         Err(verysync_sidecar::Error::Transport { .. }) => (),
         Err(error) => return Err(error.into()),
     }
-    a.client().folders().set_paused(&af.id, false).await?;
-    b.client().folders().set_paused(&bf.id, false).await?;
+    assert!(
+        a.client()
+            .folders()
+            .set_paused(&af.id, false)
+            .await?
+            .requested_fields_match
+    );
+    assert!(
+        b.client()
+            .folders()
+            .set_paused(&bf.id, false)
+            .await?
+            .requested_fields_match
+    );
     a.client().folders().request_scan(&af.id).await?;
     eprintln!("private version stage: initial-transfer");
     data(&receive.join("version-sample.bin"), initial_bytes).await?;
@@ -988,7 +1145,10 @@ async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() 
         assert_eq!(records(all), records(versions));
     }
     assert!(!format!("{inventory:?}").contains("version-sample.bin"));
-    assert_eq!(std::fs::read(receive.join("version-sample.bin"))?, new);
+    assert!(
+        std::fs::read(receive.join("version-sample.bin"))? == new,
+        "file contents mismatch"
+    );
 
     let versions = history
         .0
@@ -1015,7 +1175,10 @@ async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() 
         )
         .await?;
     assert!(prefixed.0.is_empty());
-    assert_eq!(std::fs::read(source.join("version-sample.bin"))?, new);
+    assert!(
+        std::fs::read(source.join("version-sample.bin"))? == new,
+        "file contents mismatch"
+    );
     let exit = crate::lifecycle::shutdown(&mut a).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let restore = [FileVersionRestore::new(
@@ -1084,7 +1247,10 @@ async fn public_version_policy_archives_remote_changes_and_restores_old_bytes() 
     assert!(!already.write.dispatched && already.files[0].already_matched);
     eprintln!("private version stage: restore");
     data(&receive.join("version-sample.bin"), old).await?;
-    assert_eq!(std::fs::read(source.join("version-sample.bin"))?, new);
+    assert!(
+        std::fs::read(source.join("version-sample.bin"))? == new,
+        "file contents mismatch"
+    );
     use sha2::{Digest, Sha256};
     assert_eq!(
         Sha256::digest(std::fs::read(receive.join("version-sample.bin"))?),
@@ -1151,8 +1317,20 @@ async fn public_trashcan_restores_the_last_remotely_deleted_file() -> TestResult
         )
         .await?;
     assert!(update.requested_fields_match && update.configuration.kind == "trashcan");
-    a.client().folders().set_paused(&af.id, false).await?;
-    b.client().folders().set_paused(&bf.id, false).await?;
+    assert!(
+        a.client()
+            .folders()
+            .set_paused(&af.id, false)
+            .await?
+            .requested_fields_match
+    );
+    assert!(
+        b.client()
+            .folders()
+            .set_paused(&bf.id, false)
+            .await?
+            .requested_fields_match
+    );
     a.client().folders().request_scan(&af.id).await?;
     data(&receive.join(relative), old).await?;
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -1283,8 +1461,20 @@ async fn public_directory_restore_selects_nested_and_explicit_root_versions() ->
             .await?
             .requested_fields_match
     );
-    a.client().folders().set_paused(&af.id, false).await?;
-    b.client().folders().set_paused(&bf.id, false).await?;
+    assert!(
+        a.client()
+            .folders()
+            .set_paused(&af.id, false)
+            .await?
+            .requested_fields_match
+    );
+    assert!(
+        b.client()
+            .folders()
+            .set_paused(&bf.id, false)
+            .await?
+            .requested_fields_match
+    );
     a.client().folders().request_scan(&af.id).await?;
     for p in &relative {
         data(&receive.join(p), old).await?;
@@ -1344,7 +1534,10 @@ async fn public_directory_restore_selects_nested_and_explicit_root_versions() ->
     ));
     assert!(!incomplete.write.dispatched);
     for path in &relative {
-        assert_eq!(std::fs::read(receive.join(path))?, new);
+        assert!(
+            std::fs::read(receive.join(path))? == new,
+            "file contents mismatch"
+        );
     }
     let result = b
         .client()
@@ -1382,7 +1575,10 @@ async fn public_directory_restore_selects_nested_and_explicit_root_versions() ->
         }
         effect?;
     }
-    assert_eq!(std::fs::read(receive.join(&relative[0]))?, new);
+    assert!(
+        std::fs::read(receive.join(&relative[0]))? == new,
+        "file contents mismatch"
+    );
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let result = b
         .client()
@@ -1411,7 +1607,10 @@ async fn public_directory_restore_selects_nested_and_explicit_root_versions() ->
             Sha256::digest(std::fs::read(receive.join(p))?),
             Sha256::digest(old)
         );
-        assert_eq!(std::fs::read(source.join(p))?, new);
+        assert!(
+            std::fs::read(source.join(p))? == new,
+            "file contents mismatch"
+        );
     }
     let exit = crate::lifecycle::shutdown(&mut b).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
@@ -1447,9 +1646,9 @@ async fn public_staggered_external_and_archive_locations_preserve_actual_version
         .set_version_archive_location(&bf.id, &location)
         .await?;
     assert!(changed.requested_fields_match && changed.configuration.filesystem_type == "basic");
-    assert_eq!(
-        changed.configuration.filesystem_path,
-        archive.to_str().ok_or("test path UTF8")?
+    assert!(
+        changed.configuration.filesystem_path == archive.to_str().ok_or("test path UTF8")?,
+        "archive location mismatch"
     );
     let changed = b
         .client()
@@ -1472,8 +1671,20 @@ async fn public_staggered_external_and_archive_locations_preserve_actual_version
         Some("0")
     );
     assert!(!format!("{location:?}").contains(archive.to_str().ok_or("test path UTF8")?));
-    a.client().folders().set_paused(&af.id, false).await?;
-    b.client().folders().set_paused(&bf.id, false).await?;
+    assert!(
+        a.client()
+            .folders()
+            .set_paused(&af.id, false)
+            .await?
+            .requested_fields_match
+    );
+    assert!(
+        b.client()
+            .folders()
+            .set_paused(&bf.id, false)
+            .await?
+            .requested_fields_match
+    );
     a.client().folders().request_scan(&af.id).await?;
     data(&receive.join(name), old).await?;
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -1521,14 +1732,17 @@ shutil.move(str(source),str(destination/'kept.bin'))
         .set_folder_versioning(&bf.id, FolderVersioningPolicy::External { command })
         .await?;
     assert!(changed.requested_fields_match && changed.configuration.kind == "external");
-    assert_eq!(
-        changed.configuration.filesystem_path,
-        archive.to_str().ok_or("test path UTF8")?
+    assert!(
+        changed.configuration.filesystem_path == archive.to_str().ok_or("test path UTF8")?,
+        "archive location mismatch"
     );
     std::fs::write(source.join(name), last)?;
     a.client().folders().request_scan(&af.id).await?;
     data(&receive.join(name), last).await?;
-    assert_eq!(std::fs::read(external.join("kept.bin"))?, new);
+    assert!(
+        std::fs::read(external.join("kept.bin"))? == new,
+        "file contents mismatch"
+    );
     let called: serde_json::Value =
         serde_json::from_slice(&std::fs::read(external.join("invocation.json"))?)?;
     assert_eq!(called["file"], name);
@@ -1595,8 +1809,14 @@ shutil.move(str(source),str(destination/'kept.bin'))
     assert!(files
         .iter()
         .any(|p| std::fs::read(p).ok().as_deref() == Some(old.as_slice())));
-    assert_eq!(std::fs::read(external.join("kept.bin"))?, new);
-    assert_eq!(std::fs::read(receive.join(name))?, final_bytes);
+    assert!(
+        std::fs::read(external.join("kept.bin"))? == new,
+        "file contents mismatch"
+    );
+    assert!(
+        std::fs::read(receive.join(name))? == final_bytes,
+        "file contents mismatch"
+    );
     let failure = ExternalVersioningCommand::new(format!(
         "\"{}\" \"{}\" \"%FOLDER_PATH%\" \"%FILE_PATH%\" \"{}\" fail",
         python,
@@ -1643,9 +1863,18 @@ shutil.move(str(source),str(destination/'kept.bin'))
         Ok::<_, verysync_sidecar::Error>(())
     })
     .await??;
-    assert_eq!(std::fs::read(receive.join(name))?, final_bytes);
-    assert_eq!(std::fs::read(source.join(name))?, refused);
-    assert_eq!(std::fs::read(external.join("kept.bin"))?, new);
+    assert!(
+        std::fs::read(receive.join(name))? == final_bytes,
+        "file contents mismatch"
+    );
+    assert!(
+        std::fs::read(source.join(name))? == refused,
+        "file contents mismatch"
+    );
+    assert!(
+        std::fs::read(external.join("kept.bin"))? == new,
+        "file contents mismatch"
+    );
     assert!(files
         .iter()
         .any(|p| std::fs::read(p).ok().as_deref() == Some(old.as_slice())));
@@ -1653,7 +1882,10 @@ shutil.move(str(source),str(destination/'kept.bin'))
         let exit = crate::lifecycle::shutdown(core).await?;
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     }
-    assert_eq!(std::fs::read(source.join(name))?, refused);
+    assert!(
+        std::fs::read(source.join(name))? == refused,
+        "file contents mismatch"
+    );
     eprintln!(
         "public extended versioner evidence: {}",
         serde_json::json!({"actual_staggered_native_policy_and_zero_age":true,"actual_explicit_basic_archive_location":true,"actual_old_bytes_in_selected_archive":true,"actual_default_archive_initially_empty":true,"actual_native_browse_from_selected_location":true,"actual_external_command_native_readback":true,"actual_external_callback_folder_and_file_arguments":true,"actual_external_callback_archives_old_bytes":true,"actual_explicit_default_location_restored":true,"actual_default_location_archives_next_remote_change":true,"actual_positive_native_age_cleanup_removes_observed_archive":true,"actual_previous_location_archive_not_migrated_or_cleaned":true,"actual_external_archived_bytes_retained":true,"actual_current_source_and_receiver_bytes_retained":true,"actual_private_command_and_location_debug":true,"actual_both_normal_owned_tree_exits":true,"actual_failed_external_callback_invoked":true,"actual_native_pull_error_after_callback_exit_seven":true,"actual_failed_callback_preserves_existing_receiver_bytes":true,"actual_failed_callback_preserves_new_source_bytes":true,"actual_failed_callback_preserves_both_previous_archives":true})

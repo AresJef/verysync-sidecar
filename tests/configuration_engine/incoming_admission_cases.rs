@@ -1,4 +1,5 @@
 //! Saturated native request admission; unrelated heap and RSS are not measured.
+use super::folder_concurrency_cases::wait;
 use super::managed_fixture::{options, TestResult};
 use sha2::Digest;
 use std::{path::PathBuf, time::Duration};
@@ -439,7 +440,7 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                 .await?
             })
             .await?;
-        for (index, settle_ms) in [1000, 500].into_iter().enumerate() {
+        for index in 0..2 {
             let stage = format!("hold_and_snapshot[{index}]");
             let limits = serde_json::json!({"request":10,"inspect":10});
             admission.observe(&stage, limits, async {
@@ -456,21 +457,27 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                 if report.current.is_none() || completion != verysync_sidecar::OperationCompletion::Completed {
                     return Err("sender throttle did not match".into());
                 }
-                tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                verify_held(&receivers, &name).await?;
-                let profile = a.client().admin().collect_core_support_bundle().await.inspect_err(|_| {
-                    eprintln!("admission support bundle request failed at snapshot {index}");
-                })?;
-                let archive = evidence.join(format!("cap-{selected}-admission-{index}.zip"));
-                std::fs::write(&archive, profile.body_bytes())?;
-                let inspected = inspect_admission(&root, &archive, selected).await?;
-                if inspected["admitted_bytes"].as_u64() != Some(selected as u64 * 1024)
-                    || !inspected["waiting_for_admission_count"].as_u64().is_some_and(|count| count > 0) {
-                    return Err("admitted bytes or waiting request count did not demonstrate saturation".into());
-                }
+                let inspected = wait::wait_until(
+                    tokio::time::Instant::now() + Duration::from_secs(20),
+                    Duration::from_millis(100),
+                    "admission did not saturate",
+                    async || {
+                        verify_held(&receivers, &name).await?;
+                        let profile = a.client().admin().collect_core_support_bundle().await.inspect_err(|_| {
+                            eprintln!("admission support bundle request failed at snapshot {index}");
+                        })?;
+                        let archive = evidence.join(format!("cap-{selected}-admission-{index}.zip"));
+                        std::fs::write(&archive, profile.body_bytes())?;
+                        let result = inspect_admission(&root, &archive, selected).await;
+                        std::fs::remove_file(archive)?;
+                        let inspected = result?;
+                        let saturated = inspected["admitted_bytes"].as_u64() == Some(selected as u64 * 1024)
+                            && inspected["waiting_for_admission_count"].as_u64().is_some_and(|count| count > 0);
+                        TestResult::Ok(saturated.then_some(inspected))
+                    },
+                ).await?;
                 verify_held(&receivers, &name).await?;
                 println!("native incoming admission snapshot: {}", serde_json::json!({"selected": selected, "index": index, "native": inspected, "three_receivers_syncing_before_and_after": true}));
-                std::fs::remove_file(archive)?;
                 if index == 1 { verify_held(&receivers, &name).await?; }
                 Ok(())
             }).await?;

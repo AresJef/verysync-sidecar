@@ -18,6 +18,10 @@ fn source() -> TestResult<LocalProgram> {
         std::env::var_os("VERYSYNC_TEST_BINARY")
             .ok_or("explicit private test binary is required")?,
     );
+    Ok(LocalProgram::new(path)?.expected_sha256(expected_sha256()?))
+}
+
+fn expected_sha256() -> TestResult<[u8; 32]> {
     let hex = std::env::var("VERYSYNC_TEST_BINARY_SHA256")?;
     if hex.len() != 64 {
         return Err("explicit executable SHA-256 is required".into());
@@ -26,7 +30,7 @@ fn source() -> TestResult<LocalProgram> {
     for (index, byte) in sha.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)?;
     }
-    Ok(LocalProgram::new(path)?.expected_sha256(sha))
+    Ok(sha)
 }
 
 fn options(program: LocalProgram, path: &std::path::Path) -> TestResult<ManagedOptions> {
@@ -41,53 +45,45 @@ fn options(program: LocalProgram, path: &std::path::Path) -> TestResult<ManagedO
 }
 
 async fn start_checked(settings: ManagedOptions) -> verysync_sidecar::Result<ManagedInstance> {
+    start_checked_stage("managed_start", settings).await
+}
+
+#[path = "managed_instance/license_diagnostic.rs"]
+mod license_diagnostic;
+#[path = "common/step_err.rs"]
+mod step_err;
+
+async fn start_checked_stage(
+    stage: &'static str,
+    settings: ManagedOptions,
+) -> verysync_sidecar::Result<ManagedInstance> {
     let state = settings.state_directory().to_owned();
-    match ManagedInstance::start(settings)
-        .await
-        .map_err(verysync_sidecar::Error::from)
-    {
-        Ok(instance) => Ok(instance),
-        Err(error) => {
-            if let Error::ManagedProcessExited {
-                operation,
-                diagnostic: Some(diagnostic),
-                ..
-            } = &error
-            {
-                let mut text = String::from_utf8_lossy(diagnostic.body_bytes()).into_owned();
-                if let Ok(bytes) = std::fs::read(state.join("setting.dat")) {
-                    if let Ok(config) = rmpv::decode::read_value(&mut std::io::Cursor::new(bytes)) {
-                        for field in ["4", "6"] {
-                            if let Some(secret) = config["4"][field]
-                                .as_str()
-                                .filter(|value| !value.is_empty())
-                            {
-                                text = text.replace(secret, "[REDACTED]");
-                            }
-                        }
-                    }
-                }
-                // This fixture owns only synthetic state. Mask long opaque tokens
-                // as well as known GUI credentials before CI diagnostics appear.
-                let safe = text
-                    .split_whitespace()
-                    .map(|part| {
-                        if part.len() > 24 {
-                            "[REDACTED-TOKEN]"
-                        } else {
-                            part
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                eprintln!(
-                    "private test startup stage {operation}: {}",
-                    safe.chars().take(8192).collect::<String>()
-                );
+    let kind = settings.management_endpoint().kind();
+    let persistent =
+        settings.lifetime_policy() == verysync_sidecar::managed::ManagedLifetime::Persistent;
+    ManagedInstance::start(settings).await.map_err(|failure| {
+        let error = failure.cause();
+        let length = match error {
+            Error::LicenseRequired { response, .. }
+            | Error::Http { response }
+            | Error::Api { response, .. }
+            | Error::InvalidResponse { response, .. }
+            | Error::AccessDenied { response } => Some(response.body_bytes().len()),
+            _ => None,
+        };
+        eprintln!(
+            "{} endpoint_kind={kind:?} dispatch={:?} body_len={length:?}",
+            step_err::describe(stage, "core", None, error),
+            failure.dispatch()
+        );
+        if let Error::LicenseRequired { code, response } = error {
+            match license_diagnostic::summary(&state, persistent, response.body_bytes(), *code) {
+                Ok(summary) => eprintln!("{summary}"),
+                Err(e) => eprintln!("private diagnostic unavailable kind={:?}", e.kind()),
             }
-            Err(error)
         }
-    }
+        failure.into()
+    })
 }
 
 async fn stop_via_explicit_management(instance: &mut ManagedInstance) -> TestResult {

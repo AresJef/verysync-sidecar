@@ -26,7 +26,10 @@ impl StartupCase {
         #[cfg(unix)]
         let binary = root.join("cancel-engine");
         std::fs::copy(source()?.path(), &binary)?;
-        let sha: [u8; 32] = Sha256::digest(std::fs::read(&binary)?).into();
+        let sha = super::expected_sha256()?;
+        if Sha256::digest(std::fs::read(&binary)?).as_slice() != sha {
+            return Err("cancel-engine digest mismatch".into());
+        }
         let blocker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let endpoint = ManagementEndpoint::http(&format!("http://{}", blocker.local_addr()?))?;
         let state = root.join("state");
@@ -282,7 +285,19 @@ async fn cancelled_persistent_start_before_authenticated_commit_still_cleans_exa
 }
 
 async fn cancelled_start_case(persistent: bool) -> TestResult {
-    let mut case = StartupCase::blocked()?;
+    let case = StartupCase::blocked()?;
+    let original = source()?;
+    let copy = case.binary.clone();
+    // Join the inner case even on panic before inspecting both executable paths.
+    let result = tokio::spawn(cancelled_start_inner(case, persistent)).await;
+    let (first, second) =
+        tokio::join!(wait_no_processes(original.path()), wait_no_processes(&copy));
+    first?;
+    second?;
+    result??.cleanup().await
+}
+
+async fn cancelled_start_inner(mut case: StartupCase, persistent: bool) -> TestResult<StartupCase> {
     if persistent {
         case.settings = case
             .settings
@@ -290,7 +305,11 @@ async fn cancelled_start_case(persistent: bool) -> TestResult {
             .lifetime(verysync_sidecar::managed::ManagedLifetime::Persistent);
     }
     let canary_root = lifecycle_root()?;
-    let mut canary = start_checked(options(source()?, &canary_root.path().join("state"))?).await?;
+    let mut canary = super::start_checked_stage(
+        "canary_start",
+        options(source()?, &canary_root.path().join("state"))?,
+    )
+    .await?;
     let canary_id = canary.client().instance().device_id.clone();
     let mut pending = Box::pin(ManagedInstance::start(case.settings.clone()));
     let seen = tokio::select! {
@@ -307,9 +326,26 @@ async fn cancelled_start_case(persistent: bool) -> TestResult {
     wait_state_available(&case.state).await?;
     assert_eq!(private_identity(&case.state)?, identity);
     assert_eq!(Sha256::digest(std::fs::read(&sample)?), sample_sha);
-    assert_eq!(canary.client().system_status().await?.device_id, canary_id);
+    assert_eq!(
+        canary
+            .client()
+            .system_status()
+            .await
+            .inspect_err(|e| eprintln!(
+                "{}",
+                super::step_err::describe(
+                    "canary_liveness",
+                    "canary",
+                    Some("/rest/system/status"),
+                    e
+                )
+            ))?
+            .device_id,
+        canary_id
+    );
     case.unblock();
-    let mut retried = start_checked(
+    let mut retried = super::start_checked_stage(
+        "retried_start",
         case.settings
             .clone()
             .lifetime(verysync_sidecar::managed::ManagedLifetime::CallerOwned),
@@ -329,23 +365,34 @@ async fn cancelled_start_case(persistent: bool) -> TestResult {
             Duration::from_secs(10),
         ))
         .await
-        .and_then(crate::lifecycle::confirmed_exit)?;
+        .and_then(|report| crate::lifecycle::confirmed_exit_stage("retried_shutdown", report))
+        .inspect_err(|e| {
+            eprintln!(
+                "{}",
+                super::step_err::describe("retried_shutdown", "retried", None, e)
+            )
+        })?;
     drop(retried);
     canary
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),
         ))
         .await
-        .and_then(crate::lifecycle::confirmed_exit)?;
+        .and_then(|report| crate::lifecycle::confirmed_exit_stage("canary_shutdown", report))
+        .inspect_err(|e| {
+            eprintln!(
+                "{}",
+                super::step_err::describe("canary_shutdown", "canary", None, e)
+            )
+        })?;
     drop(canary);
-    case.cleanup().await?;
     let label = if persistent {
         "cancelled persistent startup"
     } else {
         "cancelled startup"
     };
     println!("public {label} evidence: {{\"actual_private_core_pids_observed\":true,\"future_dropped_before_readiness\":true,\"independent_exact_processes_gone\":true,\"identity_key_certificate_retained\":true,\"sample_sha_retained\":true,\"other_instance_untouched\":true,\"explicit_retry_authenticated_same_identity\":true}}");
-    Ok(())
+    Ok(case)
 }
 
 #[tokio::test]

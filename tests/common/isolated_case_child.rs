@@ -223,7 +223,18 @@ pub(super) fn run(command: &mut Command, timeout: Duration) -> TestResult<(Strin
             if out.is_finished() && err.is_finished() {
                 break None;
             }
-            if exit.elapsed() >= Duration::from_millis(100) {
+            // Allow scheduled readers to consume buffered output before declaring a leak.
+            if exit.elapsed() >= Duration::from_millis(1500) {
+                #[cfg(unix)]
+                let live_descendant = group_state(owner.child.id() as i32)?.1;
+                #[cfg(windows)]
+                let live_descendant = owner.job.active_processes()? > 0;
+                if !live_descendant {
+                    // No live group member holds the writer. Give a delayed reader
+                    // the remaining watchdog budget, retaining the hard limit.
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
                 break Some("descendant held case pipe open");
             }
         }

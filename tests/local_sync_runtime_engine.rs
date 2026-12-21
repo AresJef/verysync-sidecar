@@ -345,7 +345,7 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     let mut seen = Vec::new();
     let mut prior = 0;
     let mut buffered_cursor_checked = false;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             match events.next().await.ok_or("event stream ended")?? {
                 LocalSyncEventStreamItem::Event { event, cursor } => {

@@ -541,7 +541,8 @@ fn profile_interval_ns(mut bytes: &[u8]) -> TestResult<(u64, u64)> {
         }
         Err("unterminated profile varint".into())
     }
-    let (mut start, mut duration) = (None, None);
+    let (mut start, mut duration, mut period) = (None, None, None);
+    let mut sample_types = 0;
     while !bytes.is_empty() {
         let key = varint(&mut bytes)?;
         if key >> 3 == 0 {
@@ -553,6 +554,7 @@ fn profile_interval_ns(mut bytes: &[u8]) -> TestResult<(u64, u64)> {
                 let slot = match key >> 3 {
                     9 => Some(&mut start),
                     10 => Some(&mut duration),
+                    12 => Some(&mut period),
                     _ => None,
                 };
                 if let Some(slot) = slot {
@@ -567,8 +569,24 @@ fn profile_interval_ns(mut bytes: &[u8]) -> TestResult<(u64, u64)> {
             5 => 4,
             _ => return Err("unsupported profile wire type".into()),
         };
+        if key == 10 {
+            let mut value_type = bytes.get(..size).ok_or("truncated sample type")?;
+            if varint(&mut value_type)? != 8
+                || varint(&mut value_type)? == 0
+                || varint(&mut value_type)? != 16
+                || varint(&mut value_type)? == 0
+                || !value_type.is_empty()
+            {
+                return Err("invalid CPU sample metadata".into());
+            }
+            sample_types += 1;
+        }
         bytes = bytes.get(size..).ok_or("truncated profile field")?;
     }
+    assert!(
+        sample_types >= 2 && period.is_some(),
+        "missing CPU sample metadata"
+    );
     Ok((
         start.ok_or("native profile start absent")?,
         duration.ok_or("native profile duration absent")?,
@@ -635,7 +653,9 @@ async fn public_profiles_metrics_and_clone_serialization_preserve_the_owned_core
     // clone request ordering through full response completion without changing
     // native profile bytes or adding an arbitrary timestamp tolerance.
     // https://github.com/golang/go/blob/go1.24.2/src/runtime/pprof/proto.go
-    assert!(first.1 >= 1_000_000_000 && second.1 >= 1_000_000_000);
+    // Go starts its profileWriter asynchronously. Its timestamp can lag
+    // StartCPUProfile, especially with coarse Windows timers.
+    assert!(first.1 >= 750_000_000 && second.1 >= 750_000_000);
     assert!(format!("{heap:?} {one:?} {before:?}").len() < 512);
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let gui = core

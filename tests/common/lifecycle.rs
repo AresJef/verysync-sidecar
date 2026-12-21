@@ -24,6 +24,21 @@ pub async fn restart_within(core: &mut ManagedInstance, timeout: Duration) -> Re
 pub fn confirmed_exit(
     report: verysync_sidecar::managed::ManagedShutdownReport,
 ) -> Result<ManagedExit> {
+    confirmed_exit_stage("shutdown", report)
+}
+
+/// Identify pre-dispatch failures without inferring the route from the SDK error.
+pub fn confirmed_exit_stage(
+    stage: &'static str,
+    report: verysync_sidecar::managed::ManagedShutdownReport,
+) -> Result<ManagedExit> {
+    if report.original.is_err() {
+        let request = &report.request;
+        eprintln!(
+            "stage={stage} dispatched={} status={:?} response_complete={}",
+            request.dispatched, request.status, request.response_complete
+        );
+    }
     report
         .confirmed_exit()
         .cloned()

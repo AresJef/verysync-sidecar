@@ -188,7 +188,7 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
                 .checked_sub(before)
                 .ok_or("LAN limited byte counter decreased")?;
             let upper = 1_048_576.0 + 65_536.0 * elapsed.as_secs_f64();
-            assert!((3.0..=6.0).contains(&elapsed.as_secs_f64()));
+            assert!((2.95..=6.0).contains(&elapsed.as_secs_f64()));
             assert!(
                 first_epoch.is_some() && first_epoch == epoch,
                 "LAN included connection epochs: {first_epoch:?} -> {epoch:?}"

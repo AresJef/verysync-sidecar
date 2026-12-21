@@ -206,8 +206,16 @@ async fn cloned_profile_calls_wait_until_the_entire_previous_response_body_is_re
     let first = tokio::spawn(async move { first_client.admin().collect_core_profile(cpu).await });
     tokio::time::timeout(Duration::from_secs(5), body_ready).await??;
     let second = tokio::spawn(async move {
-        let _ = competitor_started.send(());
-        second_client.admin().collect_core_profile(cpu).await
+        use std::future::Future;
+        let admin = second_client.admin();
+        let mut request = std::pin::pin!(admin.collect_core_profile(cpu));
+        std::future::poll_fn(|cx| {
+            assert!(request.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        competitor_started.send(()).expect("profile gate closed");
+        request.await
     });
     let (one, two) = tokio::try_join!(first, second)?;
     assert_eq!(one?.body_bytes(), gzip);

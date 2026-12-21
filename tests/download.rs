@@ -88,29 +88,31 @@ async fn cancellation_and_deadline_clean_actual_partial_files() {
             .source_url(url)
             .unwrap();
         let options = if timed {
-            options.timeout(Duration::from_millis(500)).unwrap()
+            options.timeout(Duration::from_secs(4)).unwrap()
         } else {
             options
         };
-        let transfer = tokio::spawn(options.prepare());
+        // Keep the transfer owned and inspect the file on each wake before
+        // polling a potentially expired deadline that removes the stage.
+        let mut transfer = Box::pin(options.prepare());
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if std::fs::metadata(destination.join("archive.part")).is_ok_and(|m| m.len() > 0) {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::select! {
+                    biased;
+                    _=tokio::time::sleep(Duration::from_millis(5))=>(),
+                    _=&mut transfer=>panic!("transfer ended before streaming bytes"),
+                }
             }
         })
         .await
         .expect("observe real streamed bytes before cancellation");
         if timed {
-            assert!(matches!(
-                transfer.await.unwrap(),
-                Err(Error::Timeout { .. })
-            ));
+            assert!(matches!(transfer.await, Err(Error::Timeout { .. })));
         } else {
-            transfer.abort();
-            assert!(transfer.await.unwrap_err().is_cancelled());
+            drop(transfer);
         }
         cleaned(&destination).await;
         server.abort();

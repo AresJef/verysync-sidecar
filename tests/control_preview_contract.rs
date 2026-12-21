@@ -5,10 +5,12 @@ use std::collections::BTreeMap;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+#[path = "common/concurrent_http.rs"]
+pub mod concurrent_http;
+use concurrent_http::ConcurrentHttpServer;
 use verysync_sidecar::{
     admin::GuiListenAddress, admin::GuiListenerPatch, folders::FolderPatch,
     operation::ControlSubmission, operation::SettingsChange, operation::SettingsField,
@@ -31,7 +33,7 @@ struct Fixture {
     state: Arc<Mutex<FixtureState>>,
     entered_write: Arc<Notify>,
     continue_write: Arc<Notify>,
-    task: JoinHandle<()>,
+    task: ConcurrentHttpServer,
 }
 
 struct FixtureState {
@@ -76,24 +78,14 @@ impl Fixture {
         let bound_state = Arc::clone(&state);
         let entered = Arc::clone(&entered_write);
         let proceed = Arc::clone(&continue_write);
-        let task = tokio::spawn(async move {
-            let mut children =
-                tokio::task::JoinSet::<Result<TestResult, tokio::time::error::Elapsed>>::new();
-            loop {
-                tokio::select! {
-                    reply = children.join_next(), if !children.is_empty() => {
-                        if let Some(reply) = reply {
-                            reply.expect("fixture task").expect("fixture deadline").expect("fixture request");
-                        }
-                    }
-                    incoming = socket.accept() => {
-                        let (stream, _) = incoming.unwrap();
-                        children.spawn(tokio::time::timeout(Duration::from_secs(8), serve(
-                            stream, Arc::clone(&bound_state), Arc::clone(&entered), Arc::clone(&proceed)
-                        )));
-                    }
-                }
-            }
+        let task = ConcurrentHttpServer::start(socket, move |stream, bytes| {
+            serve(
+                stream,
+                bytes,
+                bound_state.clone(),
+                entered.clone(),
+                proceed.clone(),
+            )
         });
         Ok(Self {
             endpoint,
@@ -128,28 +120,14 @@ impl Fixture {
     }
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
 async fn serve(
     mut stream: TcpStream,
+    bytes: Vec<u8>,
     state: Arc<Mutex<FixtureState>>,
     entered: Arc<Notify>,
     proceed: Arc<Notify>,
 ) -> TestResult<()> {
-    let mut bytes = Vec::new();
-    let mut chunk = [0; 1024];
-    let header = loop {
-        if let Some(start) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-            break start + 4;
-        }
-        let amount = stream.read(&mut chunk).await?;
-        assert!(amount != 0 && bytes.len() < 16384);
-        bytes.extend_from_slice(&chunk[..amount]);
-    };
+    let header = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     let mut lines = std::str::from_utf8(&bytes[..header])?.lines();
     let mut first = lines.next().ok_or("missing request")?.split(' ');
     let method = first.next().ok_or("missing method")?.to_owned();
@@ -170,12 +148,7 @@ async fn serve(
     }
     let independent = independent.ok_or("no fixture credential")?;
     assert!(length < 4096);
-    while bytes.len() < header + length {
-        let amount = stream.read(&mut chunk).await?;
-        assert!(amount != 0);
-        bytes.extend_from_slice(&chunk[..amount]);
-    }
-
+    assert_eq!(bytes.len(), header + length);
     let stall = {
         let mut state = state.lock().unwrap();
         state
@@ -257,8 +230,8 @@ async fn serve(
     if let Some((status, body)) = response {
         let encoded = serde_json::to_vec(&body)?;
         let header = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", encoded.len());
-        stream.write_all(header.as_bytes()).await?;
-        stream.write_all(&encoded).await?;
+        concurrent_http::cancellable(stream.write_all(header.as_bytes()).await)?;
+        concurrent_http::cancellable(stream.write_all(&encoded).await)?;
     }
     Ok(())
 }
@@ -308,6 +281,7 @@ async fn preview_is_read_only_and_commit_preserves_unselected_values() -> TestRe
     assert!(report.steps[0].error.is_none());
     assert_eq!(fixture.writes(false), ["/rest/config/folders/test-a"]);
     assert_eq!(fixture.writes(true), ["/rest/config/folders/test-a"]);
+    fixture.task.finish().await?;
     let state = fixture.state.lock().unwrap();
     assert_eq!(state.folder_items["test-a"]["paused"], true);
     assert_eq!(state.folder_items["test-a"]["future"], 17);
@@ -355,6 +329,7 @@ async fn a_preexisting_conflict_on_later_target_prevents_every_write() -> TestRe
     assert_eq!(report.steps[1].fields[0].state, State::Conflict);
     assert_eq!(report.steps[1].fields[1].state, State::NotExecuted);
     assert!(fixture.writes(false).is_empty());
+    fixture.task.finish().await?;
     Ok(())
 }
 
@@ -412,6 +387,7 @@ async fn later_unknown_keeps_one_confirmation_and_one_unexecuted_step() -> TestR
             fixture.state.lock().unwrap().folder_items["test-b"]["label"],
             NEW_LABEL
         );
+        fixture.task.finish().await?;
     }
     Ok(())
 }
@@ -441,6 +417,7 @@ async fn one_acknowledgement_can_have_one_matching_and_one_different_field() -> 
     assert_eq!(report.steps[0].fields[1].state, State::Different);
     assert_eq!(report.steps[1].fields[1].state, State::NotExecuted);
     assert_eq!(fixture.writes(false), ["/rest/config/folders/test-a"]);
+    fixture.task.finish().await?;
     Ok(())
 }
 
@@ -470,6 +447,7 @@ async fn independent_writer_can_interleave_between_precondition_and_application(
     assert_eq!(report.steps[0].fields[0].state, State::Confirmed);
     assert_eq!(fixture.writes(false).len(), 1);
     assert_eq!(fixture.writes(true).len(), 1);
+    fixture.task.finish().await?;
     Ok(())
 }
 
@@ -508,6 +486,7 @@ async fn mismatch_identity_version_or_folder_id_rejects_the_write() -> TestResul
             ),
         });
         assert!(fixture.writes(false).is_empty());
+        fixture.task.finish().await?;
     }
     Ok(())
 }
@@ -548,6 +527,7 @@ async fn listener_retains_original_submission_and_reads_back_through_explicit_tr
         );
         assert_eq!(fixture.writes(false), [GUI]);
         assert!(fixture.writes(true).is_empty());
+        fixture.task.finish().await?;
         let state = fixture.state.lock().unwrap();
         assert_eq!(state.listener["future"], 17);
         assert_eq!(state.listener["password"], KEY);
@@ -592,6 +572,8 @@ async fn changed_listener_and_different_connection_cannot_dispatch_a_preview() -
     assert!(report.steps[0].listener_receipt.is_none());
     assert!(fixture.writes(false).is_empty());
     assert_eq!(fixture.writes(true), [GUI]);
+    fixture.task.finish().await?;
+    replacement.task.finish().await?;
     Ok(())
 }
 
@@ -624,6 +606,7 @@ async fn a_canceled_clone_waits_outside_the_shared_write_lock() -> TestResult {
     let report = submit.await?;
     assert_eq!(report.steps[0].fields[0].state, State::Confirmed);
     assert_eq!(fixture.writes(false), ["/rest/config/folders/test-a"]);
+    fixture.task.finish().await?;
     Ok(())
 }
 
@@ -677,6 +660,7 @@ async fn package_consumer_requires_approval_before_one_scoped_write() -> TestRes
         }
         println!("p4 package consumer: approval={approval}, modifying_requests={expected_writes}, redacted_output=true");
     }
+    fixture.task.finish().await?;
     Ok(())
 }
 
