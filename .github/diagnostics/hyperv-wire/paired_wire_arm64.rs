@@ -2,7 +2,10 @@ use super::*;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
+use verysync_sidecar::{
+    admin::{PreferenceChange, PreferenceReadback},
+    OperationOptions,
+};
 
 const ARM64_SHA: &str = "56ee421e3933e8d8bb164164f25cc0cf7626d13ba4ed30f8a2ee9b78b8d841fa";
 
@@ -221,45 +224,67 @@ async fn one_case(
     );
     let (a_keys, b_keys) = (credentials(&a)?, credentials(&b)?);
     let (a_before, b_before) = (
-        a.client().configuration().await?,
-        b.client().configuration().await?,
+        a.client().admin().configuration().await?,
+        b.client().admin().configuration().await?,
     );
+    let patch = GeneralOptionsPatch::default().traffic_class(case.1);
+    let report = a
+        .client()
+        .admin()
+        .change_preferences(
+            PreferenceChange::General(&patch),
+            OperationOptions::new(Duration::from_secs(30)),
+        )
+        .await?;
     ensure(
-        a.client()
-            .update_general_options(&GeneralOptionsPatch::default().traffic_class(case.1))
-            .await?
-            .requested_fields_match,
+        matches!(&report.current, Some(PreferenceReadback::General(settings)) if settings.traffic_class == Some(case.1)),
         "native traffic class write did not match",
     )?;
-    a.restart(Duration::from_secs(30)).await?;
-    b.restart(Duration::from_secs(25)).await?;
+    verify_preferences(report)?;
+    for (instance, seconds) in [(&mut a, 30), (&mut b, 25)] {
+        instance
+            .restart(None, OperationOptions::new(Duration::from_secs(seconds)))
+            .await?
+            .transition
+            .expect("restart must reach authenticated readiness");
+    }
     ensure(
-        a.client().general_options().await?.traffic_class == Some(case.1),
+        a.client().admin().general_options().await?.traffic_class == Some(case.1),
         "native traffic class was not retained through restart",
     )?;
     listener(b.client(), backend).await?;
     let mut relay = Relay::start(relay_tool, dll, adapter, case.0, backend.port())?;
-    let keys = a.client().generate_share().await?;
-    let write = a.client().validate_share_key(&keys.read_write_key).await?;
-    let read = b.client().validate_share_key(&keys.read_only_key).await?;
+    let keys = a.client().folders().generate_share().await?;
+    let write = a
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_write_key)
+        .await?;
+    let read = b
+        .client()
+        .folders()
+        .validate_share_key(&keys.read_only_key)
+        .await?;
     let af = a
         .client()
-        .join_folder(&JoinFolderOptions::new(write, TargetPath::local(&source)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(write, TargetPath::local(&source)).paused(true))
         .await?
         .configuration
         .id;
     let bf = b
         .client()
-        .join_folder(&JoinFolderOptions::new(read, TargetPath::local(&received)).paused(true))
+        .folders()
+        .join(&JoinFolderOptions::new(read, TargetPath::local(&received)).paused(true))
         .await?
         .configuration
         .id;
     add_peer(b.client(), &aid, "dynamic".to_string()).await?;
     add_peer(a.client(), &bid, format!("tcp://{wire_ip}")).await?;
-    a.client().share_folder_with(&af, &bid).await?;
-    b.client().share_folder_with(&bf, &aid).await?;
-    b.client().resume_folder(&bf).await?;
-    a.client().resume_folder(&af).await?;
+    a.client().folders().share_with(&af, &bid).await?;
+    b.client().folders().share_with(&bf, &aid).await?;
+    b.client().folders().set_paused(&bf, false).await?;
+    a.client().folders().set_paused(&af, false).await?;
     file_received(b.client(), &bf, &received.join(FILE), &bytes).await?;
 
     let open = relay.next("ARM64_TUN_RELAY_OPEN ")?;
@@ -272,8 +297,8 @@ async fn one_case(
         "the real authenticated pair did not match both measured TCP halves",
     )?;
     owned_tcp(a.process_id(), wire_ip, front)?;
-    retained(&a_before, &a.client().configuration().await?)?;
-    retained(&b_before, &b.client().configuration().await?)?;
+    retained(&a_before, &a.client().admin().configuration().await?)?;
+    retained(&b_before, &b.client().admin().configuration().await?)?;
     ensure(
         a.client().system_status().await?.device_id == aid
             && b.client().system_status().await?.device_id == bid
