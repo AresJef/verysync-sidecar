@@ -1204,7 +1204,9 @@ async fn actual_native_support_bundle_contains_valid_private_archive_and_preserv
     };
     let root = tempfile::Builder::new().prefix("vns-").tempdir()?.keep();
     let state = root.join("core");
-    let settings = options(&state)?;
+    // Collecting compressed profiles under CPU emulation can exceed the default timeout.
+    let request_timeout = Duration::from_secs(30);
+    let settings = options(&state)?.management_request_timeout(request_timeout)?;
     let endpoint = settings.management_endpoint().clone();
     let mut owner = ManagedInstance::start(settings).await?;
     let id = owner.client().instance().device_id.clone();
@@ -1301,6 +1303,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     let small = Client::connect(
         ConnectOptions::new(endpoint, ApiKey::new(key)?)
             .expected_device_id(id.clone())
+            .request_timeout(request_timeout)?
             .response_limit(4096)?,
     )
     .await?;

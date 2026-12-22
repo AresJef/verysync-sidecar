@@ -353,13 +353,32 @@ fn process_birth(pid: u32) -> std::io::Result<Option<(u64, u64)>> {
     ))
 }
 
+#[cfg(unix)]
+fn proc_entry_missing(error: &std::io::Error) -> bool {
+    // A task can exit after procfs opens its stat file but before the read.
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+#[test]
+fn proc_entry_missing_only_accepts_disappearance_errors() {
+    for code in [libc::ENOENT, libc::ESRCH] {
+        let error = std::io::Error::from_raw_os_error(code);
+        assert!(proc_entry_missing(&error), "{error}");
+    }
+    for code in [libc::EACCES, libc::EIO, libc::EINVAL] {
+        let error = std::io::Error::from_raw_os_error(code);
+        assert!(!proc_entry_missing(&error), "{error}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn process_birth(pid: u32) -> std::io::Result<Option<(u64, u64)>> {
     use std::os::unix::fs::MetadataExt;
     let path = Path::new("/proc").join(pid.to_string());
     let text = match std::fs::read_to_string(path.join("stat")) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if proc_entry_missing(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
     // comm can contain spaces/parentheses. Fields after its final ')' begin
@@ -380,7 +399,7 @@ fn process_birth(pid: u32) -> std::io::Result<Option<(u64, u64)>> {
         .map_err(|_| std::io::Error::other("invalid private process start time"))?;
     let inode = match std::fs::metadata(path) {
         Ok(metadata) => metadata.ino(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if proc_entry_missing(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
     Ok(Some((start, inode)))
