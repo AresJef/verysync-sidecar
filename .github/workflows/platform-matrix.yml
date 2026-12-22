@@ -179,6 +179,10 @@ jobs:
           set -eo pipefail
           cargo +"$TEST_TOOLCHAIN" test --lib --test client_contract --test transport_contract --test managed_contract --test admin_contract --test sync_contract --test peer_contract --locked --offline -- --test-threads=1 | tee "$RUNNER_TEMP/platform.log"
           python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/platform.log" --expect-runs 7 "${helpers[@]}" "${ignored[@]}"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cargo +"$TEST_TOOLCHAIN" test --locked --offline --features download --lib managed::native::windows::preparation -- --test-threads=1 | tee "$RUNNER_TEMP/wow64-preparation.log"
+            python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/wow64-preparation.log" --expect-passed 7
+          fi
       - name: Explicitly build every required controller example
         run: >-
           python .github/scripts/prepare-test-examples.py --toolchain "$TEST_TOOLCHAIN"

@@ -575,6 +575,7 @@ def candidate_job_audit(run_path, reference, source, tree, expected, catalog=Non
     # The Git commit API binds source to tree before we read any jobs. GitHub
     # exposes head_sha on each job, but no independent job tree field.
     latest = {}
+    winners = {}
     seen_ids = set()
     rerun = set()
     for attempt in range(1, reference["attempt"] + 1):
@@ -590,16 +591,28 @@ def candidate_job_audit(run_path, reference, source, tree, expected, catalog=Non
                     f"candidate job identity differs: {name}")
             names.add(name)
             seen_ids.add(job["id"])
-            if name in latest:
-                rerun.add(name)
+            # GitHub can copy a successful execution into a partial rerun
+            # with a new job ID and attempt number. Keep its original attempt.
+            previous = latest.get(name)
+            carried = (
+                previous is not None
+                and previous["status"] == "completed" and previous["conclusion"] == "success"
+                and previous["runner_id"] == job["runner_id"]
+                and all(isinstance(job.get(key), str) and job[key] and job[key] == previous.get(key)
+                        for key in ("started_at", "completed_at"))
+            )
+            if not carried:
+                if previous is not None:
+                    rerun.add(name)
+                winners[name] = attempt
             latest[name] = job
     require(latest.keys() == expected.keys(), "job roster differs")
     # A re-created catalog freezes a new archive. No shard from a previous
     # generation can attest to that archive, even on the same commit.
     if catalog:
         require(catalog in latest, "missing artifact catalog")
-        generation = latest[catalog]["run_attempt"]
-        require(all(job["run_attempt"] >= generation for job in latest.values()),
+        generation = winners[catalog]
+        require(all(win_attempt >= generation for win_attempt in winners.values()),
                 "candidate jobs span different artifact catalogs")
     for name, job in latest.items():
         require(job["status"] == "completed" and job["conclusion"] == "success",
@@ -612,7 +625,6 @@ def candidate_job_audit(run_path, reference, source, tree, expected, catalog=Non
                     and matching[0]["conclusion"] == "success",
                     f"candidate job did not complete a required step: {name} / {step}")
 
-    winners = {name: job["run_attempt"] for name, job in latest.items()}
     audit = {"attempts_used": sorted(set(winners.values())), "rerun_jobs": sorted(rerun),
              "job_attempts": winners, "tree_sha": tree, "listed_jobs": len(seen_ids)}
     if catalog:

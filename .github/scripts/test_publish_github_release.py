@@ -170,6 +170,44 @@ class HostedEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify()
 
+    def audit_second_attempt(self, names, rerun, *, failed=(), catalog=None):
+        source = self.data["source"]
+        expected = {name: ("Verify",) for name in names}
+        first = []
+        second = []
+        for index, name in enumerate(names, 1):
+            job = dict(SUCCESS, id=index, name=name, run_id=50876156576, run_attempt=1,
+                       runner_id=index, head_sha=source, steps=[dict(SUCCESS, name="Verify")],
+                       started_at="2026-11-16T00:00:00Z", completed_at="2026-11-16T00:10:00Z")
+            copy = dict(job, id=index + 100, run_attempt=2)
+            if name in failed:
+                job["conclusion"] = "failure"
+            if name in rerun:
+                copy.update(started_at="2026-11-16T01:00:00Z", completed_at="2026-11-16T01:10:00Z")
+            first.append(job)
+            second.append(copy)
+        with patch.object(release, "candidate_attempt_jobs", side_effect=[first, second]):
+            return release.candidate_job_audit("actions/runs/50876156576", {"id": 50876156576, "attempt": 2},
+                                               source, self.data["tree"], expected, catalog)
+
+    def test_partial_rerun_preserves_cloned_successes(self):
+        failed = ["macos-arm64-standard"]
+        result = self.audit_second_attempt(release.NATIVE_TARGETS, failed, failed=failed)
+        self.assertEqual(result["rerun_jobs"], failed)
+        self.assertEqual(result["attempts_used"], [1, 2])
+        self.assertEqual(result["job_attempts"], {
+            name: 2 if name in failed else 1 for name in release.NATIVE_TARGETS
+        })
+
+    def test_full_rerun_replaces_all_executions(self):
+        result = self.audit_second_attempt(release.NATIVE_TARGETS, release.NATIVE_TARGETS)
+        self.assertEqual(result["rerun_jobs"], sorted(release.NATIVE_TARGETS))
+        self.assertEqual(result["attempts_used"], [2])
+
+    def test_new_catalog_rejects_cloned_shard(self):
+        with self.assertRaisesRegex(ValueError, "candidate jobs span different artifact catalogs"):
+            self.audit_second_attempt(["catalog", "shard"], ["catalog"], catalog="catalog")
+
     def test_bounded_partial_reruns(self):
         lane = "contracts"
         ref = self.data["candidate_runs"][lane]

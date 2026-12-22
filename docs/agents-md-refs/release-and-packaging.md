@@ -67,7 +67,8 @@ outgoing commits with `python3 -B .github/scripts/check-repo-hygiene.py --range 
 after replacing the placeholder. A clean tip can conceal removed private content.
 Block the push on missing history, unavailable checks or findings.
 
-Branches under `ci/release/**` run Quality, repository hygiene and
+Branches under `ci/release/**` run Quality,
+[cross-OS contracts](../../.github/workflows/cross-os-contracts.yml), repository hygiene and
 [package compatibility](../../.github/workflows/package-compatibility.yml).
 
 Use [publish-github-release.py](../../.github/scripts/publish-github-release.py) `plan`
@@ -77,10 +78,11 @@ for coverage. Require all six standard 64-bit native profiles, AMD64 and ARM64
 on each of macOS, Linux and Windows. Supply stable metadata at dispatch.
 
 - **Tier 1** requires fresh runs of every release job.
-- **Tier 0** requires fresh Quality, repository hygiene and package compatibility
-  runs. Reuse heavy jobs only from a single verified ancestor with the same major
-  and minor version and identical release and resource digests. If no ancestor
-  qualifies, run those jobs afresh.
+- **Tier 0** requires fresh Quality,
+  [cross-OS contracts](../../.github/workflows/cross-os-contracts.yml), repository hygiene
+  and package compatibility runs. Reuse heavy jobs only from a single verified ancestor
+  with the same major and minor version and identical release and resource
+  digests. If no ancestor qualifies, run those jobs afresh.
 
 ## Release evidence
 

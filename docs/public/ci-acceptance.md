@@ -1,12 +1,13 @@
 # CI execution and acceptance
 
-Eight of the thirteen workflows bind release evidence. Check all 58 jobs at
+Nine of the fourteen workflows bind release evidence. Check all 61 jobs at
 their recorded commits and final attempts. Pull request results help review
 changes. For release acceptance, dispatch the five heavy workflows manually.
 
 | Lane | Workflow | Jobs and evidence |
 | --- | --- | --- |
 | quality | quality.yml | 2 compiler, test, lint, docs and RustSec jobs |
+| contracts | cross-os-contracts.yml | 3 offline contract jobs on Linux, macOS and Windows |
 | hygiene | repo-hygiene.yml | 1 repository and history check |
 | package | package-compatibility.yml | 1 archive, SemVer, consumer and 32-bit check |
 | engine | engine-tests.yml | 29 native and catalog jobs |
@@ -15,8 +16,8 @@ changes. For release acceptance, dispatch the five heavy workflows manually.
 | windows_amd64_packets | windows-sdk-wire.yml | 3 peer, sender and packet jobs |
 | windows_arm64_packets | windows-arm64-sdk-wire.yml | 1 native packet job |
 
-The first three lanes always run on the candidate, by dispatch or a push to
-main or `ci/release/**`. Tier 1 runs all eight on that commit. Tier 0 permits
+The first four lanes always run on the candidate, by dispatch or a push to
+main or `ci/release/**`. Tier 1 runs all nine on that commit. Tier 0 permits
 heavy results from one verified ancestor after both input digests and the
 major and minor versions match. Follow the [release checklist](release-checklist.md)
 for scheduling, ancestry and publication checks. Skipped steps, incomplete

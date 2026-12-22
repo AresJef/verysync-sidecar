@@ -114,19 +114,19 @@ applicable required outcome remains open.
   with the prior commit substituted for `<B>`. The candidate defaults to HEAD.
   Verify the candidate branch still resolves to that commit before using the
   printed dispatch commands. Use `--require-fresh all` for full revalidation.
-- Tier 1 requires eight fresh lanes. Start `quality`, `hygiene`, `package` and
-  `engine` together (eight macOS jobs). After that wave, run `resources`
-  (two macOS jobs), `platform`, `windows_amd64_packets` and
+- Tier 1 requires nine fresh lanes. Start `quality`, `contracts` (cross-OS),
+  `hygiene`, `package` and `engine` together (nine macOS jobs). After that wave,
+  run `resources` (two macOS jobs), `platform`, `windows_amd64_packets` and
   `windows_arm64_packets`. Keep concurrent macOS jobs within ten. Light lanes
   can also use pushes to main or `ci/release/**`. Dispatch heavy lanes manually.
-- Tier 0 always runs the three light lanes on the candidate. Record one
+- Tier 0 always runs the four light lanes on the candidate. Record one
   `reuse_baseline` with its source, tree and stable version. It must be a
   distinct ancestor in Git and GitHub with the same major and minor versions
   and matching release and resource input digests. Each heavy lane must run
   on that exact baseline or freshly on the candidate. Never chain reuse.
 - In private JSON record `repository` (`AresJef/verysync-sidecar`), `crate`
   (`verysync-sidecar`), `version`, `source`, `tree`, `package_sha256`, `publisher`
-  (`AresJef`) and `publisher_id` (448021). Map all eight lane keys under
+  (`AresJef`) and `publisher_id` (448021). Map all nine lane keys under
   `candidate_runs` to distinct run IDs (`id`), final successful `attempt` numbers
   and `origin` (`fresh` by default or `reused`). Omit the baseline in Tier 1.
   Run `python3 .github/scripts/publish-github-release.py --metadata release.json --check-actions`
