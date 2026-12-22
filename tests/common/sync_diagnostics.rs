@@ -1,13 +1,10 @@
 //! Failure-only private peer/core observations with no raw sensitive output.
 use serde_json::json;
-use verysync_sidecar::{folders::FolderState, FolderId, ManagedInstance};
+use verysync_sidecar::{FolderId, ManagedInstance};
 
-/// Keep protocol labels while withholding opaque engine-provided values.
-pub fn folder_state_label(state: &FolderState) -> &str {
-    match state {
-        FolderState::Unknown(_) => "unknown",
-        known => known.as_str(),
-    }
+// Only some callers already declare private_match at the crate root.
+mod private_match {
+    include!("private_match.rs");
 }
 
 fn private_tcp_endpoint(value: &str) -> Option<std::net::SocketAddr> {
@@ -80,7 +77,7 @@ pub async fn report(
             "private sync preparation diagnostic: {}",
             json!({
                 "stage":stage,"role":role,"folder_status_available":status.is_ok(),"connections_available":connections.is_ok(),
-                "state":value.and_then(|s|s.state.as_ref()).map(folder_state_label),
+                "state":value.and_then(|s|s.state.as_ref()).map(private_match::folder_state_label),
                 "local_files":value.and_then(|s|s.local_files),"global_files":value.and_then(|s|s.global_files),
                 "need_files":value.and_then(|s|s.need_files),"need_bytes":value.and_then(|s|s.need_bytes),
                 "pull_errors":value.and_then(|s|s.pull_errors),"configured_paused":config.as_ref().ok().map(|c|c.paused),

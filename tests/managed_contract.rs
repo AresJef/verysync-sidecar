@@ -226,15 +226,9 @@ fn identical_helper_key_hides_both_private_values() {
     check_private_failure(error, "helper key matches primary");
 }
 
-// The native sync harness is excluded from the consumer package.
-#[cfg(feature = "engine-tests")]
-#[path = "common/sync_diagnostics.rs"]
-pub mod sync_diagnostics;
-
-#[cfg(feature = "engine-tests")]
 #[test]
 fn sync_diagnostics_hide_unknown_folder_states() {
-    use sync_diagnostics::folder_state_label;
+    use private_match::folder_state_label;
     use verysync_sidecar::folders::FolderState::*;
     for known in [
         Idle,
@@ -296,9 +290,12 @@ async fn stage_failure(
 async fn five_managed_stages_redact_license_failures_without_retry() -> mock_server::TestResult {
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("setting.dat"), [0x80])?;
+    // Place the sentinel inside the first 256 characters of the retained 16 KiB.
+    let mut tail = format!("access {KEY_SENTINEL} denied {}", "failed ".repeat(3000));
+    tail.truncate(16 * 1024);
     std::fs::write(
         root.path().join(".verysync-sidecar-core.log"),
-        format!("{} {KEY_SENTINEL} denied", "failed ".repeat(3000)),
+        format!("discarded prefix {tail}"),
     )?;
     for (stage, role, post) in [
         ("canary_start", "core", false),
@@ -328,10 +325,13 @@ async fn five_managed_stages_redact_license_failures_without_retry() -> mock_ser
         }));
         let (envelope, log) = output.split_once(" core_log_bytes=").unwrap();
         assert!(envelope.split_once("envelope_error=").unwrap().1.len() <= 256);
-        assert_eq!(
-            log.split_once("tail=").unwrap().1.len(),
-            if omit_log { 0 } else { 256 }
-        );
+        let snippet = log.split_once("tail=").unwrap().1;
+        if omit_log {
+            assert!(snippet.is_empty());
+        } else {
+            assert_eq!(snippet.len(), 256);
+            assert!(snippet.starts_with("access [redacted] denied "));
+        }
         assert!(!output.contains(KEY_SENTINEL));
         let missing = root.path().join(KEY_SENTINEL);
         let unavailable = stage_diagnostic(&missing, omit_log, stage, role, route, &failure);
