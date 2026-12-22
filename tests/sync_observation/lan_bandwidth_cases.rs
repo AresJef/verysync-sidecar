@@ -103,21 +103,21 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
         .folders()
         .join(&JoinFolderOptions::new(ro, TargetPath::local(&receiver)).paused(true))
         .await?;
+    // With discovery disabled, the dynamic listener can finish setup before the first dial.
     for (client, folder, peer, address) in [
-        (a.client(), &af.configuration.id, &b_id, b_address),
         (
             b.client(),
             &bf.configuration.id,
             &a_id,
             "dynamic".to_owned(),
         ),
+        (a.client(), &af.configuration.id, &b_id, b_address),
     ] {
         client
             .devices()
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
-                        .paused(true)
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp])
                         .compression(DeviceCompression::Never),
@@ -125,8 +125,14 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
             )
             .await?;
         client.folders().share_with(folder, peer).await?;
+        assert!(
+            client
+                .folders()
+                .set_paused(folder, false)
+                .await?
+                .requested_fields_match
+        );
     }
-    crate::resume_shared_folders(&a, &af.configuration.id, &b, &bf.configuration.id).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if b.client()

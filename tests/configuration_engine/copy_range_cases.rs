@@ -94,20 +94,19 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
     let receiver_id = receiver.client().instance().device_id.clone();
     assert_ne!(sender_id, receiver_id);
     let address = configuration_policy_listener(&receiver).await?;
-    for (client, peer, endpoint) in [
-        (sender.client(), &receiver_id, format!("tcp://{address}")),
-        (receiver.client(), &sender_id, "dynamic".into()),
-    ] {
-        let settings = DevicePatch::default()
-            .paused(true)
-            .addresses(vec![endpoint])
-            .allowed_transports(vec![DeviceTransport::Tcp]);
-        client
-            .devices()
-            .create(&CreateDeviceOptions::new(peer.clone()).settings(settings))
-            .await?;
-    }
-    let mut prepared = Vec::new();
+    // Prepare both empty shares before the only peer with a concrete address can dial.
+    receiver
+        .client()
+        .devices()
+        .create(
+            &CreateDeviceOptions::new(sender_id.clone()).settings(
+                DevicePatch::default()
+                    .addresses(vec!["dynamic".into()])
+                    .allowed_transports(vec![DeviceTransport::Tcp]),
+            ),
+        )
+        .await?;
+    let mut pending = Vec::new();
     for (name, method, seed) in [
         ("standard", CopyRangeMethod::Standard, 5_814_137),
         (
@@ -120,7 +119,6 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         let to = root.join(format!("receiver-{name}"));
         fs::create_dir(&from)?;
         fs::create_dir(&to)?;
-        let source = from.join(PAYLOAD);
         let destination = to.join(PAYLOAD);
         let keys = sender.client().folders().generate_share().await?;
         let left = sender
@@ -133,17 +131,59 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
             .folders()
             .validate_share_key(&keys.read_write_key)
             .await?;
-        let source_folder = sender
-            .client()
-            .folders()
-            .join(&JoinFolderOptions::new(left, TargetPath::local(&from)).paused(true))
-            .await?
-            .configuration
-            .id;
         let destination_folder = receiver
             .client()
             .folders()
             .join(&JoinFolderOptions::new(right, TargetPath::local(&to)).paused(true))
+            .await?
+            .configuration
+            .id;
+        let update = receiver
+            .client()
+            .folders()
+            .update_advanced_configuration(
+                &destination_folder,
+                &FolderAdvancedPatch::default()
+                    .copy_range_method(method.clone())
+                    .block_indexing(true),
+            )
+            .await?;
+        assert!(update.requested_fields_match);
+        assert_eq!(update.configuration.copy_range_method, Some(method));
+        receiver
+            .client()
+            .folders()
+            .share_with(&destination_folder, &sender_id)
+            .await?;
+        assert!(
+            receiver
+                .client()
+                .folders()
+                .set_paused(&destination_folder, false)
+                .await?
+                .requested_fields_match
+        );
+        pending.push((name, seed, from, left, destination, destination_folder));
+    }
+
+    sender
+        .client()
+        .devices()
+        .create(
+            &CreateDeviceOptions::new(receiver_id.clone()).settings(
+                DevicePatch::default()
+                    .addresses(vec![format!("tcp://{address}")])
+                    .allowed_transports(vec![DeviceTransport::Tcp]),
+            ),
+        )
+        .await?;
+    let mut prepared = Vec::new();
+    for (name, seed, from, left, destination, destination_folder) in pending {
+        let source = from.join(PAYLOAD);
+        let source_folder = sender
+            .client()
+            .folders()
+            .join(&JoinFolderOptions::new(left, TargetPath::local(&from)).paused(true))
             .await?
             .configuration
             .id;
@@ -160,40 +200,19 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
                 .await?
                 .requested_fields_match
         );
-        let update = receiver
-            .client()
-            .folders()
-            .update_advanced_configuration(
-                &destination_folder,
-                &FolderAdvancedPatch::default()
-                    .copy_range_method(method.clone())
-                    .block_indexing(true),
-            )
-            .await?;
-        assert!(update.requested_fields_match);
-        assert_eq!(update.configuration.copy_range_method, Some(method));
         sender
             .client()
             .folders()
             .share_with(&source_folder, &receiver_id)
             .await?;
-        receiver
-            .client()
-            .folders()
-            .share_with(&destination_folder, &sender_id)
-            .await?;
-        for (client, folder) in [
-            (sender.client(), &source_folder),
-            (receiver.client(), &destination_folder),
-        ] {
-            assert!(
-                client
-                    .folders()
-                    .set_paused(folder, false)
-                    .await?
-                    .requested_fields_match
-            );
-        }
+        assert!(
+            sender
+                .client()
+                .folders()
+                .set_paused(&source_folder, false)
+                .await?
+                .requested_fields_match
+        );
         prepared.push((
             name,
             seed,
@@ -204,7 +223,6 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         ));
     }
 
-    crate::private_redial::resume_pair(&receiver, &sender).await?;
     let mut receipts = Vec::new();
     for (name, seed, source, destination, source_folder, destination_folder) in prepared {
         let before = tokio::time::timeout(Duration::from_secs(15), async {

@@ -25,6 +25,8 @@ async fn snapshot(client: &Client, peer: &DeviceId) -> crate::managed_fixture::T
     let response = client
         .raw_request(
             &RawRequest::new(RawMethod::Get, ["rest", "events"], RequestEffect::ReadOnly)?
+                // Match removal_events: request the head snapshot without a server wait.
+                // The outer deadline still bounds the entire client request.
                 .query("since", "0")
                 .query("timeout", "0")
                 .query("limit", "256"),
