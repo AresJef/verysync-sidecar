@@ -7,9 +7,9 @@ use std::{
     time::Duration,
 };
 use verysync_sidecar::{
-    devices::CreateDeviceOptions, devices::DevicePatch, folders::CopyRangeMethod,
-    folders::FolderAdvancedPatch, folders::FolderScanPatch, folders::FolderState,
-    folders::JoinFolderOptions, network::DeviceTransport, *,
+    devices::CreateDeviceOptions, devices::DeviceAdvancedPatch, devices::DevicePatch,
+    folders::CopyRangeMethod, folders::FolderAdvancedPatch, folders::FolderScanPatch,
+    folders::FolderState, folders::JoinFolderOptions, network::DeviceTransport, *,
 };
 
 const FILE_LEN: usize = 8 * 1024 * 1024;
@@ -95,18 +95,28 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
     assert_ne!(sender_id, receiver_id);
     let address = configuration_policy_listener(&receiver).await?;
     // Prepare both empty shares before the only peer with a concrete address can dial.
+    // VerySync v2.33.2 defaults num_connections to 3. Pin one because ConnectionStats()
+    // takes the minimum startedAt even while a secondary connection is unstarted.
     let created = receiver
         .client()
         .devices()
         .create(
             &CreateDeviceOptions::new(sender_id.clone()).settings(
                 DevicePatch::default()
+                    .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))?
                     .addresses(vec!["dynamic".into()])
                     .allowed_transports(vec![DeviceTransport::Tcp]),
             ),
         )
         .await?;
     assert!(created.requested_fields_match && !created.configuration.paused);
+    assert_eq!(
+        created
+            .configuration
+            .advanced_configuration()?
+            .num_connections,
+        Some(1)
+    );
     let mut pending = Vec::new();
     for (name, method, seed) in [
         ("standard", CopyRangeMethod::Standard, 5_814_137),
@@ -173,12 +183,20 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         .create(
             &CreateDeviceOptions::new(receiver_id.clone()).settings(
                 DevicePatch::default()
+                    .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))?
                     .addresses(vec![format!("tcp://{address}")])
                     .allowed_transports(vec![DeviceTransport::Tcp]),
             ),
         )
         .await?;
     assert!(created.requested_fields_match && !created.configuration.paused);
+    assert_eq!(
+        created
+            .configuration
+            .advanced_configuration()?
+            .num_connections,
+        Some(1)
+    );
     let mut prepared = Vec::new();
     for (name, seed, from, left, destination, destination_folder) in pending {
         let source = from.join(PAYLOAD);

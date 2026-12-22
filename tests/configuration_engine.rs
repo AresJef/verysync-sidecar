@@ -47,8 +47,8 @@ use verysync_sidecar::{
     admin::SystemPreferencesPatch, devices::CreateDeviceOptions, devices::DeviceAdvancedPatch,
     devices::DeviceCompression, devices::DevicePatch, folders::CreateFolderOptions,
     folders::FolderState, folders::JoinFolderOptions, network::DeviceTransport,
-    network::NetworkPatch, network::TransportPatch, raw::RawMethod, raw::RawRequest,
-    raw::RequestEffect, *,
+    network::NetworkPatch, network::TransportPatch, operation::ManagementWriteEvidence,
+    raw::RawMethod, raw::RawRequest, raw::RequestEffect, *,
 };
 
 #[tokio::test]
@@ -756,43 +756,179 @@ async fn native_general_preferences_preserve_sections_disable_progress_and_chang
     Ok(())
 }
 
+fn validate_gui_write_report<T>(
+    write: ManagementWriteEvidence,
+    original: &Result<Option<T>>,
+    scope_matches: Option<bool>,
+    completion: OperationCompletion,
+    has_configuration: bool,
+    observation_error: Option<&Error>,
+) -> bool {
+    if !write.dispatched {
+        return false;
+    }
+    // Reloading the GUI listener can interrupt the reply even when readback confirms the save.
+    let valid_reply = if write.response_complete {
+        matches!(original, Ok(Some(_)))
+    } else {
+        matches!(
+            original,
+            Err(Error::MutationOutcomeUnknown { .. }
+                | Error::Transport { .. }
+                | Error::Timeout { .. })
+        )
+    };
+    let valid_readback = match scope_matches {
+        Some(true) => {
+            completion == OperationCompletion::Completed
+                && has_configuration
+                && observation_error.is_none()
+        }
+        None => {
+            completion == OperationCompletion::Unconfirmed
+                && matches!(
+                    observation_error,
+                    Some(Error::Timeout { .. } | Error::Transport { .. })
+                )
+        }
+        Some(false) => false,
+    };
+    valid_reply && valid_readback
+}
+
+fn assert_gui_write(report: &verysync_sidecar::admin::ConfigurationSaveReport) {
+    assert!(
+        validate_gui_write_report(
+            report.write,
+            &report.original,
+            report.scope_matches,
+            report.completion(),
+            report.configuration.is_some(),
+            report.observation_error.as_ref(),
+        ),
+        "{report:?}"
+    );
+}
+
+#[cfg(test)]
+mod gui_write_tests {
+    use super::*;
+    use OperationCompletion::{Completed, GoalNotMet, Unconfirmed};
+
+    fn dispatched(response_complete: bool) -> ManagementWriteEvidence {
+        let mut write = ManagementWriteEvidence::default();
+        write.dispatched = true;
+        write.response_complete = response_complete;
+        write
+    }
+
+    fn timeout() -> Error {
+        Error::Timeout {
+            operation: "GUI save",
+        }
+    }
+
+    fn interrupted() -> Result<Option<()>> {
+        Err(Error::MutationOutcomeUnknown {
+            operation: "GUI save",
+            source: Box::new(timeout()),
+        })
+    }
+
+    #[test]
+    fn matched_readback_confirms_either_reply() {
+        for (write, reply) in [
+            (dispatched(true), Ok(Some(()))),
+            (dispatched(false), interrupted()),
+        ] {
+            assert!(validate_gui_write_report(
+                write,
+                &reply,
+                Some(true),
+                Completed,
+                true,
+                None
+            ));
+        }
+    }
+
+    #[test]
+    fn transient_readback_can_leave_either_reply_unconfirmed() {
+        for (write, reply) in [
+            (dispatched(true), Ok(Some(()))),
+            (dispatched(false), interrupted()),
+            (dispatched(false), Err(timeout())),
+        ] {
+            assert!(validate_gui_write_report(
+                write,
+                &reply,
+                None,
+                Unconfirmed,
+                false,
+                Some(&timeout())
+            ));
+        }
+    }
+
+    #[test]
+    fn matched_readback_cannot_excuse_invalid_write_evidence() {
+        let mut unsent = dispatched(true);
+        unsent.dispatched = false;
+        for (write, reply) in [
+            (unsent, Ok(Some(()))),
+            (dispatched(false), Ok(Some(()))),
+            (dispatched(true), interrupted()),
+            (dispatched(true), Ok(None)),
+            (
+                dispatched(false),
+                Err(Error::Authentication { status: 401 }),
+            ),
+        ] {
+            assert!(!validate_gui_write_report(
+                write,
+                &reply,
+                Some(true),
+                Completed,
+                true,
+                None
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_failed_inconsistent_or_unexplained_readback() {
+        for (matched, completion, present, error) in [
+            (Some(false), GoalNotMet, true, None),
+            (Some(true), Completed, false, None),
+            (Some(true), Completed, true, Some(timeout())),
+            (Some(true), Unconfirmed, true, None),
+            (
+                None,
+                Unconfirmed,
+                false,
+                Some(Error::Authentication { status: 401 }),
+            ),
+            (None, Unconfirmed, false, None),
+            (None, GoalNotMet, false, Some(timeout())),
+        ] {
+            assert!(!validate_gui_write_report(
+                dispatched(true),
+                &Ok(Some(())),
+                matched,
+                completion,
+                present,
+                error.as_ref()
+            ));
+        }
+    }
+}
+
 #[tokio::test]
 async fn full_configuration_save_preserves_sections_and_rejects_stale_snapshots() -> TestResult {
     use verysync_sidecar::{
         admin::ConfigurationScope, admin::GuiPreferencesPatch, OperationCompletion,
         OperationOptions,
     };
-    fn assert_gui_write(report: &verysync_sidecar::admin::ConfigurationSaveReport) {
-        assert!(report.write.dispatched, "{report:?}");
-        if report.write.response_complete {
-            if report.completion() != OperationCompletion::Completed {
-                assert!(report.scope_matches.is_none());
-                assert!(matches!(
-                    report.observation_error,
-                    Some(Error::Timeout { .. } | Error::Transport { .. })
-                ));
-            }
-            assert!(matches!(report.original, Ok(Some(_))), "{report:?}");
-        } else {
-            // Reloading the GUI listener can interrupt the response after dispatch.
-            assert_eq!(
-                report.completion(),
-                OperationCompletion::Unconfirmed,
-                "{report:?}"
-            );
-            assert!(report.scope_matches.is_none(), "{report:?}");
-            assert!(
-                matches!(
-                    report.original,
-                    Err(Error::MutationOutcomeUnknown { .. }
-                        | Error::Transport { .. }
-                        | Error::Timeout { .. })
-                ),
-                "{report:?}"
-            );
-        }
-    }
-
     async fn verify_current_gui(
         client: &verysync_sidecar::Client,
         desired: &verysync_sidecar::admin::ConfigurationSnapshot,

@@ -19,9 +19,9 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::{collections::BTreeSet, path::Path, time::Duration};
 use verysync_sidecar::{
-    devices::CreateDeviceOptions, devices::DevicePatch, folders::CreateFolderOptions,
-    managed::ManagedExitObservationOutcome, sync::ListPage, sync::SyncFileKind, Error, FolderId,
-    ManagedInstance, OperationOptions, TargetPath,
+    devices::CreateDeviceOptions, devices::DeviceAdvancedPatch, devices::DevicePatch,
+    folders::CreateFolderOptions, managed::ManagedExitObservationOutcome, sync::ListPage,
+    sync::SyncFileKind, Error, FolderId, ManagedInstance, OperationOptions, TargetPath,
 };
 
 async fn resume_shared_folders(
@@ -1622,6 +1622,8 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
         .join(&JoinFolderOptions::new(ro, TargetPath::local(&receiver)).paused(true))
         .await?;
     // With discovery disabled, the dynamic listener can finish setup before the first dial.
+    // VerySync v2.33.2 defaults num_connections to 3. Pin one because ConnectionStats()
+    // takes the minimum startedAt even while a secondary connection is unstarted.
     for (client, folder, peer, address) in [
         (
             b.client(),
@@ -1636,6 +1638,7 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
+                        .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))?
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp])
                         .compression(DeviceCompression::Never),
@@ -1643,6 +1646,13 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
             )
             .await?;
         assert!(created.requested_fields_match && !created.configuration.paused);
+        assert_eq!(
+            created
+                .configuration
+                .advanced_configuration()?
+                .num_connections,
+            Some(1)
+        );
         client.folders().share_with(folder, peer).await?;
         assert!(
             client

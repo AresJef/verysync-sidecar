@@ -101,6 +101,8 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
         .join(&JoinFolderOptions::new(ro, TargetPath::local(&receiver)).paused(true))
         .await?;
     // With discovery disabled, the dynamic listener can finish setup before the first dial.
+    // VerySync v2.33.2 defaults num_connections to 3. Pin one because ConnectionStats()
+    // takes the minimum startedAt even while a secondary connection is unstarted.
     for (client, folder, peer, address) in [
         (
             b.client(),
@@ -115,6 +117,7 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
+                        .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))?
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp])
                         .compression(DeviceCompression::Never),
@@ -122,6 +125,13 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
             )
             .await?;
         assert!(created.requested_fields_match && !created.configuration.paused);
+        assert_eq!(
+            created
+                .configuration
+                .advanced_configuration()?
+                .num_connections,
+            Some(1)
+        );
         client.folders().share_with(folder, peer).await?;
         assert!(
             client

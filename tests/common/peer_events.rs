@@ -14,7 +14,7 @@ pub async fn summary(receiver: &Client, sender: &Client) -> Value {
 }
 
 async fn bounded_snapshot(client: &Client, peer: &DeviceId) -> Value {
-    match tokio::time::timeout(std::time::Duration::from_secs(2), snapshot(client, peer)).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(3), snapshot(client, peer)).await {
         Ok(Ok(summary)) => summary,
         Ok(Err(_)) => json!("unavailable"),
         Err(_) => json!("timeout"),
@@ -25,8 +25,9 @@ async fn snapshot(client: &Client, peer: &DeviceId) -> crate::managed_fixture::T
     let response = client
         .raw_request(
             &RawRequest::new(RawMethod::Get, ["rest", "events"], RequestEffect::ReadOnly)?
-                // Match removal_events: request the head snapshot without a server wait.
-                // The outer deadline still bounds the entire client request.
+                // Even with since=0&timeout=0&limit=256, VerySync v2.33.2 collects
+                // for up to two seconds below the limit. The three-second client
+                // bound lets collection finish while still bounding the request.
                 .query("since", "0")
                 .query("timeout", "0")
                 .query("limit", "256"),
@@ -36,8 +37,7 @@ async fn snapshot(client: &Client, peer: &DeviceId) -> crate::managed_fixture::T
         return Err("event snapshot unavailable".into());
     }
     let events: Vec<Value> = serde_json::from_slice(response.body_bytes())?;
-    let mut counts =
-        json!({"DeviceConnected":0,"DeviceDisconnected":0,"DeviceRejected":0,"ClusterConfig":0});
+    let mut counts = json!({"DeviceConnected":0,"DeviceDisconnected":0,"DeviceRejected":0,"ClusterConfigReceived":0});
     let mut timeline = Vec::new();
     let mut origin = None;
     for event in events.iter().rev().take(256) {
