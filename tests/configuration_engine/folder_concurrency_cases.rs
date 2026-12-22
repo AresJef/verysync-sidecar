@@ -102,7 +102,7 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
             .await?,
     );
     let address = super::configuration_policy_listener(&b).await?;
-    let mut pairs = Vec::new();
+    let mut pending = Vec::new();
     for index in 0..2 {
         // Distinct peers keep one sender's protocol/index queue from deciding
         // when the other folder becomes eligible at the receiver.
@@ -142,6 +142,7 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                 .create(
                     &CreateDeviceOptions::new(peer.clone()).settings(
                         DevicePatch::default()
+                            .paused(true)
                             .addresses(addresses)
                             .compression(DeviceCompression::Never)
                             .allowed_transports(vec![DeviceTransport::Tcp])
@@ -215,16 +216,30 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
             .folders()
             .share_with(&bf.configuration.id, &aid)
             .await?;
+        pending.push((
+            a,
+            aid,
+            source,
+            received,
+            af.configuration.id,
+            bf.configuration.id,
+        ));
+    }
+    for (sender, ..) in &pending {
+        crate::private_redial::resume_pair(&b, sender).await?;
+    }
+    let mut pairs = Vec::new();
+    for (a, aid, source, received, sender_folder, receiver_folder) in pending {
         a.client()
             .folders()
-            .set_paused(&af.configuration.id, false)
+            .set_paused(&sender_folder, false)
             .await?;
         let before_sender = a.client().admin().configuration().await?;
         pairs.push(Pair {
             source,
             received,
-            a: af.configuration.id,
-            b: bf.configuration.id,
+            a: sender_folder,
+            b: receiver_folder,
             sender: a,
             sender_identity: aid,
             before_sender,

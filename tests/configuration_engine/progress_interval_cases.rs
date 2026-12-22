@@ -81,6 +81,7 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
+                        .paused(true)
                         .name("controlled progress peer")
                         .addresses(addresses)
                         .compression(DeviceCompression::Never)
@@ -116,7 +117,7 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)))
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
         .await?;
     let bf = b
         .client()
@@ -130,6 +131,11 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
     b.client()
         .folders()
         .share_with(&bf.configuration.id, &aid)
+        .await?;
+    crate::private_redial::resume_pair(&b, &a).await?;
+    a.client()
+        .folders()
+        .set_paused(&af.configuration.id, false)
         .await?;
     let protected = ["key.pem", "cert.pem"];
     let a_keys = protected

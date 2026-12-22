@@ -14,6 +14,8 @@ mod packet_qos_cases;
 pub mod preferences;
 #[path = "common/private_match.rs"]
 mod private_match;
+#[path = "common/private_redial.rs"]
+pub mod private_redial;
 #[path = "common/net.rs"]
 pub mod test_net;
 use managed_fixture::{options, TestResult};

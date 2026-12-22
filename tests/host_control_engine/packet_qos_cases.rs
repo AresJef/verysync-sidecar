@@ -211,6 +211,7 @@ async fn packet_class(ip_version: u8) -> TestResult {
                 .create(
                     &CreateDeviceOptions::new(peer.clone()).settings(
                         DevicePatch::default()
+                            .paused(true)
                             .addresses(addresses)
                             .compression(DeviceCompression::Never)
                             .allowed_transports(vec![DeviceTransport::Tcp])
@@ -250,6 +251,7 @@ async fn packet_class(ip_version: u8) -> TestResult {
             .folders()
             .share_with(&bf.configuration.id, &aid)
             .await?;
+        crate::private_redial::resume_pair(&b, &a).await?;
         a.client()
             .folders()
             .set_paused(&af.configuration.id, false)

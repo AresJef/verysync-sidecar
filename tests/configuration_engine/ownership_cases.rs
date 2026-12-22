@@ -79,6 +79,7 @@ async fn native_copy_ownership_from_parent_changes_received_group_and_preserves_
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
+                        .paused(true)
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp]),
                 ),
@@ -156,6 +157,9 @@ async fn native_copy_ownership_from_parent_changes_received_group_and_preserves_
             .folders()
             .share_with(&recv_folder, &sender_id)
             .await?;
+        if observations.is_empty() {
+            crate::private_redial::resume_pair(&receiver, &sender).await?;
+        }
         sender
             .client()
             .folders()

@@ -474,7 +474,7 @@ async fn native_tunnel_permissions_negative_probe_and_restart_preserve_owned_dat
         (a.client(), &bid, ba),
         (b.client(), &aid, "dynamic".to_owned()),
     ] {
-        let patch = DevicePatch::default().addresses(vec![addr]).paused(false);
+        let patch = DevicePatch::default().addresses(vec![addr]).paused(true);
         let patch = if *peer == bid {
             patch
         } else {
@@ -488,6 +488,7 @@ async fn native_tunnel_permissions_negative_probe_and_restart_preserve_owned_dat
                 .requested_fields_match
         );
     }
+    crate::private_redial::resume_pair(&b, &a).await?;
     let defaults = a.client().devices().defaults().await?;
     let original = a.client().devices().get(&bid).await?;
     assert_eq!(original.allow_tunnel, Some(false));

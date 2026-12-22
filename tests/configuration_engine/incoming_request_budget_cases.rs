@@ -70,6 +70,7 @@ async fn native_signed_incoming_request_budgets_survive_restart_and_real_transfe
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
+                        .paused(true)
                         .name("controlled incoming-budget peer")
                         .addresses(addresses)
                         .allowed_transports(vec![DeviceTransport::Tcp]),
@@ -94,12 +95,12 @@ async fn native_signed_incoming_request_budgets_survive_restart_and_real_transfe
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)))
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)))
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
         .await?;
     a.client()
         .folders()
@@ -108,6 +109,15 @@ async fn native_signed_incoming_request_budgets_survive_restart_and_real_transfe
     b.client()
         .folders()
         .share_with(&bf.configuration.id, &aid)
+        .await?;
+    crate::private_redial::resume_pair(&b, &a).await?;
+    a.client()
+        .folders()
+        .set_paused(&af.configuration.id, false)
+        .await?;
+    b.client()
+        .folders()
+        .set_paused(&bf.configuration.id, false)
         .await?;
     let before = a.client().admin().configuration().await?;
     println!("native signed incoming budget stage: peer and folder setup complete");

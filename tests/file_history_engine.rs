@@ -1178,15 +1178,7 @@ async fn register(
             .await?;
         core.client().folders().share_with(folder, peer).await?;
     }
-    for (core, peer) in [(a, &bid), (b, &aid)] {
-        assert!(
-            core.client()
-                .devices()
-                .set_paused(peer, false)
-                .await?
-                .requested_fields_match
-        );
-    }
+    private_redial::resume_pair(a, b).await?;
     Ok((af, bf))
 }
 #[tokio::test]

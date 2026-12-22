@@ -22,6 +22,18 @@ use verysync_sidecar::{
     ManagedInstance, OperationOptions, TargetPath,
 };
 
+async fn resume_shared_folders(
+    a: &ManagedInstance,
+    af: &FolderId,
+    b: &ManagedInstance,
+    bf: &FolderId,
+) -> TestResult {
+    private_redial::resume_pair(b, a).await?;
+    a.client().folders().set_paused(af, false).await?;
+    b.client().folders().set_paused(bf, false).await?;
+    Ok(())
+}
+
 async fn indexed_files(
     client: &verysync_sidecar::Client,
     folder: &FolderId,
@@ -795,12 +807,13 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
                     DevicePatch::default()
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp])
-                        .paused(false),
+                        .paused(true),
                 ),
             )
             .await?;
         client.folders().share_with(folder, peer).await?;
     }
+    crate::private_redial::resume_pair(&b, &a).await?;
     for client in [a.client(), b.client()] {
         assert_eq!(
             client
@@ -1162,12 +1175,13 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
                     DevicePatch::default()
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp])
-                        .paused(false),
+                        .paused(true),
                 ),
             )
             .await?;
         client.folders().share_with(folder, peer).await?;
     }
+    crate::private_redial::resume_pair(&b, &a).await?;
     for client in [a.client(), b.client()] {
         assert_eq!(
             client
@@ -1603,6 +1617,7 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
+                        .paused(true)
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp])
                         .compression(DeviceCompression::Never),
@@ -1610,8 +1625,8 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
             )
             .await?;
         client.folders().share_with(folder, peer).await?;
-        client.folders().set_paused(folder, false).await?;
     }
+    crate::resume_shared_folders(&a, &af.configuration.id, &b, &bf.configuration.id).await?;
     let connected_observation = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if b.client()
@@ -1891,14 +1906,15 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
+                        .paused(true)
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp]),
                 ),
             )
             .await?;
         client.folders().share_with(folder, peer).await?;
-        client.folders().set_paused(folder, false).await?;
     }
+    crate::resume_shared_folders(&a, &af.configuration.id, &b, &bf.configuration.id).await?;
     a.client()
         .folders()
         .request_scan(&af.configuration.id)
@@ -2286,14 +2302,15 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
+                        .paused(true)
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp]),
                 ),
             )
             .await?;
         client.folders().share_with(folder, peer).await?;
-        client.folders().set_paused(folder, false).await?;
     }
+    crate::resume_shared_folders(&a, &af.configuration.id, &b, &bf.configuration.id).await?;
     a.client()
         .folders()
         .request_scan(&af.configuration.id)
@@ -2668,14 +2685,15 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
+                        .paused(true)
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp]),
                 ),
             )
             .await?;
         client.folders().share_with(folder, peer).await?;
-        client.folders().set_paused(folder, false).await?;
     }
+    crate::resume_shared_folders(&a, &af.configuration.id, &b, &bf.configuration.id).await?;
     a.client()
         .folders()
         .request_scan(&af.configuration.id)

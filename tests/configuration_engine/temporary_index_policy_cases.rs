@@ -233,6 +233,7 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
+                        .paused(true)
                         .name("temporary-index controlled peer")
                         .addresses(addresses)
                         .compression(DeviceCompression::Never)
@@ -258,12 +259,12 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)))
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)))
+        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
         .await?;
     assert!(
         b.client()
@@ -282,6 +283,15 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
     b.client()
         .folders()
         .share_with(&bf.configuration.id, &aid)
+        .await?;
+    crate::private_redial::resume_pair(&b, &a).await?;
+    a.client()
+        .folders()
+        .set_paused(&af.configuration.id, false)
+        .await?;
+    b.client()
+        .folders()
+        .set_paused(&bf.configuration.id, false)
         .await?;
     // Establish actual authentication and data readiness at ordinary speed.
     std::fs::write(

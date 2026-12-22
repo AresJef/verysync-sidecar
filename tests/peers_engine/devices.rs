@@ -488,11 +488,8 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
         (a.client(), &af, &b_id, b_addr),
         (b.client(), &bf, &a_id, a_addr),
     ] {
-        let create = CreateDeviceOptions::new(peer.clone()).settings(
-            DevicePatch::default()
-                .addresses(vec![address])
-                .paused(false),
-        );
+        let create = CreateDeviceOptions::new(peer.clone())
+            .settings(DevicePatch::default().addresses(vec![address]).paused(true));
         if matches!(case, RemovalCase::Receipt) {
             let admitted = client
                 .devices()
@@ -526,8 +523,10 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
             Some(json!({"devices":associations})),
         )
         .await?;
-        client.folders().set_paused(&folder.id, false).await?;
     }
+    crate::private_redial::resume_pair(&b, &a).await?;
+    a.client().folders().set_paused(&af.id, false).await?;
+    b.client().folders().set_paused(&bf.id, false).await?;
     println!("synthetic device effect stage: scan and establish both initial connections");
     a.client().folders().request_scan(&af.id).await?;
     connected(a.client(), &b_id, true).await?;

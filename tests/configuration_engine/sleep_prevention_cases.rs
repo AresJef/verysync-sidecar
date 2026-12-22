@@ -353,6 +353,7 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
             .create(
                 &CreateDeviceOptions::new(id.clone()).settings(
                     DevicePatch::default()
+                        .paused(true)
                         .addresses(addresses)
                         .compression(DeviceCompression::Never)
                         .allowed_transports(vec![DeviceTransport::Tcp])
@@ -405,6 +406,7 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
         .folders()
         .share_with(&bf.configuration.id, &aid)
         .await?;
+    crate::private_redial::resume_pair(&b, &a).await?;
     a.client()
         .folders()
         .set_paused(&af.configuration.id, false)

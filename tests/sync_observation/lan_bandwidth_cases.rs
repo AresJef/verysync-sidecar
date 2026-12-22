@@ -73,6 +73,7 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
+                        .paused(true)
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp])
                         .compression(DeviceCompression::Never),
@@ -80,8 +81,8 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
             )
             .await?;
         client.folders().share_with(folder, peer).await?;
-        client.folders().set_paused(folder, false).await?;
     }
+    crate::resume_shared_folders(&a, &af.configuration.id, &b, &bf.configuration.id).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if b.client()

@@ -378,7 +378,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
                         DevicePatch::default()
                             .addresses(vec![address.to_owned()])
                             .allowed_transports(vec![DeviceTransport::Tcp])
-                            .paused(false)
+                            .paused(true)
                     )
                 )
                 .await?
@@ -459,6 +459,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
     assert_eq!(b.client().raw_request(&setup).await?.status(), 200);
     associate(a.client(), &af.configuration.id, &bid, &ba).await?;
     associate(b.client(), &bf.configuration.id, &aid, &aa).await?;
+    crate::private_redial::resume_pair(&b, &a).await?;
     a.client()
         .folders()
         .set_paused(&af.configuration.id, false)

@@ -15,6 +15,8 @@ mod engine_fixture;
 mod managed_fixture;
 #[path = "common/preferences.rs"]
 pub mod preferences;
+#[path = "common/private_redial.rs"]
+pub mod private_redial;
 
 #[path = "engine_control/auxiliary_maintenance_effects.rs"]
 mod auxiliary_maintenance_effects;

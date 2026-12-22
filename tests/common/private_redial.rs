@@ -1,5 +1,6 @@
 //! Explicit scheduling for owned reconnect fixtures, never a library default.
 use verysync_sidecar::{network::NetworkPatch, Client};
+/// Set and verify the isolated fixture's explicit redial interval.
 pub async fn configure(client: &Client) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let previous = client
         .network()
@@ -25,5 +26,19 @@ pub async fn configure(client: &Client) -> Result<(), Box<dyn std::error::Error 
         5
     );
     println!("owned reconnect fixture redial seconds: previous={previous} explicit=5");
+    Ok(())
+}
+
+/// Resume both registered peers after association. Pass the listener first
+/// so it can accept the first dial when only one address is concrete.
+pub async fn resume_pair(
+    a: &verysync_sidecar::ManagedInstance,
+    b: &verysync_sidecar::ManagedInstance,
+) -> crate::managed_fixture::TestResult {
+    for (local, remote) in [(a, b), (b, a)] {
+        let peer = &remote.client().instance().device_id;
+        let update = local.client().devices().set_paused(peer, false).await?;
+        assert!(update.requested_fields_match);
+    }
     Ok(())
 }

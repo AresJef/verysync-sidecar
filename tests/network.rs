@@ -13,6 +13,7 @@ mod network_limit_effects;
 pub mod preferences;
 #[path = "common/private_redial.rs"]
 mod private_redial;
+use private_redial::resume_pair;
 #[path = "common/resource_fixture.rs"]
 mod resource_fixture;
 #[path = "common/sync_diagnostics.rs"]
@@ -83,15 +84,6 @@ async fn pair_node(
 async fn configure_pair(a: &ManagedInstance, b: &ManagedInstance) -> TestResult {
     private_redial::configure(a.client()).await?;
     private_redial::configure(b.client()).await
-}
-
-async fn resume_pair(a: &ManagedInstance, b: &ManagedInstance) -> TestResult {
-    for (local, remote) in [(a, b), (b, a)] {
-        let peer = &remote.client().instance().device_id;
-        let update = local.client().devices().set_paused(peer, false).await?;
-        assert!(update.requested_fields_match);
-    }
-    Ok(())
 }
 
 async fn pair_stage<T>(

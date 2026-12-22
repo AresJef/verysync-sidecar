@@ -137,6 +137,7 @@ async fn transfer_with_filter(exclude_first: bool) -> TestResult {
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
+                        .paused(true)
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp]),
                 ),
@@ -208,6 +209,7 @@ async fn transfer_with_filter(exclude_first: bool) -> TestResult {
         .folders()
         .share_with(&recv_folder, &sender_id)
         .await?;
+    crate::private_redial::resume_pair(&receiver, &sender).await?;
     sender
         .client()
         .folders()

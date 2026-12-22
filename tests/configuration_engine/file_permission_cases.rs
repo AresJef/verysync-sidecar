@@ -25,6 +25,7 @@ async fn native_receiver_permission_selection_controls_actual_file_modes() -> Te
         (receiver.client(), &sender_id, "dynamic".into()),
     ] {
         let settings = DevicePatch::default()
+            .paused(true)
             .addresses(vec![endpoint])
             .allowed_transports(vec![DeviceTransport::Tcp]);
         client
@@ -114,6 +115,9 @@ async fn native_receiver_permission_selection_controls_actual_file_modes() -> Te
             .folders()
             .share_with(&dst, &sender_id)
             .await?;
+        if observed.is_empty() {
+            crate::private_redial::resume_pair(&receiver, &sender).await?;
+        }
         sender.client().folders().set_paused(&src, false).await?;
         receiver.client().folders().set_paused(&dst, false).await?;
         tokio::time::timeout(Duration::from_secs(25), async {

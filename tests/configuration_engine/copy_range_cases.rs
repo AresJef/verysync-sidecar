@@ -80,6 +80,7 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         (receiver.client(), &sender_id, "dynamic".into()),
     ] {
         let settings = DevicePatch::default()
+            .paused(true)
             .addresses(vec![endpoint])
             .allowed_transports(vec![DeviceTransport::Tcp]);
         client
@@ -162,6 +163,9 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
             .folders()
             .share_with(&destination_folder, &sender_id)
             .await?;
+        if receipts.is_empty() {
+            crate::private_redial::resume_pair(&receiver, &sender).await?;
+        }
         sender
             .client()
             .folders()

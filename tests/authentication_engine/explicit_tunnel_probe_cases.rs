@@ -140,7 +140,7 @@ async fn native_tunnel_probe_uses_explicit_nondefault_auxiliary_ports() -> TestR
     ] {
         let patch = DevicePatch::default()
             .addresses(addresses)
-            .paused(false)
+            .paused(true)
             .allow_tunnel(false)
             .remote_gui_port(gui_address.port())?;
         assert!(
@@ -151,6 +151,7 @@ async fn native_tunnel_probe_uses_explicit_nondefault_auxiliary_ports() -> TestR
                 .requested_fields_match
         );
     }
+    crate::private_redial::resume_pair(&b, &a).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let (left, right) = tokio::join!(

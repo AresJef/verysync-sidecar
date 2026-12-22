@@ -151,6 +151,7 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
                 .create(
                     &CreateDeviceOptions::new(peer.clone()).settings(
                         DevicePatch::default()
+                            .paused(true)
                             .name("full-index controlled peer")
                             .addresses(addresses)
                             .compression(DeviceCompression::Never)
@@ -179,12 +180,12 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
         let af = a
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)))
+            .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
             .await?;
         let bf = b
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)))
+            .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
             .await?;
         for (client, folder) in [
             (a.client(), &af.configuration.id),
@@ -214,6 +215,18 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
         b.client()
             .folders()
             .share_with(&bf.configuration.id, &aid)
+            .await?;
+        for (client, peer) in [(b.client(), &aid), (a.client(), &bid)] {
+            let update = client.devices().set_paused(peer, false).await?;
+            assert!(update.requested_fields_match);
+        }
+        a.client()
+            .folders()
+            .set_paused(&af.configuration.id, false)
+            .await?;
+        b.client()
+            .folders()
+            .set_paused(&bf.configuration.id, false)
             .await?;
         let samples: Vec<_> = (0..4)
             .map(|i| {

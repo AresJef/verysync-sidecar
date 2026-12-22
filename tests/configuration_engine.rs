@@ -27,6 +27,8 @@ mod managed_fixture;
 mod ownership_cases;
 #[path = "common/preferences.rs"]
 pub mod preferences;
+#[path = "common/private_redial.rs"]
+pub mod private_redial;
 #[path = "configuration_engine/process_priority.rs"]
 mod process_priority;
 #[path = "common/net.rs"]
@@ -1343,6 +1345,7 @@ async fn native_socks5_proxy_authentication_transfer_and_explicit_disable_preser
             .create(
                 &CreateDeviceOptions::new(id.clone()).settings(
                     DevicePatch::default()
+                        .paused(true)
                         .addresses(addresses)
                         .allowed_transports(vec![DeviceTransport::Tcp])
                         .advanced_configuration(
@@ -1352,8 +1355,16 @@ async fn native_socks5_proxy_authentication_transfer_and_explicit_disable_preser
             )
             .await?;
         client.folders().share_with(folder, id).await?;
-        client.folders().set_paused(folder, false).await?;
     }
+    private_redial::resume_pair(&b, &a).await?;
+    a.client()
+        .folders()
+        .set_paused(&af.configuration.id, false)
+        .await?;
+    b.client()
+        .folders()
+        .set_paused(&bf.configuration.id, false)
+        .await?;
     let wrong = SystemPreferencesPatch::default()
         .proxy_enabled(true)
         .proxy_address(peer.authority("wrong-private-password"));

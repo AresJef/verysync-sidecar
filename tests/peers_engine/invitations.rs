@@ -477,16 +477,14 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
             client
                 .devices()
                 .create(
-                    &CreateDeviceOptions::new(peer.clone()).settings(
-                        DevicePatch::default()
-                            .addresses(vec![address])
-                            .paused(false)
-                    )
+                    &CreateDeviceOptions::new(peer.clone())
+                        .settings(DevicePatch::default().addresses(vec![address]).paused(true))
                 )
                 .await?
                 .requested_fields_match
         );
     }
+    crate::private_redial::resume_pair(&b, &a).await?;
     let path1 = root.join("first offered source");
     let path2 = root.join("second offered source");
     let received = root.join("accepted read only");

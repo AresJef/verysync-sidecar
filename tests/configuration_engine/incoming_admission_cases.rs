@@ -188,16 +188,16 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)))
+        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
         .await?;
-    let mut receivers = Vec::new();
+    let mut pending = Vec::new();
     for index in 0..3 {
         println!("native incoming admission setup stage: start-receiver-{index}");
         let core = ManagedInstance::start(options(&root.join(format!("b-{index}")))?).await?;
         prepare(&core).await?;
         let id = core.client().instance().device_id.clone();
         assert_ne!(id, aid);
-        assert!(!receivers.iter().any(|r: &Receiver| r.id == id));
+        assert!(pending.iter().all(|(_, _, _, peer)| peer != &id));
         let address = super::configuration_policy_listener(&core).await?;
         for (client, peer, addresses) in [
             (a.client(), &id, vec![format!("tcp://{address}")]),
@@ -208,6 +208,7 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                 .create(
                     &CreateDeviceOptions::new(peer.clone()).settings(
                         DevicePatch::default()
+                            .paused(true)
                             .name("controlled cap peer")
                             .addresses(addresses)
                             .compression(DeviceCompression::Never)
@@ -248,6 +249,11 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
             .share_with(&af.configuration.id, &id)
             .await?;
         core.client().folders().share_with(&folder, &aid).await?;
+        pending.push((core, folder, path, id));
+    }
+    let mut receivers = Vec::new();
+    for (core, folder, path, id) in pending {
+        crate::private_redial::resume_pair(&core, &a).await?;
         let before = core.client().admin().configuration().await?;
         let credentials = credentials(&core)?;
         receivers.push(Receiver {
@@ -259,6 +265,10 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
             before,
         });
     }
+    a.client()
+        .folders()
+        .set_paused(&af.configuration.id, false)
+        .await?;
     let before = a.client().admin().configuration().await?;
     let mut payloads = Vec::new();
     let mut source_pids = Vec::new();

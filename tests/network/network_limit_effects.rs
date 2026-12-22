@@ -88,7 +88,7 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
             (c.client(), bid.clone(), vec![target]),
         ]
     };
-    for (client, id, addresses) in topology {
+    for (client, id, addresses) in &topology {
         crate::preferences::assert_completed(
             &client
                 .admin()
@@ -103,11 +103,11 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
         let device = client
             .devices()
             .create(
-                &CreateDeviceOptions::new(id).settings(
+                &CreateDeviceOptions::new(id.clone()).settings(
                     DevicePatch::default()
-                        .addresses(addresses)
+                        .addresses(addresses.clone())
                         .allowed_transports(vec![DeviceTransport::Tcp])
-                        .paused(false)
+                        .paused(true)
                         .advanced_configuration(
                             DeviceAdvancedPatch::default().num_connections(1),
                         )?,
@@ -121,7 +121,11 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
                 .num_connections,
             Some(1)
         );
-        if outgoing && client.instance().device_id == bid && device.configuration.device_id == aid {
+    }
+    for (client, id, _) in topology {
+        let update = client.devices().set_paused(&id, false).await?;
+        assert!(update.requested_fields_match);
+        if outgoing && client.instance().device_id == bid && id == aid {
             connection(b.client(), &aid, true).await?;
         }
     }
