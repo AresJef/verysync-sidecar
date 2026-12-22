@@ -376,7 +376,6 @@ async fn invalid_or_http_error_bodies_never_become_license_text() -> mock_server
     Ok(())
 }
 
-// Mirror the native callback here because managed_instance is excluded from the package.
 fn stage_diagnostic(
     state: &std::path::Path,
     omit_log: bool,
@@ -385,21 +384,86 @@ fn stage_diagnostic(
     route: Option<&'static str>,
     error: &Error,
 ) -> String {
-    let length = match error {
-        Error::LicenseRequired { response, .. }
-        | Error::Http { response }
-        | Error::Api { response, .. }
-        | Error::InvalidResponse { response, .. }
-        | Error::AccessDenied { response } => Some(response.body_bytes().len()),
-        _ => None,
-    };
     let context = step_err::describe(stage, role, route, error);
-    let mut output = format!("{context} body_len={length:?}");
-    if let Error::LicenseRequired { code, response } = error {
-        let summary = license_diagnostic::summary(state, omit_log, response.body_bytes(), *code)
-            .unwrap_or_else(|e| format!("private diagnostic unavailable kind={:?}", e.kind()));
-        output.push(' ');
-        output.push_str(&summary);
+    license_diagnostic::stage_detail(state, omit_log, &context, error)
+}
+
+#[test]
+fn process_exit_categories_use_only_fixed_labels() {
+    for (bytes, category) in [
+        (&b""[..], "empty"),
+        (b" \r\n\t", "empty"),
+        (b"WSAEADDRINUSE", "address_in_use"),
+        (b"VerySync.LOCK", "database_lock"),
+        (b"LevelDB corruption", "database_recovery"),
+        (b"\xffAccess is denied\xfe", "permission_denied"),
+        (b"ENOSPC", "resource_exhausted"),
+        (b"XML syntax", "config_error"),
+        (b"SIGSEGV", "panic_or_fatal"),
+        (
+            b"fatal error: bind: address already in use",
+            "address_in_use+panic_or_fatal",
+        ),
+        (b"FATAL: EADDRINUSE", "address_in_use+panic_or_fatal"),
+        (b"\xff\xfe", "unknown"),
+    ] {
+        assert_eq!(
+            license_diagnostic::process_exit_summary(false, None, Some(bytes)),
+            format!(
+                "process_exit_code=None process_diag_bytes={} process_diag_category={category}",
+                bytes.len()
+            )
+        );
     }
-    output
+}
+
+#[test]
+fn process_exit_classification_stops_at_64_kib() {
+    let mut bytes = vec![b'x'; 65_536 - b"EPERM".len()];
+    bytes.extend_from_slice(b"EPERM ENOSPC");
+    assert_eq!(
+        license_diagnostic::process_exit_summary(false, Some(1), Some(&bytes)),
+        "process_exit_code=Some(1) process_diag_bytes=65543 process_diag_category=permission_denied"
+    );
+    bytes.insert(0, b'x');
+    assert_eq!(
+        license_diagnostic::process_exit_summary(false, Some(1), Some(&bytes)),
+        "process_exit_code=Some(1) process_diag_bytes=65544 process_diag_category=unknown"
+    );
+}
+
+#[test]
+fn private_process_output_never_enters_the_summary() {
+    for (marker, category) in [("panic:", "panic_or_fatal"), ("unclassified", "unknown")] {
+        let payload = format!(
+            "{marker} {KEY_SENTINEL} /synthetic/private/dir/key.pem 127.0.0.1:45678 synthetic-user:synthetic-pass"
+        );
+        let bytes = Some(payload.as_bytes());
+        assert_eq!(
+            license_diagnostic::process_exit_summary(false, Some(1), bytes),
+            format!(
+                "process_exit_code=Some(1) process_diag_bytes={} process_diag_category={category}",
+                payload.len()
+            )
+        );
+        assert_eq!(
+            license_diagnostic::process_exit_summary(true, Some(1), bytes),
+            "process_exit_code=Some(1) process_diag=omitted"
+        );
+    }
+}
+
+#[test]
+fn managed_exit_stage_distinguishes_missing_and_omitted_diagnostics() {
+    let failure = Error::ManagedProcessExited {
+        operation: "reach authenticated managed readiness",
+        code: Some(1),
+        diagnostic: None,
+    };
+    for (omit_log, expected) in [(false, "none"), (true, "omitted")] {
+        assert_eq!(
+            stage_diagnostic(&root(), omit_log, "managed_start", "core", None, &failure),
+            format!("stage=managed_start role=core route=unknown error=ManagedProcessExited operation=reach authenticated managed readiness body_len=None process_exit_code=Some(1) process_diag={expected}")
+        );
+    }
 }

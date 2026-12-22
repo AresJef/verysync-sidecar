@@ -5,6 +5,8 @@ use std::{
     path::Path,
 };
 
+use verysync_sidecar::Error;
+
 fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -92,4 +94,153 @@ pub fn summary(state: &Path, persistent: bool, body: &[u8], code: i64) -> io::Re
         "envelope_error={error} core_log_bytes={} tail={tail}",
         bytes.len()
     ))
+}
+
+pub fn stage_detail(state: &Path, omit_log: bool, context: &str, error: &Error) -> String {
+    let length = match error {
+        Error::LicenseRequired { response, .. }
+        | Error::Http { response }
+        | Error::Api { response, .. }
+        | Error::InvalidResponse { response, .. }
+        | Error::AccessDenied { response } => Some(response.body_bytes().len()),
+        _ => None,
+    };
+    let mut output = format!("{context} body_len={length:?}");
+    if let Error::LicenseRequired { code, response } = error {
+        let summary = summary(state, omit_log, response.body_bytes(), *code)
+            .unwrap_or_else(|e| format!("private diagnostic unavailable kind={:?}", e.kind()));
+        output.push(' ');
+        output.push_str(&summary);
+    } else if let Error::ManagedProcessExited {
+        code, diagnostic, ..
+    } = error
+    {
+        output.push(' ');
+        output.push_str(&process_exit_summary(
+            omit_log,
+            *code,
+            diagnostic.as_ref().map(|d| d.body_bytes()),
+        ));
+    }
+    output
+}
+
+pub fn process_exit_summary(
+    omit_log: bool,
+    code: Option<i32>,
+    diagnostic_bytes: Option<&[u8]>,
+) -> String {
+    if omit_log {
+        return format!("process_exit_code={code:?} process_diag=omitted");
+    }
+    let Some(bytes) = diagnostic_bytes else {
+        return format!("process_exit_code={code:?} process_diag=none");
+    };
+    format!(
+        "process_exit_code={code:?} process_diag_bytes={} process_diag_category={}",
+        bytes.len(),
+        process_categories(bytes)
+    )
+}
+
+fn process_categories(bytes: &[u8]) -> String {
+    const CATEGORIES: &[(&str, &[&str])] = &[
+        (
+            "address_in_use",
+            &[
+                "address already in use",
+                "eaddrinuse",
+                "only one usage of each socket address",
+            ],
+        ),
+        (
+            "database_lock",
+            &[
+                "verysync.lock",
+                "database is locked",
+                "lock file",
+                "already running",
+                "another instance",
+                "flock",
+                "fcntl",
+            ],
+        ),
+        (
+            "database_recovery",
+            &[
+                "leveldb",
+                "corrupt",
+                "missing manifest",
+                "bad checksum",
+                "index-v",
+                "recovery",
+            ],
+        ),
+        (
+            "permission_denied",
+            &[
+                "permission denied",
+                "access is denied",
+                "operation not permitted",
+                "eacces",
+                "eperm",
+            ],
+        ),
+        (
+            "resource_exhausted",
+            &[
+                "too many open files",
+                "no space left on device",
+                "cannot allocate memory",
+                "out of memory",
+                "emfile",
+                "enfile",
+                "enospc",
+                "enomem",
+            ],
+        ),
+        (
+            "config_error",
+            &[
+                "invalid config",
+                "setting.dat",
+                "xml syntax",
+                "decode config",
+                "parse config",
+                "unmarshal",
+            ],
+        ),
+        (
+            "panic_or_fatal",
+            &[
+                "panic:",
+                "fatal:",
+                "fatal error:",
+                "runtime error:",
+                "sigsegv",
+                "segmentation fault",
+            ],
+        ),
+    ];
+
+    // Match bytes directly so invalid UTF-8 and split code points cannot hide other markers.
+    let bounded = &bytes[..bytes.len().min(65_536)];
+    if bounded.trim_ascii().is_empty() {
+        return "empty".into();
+    }
+    let mut labels = Vec::new();
+    for &(label, markers) in CATEGORIES {
+        if markers.iter().any(|marker| {
+            bounded
+                .windows(marker.len())
+                .any(|window| window.eq_ignore_ascii_case(marker.as_bytes()))
+        }) {
+            labels.push(label);
+        }
+    }
+    if labels.is_empty() {
+        "unknown".into()
+    } else {
+        labels.join("+")
+    }
 }

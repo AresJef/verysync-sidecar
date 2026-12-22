@@ -61,23 +61,8 @@ fn stage_diagnostic(
     route: Option<&'static str>,
     error: &Error,
 ) -> String {
-    let length = match error {
-        Error::LicenseRequired { response, .. }
-        | Error::Http { response }
-        | Error::Api { response, .. }
-        | Error::InvalidResponse { response, .. }
-        | Error::AccessDenied { response } => Some(response.body_bytes().len()),
-        _ => None,
-    };
     let context = step_err::describe(stage, role, route, error);
-    let mut output = format!("{context} body_len={length:?}");
-    if let Error::LicenseRequired { code, response } = error {
-        let summary = license_diagnostic::summary(state, omit_log, response.body_bytes(), *code)
-            .unwrap_or_else(|e| format!("private diagnostic unavailable kind={:?}", e.kind()));
-        output.push(' ');
-        output.push_str(&summary);
-    }
-    output
+    license_diagnostic::stage_detail(state, omit_log, &context, error)
 }
 
 async fn start_checked_stage(
@@ -88,12 +73,14 @@ async fn start_checked_stage(
     let kind = settings.management_endpoint().kind();
     let persistent =
         settings.lifetime_policy() == verysync_sidecar::managed::ManagedLifetime::Persistent;
+    let started = std::time::Instant::now();
     ManagedInstance::start(settings).await.map_err(|failure| {
+        let elapsed_ms = started.elapsed().as_millis();
         let error = failure.cause();
         // The canary is independently owned. Never inspect its log during cancellation.
         let omit_log = persistent || stage == "canary_start";
         eprintln!(
-            "{} endpoint_kind={kind:?} dispatch={:?}",
+            "{} endpoint_kind={kind:?} dispatch={:?} elapsed_ms={elapsed_ms}",
             stage_diagnostic(&state, omit_log, stage, "core", None, error),
             failure.dispatch()
         );
