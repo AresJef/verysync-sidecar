@@ -32,12 +32,9 @@ async fn sample(
         .as_ref()
         .ok()
         .map(|(bytes, epoch)| (*bytes, epoch.as_deref()));
-    let valid = |epoch: &str| !epoch.is_empty() && !epoch.starts_with("0001-");
     let same_epoch = match (baseline, current) {
         (None, Some(_)) => true,
-        (Some((_, Some(first))), Some((_, Some(last)))) => {
-            valid(first) && valid(last) && first == last
-        }
+        (Some((_, first)), Some((_, last))) => same_valid_epoch(first, last),
         _ => false,
     };
     if !same_epoch {
@@ -113,7 +110,7 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
         ),
         (a.client(), &af.configuration.id, &b_id, b_address),
     ] {
-        client
+        let created = client
             .devices()
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
@@ -124,6 +121,7 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
                 ),
             )
             .await?;
+        assert!(created.requested_fields_match && !created.configuration.paused);
         client.folders().share_with(folder, peer).await?;
         assert!(
             client

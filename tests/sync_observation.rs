@@ -1491,6 +1491,11 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
     Ok(())
 }
 
+fn same_valid_epoch(first: Option<&str>, last: Option<&str>) -> bool {
+    let valid = |epoch: &str| !epoch.is_empty() && !epoch.starts_with("0001-");
+    first.is_some_and(valid) && last.is_some_and(valid) && first == last
+}
+
 async fn incoming_observation(
     client: &verysync_sidecar::Client,
     peer: &verysync_sidecar::DeviceId,
@@ -1626,7 +1631,7 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
         ),
         (a.client(), &af.configuration.id, &b_id, b_address),
     ] {
-        client
+        let created = client
             .devices()
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
@@ -1637,6 +1642,7 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
                 ),
             )
             .await?;
+        assert!(created.requested_fields_match && !created.configuration.paused);
         client.folders().share_with(folder, peer).await?;
         assert!(
             client
@@ -1794,8 +1800,10 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
             "bandwidth counter epoch diagnostic: {}",
             json!({"case":case,"before":before,"after":after,"epoch_before":first_epoch,"epoch_after":second_epoch})
         );
-        if first_epoch.is_some() && second_epoch.is_some() && first_epoch != second_epoch {
-            return Err("connection epoch changed during complete measurement".into());
+        if !same_valid_epoch(first_epoch.as_deref(), second_epoch.as_deref()) {
+            return Err(
+                "connection epoch missing, invalid or changed during complete measurement".into(),
+            );
         }
         let delta = after
             .checked_sub(before)

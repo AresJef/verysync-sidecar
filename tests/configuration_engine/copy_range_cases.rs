@@ -95,7 +95,7 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
     assert_ne!(sender_id, receiver_id);
     let address = configuration_policy_listener(&receiver).await?;
     // Prepare both empty shares before the only peer with a concrete address can dial.
-    receiver
+    let created = receiver
         .client()
         .devices()
         .create(
@@ -106,6 +106,7 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
             ),
         )
         .await?;
+    assert!(created.requested_fields_match && !created.configuration.paused);
     let mut pending = Vec::new();
     for (name, method, seed) in [
         ("standard", CopyRangeMethod::Standard, 5_814_137),
@@ -166,7 +167,7 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         pending.push((name, seed, from, left, destination, destination_folder));
     }
 
-    sender
+    let created = sender
         .client()
         .devices()
         .create(
@@ -177,6 +178,7 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
             ),
         )
         .await?;
+    assert!(created.requested_fields_match && !created.configuration.paused);
     let mut prepared = Vec::new();
     for (name, seed, from, left, destination, destination_folder) in pending {
         let source = from.join(PAYLOAD);
