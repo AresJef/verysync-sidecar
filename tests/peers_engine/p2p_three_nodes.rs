@@ -72,6 +72,12 @@ async fn associate(
     Ok(())
 }
 
+async fn resume_peer(client: &Client, peer: &DeviceId) -> TestResult {
+    let update = client.devices().set_paused(peer, false).await?;
+    assert!(update.requested_fields_match);
+    Ok(())
+}
+
 async fn connected(client: &Client, peer: &DeviceId) -> TestResult<PeerConnection> {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -117,7 +123,7 @@ async fn received(
 ) -> TestResult {
     let mut matched_files = 0;
     let mut last_status = None;
-    tokio::time::timeout(Duration::from_secs(40), async {
+    let result = tokio::time::timeout(Duration::from_secs(40), async {
         loop {
             matched_files = 0;
             let bytes_match = samples.iter().all(|(name, bytes)| {
@@ -138,10 +144,36 @@ async fn received(
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .inspect_err(|_| eprintln!("three-node receive deadline: {}",json!({"stage":stage,
-        "matching_prefix_files":matched_files,"expected_files":samples.len(),"last_need_and_local_files":last_status,
-        "original_timeout_seconds":40})))??;
+    .await;
+    if result.is_err() {
+        let connections = client.network().connections().await;
+        let peers = connections.as_ref().ok().map(|snapshot| {
+            snapshot
+                .connections
+                .values()
+                .map(|peer| {
+                    json!({
+                        "connected": peer.connected, "paused": peer.paused,
+                        "in_bytes": peer.in_bytes_total, "out_bytes": peer.out_bytes_total
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        let status = client.folders().status(folder).await;
+        let status = status.as_ref().ok();
+        eprintln!(
+            "three-node receive deadline: {}",
+            json!({
+                "stage": stage, "matching_prefix_files": matched_files,
+                "expected_files": samples.len(), "last_need_and_local_files": last_status,
+                "original_timeout_seconds": 40, "peers": peers,
+                "need_bytes": status.and_then(|s| s.need_bytes),
+                "local_files": status.and_then(|s| s.local_files),
+                "pull_errors": status.and_then(|s| s.pull_errors)
+            })
+        );
+    }
+    result??;
     Ok(())
 }
 
@@ -156,8 +188,11 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
     };
     let root = tempfile::Builder::new().prefix("vbd-").tempdir()?;
     let mut a = ManagedInstance::start(options(&root.path().join("a"))?).await?;
+    crate::private_redial::configure(a.client()).await?;
     let mut b = ManagedInstance::start(options(&root.path().join("b"))?).await?;
+    crate::private_redial::configure(b.client()).await?;
     let mut c = ManagedInstance::start(options(&root.path().join("c"))?).await?;
+    crate::private_redial::configure(c.client()).await?;
     let since = SystemTime::now();
     let a_id = a.client().instance().device_id.clone();
     let b_id = b.client().instance().device_id.clone();
@@ -231,7 +266,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
         &af,
         &b_id,
         &private_tcp(b.client()).await?,
-        false,
+        true,
     )
     .await?;
     associate(
@@ -239,11 +274,19 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
         &af,
         &c_id,
         &private_tcp(c.client()).await?,
-        false,
+        true,
     )
     .await?;
-    associate(b.client(), &bf, &a_id, &a_address, false).await?;
-    associate(c.client(), &cf, &a_id, &a_address, false).await?;
+    associate(b.client(), &bf, &a_id, &a_address, true).await?;
+    associate(c.client(), &cf, &a_id, &a_address, true).await?;
+    for (client, peer) in [
+        (a.client(), &b_id),
+        (a.client(), &c_id),
+        (b.client(), &a_id),
+        (c.client(), &a_id),
+    ] {
+        resume_peer(client, peer).await?;
+    }
     a.client().folders().set_paused(&af, false).await?;
     b.client().folders().set_paused(&bf, false).await?;
     a.client().folders().request_scan(&af).await?;
@@ -478,8 +521,10 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     let phase = three_node_diagnostic::Phase::new(root.clone());
     phase.set("start-source");
     let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
+    crate::private_redial::configure(a.client()).await?;
     phase.set("start-first-readonly");
     let mut b = ManagedInstance::start(options(&root.join("b"))?).await?;
+    crate::private_redial::configure(b.client()).await?;
     let a_id = a.client().instance().device_id.clone();
     let b_id = b.client().instance().device_id.clone();
     assert_ne!(a_id, b_id);
@@ -543,8 +588,10 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     assert!(bf.submitted_key_matches && bf.read_only_key_matches && bf.read_write_key_matches);
     assert_eq!(bf.configuration.extra["type"], "receiveonly");
     assert!(bf.configuration.extra["readWriteSecret"] == "");
-    associate(a.client(), &af.configuration.id, &b_id, &b_address, false).await?;
-    associate(b.client(), &bf.configuration.id, &a_id, &a_address, false).await?;
+    associate(a.client(), &af.configuration.id, &b_id, &b_address, true).await?;
+    associate(b.client(), &bf.configuration.id, &a_id, &a_address, true).await?;
+    resume_peer(a.client(), &b_id).await?;
+    resume_peer(b.client(), &a_id).await?;
     phase.set("source-to-first-readonly-connection");
     let a_before = out(&connected(a.client(), &b_id).await?)?;
     phase.set("first-readonly-to-source-connection");
@@ -588,6 +635,7 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     // C has no state, files, identity or peer relationship while A is alive.
     phase.set("start-blank-readonly-after-source-exit");
     let mut c = ManagedInstance::start(options(&root.join("c"))?).await?;
+    crate::private_redial::configure(c.client()).await?;
     let c_id = c.client().instance().device_id.clone();
     assert!(c_id != a_id && c_id != b_id);
     phase.set("blank-readonly-listener");
@@ -620,9 +668,11 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
         &cf.configuration.id,
         &b_id,
         &rejected_address,
-        false,
+        true,
     )
     .await?;
+    // Keep B paused so only C can dial the owned rejector.
+    resume_peer(c.client(), &b_id).await?;
     // The engine can normalize the requested one-second interval.
     let report = c
         .client()
@@ -682,7 +732,7 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
         .devices()
         .update(&b_id, &DevicePatch::default().addresses(vec![b_address]))
         .await?;
-    b.client().devices().set_paused(&c_id, false).await?;
+    resume_peer(b.client(), &c_id).await?;
     phase.set("retained-to-blank-readonly-connection");
     let b_before = out(&connected(b.client(), &c_id).await?)?;
     phase.set("blank-to-retained-readonly-connection");

@@ -11,8 +11,12 @@ mod managed_fixture;
 mod network_limit_effects;
 #[path = "common/preferences.rs"]
 pub mod preferences;
+#[path = "common/private_redial.rs"]
+mod private_redial;
 #[path = "common/resource_fixture.rs"]
 mod resource_fixture;
+#[path = "common/sync_diagnostics.rs"]
+mod sync_diagnostics;
 #[path = "common/net.rs"]
 pub mod test_net;
 #[path = "network/tracker_observation_cases.rs"]
@@ -76,6 +80,32 @@ async fn pair_node(
     ))
 }
 
+async fn configure_pair(a: &ManagedInstance, b: &ManagedInstance) -> TestResult {
+    private_redial::configure(a.client()).await?;
+    private_redial::configure(b.client()).await
+}
+
+async fn resume_pair(a: &ManagedInstance, b: &ManagedInstance) -> TestResult {
+    for (local, remote) in [(a, b), (b, a)] {
+        let peer = &remote.client().instance().device_id;
+        let update = local.client().devices().set_paused(peer, false).await?;
+        assert!(update.requested_fields_match);
+    }
+    Ok(())
+}
+
+async fn pair_stage<T>(
+    stage: &'static str,
+    cores: &[(&ManagedInstance, &verysync_sidecar::FolderId, &DeviceId)],
+    observation: impl std::future::Future<Output = TestResult<T>>,
+) -> TestResult<T> {
+    let result = observation.await;
+    if result.is_err() {
+        sync_diagnostics::report(stage, cores).await;
+    }
+    result
+}
+
 async fn wait_for_pair_file(path: &std::path::Path, expected: &[u8]) -> TestResult<()> {
     tokio::time::timeout(Duration::from_secs(45), async {
         loop {
@@ -100,6 +130,7 @@ async fn acceptance_pair_observes_real_files_and_disconnect_recovery() -> TestRe
     let a_id = a.client().instance().device_id.clone();
     let b_id = b.client().instance().device_id.clone();
     let result = async {
+        configure_pair(&a, &b).await?;
         let (a_plan, source) = pair_node(&a, &root.join("a-receipt.json")).await?;
         let (b_plan, target) = pair_node(&b, &root.join("b-receipt.json")).await?;
         let target_file = target.join("synthetic.bin");
@@ -112,20 +143,26 @@ async fn acceptance_pair_observes_real_files_and_disconnect_recovery() -> TestRe
             assert!(client.devices().create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default().addresses(vec![address])
-                        .allowed_transports(vec![DeviceTransport::Tcp]).paused(false),
+                        .allowed_transports(vec![DeviceTransport::Tcp]).paused(true),
                 ),
             ).await?.requested_fields_match);
         }
         let keys = a.client().folders().generate_share().await?;
         let rw = a.client().folders().validate_share_key(&keys.read_write_key).await?;
         let ro = b.client().folders().validate_share_key(&keys.read_only_key).await?;
-        let af = a.client().folders().join(&JoinFolderOptions::new(rw, TargetPath::local(source))).await?;
-        let bf = b.client().folders().join(&JoinFolderOptions::new(ro, TargetPath::local(target))).await?;
+        let af = a.client().folders().join(&JoinFolderOptions::new(rw, TargetPath::local(source)).paused(true)).await?;
+        let bf = b.client().folders().join(&JoinFolderOptions::new(ro, TargetPath::local(target)).paused(true)).await?;
         a.client().folders().share_with(&af.configuration.id, &b_id).await?;
         b.client().folders().share_with(&bf.configuration.id, &a_id).await?;
-        connection(a.client(), &b_id, true).await?;
-        connection(b.client(), &a_id, true).await?;
-        wait_for_pair_file(&target_file, &original).await?;
+        let cores = [(&a, &af.configuration.id, &b_id), (&b, &bf.configuration.id, &a_id)];
+        resume_pair(&a, &b).await?;
+        for (node, folder, _) in cores {
+            node.client().folders().set_paused(folder, false).await?;
+        }
+        a.client().folders().request_scan(&af.configuration.id).await?;
+        pair_stage("initial-connect-a", &cores, connection(a.client(), &b_id, true)).await?;
+        pair_stage("initial-connect-b", &cores, connection(b.client(), &a_id, true)).await?;
+        pair_stage("initial-pair-file", &cores, wait_for_pair_file(&target_file, &original)).await?;
 
         let plan_path = root.join("observe.json");
         let mut plan = json!({"sender":a_plan,"receiver":b_plan,"transport":"tcp",
@@ -156,19 +193,18 @@ async fn acceptance_pair_observes_real_files_and_disconnect_recovery() -> TestRe
         write_plan(&plan)?;
         a.client().devices().set_paused(&b_id, true).await?;
         b.client().devices().set_paused(&a_id, true).await?;
-        connection(a.client(), &b_id, false).await?;
-        connection(b.client(), &a_id, false).await?;
+        pair_stage("disconnect-a", &cores, connection(a.client(), &b_id, false)).await?;
+        pair_stage("disconnect-b", &cores, connection(b.client(), &a_id, false)).await?;
         assert!(acceptance_pair::run(&plan_path).await.is_err());
 
         let next: Vec<_> = original.iter().map(|v| v ^ 0x5a).collect();
         std::fs::write(&source_file, &next)?;
         a.client().folders().request_scan(&af.configuration.id).await?;
         assert_eq!(std::fs::read(&target_file)?, original);
-        a.client().devices().set_paused(&b_id, false).await?;
-        b.client().devices().set_paused(&a_id, false).await?;
-        connection(a.client(), &b_id, true).await?;
-        connection(b.client(), &a_id, true).await?;
-        wait_for_pair_file(&target_file, &next).await?;
+        resume_pair(&a, &b).await?;
+        pair_stage("reconnect-a", &cores, connection(a.client(), &b_id, true)).await?;
+        pair_stage("reconnect-b", &cores, connection(b.client(), &a_id, true)).await?;
+        pair_stage("recovered-pair-file", &cores, wait_for_pair_file(&target_file, &next)).await?;
         plan["expected_sha256"] = json!(format!("{:x}", Sha256::digest(&next)));
         write_plan(&plan)?;
         let recovered = acceptance_pair::run(&plan_path).await?;
@@ -264,8 +300,7 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
                 &NetworkPatch::default()
                     .listen_addresses(vec![selected.clone()])
                     .global_discovery(false)
-                    .local_discovery(false)
-                    .reconnection_interval_seconds(5),
+                    .local_discovery(false),
             ),
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
@@ -281,6 +316,7 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
     );
     assert_eq!(listener(a.client(), Some(&selected)).await?, selected);
     let b_address = listener(b.client(), None).await?;
+    configure_pair(&a, &b).await?;
     for (client, id, address) in [
         (a.client(), &b_id, b_address.clone()),
         (b.client(), &a_id, selected.clone()),
@@ -292,7 +328,7 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
                     DevicePatch::default()
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp])
-                        .paused(false),
+                        .paused(true),
                 ),
             )
             .await?;
@@ -302,6 +338,7 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
             Some(vec![DeviceTransport::Tcp])
         );
     }
+    resume_pair(&a, &b).await?;
     let a_snapshot = connection(a.client(), &b_id, true).await?;
     let b_snapshot = connection(b.client(), &a_id, true).await?;
     for (snapshot, id) in [(&a_snapshot, &b_id), (&b_snapshot, &a_id)] {
@@ -430,13 +467,13 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
             verysync_sidecar::admin::PreferenceChange::Network(
                 &NetworkPatch::default()
                     .global_discovery(true)
-                    .local_discovery(false)
-                    .reconnection_interval_seconds(5),
+                    .local_discovery(false),
             ),
             verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
         )
         .await?;
     crate::preferences::assert_completed(&updated);
+    configure_pair(&a, &b).await?;
     // The receiver has no fixed dialing address; the sender must use discovery.
     b.client()
         .devices()
@@ -445,7 +482,7 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
                 DevicePatch::default()
                     .addresses(Vec::new())
                     .allowed_transports(vec![DeviceTransport::Tcp])
-                    .paused(false),
+                    .paused(true),
             ),
         )
         .await?;
@@ -456,10 +493,11 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
                 DevicePatch::default()
                     .addresses(vec!["dynamic".into()])
                     .allowed_transports(vec![DeviceTransport::Tcp])
-                    .paused(false),
+                    .paused(true),
             ),
         )
         .await?;
+    resume_pair(&a, &b).await?;
     eprintln!("private discovery stage: observe actual dynamically located peer");
     if let Err(error) = connection(a.client(), &b_id, true).await {
         let observed = server.close().await?;
@@ -542,8 +580,7 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
                         &NetworkPatch::default()
                             .listen_addresses(Vec::new())
                             .global_discovery(false)
-                            .local_discovery(false)
-                            .reconnection_interval_seconds(5),
+                            .local_discovery(false),
                     ),
                     verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
                 )
@@ -618,6 +655,7 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
             .is_empty());
         addresses.push(format!("udp://127.0.0.1:{port}"));
     }
+    configure_pair(&a, &b).await?;
     b.client()
         .devices()
         .create(
@@ -625,7 +663,7 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
                 DevicePatch::default()
                     .addresses(vec![addresses[0].clone()])
                     .allowed_transports(vec![DeviceTransport::Udp])
-                    .paused(false),
+                    .paused(true),
             ),
         )
         .await?;
@@ -636,10 +674,11 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
                 DevicePatch::default()
                     .addresses(vec![addresses[1].clone()])
                     .allowed_transports(vec![DeviceTransport::Udp])
-                    .paused(false),
+                    .paused(true),
             ),
         )
         .await?;
+    resume_pair(&a, &b).await?;
     let connected = connection(a.client(), &b_id, true).await?;
     let receiver = connection(b.client(), &a_id, true).await?;
     for snapshot in [&connected, &receiver] {
@@ -853,8 +892,7 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
                         &NetworkPatch::default()
                             .listen_addresses(Vec::new())
                             .global_discovery(false)
-                            .local_discovery(false)
-                            .reconnection_interval_seconds(5),
+                            .local_discovery(false),
                     ),
                     verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
                 )
@@ -888,6 +926,7 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
             .transition
             .expect("restart must reach authenticated readiness");
     }
+    configure_pair(&a, &b).await?;
     b.client()
         .devices()
         .create(
@@ -895,7 +934,7 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
                 DevicePatch::default()
                     .addresses(vec![relay_url.clone()])
                     .allowed_transports(vec![DeviceTransport::Relay])
-                    .paused(false),
+                    .paused(true),
             ),
         )
         .await?;
@@ -906,10 +945,11 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
                 DevicePatch::default()
                     .addresses(vec![relay_url])
                     .allowed_transports(vec![DeviceTransport::Relay])
-                    .paused(false),
+                    .paused(true),
             ),
         )
         .await?;
+    resume_pair(&a, &b).await?;
     let connected = connection(a.client(), &b_id, true).await?;
     let receiver = connection(b.client(), &a_id, true).await?;
     for snapshot in [&connected, &receiver] {
