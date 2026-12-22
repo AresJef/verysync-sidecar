@@ -157,9 +157,6 @@ async fn native_copy_ownership_from_parent_changes_received_group_and_preserves_
             .folders()
             .share_with(&recv_folder, &sender_id)
             .await?;
-        if observations.is_empty() {
-            crate::private_redial::resume_pair(&receiver, &sender).await?;
-        }
         sender
             .client()
             .folders()
@@ -170,6 +167,9 @@ async fn native_copy_ownership_from_parent_changes_received_group_and_preserves_
             .folders()
             .set_paused(&recv_folder, false)
             .await?;
+        if observations.is_empty() {
+            crate::private_redial::resume_pair(&receiver, &sender).await?;
+        }
         tokio::time::timeout(Duration::from_secs(25), async {
             loop {
                 if received_file.is_file()

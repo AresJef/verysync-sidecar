@@ -284,7 +284,6 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
         .folders()
         .share_with(&bf.configuration.id, &aid)
         .await?;
-    crate::private_redial::resume_pair(&b, &a).await?;
     a.client()
         .folders()
         .set_paused(&af.configuration.id, false)
@@ -293,6 +292,7 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
         .folders()
         .set_paused(&bf.configuration.id, false)
         .await?;
+    crate::private_redial::resume_pair(&b, &a).await?;
     // Establish actual authentication and data readiness at ordinary speed.
     std::fs::write(
         source.join("readiness.bin"),

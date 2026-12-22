@@ -1261,6 +1261,7 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
                 .map_err(|_| "cannot select explicit local test archive source")?;
             KernelUpgradeCommand::FromUrl(url)
         };
+        let upgrade_started = std::time::Instant::now();
         let upgraded = if detailed {
             let attempt = core
                 .run_cli_upgrade(command, None, Duration::from_secs(30))
@@ -1329,6 +1330,22 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
                 "actual_normal_owned_tree_exit":true,"positive_provider_upgrade":"pending"})
             );
             continue;
+        }
+        if upgraded.code != Some(if provider { 4 } else { 0 }) {
+            let elapsed_ms = upgrade_started.elapsed().as_millis();
+            let program_match = match std::fs::read(&program).map(Sha256::digest) {
+                Err(_) => "unreadable",
+                Ok(hash) if hash.as_slice() == old_sha => "old",
+                Ok(hash) => match std::fs::read(base.program().path()).map(Sha256::digest) {
+                    Err(_) => "unreadable",
+                    Ok(target) if hash == target => "target",
+                    Ok(_) => "other",
+                },
+            };
+            eprintln!(
+                "CLI upgrade program_match={program_match} tree_stopped={} elapsed_ms={elapsed_ms}",
+                upgraded.tree_stopped
+            );
         }
         assert!(!upgraded.release_unavailable);
         assert!(upgraded.tree_stopped);
@@ -1895,7 +1912,7 @@ async fn cancelled_streamed_upload_ends_actual_partial_request_without_program_r
 fn report_upgrade_diagnostic(stage: &str, bytes: &[u8]) {
     use sha2::{Digest, Sha256};
     let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
-    let categories: [(&str, &[&str]); 9] = [
+    let categories: [(&str, &[&str]); 15] = [
         (
             "certificate",
             &["x509", "certificate", "certgetcertificatechain"],
@@ -1921,6 +1938,44 @@ fn report_upgrade_diagnostic(stage: &str, bytes: &[u8]) {
         ),
         ("proxy", &["proxyconnect", "proxy error"]),
         ("json", &["invalid character", "json:", "unmarshal"]),
+        (
+            "sharing_violation",
+            &[
+                "being used by another process",
+                "sharing violation",
+                "text file busy",
+                "etxbsy",
+            ],
+        ),
+        (
+            "access_denied",
+            &[
+                "access is denied",
+                "permission denied",
+                "operation not permitted",
+            ],
+        ),
+        (
+            "rename_replace",
+            &["rename ", "movefileex", "replacefile", "failed to replace"],
+        ),
+        (
+            "zip_format",
+            &[
+                "zip:",
+                "not a valid zip file",
+                "unexpected eof",
+                "corrupt zip",
+            ],
+        ),
+        (
+            "checksum_mismatch",
+            &["checksum", "sha256", "signature", "verify"],
+        ),
+        (
+            "no_space",
+            &["no space left on device", "disk full", "not enough space"],
+        ),
     ];
     let tags = categories
         .iter()

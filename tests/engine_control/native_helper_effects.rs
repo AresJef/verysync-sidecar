@@ -459,7 +459,6 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
     assert_eq!(b.client().raw_request(&setup).await?.status(), 200);
     associate(a.client(), &af.configuration.id, &bid, &ba).await?;
     associate(b.client(), &bf.configuration.id, &aid, &aa).await?;
-    crate::private_redial::resume_pair(&b, &a).await?;
     a.client()
         .folders()
         .set_paused(&af.configuration.id, false)
@@ -468,6 +467,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
         .folders()
         .set_paused(&bf.configuration.id, false)
         .await?;
+    crate::private_redial::resume_pair(&b, &a).await?;
     a.client()
         .folders()
         .request_scan(&af.configuration.id)

@@ -3,6 +3,8 @@
 mod lan_bandwidth_cases;
 #[path = "common/managed_fixture.rs"]
 mod managed_fixture;
+#[path = "common/peer_events.rs"]
+mod peer_events;
 #[path = "common/preferences.rs"]
 pub mod preferences;
 #[path = "common/private_redial.rs"]
@@ -28,10 +30,21 @@ async fn resume_shared_folders(
     b: &ManagedInstance,
     bf: &FolderId,
 ) -> TestResult {
-    private_redial::resume_pair(b, a).await?;
-    a.client().folders().set_paused(af, false).await?;
-    b.client().folders().set_paused(bf, false).await?;
-    Ok(())
+    assert!(
+        a.client()
+            .folders()
+            .set_paused(af, false)
+            .await?
+            .requested_fields_match
+    );
+    assert!(
+        b.client()
+            .folders()
+            .set_paused(bf, false)
+            .await?
+            .requested_fields_match
+    );
+    private_redial::resume_pair(b, a).await
 }
 
 async fn indexed_files(

@@ -25,6 +25,9 @@ mod managed_fixture;
 #[cfg(target_os = "linux")]
 #[path = "configuration_engine/ownership_cases.rs"]
 mod ownership_cases;
+#[cfg(target_os = "linux")]
+#[path = "common/peer_events.rs"]
+mod peer_events;
 #[path = "common/preferences.rs"]
 pub mod preferences;
 #[path = "common/private_redial.rs"]
@@ -1356,7 +1359,6 @@ async fn native_socks5_proxy_authentication_transfer_and_explicit_disable_preser
             .await?;
         client.folders().share_with(folder, id).await?;
     }
-    private_redial::resume_pair(&b, &a).await?;
     a.client()
         .folders()
         .set_paused(&af.configuration.id, false)
@@ -1365,6 +1367,7 @@ async fn native_socks5_proxy_authentication_transfer_and_explicit_disable_preser
         .folders()
         .set_paused(&bf.configuration.id, false)
         .await?;
+    private_redial::resume_pair(&b, &a).await?;
     let wrong = SystemPreferencesPatch::default()
         .proxy_enabled(true)
         .proxy_address(peer.authority("wrong-private-password"));

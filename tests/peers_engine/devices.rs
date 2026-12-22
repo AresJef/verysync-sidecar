@@ -524,9 +524,9 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
         )
         .await?;
     }
-    crate::private_redial::resume_pair(&b, &a).await?;
     a.client().folders().set_paused(&af.id, false).await?;
     b.client().folders().set_paused(&bf.id, false).await?;
+    crate::private_redial::resume_pair(&b, &a).await?;
     println!("synthetic device effect stage: scan and establish both initial connections");
     a.client().folders().request_scan(&af.id).await?;
     connected(a.client(), &b_id, true).await?;

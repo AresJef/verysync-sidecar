@@ -251,7 +251,6 @@ async fn packet_class(ip_version: u8) -> TestResult {
             .folders()
             .share_with(&bf.configuration.id, &aid)
             .await?;
-        crate::private_redial::resume_pair(&b, &a).await?;
         a.client()
             .folders()
             .set_paused(&af.configuration.id, false)
@@ -260,6 +259,7 @@ async fn packet_class(ip_version: u8) -> TestResult {
             .folders()
             .set_paused(&bf.configuration.id, false)
             .await?;
+        crate::private_redial::resume_pair(&b, &a).await?;
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 if received.join(name).is_file()

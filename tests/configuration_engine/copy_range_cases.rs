@@ -28,15 +28,34 @@ fn sample(mut value: u64) -> Vec<u8> {
     data
 }
 
-async fn peer_counter(client: &Client, peer: &DeviceId) -> TestResult<Option<(String, u64)>> {
-    let mut snapshot = client.network().connections().await?;
-    Ok(snapshot.connections.remove(peer).and_then(|live| {
-        let start = live.started_at?;
-        if !live.connected || start.is_empty() || start == "0001-01-01T00:00:00Z" {
-            return None;
+async fn peer_counter(
+    client: &Client,
+    sender: &Client,
+    measurement: Option<(&str, &str, &str)>,
+) -> TestResult<Option<(String, u64)>> {
+    let snapshot = client.network().connections().await?;
+    let row = snapshot.connections.get(&sender.instance().device_id);
+    let connected = row.is_some_and(|live| live.connected);
+    let started_at = row.and_then(|live| live.started_at.as_deref());
+    let bytes = row.and_then(|live| live.in_bytes_total);
+    let validity = match started_at {
+        None => "none",
+        Some("") => "empty",
+        Some(time) if time.starts_with("0001-") => "year_one",
+        Some(_) => "valid",
+    };
+    let counter = started_at
+        .zip(bytes)
+        .filter(|_| connected && validity == "valid");
+    if let Some((name, phase, expected)) = measurement {
+        if counter.is_none_or(|(epoch, _)| epoch != expected) {
+            eprintln!(
+                "copy-range name={name} phase={phase} row_present={} connected={connected} started_at={validity} in_bytes_total_present={} events={}",
+                row.is_some(), bytes.is_some(), crate::peer_events::summary(client, sender).await
+            );
         }
-        Some((start, live.in_bytes_total?))
-    }))
+    }
+    Ok(counter.map(|(epoch, bytes)| (epoch.to_owned(), bytes)))
 }
 
 async fn receive_exact(
@@ -88,7 +107,7 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
             .create(&CreateDeviceOptions::new(peer.clone()).settings(settings))
             .await?;
     }
-    let mut receipts = Vec::new();
+    let mut prepared = Vec::new();
     for (name, method, seed) in [
         ("standard", CopyRangeMethod::Standard, 5_814_137),
         (
@@ -163,25 +182,36 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
             .folders()
             .share_with(&destination_folder, &sender_id)
             .await?;
-        if receipts.is_empty() {
-            crate::private_redial::resume_pair(&receiver, &sender).await?;
+        for (client, folder) in [
+            (sender.client(), &source_folder),
+            (receiver.client(), &destination_folder),
+        ] {
+            assert!(
+                client
+                    .folders()
+                    .set_paused(folder, false)
+                    .await?
+                    .requested_fields_match
+            );
         }
-        sender
-            .client()
-            .folders()
-            .set_paused(&source_folder, false)
-            .await?;
-        receiver
-            .client()
-            .folders()
-            .set_paused(&destination_folder, false)
-            .await?;
+        prepared.push((
+            name,
+            seed,
+            source,
+            destination,
+            source_folder,
+            destination_folder,
+        ));
+    }
 
-        // Folder changes can reconnect the direct peer. Wait for the native generation
-        // and counter before introducing any fixture bytes to this folder.
+    crate::private_redial::resume_pair(&receiver, &sender).await?;
+    let mut receipts = Vec::new();
+    for (name, seed, source, destination, source_folder, destination_folder) in prepared {
         let before = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if let Some(counter) = peer_counter(receiver.client(), &sender_id).await? {
+                if let Some(counter) =
+                    peer_counter(receiver.client(), sender.client(), None).await?
+                {
                     return TestResult::Ok(counter);
                 }
                 tokio::time::sleep(Duration::from_millis(75)).await;
@@ -196,9 +226,13 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
             .request_scan_subpaths(&source_folder, &[TargetPath::local(PAYLOAD)])
             .await?;
         receive_exact(receiver.client(), &destination_folder, &destination, &data).await?;
-        let first = peer_counter(receiver.client(), &sender_id)
-            .await?
-            .ok_or("peer epoch missing after full transfer")?;
+        let first = peer_counter(
+            receiver.client(),
+            sender.client(),
+            Some((name, "first", &before.0)),
+        )
+        .await?
+        .ok_or("peer epoch missing after full transfer")?;
 
         let change = FILE_LEN - CHANGED_LEN;
         for byte in &mut data[change..] {
@@ -215,15 +249,19 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
             .request_scan_subpaths(&source_folder, &[TargetPath::local(PAYLOAD)])
             .await?;
         receive_exact(receiver.client(), &destination_folder, &destination, &data).await?;
-        let second = peer_counter(receiver.client(), &sender_id)
-            .await?
-            .ok_or("peer epoch missing after partial transfer")?;
-        assert_eq!(
-            before.0, first.0,
+        let second = peer_counter(
+            receiver.client(),
+            sender.client(),
+            Some((name, "second", &first.0)),
+        )
+        .await?
+        .ok_or("peer epoch missing after partial transfer")?;
+        assert!(
+            before.0 == first.0,
             "peer reconnected during initial transfer"
         );
-        assert_eq!(
-            first.0, second.0,
+        assert!(
+            first.0 == second.0,
             "peer reconnected during changed-block transfer"
         );
         let fresh_bytes = first

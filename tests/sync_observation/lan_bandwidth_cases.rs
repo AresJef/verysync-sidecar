@@ -20,8 +20,52 @@ async fn finished(client: &verysync_sidecar::Client, folder: &FolderId, count: u
     Ok(())
 }
 
+async fn sample(
+    client: &verysync_sidecar::Client,
+    sender: &verysync_sidecar::Client,
+    setup: Instant,
+    case: u64,
+    baseline: Option<(u64, Option<&str>)>,
+) -> TestResult<(u64, Option<String>)> {
+    let result = incoming_observation(client, &sender.instance().device_id).await;
+    let current = result
+        .as_ref()
+        .ok()
+        .map(|(bytes, epoch)| (*bytes, epoch.as_deref()));
+    let valid = |epoch: &str| !epoch.is_empty() && !epoch.starts_with("0001-");
+    let same_epoch = match (baseline, current) {
+        (None, Some(_)) => true,
+        (Some((_, Some(first))), Some((_, Some(last)))) => {
+            valid(first) && valid(last) && first == last
+        }
+        _ => false,
+    };
+    if !same_epoch {
+        let elapsed_ms = setup.elapsed().as_millis();
+        let describe = |sample: Option<(u64, Option<&str>)>| {
+            sample.map(|(bytes, epoch)| {
+                let time = epoch.and_then(|value| value.parse::<jiff::Timestamp>().ok());
+                json!({"bytes":bytes,"epoch":time.map(|value| value.to_string()),"epoch_present":epoch.is_some()})
+            })
+        };
+        eprintln!(
+            "LAN case={case} elapsed_ms={elapsed_ms} first={} last={} events={}",
+            json!(describe(baseline)),
+            json!(describe(current)),
+            crate::peer_events::summary(client, sender).await
+        );
+    }
+    let observation = result?;
+    assert!(
+        same_epoch,
+        "LAN connection epoch missing, invalid or changed"
+    );
+    Ok(observation)
+}
+
 #[tokio::test]
 async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -> TestResult {
+    let setup = Instant::now();
     let root = tempfile::Builder::new()
         .prefix("vss-lan-rate-")
         .tempdir()?
@@ -150,7 +194,8 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
             .collect();
         let name = format!("lan-{case}.bin");
         let started = Instant::now();
-        let (mut before, mut first_epoch) = incoming_observation(b.client(), &a_id).await?;
+        let (mut before, mut first_epoch) =
+            sample(b.client(), a.client(), setup, case, None).await?;
         std::fs::write(source.join(&name), &content)?;
         a.client()
             .folders()
@@ -181,19 +226,22 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
             })
             .await??;
             let window = Instant::now();
-            (before, first_epoch) = incoming_observation(b.client(), &a_id).await?;
+            (before, first_epoch) = sample(b.client(), a.client(), setup, case, None).await?;
             tokio::time::sleep(Duration::from_secs(3)).await;
-            let (after, epoch) = incoming_observation(b.client(), &a_id).await?;
+            let (after, _) = sample(
+                b.client(),
+                a.client(),
+                setup,
+                case,
+                Some((before, first_epoch.as_deref())),
+            )
+            .await?;
             elapsed = window.elapsed();
             let delta = after
                 .checked_sub(before)
                 .ok_or("LAN limited byte counter decreased")?;
             let upper = 1_048_576.0 + 65_536.0 * elapsed.as_secs_f64();
             assert!((2.95..=6.0).contains(&elapsed.as_secs_f64()));
-            assert!(
-                first_epoch.is_some() && first_epoch == epoch,
-                "LAN included connection epochs: {first_epoch:?} -> {epoch:?}"
-            );
             assert!(delta > 0 && (delta as f64) <= upper);
             assert!(b
                 .client()
@@ -226,13 +274,19 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
             finished(b.client(), folder, 2).await?;
         }
         if case == 0 {
-            let (after, epoch) = incoming_observation(b.client(), &a_id).await?;
+            let (after, _) = sample(
+                b.client(),
+                a.client(),
+                setup,
+                case,
+                Some((before, first_epoch.as_deref())),
+            )
+            .await?;
             let outer_elapsed = started.elapsed();
             let delta = after
                 .checked_sub(before)
                 .ok_or("LAN exempt byte counter decreased")?;
             let upper = 1_048_576.0 + 65_536.0 * outer_elapsed.as_secs_f64();
-            assert!(first_epoch.is_some() && first_epoch == epoch, "LAN exempt connection epochs: {first_epoch:?} -> {epoch:?}; bytes {before} -> {after}");
             assert!(outer_elapsed <= Duration::from_secs(15) && (delta as f64) > upper);
             observations.push(json!({"lan_included":false,"before":before,"after":after,"delta":delta,"elapsed_ns":outer_elapsed.as_nanos(),"identical_limit_upper_bytes":upper,"same_connection_epoch":true,"complete_payload_bytes":content.len()}));
         }

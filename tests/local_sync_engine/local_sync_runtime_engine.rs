@@ -601,18 +601,26 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
             &verysync_sidecar::sync::LocalSyncSelection::all(),
         )
         .await?;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // The first file can reach its final size before the FTP completion reply.
+    let disk_completed_before_stop = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let count = completed(&peer.share)?;
-            if count > 0 {
+            if count >= 2 {
                 assert!(count < 16);
-                break;
+                return TestResult::Ok(count);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     })
     .await??;
+    let report_disconnect = |run: &LocalSyncRun| {
+        eprintln!(
+            "disconnect protocol={protocol:?} terminal_before_stop={terminal_before_stop} disk_completed_before_stop={disk_completed_before_stop} summary.completed={} summary.failed={} summary.skipped={} cancelled={:?} finished_present={} error_present={}",
+            run.summary.completed, run.summary.failed, run.summary.skipped, run.cancelled,
+            !run.finished.is_empty() && !run.finished.starts_with("0001-"),
+            run.error.as_deref().is_some_and(|error| !error.is_empty())
+        );
+    };
     assert_eq!(
         core.client().local_sync().status(&job.job_id).await?.state,
         "running"
@@ -638,6 +646,7 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
             }
         }
         let failed = finished_run(&core, &job.job_id, &receipt.id).await?;
+        report_disconnect(&failed);
         assert!(failed.summary.completed > 0 && failed.summary.failed > 0);
         assert!(failed
             .error
@@ -699,6 +708,7 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
                 assert_eq!(failed.id, receipt.id);
                 assert_eq!(failed.job_id, job.job_id);
                 assert!(!failed.finished.starts_with("0001-"));
+                report_disconnect(&failed);
                 assert!(failed.summary.completed > 0 && failed.summary.failed > 0);
                 assert!(failed.error.as_deref().is_some_and(|text| !text.is_empty()));
                 terminal_stop_refused = true;
@@ -706,6 +716,7 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
             }
         }
         let failed = finished_run(&core, &job.job_id, &receipt.id).await?;
+        report_disconnect(&failed);
         assert!(failed.summary.completed > 0 && failed.summary.failed > 0);
         // A disconnect can finish with native errors before the separate stop
         // request arrives. Preserve optional cancellation instead of inventing it.

@@ -110,7 +110,6 @@ async fn native_signed_incoming_request_budgets_survive_restart_and_real_transfe
         .folders()
         .share_with(&bf.configuration.id, &aid)
         .await?;
-    crate::private_redial::resume_pair(&b, &a).await?;
     a.client()
         .folders()
         .set_paused(&af.configuration.id, false)
@@ -119,6 +118,7 @@ async fn native_signed_incoming_request_budgets_survive_restart_and_real_transfe
         .folders()
         .set_paused(&bf.configuration.id, false)
         .await?;
+    crate::private_redial::resume_pair(&b, &a).await?;
     let before = a.client().admin().configuration().await?;
     println!("native signed incoming budget stage: peer and folder setup complete");
     let mut payloads = Vec::new();

@@ -406,7 +406,6 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
         .folders()
         .share_with(&bf.configuration.id, &aid)
         .await?;
-    crate::private_redial::resume_pair(&b, &a).await?;
     a.client()
         .folders()
         .set_paused(&af.configuration.id, false)
@@ -415,6 +414,7 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
         .folders()
         .set_paused(&bf.configuration.id, false)
         .await?;
+    crate::private_redial::resume_pair(&b, &a).await?;
     let before_a = a.client().admin().configuration().await?;
     let before_b = b.client().admin().configuration().await?;
     let credentials_a: Vec<_> = ["key.pem", "cert.pem"]

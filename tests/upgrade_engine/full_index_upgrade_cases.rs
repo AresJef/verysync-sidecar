@@ -216,10 +216,6 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
             .folders()
             .share_with(&bf.configuration.id, &aid)
             .await?;
-        for (client, peer) in [(b.client(), &aid), (a.client(), &bid)] {
-            let update = client.devices().set_paused(peer, false).await?;
-            assert!(update.requested_fields_match);
-        }
         a.client()
             .folders()
             .set_paused(&af.configuration.id, false)
@@ -228,6 +224,10 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
             .folders()
             .set_paused(&bf.configuration.id, false)
             .await?;
+        for (client, peer) in [(b.client(), &aid), (a.client(), &bid)] {
+            let update = client.devices().set_paused(peer, false).await?;
+            assert!(update.requested_fields_match);
+        }
         let samples: Vec<_> = (0..4)
             .map(|i| {
                 (
