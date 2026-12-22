@@ -607,18 +607,15 @@ impl ManagedInstance {
         context: &OperationContext,
         deadline: Instant,
     ) {
-        if already_installed {
-            report.outcome = KernelInstallationOutcome::AlreadyInstalled;
-            context.note_verified_read();
-            return;
-        }
-        if !matches!(
+        report.outcome = self.shutdown_admission.begin_installation_verification(
+            already_installed,
             report.installation.receipt.outcome(),
-            UpgradeOutcome::Acknowledged | UpgradeOutcome::Unknown
-        ) {
+            context,
+            deadline,
+        );
+        if report.outcome != KernelInstallationOutcome::Unconfirmed {
             return;
         }
-        report.outcome = KernelInstallationOutcome::Unconfirmed;
         let verified = context
             .wait(deadline, VERIFY, async {
                 context.phase(OperationPhase::Verifying);
@@ -648,6 +645,83 @@ impl ManagedInstance {
             Err(source) => report.verification_error = Some(source),
         }
     }
+}
+
+impl super::ShutdownAdmission {
+    fn begin_installation_verification(
+        &self,
+        already_installed: bool,
+        outcome: UpgradeOutcome,
+        context: &OperationContext,
+        deadline: Instant,
+    ) -> KernelInstallationOutcome {
+        if already_installed {
+            context.note_verified_read();
+            return KernelInstallationOutcome::AlreadyInstalled;
+        }
+        if !matches!(
+            outcome,
+            UpgradeOutcome::Acknowledged | UpgradeOutcome::Unknown
+        ) {
+            return KernelInstallationOutcome::NotInstalled;
+        }
+        // A self-exit can leave the owner cleaning up while verification waits.
+        self.extend_cleanup(deadline);
+        KernelInstallationOutcome::Unconfirmed
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn installation_verification_only_extends_cleanup_when_waiting_for_exit() -> Result<()> {
+    let admission = super::ShutdownAdmission::default();
+    let now = std::time::Instant::now();
+    let long = now + Duration::from_secs(45);
+    let short = now + Duration::from_secs(30);
+    let context = OperationOptions::new(Duration::from_secs(45)).start()?;
+    for (already_installed, outcome, expected) in [
+        (
+            true,
+            UpgradeOutcome::NotSubmitted,
+            KernelInstallationOutcome::AlreadyInstalled,
+        ),
+        (
+            false,
+            UpgradeOutcome::NotSubmitted,
+            KernelInstallationOutcome::NotInstalled,
+        ),
+        (
+            false,
+            UpgradeOutcome::Rejected,
+            KernelInstallationOutcome::NotInstalled,
+        ),
+    ] {
+        assert_eq!(
+            admission.begin_installation_verification(
+                already_installed,
+                outcome,
+                &context,
+                long.into()
+            ),
+            expected
+        );
+        assert_eq!(
+            admission.cleanup_deadline(now),
+            now + Duration::from_secs(5)
+        );
+    }
+    for (outcome, deadline, expected) in [
+        (UpgradeOutcome::Unknown, short, short),
+        (UpgradeOutcome::Acknowledged, long, long),
+        (UpgradeOutcome::Acknowledged, short, long),
+    ] {
+        assert_eq!(
+            admission.begin_installation_verification(false, outcome, &context, deadline.into()),
+            KernelInstallationOutcome::Unconfirmed
+        );
+        assert_eq!(admission.cleanup_deadline(now), expected);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

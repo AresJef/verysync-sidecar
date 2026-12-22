@@ -219,7 +219,7 @@ pub(crate) struct ShutdownAdmission {
 }
 
 impl ShutdownAdmission {
-    fn extend_cleanup(&self, deadline: tokio::time::Instant) {
+    pub(super) fn extend_cleanup(&self, deadline: tokio::time::Instant) {
         let mut caller = self
             .caller_deadline
             .lock()
