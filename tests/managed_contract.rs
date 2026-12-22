@@ -394,6 +394,19 @@ fn process_exit_categories_use_only_fixed_labels() {
         (&b""[..], "empty"),
         (b" \r\n\t", "empty"),
         (b"WSAEADDRINUSE", "address_in_use"),
+        (b"EADDRINUSE", "address_in_use"),
+        (b"os.OpenFile: permission denied", "permission_denied"),
+        (b"block file operation", "unknown"),
+        (b"loaded setting.dat successfully", "unknown"),
+        (b"failed to decode setting.dat", "config_error"),
+        (b"decode failure mentioning setting.dat", "config_error"),
+        (b"resource temporarily unavailable", "unknown"),
+        (
+            b"open /private/leveldb/LOCK: resource temporarily unavailable",
+            "database_lock+database_recovery",
+        ),
+        (br"open C:\synthetic\LOCK: try again", "database_lock"),
+        (b"index-v0.14.0.db", "database_recovery"),
         (b"VerySync.LOCK", "database_lock"),
         (b"LevelDB corruption", "database_recovery"),
         (b"\xffAccess is denied\xfe", "permission_denied"),
@@ -408,7 +421,7 @@ fn process_exit_categories_use_only_fixed_labels() {
         (b"\xff\xfe", "unknown"),
     ] {
         assert_eq!(
-            license_diagnostic::process_exit_summary(false, None, Some(bytes)),
+            license_diagnostic::process_exit_summary(false, None, || Some(bytes)),
             format!(
                 "process_exit_code=None process_diag_bytes={} process_diag_category={category}",
                 bytes.len()
@@ -419,15 +432,15 @@ fn process_exit_categories_use_only_fixed_labels() {
 
 #[test]
 fn process_exit_classification_stops_at_64_kib() {
-    let mut bytes = vec![b'x'; 65_536 - b"EPERM".len()];
+    let mut bytes = vec![b' '; 65_536 - b"EPERM".len()];
     bytes.extend_from_slice(b"EPERM ENOSPC");
     assert_eq!(
-        license_diagnostic::process_exit_summary(false, Some(1), Some(&bytes)),
+        license_diagnostic::process_exit_summary(false, Some(1), || Some(&bytes)),
         "process_exit_code=Some(1) process_diag_bytes=65543 process_diag_category=permission_denied"
     );
     bytes.insert(0, b'x');
     assert_eq!(
-        license_diagnostic::process_exit_summary(false, Some(1), Some(&bytes)),
+        license_diagnostic::process_exit_summary(false, Some(1), || Some(&bytes)),
         "process_exit_code=Some(1) process_diag_bytes=65544 process_diag_category=unknown"
     );
 }
@@ -440,14 +453,14 @@ fn private_process_output_never_enters_the_summary() {
         );
         let bytes = Some(payload.as_bytes());
         assert_eq!(
-            license_diagnostic::process_exit_summary(false, Some(1), bytes),
+            license_diagnostic::process_exit_summary(false, Some(1), || bytes),
             format!(
                 "process_exit_code=Some(1) process_diag_bytes={} process_diag_category={category}",
                 payload.len()
             )
         );
         assert_eq!(
-            license_diagnostic::process_exit_summary(true, Some(1), bytes),
+            license_diagnostic::process_exit_summary(true, Some(1), || bytes),
             "process_exit_code=Some(1) process_diag=omitted"
         );
     }
@@ -466,4 +479,50 @@ fn managed_exit_stage_distinguishes_missing_and_omitted_diagnostics() {
             format!("stage=managed_start role=core route=unknown error=ManagedProcessExited operation=reach authenticated managed readiness body_len=None process_exit_code=Some(1) process_diag={expected}")
         );
     }
+}
+
+#[test]
+fn process_exit_tokens_require_identifier_boundaries() {
+    for token in [
+        "EADDRINUSE",
+        "WSAEADDRINUSE",
+        "EACCES",
+        "EPERM",
+        "EMFILE",
+        "ENFILE",
+        "ENOSPC",
+        "ENOMEM",
+        "flock",
+        "fcntl",
+        "lock file",
+    ] {
+        let input = format!("x{token} {token}2 _{token} {token}_");
+        assert_eq!(
+            license_diagnostic::process_exit_summary(false, None, || Some(input.as_bytes())),
+            format!(
+                "process_exit_code=None process_diag_bytes={} process_diag_category=unknown",
+                input.len()
+            ),
+            "{token}"
+        );
+    }
+}
+
+#[test]
+fn omitted_process_diagnostics_never_invoke_the_accessor() {
+    let calls = std::cell::Cell::new(0);
+    let diagnostic = || {
+        calls.set(calls.get() + 1);
+        Some(b"EPERM".as_slice())
+    };
+    assert_eq!(
+        license_diagnostic::process_exit_summary(true, Some(1), diagnostic),
+        "process_exit_code=Some(1) process_diag=omitted"
+    );
+    assert_eq!(calls.get(), 0);
+    assert_eq!(
+        license_diagnostic::process_exit_summary(false, Some(1), diagnostic),
+        "process_exit_code=Some(1) process_diag_bytes=5 process_diag_category=permission_denied"
+    );
+    assert_eq!(calls.get(), 1);
 }

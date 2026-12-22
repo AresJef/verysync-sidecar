@@ -116,24 +116,22 @@ pub fn stage_detail(state: &Path, omit_log: bool, context: &str, error: &Error) 
     } = error
     {
         output.push(' ');
-        output.push_str(&process_exit_summary(
-            omit_log,
-            *code,
-            diagnostic.as_ref().map(|d| d.body_bytes()),
-        ));
+        output.push_str(&process_exit_summary(omit_log, *code, || {
+            diagnostic.as_ref().map(|d| d.body_bytes())
+        }));
     }
     output
 }
 
-pub fn process_exit_summary(
+pub fn process_exit_summary<'a>(
     omit_log: bool,
     code: Option<i32>,
-    diagnostic_bytes: Option<&[u8]>,
+    diagnostic_bytes: impl FnOnce() -> Option<&'a [u8]>,
 ) -> String {
     if omit_log {
         return format!("process_exit_code={code:?} process_diag=omitted");
     }
-    let Some(bytes) = diagnostic_bytes else {
+    let Some(bytes) = diagnostic_bytes() else {
         return format!("process_exit_code={code:?} process_diag=none");
     };
     format!(
@@ -150,6 +148,7 @@ fn process_categories(bytes: &[u8]) -> String {
             &[
                 "address already in use",
                 "eaddrinuse",
+                "wsaeaddrinuse",
                 "only one usage of each socket address",
             ],
         ),
@@ -159,6 +158,10 @@ fn process_categories(bytes: &[u8]) -> String {
                 "verysync.lock",
                 "database is locked",
                 "lock file",
+                "/lock: resource temporarily unavailable",
+                "\\lock: resource temporarily unavailable",
+                "/lock: try again",
+                "\\lock: try again",
                 "already running",
                 "another instance",
                 "flock",
@@ -170,6 +173,8 @@ fn process_categories(bytes: &[u8]) -> String {
             &[
                 "leveldb",
                 "corrupt",
+                "corruption",
+                "corrupted",
                 "missing manifest",
                 "bad checksum",
                 "index-v",
@@ -203,7 +208,13 @@ fn process_categories(bytes: &[u8]) -> String {
             "config_error",
             &[
                 "invalid config",
-                "setting.dat",
+                "invalid configuration",
+                "config error",
+                "failed to load config",
+                "corrupt config",
+                "failed to decode setting.dat",
+                "decode failure mentioning setting.dat",
+                "setting.dat: decode failure",
                 "xml syntax",
                 "decode config",
                 "parse config",
@@ -230,11 +241,10 @@ fn process_categories(bytes: &[u8]) -> String {
     }
     let mut labels = Vec::new();
     for &(label, markers) in CATEGORIES {
-        if markers.iter().any(|marker| {
-            bounded
-                .windows(marker.len())
-                .any(|window| window.eq_ignore_ascii_case(marker.as_bytes()))
-        }) {
+        if markers
+            .iter()
+            .any(|marker| contains_marker(bounded, marker.as_bytes()))
+        {
             labels.push(label);
         }
     }
@@ -243,4 +253,19 @@ fn process_categories(bytes: &[u8]) -> String {
     } else {
         labels.join("+")
     }
+}
+
+fn contains_marker(bytes: &[u8], marker: &[u8]) -> bool {
+    let identifier = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    // Punctuation delimits its own edge. The index-v prefix accepts a version suffix.
+    let check_left = marker.first().is_some_and(identifier);
+    let check_right = marker != b"index-v" && marker.last().is_some_and(identifier);
+    bytes
+        .windows(marker.len())
+        .enumerate()
+        .any(|(start, window)| {
+            window.eq_ignore_ascii_case(marker)
+                && (!check_left || start == 0 || !identifier(&bytes[start - 1]))
+                && (!check_right || !bytes.get(start + marker.len()).is_some_and(identifier))
+        })
 }
