@@ -53,6 +53,33 @@ mod license_diagnostic;
 #[path = "common/step_err.rs"]
 mod step_err;
 
+fn stage_diagnostic(
+    state: &std::path::Path,
+    omit_log: bool,
+    stage: &'static str,
+    role: &'static str,
+    route: Option<&'static str>,
+    error: &Error,
+) -> String {
+    let length = match error {
+        Error::LicenseRequired { response, .. }
+        | Error::Http { response }
+        | Error::Api { response, .. }
+        | Error::InvalidResponse { response, .. }
+        | Error::AccessDenied { response } => Some(response.body_bytes().len()),
+        _ => None,
+    };
+    let context = step_err::describe(stage, role, route, error);
+    let mut output = format!("{context} body_len={length:?}");
+    if let Error::LicenseRequired { code, response } = error {
+        let summary = license_diagnostic::summary(state, omit_log, response.body_bytes(), *code)
+            .unwrap_or_else(|e| format!("private diagnostic unavailable kind={:?}", e.kind()));
+        output.push(' ');
+        output.push_str(&summary);
+    }
+    output
+}
+
 async fn start_checked_stage(
     stage: &'static str,
     settings: ManagedOptions,
@@ -63,25 +90,13 @@ async fn start_checked_stage(
         settings.lifetime_policy() == verysync_sidecar::managed::ManagedLifetime::Persistent;
     ManagedInstance::start(settings).await.map_err(|failure| {
         let error = failure.cause();
-        let length = match error {
-            Error::LicenseRequired { response, .. }
-            | Error::Http { response }
-            | Error::Api { response, .. }
-            | Error::InvalidResponse { response, .. }
-            | Error::AccessDenied { response } => Some(response.body_bytes().len()),
-            _ => None,
-        };
+        // The canary is independently owned. Never inspect its log during cancellation.
+        let omit_log = persistent || stage == "canary_start";
         eprintln!(
-            "{} endpoint_kind={kind:?} dispatch={:?} body_len={length:?}",
-            step_err::describe(stage, "core", None, error),
+            "{} endpoint_kind={kind:?} dispatch={:?}",
+            stage_diagnostic(&state, omit_log, stage, "core", None, error),
             failure.dispatch()
         );
-        if let Error::LicenseRequired { code, response } = error {
-            match license_diagnostic::summary(&state, persistent, response.body_bytes(), *code) {
-                Ok(summary) => eprintln!("{summary}"),
-                Err(e) => eprintln!("private diagnostic unavailable kind={:?}", e.kind()),
-            }
-        }
         failure.into()
     })
 }

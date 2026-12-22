@@ -22,7 +22,10 @@ async fn actual_native_wallpaper_resource_and_conditional_response() -> TestResu
     let response = owner.client().admin().native_wallpaper(None).await;
     if !permitted {
         assert!(matches!(response,Err(Error::Http{response}) if response.status()==500));
-        assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
+        assert!(
+            std::fs::read(state.join("setting.dat"))? == config,
+            "private settings mismatch"
+        );
         assert_eq!(owner.client().system_status().await?.device_id, identity);
         assert_eq!(
             std::fs::read(root.join("sample.txt"))?,
@@ -64,7 +67,10 @@ async fn actual_native_wallpaper_resource_and_conditional_response() -> TestResu
     assert_eq!(conditional.status(), NativeWallpaperStatus::NotModified);
     assert!(conditional.body_bytes().is_empty());
     assert_eq!(owner.client().system_status().await?.device_id, identity);
-    assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
+    assert!(
+        std::fs::read(state.join("setting.dat"))? == config,
+        "private settings mismatch"
+    );
     assert_eq!(
         std::fs::read(root.join("sample.txt"))?,
         b"retained wallpaper fixture bytes"

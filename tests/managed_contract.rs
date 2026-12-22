@@ -199,3 +199,207 @@ async fn step_context_omits_response_and_io_secrets() -> mock_server::TestResult
     assert!(!step_err::describe("startup", "core", None, &local).contains(sentinel));
     Ok(())
 }
+
+const KEY_SENTINEL: &str = "SYNTHETIC_PRIVATE_KEY_SENTINEL";
+
+fn check_private_failure(error: &str, role: &str) {
+    assert!(error == role, "unexpected private failure message");
+    assert!(!error.contains(KEY_SENTINEL));
+    assert!(!error.contains(&format!("{:?}", KEY_SENTINEL.as_bytes())));
+}
+
+#[test]
+fn snapshot_mismatch_hides_unchanged_private_key() {
+    let before = vec![b"original".to_vec(), KEY_SENTINEL.as_bytes().to_vec()];
+    let mut after = before.clone();
+    after[0] = b"changed".to_vec();
+    let error = private_match::require(after == before, "primary snapshot mismatch").unwrap_err();
+    check_private_failure(error, "primary snapshot mismatch");
+}
+
+#[test]
+fn identical_helper_key_hides_both_private_values() {
+    let primary = KEY_SENTINEL.as_bytes().to_vec();
+    let helper = primary.clone();
+    let error =
+        private_match::require(helper != primary, "helper key matches primary").unwrap_err();
+    check_private_failure(error, "helper key matches primary");
+}
+
+// The native sync harness is excluded from the consumer package.
+#[cfg(feature = "engine-tests")]
+#[path = "common/sync_diagnostics.rs"]
+pub mod sync_diagnostics;
+
+#[cfg(feature = "engine-tests")]
+#[test]
+fn sync_diagnostics_hide_unknown_folder_states() {
+    use sync_diagnostics::folder_state_label;
+    use verysync_sidecar::folders::FolderState::*;
+    for known in [
+        Idle,
+        Scanning,
+        ScanWaiting,
+        Syncing,
+        SyncWaiting,
+        Cleaning,
+        CleanWaiting,
+        Paused,
+        Error,
+    ] {
+        assert_eq!(folder_state_label(&known), known.as_str());
+    }
+    let unknown = Unknown("SYNTHETIC_UNKNOWN_SENTINEL".into());
+    assert!(folder_state_label(&unknown) == "unknown");
+}
+
+// Exercise the same failure callback with real SDK errors without starting a core.
+async fn stage_failure(
+    stage: &'static str,
+    post: bool,
+    reply: mock_server::Reply,
+) -> mock_server::TestResult<Error> {
+    use mock_server::{identity, linux_version, Client, ScriptedServer};
+    let mut replies = Vec::new();
+    let mut expected = vec!["GET /prefix/rest/system/version "];
+    if !stage.ends_with("_start") {
+        replies.extend([linux_version(), identity()]);
+        expected.extend(["GET /prefix/rest/system/status "; 2]);
+        if post {
+            replies.push(identity());
+            expected.push("POST /prefix/rest/system/shutdown ");
+        }
+    }
+    replies.push(reply);
+    let (done, exited) = tokio::sync::oneshot::channel();
+    let server = ScriptedServer::watch_for_extra_requests(replies, exited).await?;
+    let connected = Client::connect(server.options()?).await;
+    let failure = match stage {
+        "canary_start" | "retried_start" => connected.unwrap_err(),
+        "canary_liveness" => connected?.system_status().await.unwrap_err(),
+        "retried_shutdown" | "canary_shutdown" => {
+            connected?.admin().request_shutdown().await.unwrap_err()
+        }
+        _ => unreachable!(),
+    };
+    done.send(())
+        .map_err(|_| "loopback observer exited early")?;
+    let requests = server.finish().await?;
+    assert_eq!(requests.len(), expected.len());
+    for (request, prefix) in requests.iter().zip(expected) {
+        assert!(request.starts_with(prefix), "unexpected method or route");
+    }
+    Ok(failure)
+}
+
+#[tokio::test]
+async fn five_managed_stages_redact_license_failures_without_retry() -> mock_server::TestResult {
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join("setting.dat"), [0x80])?;
+    std::fs::write(
+        root.path().join(".verysync-sidecar-core.log"),
+        format!("{} {KEY_SENTINEL} denied", "failed ".repeat(3000)),
+    )?;
+    for (stage, role, post) in [
+        ("canary_start", "core", false),
+        ("canary_liveness", "canary", false),
+        ("retried_start", "core", false),
+        ("retried_shutdown", "retried", false),
+        ("retried_shutdown", "retried", true),
+        ("canary_shutdown", "canary", false),
+        ("canary_shutdown", "canary", true),
+    ] {
+        let reply = mock_server::Reply::json(serde_json::json!({
+            "error":format!("license required {KEY_SENTINEL} {}", "failed ".repeat(100)),
+            "code":3000
+        }));
+        let length = reply.body.len();
+        let failure = stage_failure(stage, post, reply).await?;
+        let omit_log = stage.starts_with("canary");
+        let route = (stage == "canary_liveness").then_some("/rest/system/status");
+        let output = stage_diagnostic(root.path(), omit_log, stage, role, route, &failure);
+        assert!(output.starts_with(&format!("stage={stage} role={role} ")));
+        assert!(output.contains(&format!("code=3000 body_len=Some({length})")));
+        assert!(output.contains("envelope_error=license required [redacted]"));
+        assert!(output.contains(if omit_log {
+            "core_log_bytes=0 tail="
+        } else {
+            "core_log_bytes=16384 tail="
+        }));
+        let (envelope, log) = output.split_once(" core_log_bytes=").unwrap();
+        assert!(envelope.split_once("envelope_error=").unwrap().1.len() <= 256);
+        assert_eq!(
+            log.split_once("tail=").unwrap().1.len(),
+            if omit_log { 0 } else { 256 }
+        );
+        assert!(!output.contains(KEY_SENTINEL));
+        let missing = root.path().join(KEY_SENTINEL);
+        let unavailable = stage_diagnostic(&missing, omit_log, stage, role, route, &failure);
+        assert!(unavailable.ends_with("private diagnostic unavailable kind=NotFound"));
+        assert!(!unavailable.contains(KEY_SENTINEL));
+        assert!(matches!(failure, Error::LicenseRequired { code: 3000, .. }));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_or_http_error_bodies_never_become_license_text() -> mock_server::TestResult {
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join("setting.dat"), [0x80])?;
+    for (status, body) in [
+        (200, r#"{"error":"license required SENTINEL""#),
+        (200, r#"["license required SENTINEL",3000]"#),
+        (
+            200,
+            r#"{"error":"license required SENTINEL","code":3000,"extra":1}"#,
+        ),
+        (503, r#"{"error":"license required SENTINEL","code":3000}"#),
+    ] {
+        let reply = mock_server::Reply {
+            body: body.as_bytes().to_vec(),
+            ..mock_server::Reply::status(status)
+        };
+        let failure = stage_failure("canary_liveness", false, reply).await?;
+        assert!(!matches!(failure, Error::LicenseRequired { .. }));
+        let output = stage_diagnostic(
+            root.path(),
+            true,
+            "canary_liveness",
+            "canary",
+            Some("/rest/system/status"),
+            &failure,
+        );
+        for forbidden in ["SENTINEL", "license required", "envelope_error="] {
+            assert!(!output.contains(forbidden));
+        }
+    }
+    Ok(())
+}
+
+// Mirror the native callback here because managed_instance is excluded from the package.
+fn stage_diagnostic(
+    state: &std::path::Path,
+    omit_log: bool,
+    stage: &'static str,
+    role: &'static str,
+    route: Option<&'static str>,
+    error: &Error,
+) -> String {
+    let length = match error {
+        Error::LicenseRequired { response, .. }
+        | Error::Http { response }
+        | Error::Api { response, .. }
+        | Error::InvalidResponse { response, .. }
+        | Error::AccessDenied { response } => Some(response.body_bytes().len()),
+        _ => None,
+    };
+    let context = step_err::describe(stage, role, route, error);
+    let mut output = format!("{context} body_len={length:?}");
+    if let Error::LicenseRequired { code, response } = error {
+        let summary = license_diagnostic::summary(state, omit_log, response.body_bytes(), *code)
+            .unwrap_or_else(|e| format!("private diagnostic unavailable kind={:?}", e.kind()));
+        output.push(' ');
+        output.push_str(&summary);
+    }
+    output
+}

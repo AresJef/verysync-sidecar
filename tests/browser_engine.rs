@@ -15,6 +15,8 @@ use verysync_sidecar::{
 };
 #[path = "common/env.rs"]
 mod fixture_env;
+#[path = "common/private_match.rs"]
+mod private_match;
 use fixture_env::TestResult;
 
 struct Capture(PathBuf);
@@ -234,9 +236,15 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
     assert_eq!(first.program.sha256, expected);
     assert!(first.helper_state_directory().ends_with("browser-helper"));
     capture.after_result(0, &url).await?;
-    assert_eq!(snapshot(&state)?, before);
-    assert_ne!(fs::read(helper.join("key.pem"))?, before[1]);
-    assert_ne!(fs::read(helper.join("cert.pem"))?, before[2]);
+    private_match::require(snapshot(&state)? == before, "primary snapshot mismatch")?;
+    private_match::require(
+        fs::read(helper.join("key.pem"))? != before[1],
+        "helper key matches primary",
+    )?;
+    private_match::require(
+        fs::read(helper.join("cert.pem"))? != before[2],
+        "helper certificate matches primary",
+    )?;
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let helper_before = snapshot(&helper)?;
     let stopped = core
@@ -268,8 +276,11 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
     assert!(second.descendants_released && second.helper_state_released);
     assert!(!second.authenticated_identity_checked && !second.native_verify_requested);
     capture.after_result(1, &url).await?;
-    assert_eq!(snapshot(&state)?, before);
-    assert_eq!(snapshot(&helper)?, helper_before);
+    private_match::require(snapshot(&state)? == before, "primary snapshot mismatch")?;
+    private_match::require(
+        snapshot(&helper)? == helper_before,
+        "helper snapshot mismatch",
+    )?;
     let invalid_opener = InvalidOwnedOpener::install()?;
     let failed = core
         .request_native_browser(&helper, false, Duration::from_secs(10))
@@ -301,8 +312,11 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
     fs::write(&program, original)?;
     assert!(matches!(rejected, Err(Error::ProgramRejected { .. })));
     assert_eq!(capture.calls()?.len(), 2);
-    assert_eq!(snapshot(&state)?, before);
-    assert_eq!(snapshot(&helper)?, helper_before);
+    private_match::require(snapshot(&state)? == before, "primary snapshot mismatch")?;
+    private_match::require(
+        snapshot(&helper)? == helper_before,
+        "helper snapshot mismatch",
+    )?;
     {
         fs::write(
             capture.0.join("hold-native-root"),
@@ -350,9 +364,15 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
             Ok::<_, std::io::Error>(())
         })
         .await??;
-        assert_eq!(snapshot(&cancelled_helper)?, cancelled_before);
-        assert_eq!(snapshot(&state)?, before);
-        assert_eq!(snapshot(&helper)?, helper_before);
+        private_match::require(
+            snapshot(&cancelled_helper)? == cancelled_before,
+            "cancelled helper snapshot mismatch",
+        )?;
+        private_match::require(snapshot(&state)? == before, "primary snapshot mismatch")?;
+        private_match::require(
+            snapshot(&helper)? == helper_before,
+            "helper snapshot mismatch",
+        )?;
         assert_eq!(fs::read(&sentinel)?, b"primary caller data preserved");
         assert_eq!(capture.calls()?.len(), 3);
         // The outer wrapper must independently observe the exact native CLI PID
@@ -516,9 +536,12 @@ async fn actual_windows_native_browser_preserves_data_and_cancels_observed_owned
         .await
         .map_err(|error| format!("verified native command desktop observation failed: {error}"))?;
     let helper_before = snapshot(&helper)?;
-    assert_ne!(helper_before[1], before[1]);
-    assert_ne!(helper_before[2], before[2]);
-    assert_eq!(snapshot(&state)?, before);
+    private_match::require(helper_before[1] != before[1], "helper key matches primary")?;
+    private_match::require(
+        helper_before[2] != before[2],
+        "helper certificate matches primary",
+    )?;
+    private_match::require(snapshot(&state)? == before, "primary snapshot mismatch")?;
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let stopped = core
         .shutdown(verysync_sidecar::OperationOptions::new(
@@ -550,8 +573,11 @@ async fn actual_windows_native_browser_preserves_data_and_cancels_observed_owned
     assert!(!unverified.authenticated_identity_checked && !unverified.native_verify_requested);
     assert!(unverified.descendants_released && unverified.helper_state_released);
     capture.after_result(prior, &url).await?;
-    assert_eq!(snapshot(&state)?, before);
-    assert_eq!(snapshot(&helper)?, helper_before);
+    private_match::require(snapshot(&state)? == before, "primary snapshot mismatch")?;
+    private_match::require(
+        snapshot(&helper)? == helper_before,
+        "helper snapshot mismatch",
+    )?;
     assert_eq!(
         fs::read(state.join("caller-sentinel.bin"))?,
         b"primary caller bytes"
@@ -611,8 +637,11 @@ async fn actual_windows_native_browser_preserves_data_and_cancels_observed_owned
         fs::read(&canary)?,
         b"preserve interrupted helper caller bytes"
     );
-    assert_eq!(snapshot(&state)?, before);
-    assert_eq!(snapshot(&helper)?, helper_before);
+    private_match::require(snapshot(&state)? == before, "primary snapshot mismatch")?;
+    private_match::require(
+        snapshot(&helper)? == helper_before,
+        "helper snapshot mismatch",
+    )?;
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let stopped = core
         .shutdown(verysync_sidecar::OperationOptions::new(

@@ -114,7 +114,10 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
         resource_faults::verify_pattern(&source, &pattern, total)?,
         (total, expected)
     );
-    assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
+    assert!(
+        std::fs::read(state.join("setting.dat"))? == config,
+        "private settings mismatch"
+    );
     assert_eq!(core.client().system_status().await?.device_id, identity);
     // The caller deliberately releases only its partial output. The SDK never
     // silently removes data, retries the request, or resets engine state.
@@ -145,7 +148,10 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
         std::fs::read_to_string(volume.join("owned-volume.txt"))?,
         nonce
     );
-    assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
+    assert!(
+        std::fs::read(state.join("setting.dat"))? == config,
+        "private settings mismatch"
+    );
     let normal = core
         .shutdown(verysync_sidecar::OperationOptions::new(
             Duration::from_secs(10),

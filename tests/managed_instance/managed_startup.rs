@@ -259,13 +259,16 @@ async fn managed_start_separates_created_from_ready_and_keeps_legacy_cause() -> 
     println!("workflow already created: {english}");
     wait_no_processes(&case.binary).await?;
     wait_state_available(&case.state).await?;
-    assert_eq!(private_identity(&case.state)?, identity);
+    assert!(
+        private_identity(&case.state)? == identity,
+        "private identity mismatch"
+    );
     case.unblock();
     let mut core = ManagedInstance::start(case.settings.clone()).await?;
     assert!(inventory(&case.binary).await?.contains(&core.process_id()));
-    assert_eq!(
-        core.client().instance().device_id.as_str().as_bytes(),
-        identity.0
+    assert!(
+        core.client().instance().device_id.as_str().as_bytes() == identity.0,
+        "private identity mismatch"
     );
     println!("workflow ready: The owned core authenticated on its selected endpoint.");
     core.shutdown(verysync_sidecar::OperationOptions::new(
@@ -312,11 +315,9 @@ async fn cancelled_start_inner(mut case: StartupCase, persistent: bool) -> TestR
             .lifetime(verysync_sidecar::managed::ManagedLifetime::Persistent);
     }
     let canary_root = lifecycle_root()?;
-    let mut canary = super::start_checked_stage(
-        "canary_start",
-        options(source()?, &canary_root.path().join("state"))?,
-    )
-    .await?;
+    let canary_state = canary_root.path().join("state");
+    let mut canary =
+        super::start_checked_stage("canary_start", options(source()?, &canary_state)?).await?;
     let canary_id = canary.client().instance().device_id.clone();
     let mut pending = Box::pin(ManagedInstance::start(case.settings.clone()));
     let seen = tokio::select! {
@@ -331,7 +332,10 @@ async fn cancelled_start_inner(mut case: StartupCase, persistent: bool) -> TestR
     drop(pending);
     wait_no_processes(&case.binary).await?;
     wait_state_available(&case.state).await?;
-    assert_eq!(private_identity(&case.state)?, identity);
+    assert!(
+        private_identity(&case.state)? == identity,
+        "private identity mismatch"
+    );
     assert_eq!(Sha256::digest(std::fs::read(&sample)?), sample_sha);
     assert_eq!(
         canary
@@ -340,7 +344,9 @@ async fn cancelled_start_inner(mut case: StartupCase, persistent: bool) -> TestR
             .await
             .inspect_err(|e| eprintln!(
                 "{}",
-                super::step_err::describe(
+                super::stage_diagnostic(
+                    &canary_state,
+                    true,
                     "canary_liveness",
                     "canary",
                     Some("/rest/system/status"),
@@ -361,11 +367,14 @@ async fn cancelled_start_inner(mut case: StartupCase, persistent: bool) -> TestR
     assert!(inventory(&case.binary)
         .await?
         .contains(&retried.process_id()));
-    assert_eq!(
-        retried.client().instance().device_id.as_str().as_bytes(),
-        identity.0
+    assert!(
+        retried.client().instance().device_id.as_str().as_bytes() == identity.0,
+        "private identity mismatch"
     );
-    assert_eq!(private_identity(&case.state)?, identity);
+    assert!(
+        private_identity(&case.state)? == identity,
+        "private identity mismatch"
+    );
     assert_eq!(Sha256::digest(std::fs::read(&sample)?), sample_sha);
     retried
         .shutdown(verysync_sidecar::OperationOptions::new(
@@ -376,7 +385,7 @@ async fn cancelled_start_inner(mut case: StartupCase, persistent: bool) -> TestR
         .inspect_err(|e| {
             eprintln!(
                 "{}",
-                super::step_err::describe("retried_shutdown", "retried", None, e)
+                super::stage_diagnostic(&case.state, false, "retried_shutdown", "retried", None, e)
             )
         })?;
     drop(retried);
@@ -389,7 +398,7 @@ async fn cancelled_start_inner(mut case: StartupCase, persistent: bool) -> TestR
         .inspect_err(|e| {
             eprintln!(
                 "{}",
-                super::step_err::describe("canary_shutdown", "canary", None, e)
+                super::stage_diagnostic(&canary_state, true, "canary_shutdown", "canary", None, e)
             )
         })?;
     drop(canary);
@@ -414,15 +423,18 @@ async fn cancelled_start_by_caller_deadline_releases_actual_created_processes() 
     );
     wait_no_processes(&case.binary).await?;
     wait_state_available(&case.state).await?;
-    assert_eq!(private_identity(&case.state)?, identity);
+    assert!(
+        private_identity(&case.state)? == identity,
+        "private identity mismatch"
+    );
     case.unblock();
     let mut retried = start_checked(case.settings.clone()).await?;
     assert!(inventory(&case.binary)
         .await?
         .contains(&retried.process_id()));
-    assert_eq!(
-        retried.client().instance().device_id.as_str().as_bytes(),
-        identity.0
+    assert!(
+        retried.client().instance().device_id.as_str().as_bytes() == identity.0,
+        "private identity mismatch"
     );
     retried
         .shutdown(verysync_sidecar::OperationOptions::new(
@@ -473,7 +485,10 @@ async fn cancelled_start_by_sdk_deadline_cleans_an_observed_process() -> TestRes
     wait_state_available(&case.state).await?;
     case.unblock();
     let mut retried = start_checked(case.settings.clone()).await?;
-    assert_eq!(private_identity(&case.state)?, identity);
+    assert!(
+        private_identity(&case.state)? == identity,
+        "private identity mismatch"
+    );
     assert!(inventory(&case.binary)
         .await?
         .contains(&retried.process_id()));
@@ -510,10 +525,16 @@ async fn unwinding_a_ready_owner_cleans_the_exact_core_and_reuses_state() -> Tes
     assert!(result.is_err());
     wait_no_processes(&binary).await?;
     wait_state_available(&state).await?;
-    assert_eq!(private_identity(&state)?, files);
+    assert!(
+        private_identity(&state)? == files,
+        "private identity mismatch"
+    );
     let mut retried = start_checked(settings).await?;
     assert_eq!(retried.client().instance().device_id, identity);
-    assert_eq!(private_identity(&state)?, files);
+    assert!(
+        private_identity(&state)? == files,
+        "private identity mismatch"
+    );
     let exit = crate::lifecycle::shutdown(&mut retried).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     wait_no_processes(&binary).await?;
@@ -547,11 +568,17 @@ async fn cancelled_start_by_runtime_shutdown_keeps_cleanup_independent() -> Test
     .await??;
     wait_no_processes(&case.binary).await?;
     wait_state_available(&case.state).await?;
-    assert_eq!(private_identity(&case.state)?, identity);
+    assert!(
+        private_identity(&case.state)? == identity,
+        "private identity mismatch"
+    );
     assert_eq!(canary.client().system_status().await?.device_id, canary_id);
     case.unblock();
     let mut retried = start_checked(case.settings.clone()).await?;
-    assert_eq!(private_identity(&case.state)?, identity);
+    assert!(
+        private_identity(&case.state)? == identity,
+        "private identity mismatch"
+    );
     assert!(inventory(&case.binary)
         .await?
         .contains(&retried.process_id()));
@@ -609,13 +636,13 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
     );
     wait_no_processes(&case.binary).await?;
     assert!(!cert_path.exists());
-    assert_eq!(
-        Sha256::digest(std::fs::read(case.state.join("key.pem"))?).as_slice(),
-        identity.1
+    assert!(
+        Sha256::digest(std::fs::read(case.state.join("key.pem"))?).as_slice() == identity.1,
+        "private identity mismatch"
     );
-    assert_eq!(
-        std::fs::read(case.state.join(".verysync-sidecar-identity"))?,
-        identity.0
+    assert!(
+        std::fs::read(case.state.join(".verysync-sidecar-identity"))? == identity.0,
+        "private identity mismatch"
     );
     assert_eq!(Sha256::digest(std::fs::read(&sample)?), sample_sha);
     // The caller explicitly restores its own original certificate; startup must
@@ -659,8 +686,14 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
     );
     wait_no_processes(&case.binary).await?;
     assert!(!config_path.exists());
-    assert_eq!(private_identity(&case.state)?, identity);
-    assert_eq!(std::fs::read(&saved)?, original_config);
+    assert!(
+        private_identity(&case.state)? == identity,
+        "private identity mismatch"
+    );
+    assert!(
+        std::fs::read(&saved)? == original_config,
+        "private settings mismatch"
+    );
     std::fs::rename(&saved, &config_path)?;
     #[cfg(unix)]
     {
@@ -682,7 +715,10 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
             "{special:?}"
         );
         wait_no_processes(&case.binary).await?;
-        assert_eq!(std::fs::read(&original)?, original_config);
+        assert!(
+            std::fs::read(&original)? == original_config,
+            "private settings mismatch"
+        );
         std::fs::remove_file(&config_path)?;
         std::fs::rename(&original, &config_path)?;
     }
@@ -708,12 +744,18 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
         "{orphaned:?}"
     );
     wait_no_processes(&case.binary).await?;
-    assert_eq!(std::fs::read(&config_path)?, original_config);
+    assert!(
+        std::fs::read(&config_path)? == original_config,
+        "private settings mismatch"
+    );
     for name in names {
         assert!(!case.state.join(name).exists());
         std::fs::rename(backup.join(name), case.state.join(name))?;
     }
-    assert_eq!(private_identity(&case.state)?, identity);
+    assert!(
+        private_identity(&case.state)? == identity,
+        "private identity mismatch"
+    );
     std::fs::write(&config_path, b"synthetic invalid MessagePack configuration")?;
     let malformed = ManagedInstance::start(case.settings.clone())
         .await
@@ -726,15 +768,21 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
         "{malformed:?}"
     );
     wait_no_processes(&case.binary).await?;
-    assert_eq!(
-        std::fs::read(&config_path)?,
-        b"synthetic invalid MessagePack configuration"
+    assert!(
+        std::fs::read(&config_path)? == b"synthetic invalid MessagePack configuration",
+        "malformed private settings mismatch"
     );
-    assert_eq!(private_identity(&case.state)?, identity);
+    assert!(
+        private_identity(&case.state)? == identity,
+        "private identity mismatch"
+    );
     assert_eq!(Sha256::digest(std::fs::read(&sample)?), sample_sha);
     std::fs::write(&config_path, original_config)?;
     let mut restored = start_checked(case.settings.clone()).await?;
-    assert_eq!(private_identity(&case.state)?, identity);
+    assert!(
+        private_identity(&case.state)? == identity,
+        "private identity mismatch"
+    );
     assert!(inventory(&case.binary)
         .await?
         .contains(&restored.process_id()));

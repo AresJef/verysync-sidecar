@@ -171,7 +171,10 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
         verify_fault_pattern(&source, &pattern, total).await?,
         (total, expected)
     );
-    assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
+    assert!(
+        std::fs::read(state.join("setting.dat"))? == config,
+        "private settings mismatch"
+    );
     println!("native process fault phase: before_explicit_restart");
     let refused = core
         .restart(
@@ -211,7 +214,10 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
         verify_fault_pattern(&output, &pattern, total).await?.0,
         retained
     );
-    assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
+    assert!(
+        std::fs::read(state.join("setting.dat"))? == config,
+        "private settings mismatch"
+    );
     println!("native process fault phase: before_recovered_normal_shutdown");
     let normal = core
         .shutdown(verysync_sidecar::OperationOptions::new(

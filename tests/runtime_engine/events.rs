@@ -437,7 +437,10 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
     );
     stream.close().await?;
     authenticated(&client, &identity).await?;
-    assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
+    assert!(
+        std::fs::read(state.join("setting.dat"))? == config,
+        "private settings mismatch"
+    );
     assert_eq!(identity_hashes(&state)?, identity_before);
     assert_eq!(
         std::fs::read(path.join(relative))?,
@@ -610,7 +613,10 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
         .subscribe_events(fast()?.source(verysync_sidecar::sync::EventSource::Filtered(saved))?)
         .await?;
     closed.close().await?;
-    assert_eq!(std::fs::read(state.join("setting.dat"))?, configuration);
+    assert!(
+        std::fs::read(state.join("setting.dat"))? == configuration,
+        "private settings mismatch"
+    );
     let exit = crate::lifecycle::shutdown(&mut owner).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     std::fs::remove_dir_all(root)?;

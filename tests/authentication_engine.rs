@@ -739,8 +739,7 @@ async fn gui_preferences_reload_preserve_credentials_and_control_actual_metrics_
         .prefix("vs-gui-preferences-")
         .tempdir()?
         .keep();
-    let mut core =
-        ManagedInstance::start(options(&root.join("core"))?.with_transient_read_retries()).await?;
+    let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     let identity = core.client().instance().device_id.clone();
     let pid = core.process_id();
     let before = core.client().admin().configuration().await?;
@@ -1202,8 +1201,6 @@ async fn gui_password_sessions_logout_and_api_key_management_are_independent() -
     let trace = OperationDiagnostics::new();
     let changed = core
         .client()
-        .clone()
-        .with_transient_read_retries()
         .admin()
         .change_gui_credentials(
             &credentials,

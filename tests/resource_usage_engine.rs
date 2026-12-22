@@ -160,7 +160,10 @@ async fn explicit_native_resource_workload() -> TestResult {
         );
     }
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    assert_eq!(std::fs::read(state.join("setting.dat"))?, config);
+    assert!(
+        std::fs::read(state.join("setting.dat"))? == config,
+        "private settings mismatch"
+    );
     let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     event(

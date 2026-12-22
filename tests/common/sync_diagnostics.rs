@@ -1,13 +1,22 @@
 //! Failure-only private peer/core observations with no raw sensitive output.
 use serde_json::json;
-use verysync_sidecar::{FolderId, ManagedInstance};
+use verysync_sidecar::{folders::FolderState, FolderId, ManagedInstance};
+
+/// Keep protocol labels while withholding opaque engine-provided values.
+pub fn folder_state_label(state: &FolderState) -> &str {
+    match state {
+        FolderState::Unknown(_) => "unknown",
+        known => known.as_str(),
+    }
+}
+
 fn private_tcp_endpoint(value: &str) -> Option<std::net::SocketAddr> {
     let endpoint: std::net::SocketAddr = value.strip_prefix("tcp://")?.parse().ok()?;
     (endpoint.ip().is_loopback() && endpoint.port() != 0 && endpoint.port() != 18886)
         .then_some(endpoint)
 }
-// Failure-only bounded diagnostics; no identity/address/path/log content is printed.
-// Original observation deadlines, workload and frozen rate windows stay unchanged.
+
+/// Report bounded failure evidence without exposing identities, addresses, paths or log text.
 pub async fn report(
     stage: &str,
     cores: &[(&ManagedInstance, &FolderId, &verysync_sidecar::DeviceId)],
@@ -71,7 +80,7 @@ pub async fn report(
             "private sync preparation diagnostic: {}",
             json!({
                 "stage":stage,"role":role,"folder_status_available":status.is_ok(),"connections_available":connections.is_ok(),
-                "state":value.and_then(|s|s.state.as_ref()).map(|s|s.as_str()),
+                "state":value.and_then(|s|s.state.as_ref()).map(folder_state_label),
                 "local_files":value.and_then(|s|s.local_files),"global_files":value.and_then(|s|s.global_files),
                 "need_files":value.and_then(|s|s.need_files),"need_bytes":value.and_then(|s|s.need_bytes),
                 "pull_errors":value.and_then(|s|s.pull_errors),"configured_paused":config.as_ref().ok().map(|c|c.paused),
