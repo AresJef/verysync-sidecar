@@ -1,5 +1,6 @@
 """Check the native manifest against Actions and exercise failure boundaries."""
 
+from collections import Counter
 import importlib.util
 import json
 from pathlib import Path
@@ -109,7 +110,15 @@ class NativeShards(unittest.TestCase):
         macos = wave1["include"] + wave2["include"]
         self.assertEqual(len(wave1["include"]), 4)
         self.assertEqual(len(wave2["include"]), 4)
-        self.assertCountEqual(other["include"] + macos, NATIVE.matrix(self.data)["include"])
+        rows = other["include"] + macos
+        self.assertCountEqual(rows, NATIVE.matrix(self.data)["include"])
+        self.assertEqual(Counter(row["timeout_minutes"] for row in rows), {60: 18, 35: 5, 40: 1})
+        for row in rows:
+            if row["timeout_minutes"] == 40:
+                self.assertEqual((row["package"], row["shard"], row["runner"]),
+                                 ("macos-amd64-standard", "external-egress", "macos-15-intel"))
+            else:
+                self.assertEqual(row["timeout_minutes"], 35 if row["shard"] == "external-egress" else 60)
         self.assertEqual([(r["arch"], r["shard"]) for r in macos], [
             ("amd64", "core-lifecycle"), ("amd64", "files-storage-p2p"),
             ("arm64", "core-lifecycle"), ("arm64", "files-storage-p2p"),
@@ -121,6 +130,33 @@ class NativeShards(unittest.TestCase):
             key + "=" + json.dumps(value, separators=(",", ":"))
             for key, value in [("matrix", other), ("macos_wave1_matrix", wave1), ("macos_wave2_matrix", wave2)]
         ])
+
+    def test_v1_without_timeout_override_preserves_jobs_and_steps(self):
+        jobs = NATIVE.expected_jobs(self.data)
+        external = next(s for s in self.data["shards"] if s["id"] == "external-egress")
+        del external["platform_timeout_minutes"]
+        rows = NATIVE.matrix(self.data)["include"]
+        self.assertEqual(Counter(row["timeout_minutes"] for row in rows), {60: 18, 35: 6})
+        self.assertEqual(NATIVE.expected_jobs(self.data), jobs)
+        self.assertEqual(len(jobs), 29)
+
+    def test_invalid_timeout_overrides(self):
+        shards = {s["id"]: s for s in self.data["shards"]}
+        external = shards["external-egress"]
+        key = "platform_timeout_minutes"
+        package = "macos-amd64-standard"
+        invalid = [None, [], {}, {"unknown": 40}, {LINUX: 40}, {package: 40, LINUX: 40}]
+        invalid.extend({package: value} for value in (True, "40", 40.0, -1, 0, 35, 39, 41))
+        for value in invalid:
+            with self.subTest(value=value), patch.dict(external, {key: value}), self.assertRaises(ValueError):
+                NATIVE.matrix(self.data)
+        with patch.dict(external, platform_timeout_minute={package: 40}), self.assertRaises(ValueError):
+            NATIVE.matrix(self.data)
+        with patch.dict(shards["config-sync"], {key: {package: 40}}), self.assertRaises(ValueError):
+            NATIVE.matrix(self.data)
+        intel = next(p for p in self.data["platforms"] if p["package"] == package)
+        with patch.dict(intel, runner="macos-15"), self.assertRaises(ValueError):
+            NATIVE.matrix(self.data)
 
     def test_preparation_action(self):
         action = ACTION.read_text()

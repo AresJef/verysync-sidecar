@@ -95,6 +95,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
+          retention-days: 7
           name: owned-packet-class-${{ matrix.package }}-${{ github.run_id }}
           if-no-files-found: warn
           path: |
@@ -172,6 +173,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
+          retention-days: 7
           name: owned-ipv6-packet-class-${{ matrix.package }}-${{ github.run_id }}
           if-no-files-found: warn
           path: |

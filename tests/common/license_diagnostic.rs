@@ -212,9 +212,6 @@ fn process_categories(bytes: &[u8]) -> String {
                 "config error",
                 "failed to load config",
                 "corrupt config",
-                "failed to decode setting.dat",
-                "decode failure mentioning setting.dat",
-                "setting.dat: decode failure",
                 "xml syntax",
                 "decode config",
                 "parse config",
@@ -244,6 +241,7 @@ fn process_categories(bytes: &[u8]) -> String {
         if markers
             .iter()
             .any(|marker| contains_marker(bounded, marker.as_bytes()))
+            || (label == "config_error" && has_settings_failure(bounded))
         {
             labels.push(label);
         }
@@ -255,8 +253,22 @@ fn process_categories(bytes: &[u8]) -> String {
     }
 }
 
+fn has_settings_failure(bytes: &[u8]) -> bool {
+    bytes
+        .split(|byte| matches!(byte, b'\n' | b'\r'))
+        .any(|line| {
+            contains_marker(line, b"setting.dat")
+                && ["decode", "parse", "corrupt", "invalid", "failed"]
+                    .iter()
+                    .any(|word| contains_marker(line, word.as_bytes()))
+        })
+}
+
 fn contains_marker(bytes: &[u8], marker: &[u8]) -> bool {
     let identifier = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let filename = marker == b"setting.dat";
+    let left = |byte: &u8| identifier(byte) || (filename && matches!(byte, b'.' | b'-'));
+    let right = |byte: &u8| identifier(byte) || (filename && *byte == b'.');
     // Punctuation delimits its own edge. The index-v prefix accepts a version suffix.
     let check_left = marker.first().is_some_and(identifier);
     let check_right = marker != b"index-v" && marker.last().is_some_and(identifier);
@@ -265,7 +277,7 @@ fn contains_marker(bytes: &[u8], marker: &[u8]) -> bool {
         .enumerate()
         .any(|(start, window)| {
             window.eq_ignore_ascii_case(marker)
-                && (!check_left || start == 0 || !identifier(&bytes[start - 1]))
-                && (!check_right || !bytes.get(start + marker.len()).is_some_and(identifier))
+                && (!check_left || start == 0 || !left(&bytes[start - 1]))
+                && (!check_right || !bytes.get(start + marker.len()).is_some_and(right))
         })
 }

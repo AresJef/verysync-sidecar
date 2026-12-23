@@ -457,6 +457,9 @@
     {
       "id": "external-egress",
       "timeout_minutes": 35,
+      "platform_timeout_minutes": {
+        "macos-amd64-standard": 40
+      },
       "preparation": [
         "baseline_engine",
         "upgrade_source",

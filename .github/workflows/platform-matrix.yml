@@ -6,8 +6,8 @@ on:
       tier:
         description: Include extended emulated targets in full runs
         type: choice
-        default: core
-        options: [core, full]
+        default: full
+        options: [full, core]
   pull_request:
     paths:
       - '.github/workflows/platform-matrix.yml'

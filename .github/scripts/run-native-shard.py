@@ -112,6 +112,18 @@ def matrix(data):
                 and matches[0].get("expected_passed") == 2, "invalid offline LDAP coverage")
     rows = []
     for shard in data["shards"]:
+        fields = {"id", "timeout_minutes", "preparation", "required_steps", "cleanup", "cases"}
+        require(set(shard) <= fields | {"platform_timeout_minutes"}, "unknown shard field")
+        overrides = shard.get("platform_timeout_minutes", {})
+        if "platform_timeout_minutes" in shard:
+            # Observed macos-15-intel precompilation variance (+387.5s) affects only
+            # this job's wall clock. Case timeouts, retries and assertions stay fixed.
+            package = "macos-amd64-standard"
+            require(shard["id"] == "external-egress" and isinstance(overrides, dict)
+                    and set(overrides) == {package} and type(overrides[package]) is int
+                    and overrides[package] == 40
+                    and any(p["package"] == package and p["runner"] == "macos-15-intel"
+                            for p in data["platforms"]), "invalid platform timeout override")
         flags = set(shard["preparation"])
         require("baseline_engine" in flags <= PREPARATION and shard["cleanup"] == "check-cleanup"
                 and shard["cases"] and shard["required_steps"], "invalid shard contract")
@@ -124,7 +136,8 @@ def matrix(data):
         for platform in data["platforms"]:
             require(platform["package"] == f"{platform['os']}-{platform['arch']}-standard",
                     "inconsistent platform tags")
-            rows.append({**platform, "shard": shard["id"], "timeout_minutes": shard["timeout_minutes"],
+            timeout = overrides.get(platform["package"], shard["timeout_minutes"])
+            rows.append({**platform, "shard": shard["id"], "timeout_minutes": timeout,
                          **{key: key in flags for key in sorted(PREPARATION)}})
     return {"include": rows}
 

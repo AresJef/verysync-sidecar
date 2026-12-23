@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -251,6 +252,38 @@ class HostedEvidence(unittest.TestCase):
             self.verify()
 
 
+class ArtifactRetention(unittest.TestCase):
+    def check_uploads(self, workflow):
+        # Inspect each upload's own with block, including steps starting with a name.
+        uploads = 0
+        for step in re.split(r"(?m)(?=^ +- )", workflow):
+            if not re.search(r"""(?im)^ *(?:- +)?uses: +['"]?actions/upload-artifact@""", step):
+                continue
+            uploads += 1
+            inputs = re.search(r"(?m)^([ ]+)with: *\n((?:\1 [^\n]*(?:\n|$))+)", step)
+            self.assertIsNotNone(inputs, step)
+            indent = inputs[1] + "  "
+            values = re.findall(rf"(?m)^{indent}retention-days: *([^#\n]*)", inputs[2])
+            self.assertEqual(len(values), 1, step)
+            self.assertRegex(values[0].strip(), r"^(?:[1-9]|1[0-4])$")
+        return uploads
+
+    def test_all_workflow_uploads_have_bounded_retention(self):
+        count = 0
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            with self.subTest(workflow=path.name):
+                count += self.check_uploads(path.read_text(encoding="utf-8"))
+        self.assertGreater(count, 0)
+
+    def test_invalid_retention_cannot_use_another_steps_limit(self):
+        upload = "      - uses: actions/upload-artifact@v6\n        with:\n          name: example\n"
+        valid = upload + "          retention-days: 7\n"
+        self.assertEqual(self.check_uploads(valid), 1)
+        for value in ("", "          retention-days: 90\n", "          retention-days: 0\n"):
+            with self.subTest(value=value), self.assertRaises(AssertionError):
+                self.check_uploads(upload + value + valid)
+
+
 class Planning(unittest.TestCase):
     def test_cli_and_immutable_git_proof(self):
         fixture = domains.ReleaseDomains()
@@ -267,8 +300,8 @@ class Planning(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/platform-matrix.yml").read_text()
         tier = workflow.split("workflow_dispatch:", 1)[1].split("  pull_request:", 1)[0]
         self.assertIn("      tier:", tier)
-        self.assertIn("default: core", tier)
-        self.assertIn("options: [core, full]", tier)
+        self.assertIn("default: full", tier)
+        self.assertIn("options: [full, core]", tier)
         self.assertIn("cross-os-contracts.yml", result["commands"]["contracts"])
         for lane, command in full["commands"].items():
             self.assertEqual(command.endswith(" -f tier=full"), lane == "platform")
