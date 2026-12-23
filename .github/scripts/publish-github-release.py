@@ -48,7 +48,15 @@ CANDIDATE_ACTION_JOBS = {
         "Minimum Rust 1.89": ("Install MSRV",),
         "Format, build, lint and docs": ("Install Rust", "Audit locked dependencies against current RustSec advisories",),
     },
-    "hygiene": {"hygiene": ("Test repository checks", "Check repository tree", "Check commit history")},
+    "hygiene": {
+        "hygiene": (
+            "Test repository checks",
+            "Check test inventory",
+            "Check test hygiene",
+            "Check repository tree",
+            "Check commit history",
+        ),
+    },
     "package": {
         "Package, SemVer, clean consumer and 32-bit guard": (
             "Freeze and bound the candidate archive",

@@ -123,6 +123,20 @@ class HostedEvidence(unittest.TestCase):
         self.verify()
         self.proof.assert_not_called()
 
+    def test_required_hygiene_steps(self):
+        job = self.jobs["hygiene"][0]
+        for name in ("Check test inventory", "Check test hygiene"):
+            self.assertIn(name, release.CANDIDATE_ACTION_JOBS["hygiene"]["hygiene"])
+            for conclusion in (None, "failure", "skipped"):
+                with self.subTest(step=name, conclusion=conclusion):
+                    steps = [step for step in job["steps"] if step["name"] != name]
+                    if conclusion is not None:
+                        steps.append(dict(SUCCESS, name=name, conclusion=conclusion))
+                    with patch.dict(job, steps=steps), self.assertRaisesRegex(
+                        ValueError, f"required step: hygiene / {name}$"
+                    ):
+                        self.verify()
+
     def test_metadata_refusals(self):
         with self.assertRaises(ValueError):
             release.validate_metadata(self.data, "all")
