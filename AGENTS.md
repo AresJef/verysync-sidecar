@@ -64,6 +64,8 @@ Run every verification step in workflow order for both `QUALITY_JOBS`, first
 The [dependency audit](.github/scripts/run-dependency-audit.py) needs network access. Set `RUNNER_TEMP`
 to a private directory under this tree's `target/` or a private temporary root.
 Offline, mark the audit unrun and Quality incomplete.
+Run `.github/scripts/check-test-inventory.py` and `.github/scripts/check-test-hygiene.py`
+under the [test and CI craft rules](docs/agents-md-refs/testing-and-isolation.md#test--ci-craft-rules).
 
 For local hygiene, substitute the primary checkout path in
 `python3 -B .github/scripts/check-repo-hygiene.py --check-workspace --primary-root <primary-checkout>`.

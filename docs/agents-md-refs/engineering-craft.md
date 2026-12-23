@@ -136,6 +136,18 @@ Check these five foundations before adding a helper.
 | Timestamp conversion | `src/internal/timestamps.rs` |
 
 Keep strict `appconf.yaml` subset parsing in `src/managed/appconf.rs`.
-Reuse `tests/common/mock_server.rs` for mock endpoints, `tests/common/http_wire.rs`
-for HTTP framing, `tests/common/preferences.rs` for preference fixtures and
-`tests/common/test_scripts.rs` for interpreter and script directory selection.
+
+## Shared Test Primitives
+
+Reuse these cross-module contracts. Keep single-purpose fixtures with their callers
+and leave fault policy to the test. Rust paths below are relative to `tests/common/`.
+
+| Responsibility | Implementation and scope |
+| --- | --- |
+| Loopback sockets | [net.rs](../../tests/common/net.rs) excludes TCP port 18886 and UDP ports 18886 and 21027 and handles controlled test socket shutdown. |
+| HTTP | [http_wire.rs](../../tests/common/http_wire.rs) frames requests, [mock_server.rs](../../tests/common/mock_server.rs) scripts replies and bounds capture, [concurrent_http.rs](../../tests/common/concurrent_http.rs) owns concurrent servers and [http_proxy.rs](../../tests/common/http_proxy.rs) forwards requests. |
+| Fixture inputs and state | [env.rs](../../tests/common/env.rs) decodes fixture inputs, [test_scripts.rs](../../tests/common/test_scripts.rs) selects interpreters and script directories, [private_fixture_directory.rs](../../tests/common/private_fixture_directory.rs) protects directories and [setting_dat.rs](../../tests/common/setting_dat.rs) bounds native state reads. |
+| Engine ownership | [managed_fixture.rs](../../tests/common/managed_fixture.rs) selects fixed program options, [engine_fixture.rs](../../tests/common/engine_fixture.rs) supplies isolated engines and [lifecycle.rs](../../tests/common/lifecycle.rs) handles restart, shutdown and exit confirmation. |
+| Peers and checks | [private_peer_process.rs](../../tests/common/private_peer_process.rs) owns Python peers, [private_redial.rs](../../tests/common/private_redial.rs) schedules fixture reconnects and [wait.rs](../../tests/common/wait.rs) bounds polling. Use [private_match.rs](../../tests/common/private_match.rs) for value-free checks and [preferences.rs](../../tests/common/preferences.rs) for preference mutation and readback assertions. |
+| Redacted failures | [step_err.rs](../../tests/common/step_err.rs) adds step context, [license_diagnostic.rs](../../tests/common/license_diagnostic.rs) filters license diagnostics, [peer_events.rs](../../tests/common/peer_events.rs) summarizes events and [sync_diagnostics.rs](../../tests/common/sync_diagnostics.rs) reports peer and core observations on failure. |
+| Independent consumers | [consumer_harness.py](../../.github/scripts/consumer_harness.py) builds consumers against a frozen package across repository drivers. |

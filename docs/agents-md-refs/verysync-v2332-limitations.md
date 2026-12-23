@@ -1,6 +1,7 @@
 # VerySync v2.33.2 evidence boundaries
 
-These twelve limits apply only to the tested official v2.33.2 combinations below.
+The twelve Tier A, B and C limits and three protocol and timing observations
+apply only to the tested official v2.33.2 combinations below.
 The six standard profiles are AMD64 and ARM64 on each of macOS, Linux and Windows.
 Where a rule describes API semantics, verify actual behavior on each claimed profile.
 Keep original failures, binary digests and candidate identity. Require independent
@@ -136,6 +137,28 @@ observations fail. Require strict matching for both zero controls and ARM64 IPv4
 Never infer wire effects from settings or substitute host QoS rules.
 See [independent receiver tests](../public/controlled-network-acceptance.md).
 
+## Observed Protocol and Timing Quirks
+
+- **Resuming a paused peer.** In an isolated v2.33.2 run, creating a device with
+  `paused(true)` and calling `set_paused(false)` could leave `/rest/system/connections`
+  reporting the Go zero time (`startedAt=0001-01-01T00:00:00Z`) while
+  `connected=true` and `inBytesTotal` increased. For one-way epoch checks, use the
+  [unpaused registration order](testing-and-isolation.md#multi-node-topology).
+- **Multiple connections.** Native v2.33.2 tests on macOS ARM64 and AMD64, Linux
+  and Windows, together with disassembly of the pinned binary, showed that an
+  omitted or zero `DeviceConfiguration.NumConnections` advertised three connections.
+  With the `dynamic` listener ready first, the dialer added a second connection
+  during a reconnect cycle. `AddConnection` exposed an unstarted `secondary[0]`
+  with `startedAt=0001-01-01T00:00:00Z`. Taking the earliest primary or secondary
+  timestamp in `ConnectionStats()` drove the aggregate to zero for about one second
+  while the primary stayed connected. Require the [single-connection setting and
+  readback on both peers](testing-and-isolation.md#multi-node-topology) for epoch checks.
+- **Event collection.** In isolated v2.33.2 observations,
+  `GET /rest/events?since=0&timeout=0&limit=256` waited for the two-second
+  collection timer when fewer than 256 events were available. Allow client
+  headroom (for example, `3s`) in diagnostics. Count cluster configuration
+  receipts under `ClusterConfigReceived`, never `ClusterConfig`.
+
 ## Measured minimum systems
 
 The first measurements used the released 0.1.0 artifact and matching v2.33.2 engine.
@@ -182,7 +205,8 @@ that release. Reassess scope and candidate identity for later versions.
 
 1. Pin official archives and SHA-256 digests for all six standard profiles. Check
    the provider feed for each target and record missing assets.
-2. Repeat all twelve Tier A, B and C cases with their controls and deadlines.
+2. Repeat all twelve Tier A, B and C cases and all three protocol and timing
+   observations with their controls and deadlines.
    Distinguish reproduced defects, verified fixes and inconclusive observations.
 3. On every platform verify process exit, private state, permissions, Windows
    DACLs where applicable, TLS verification and cleanup of owned resources only.

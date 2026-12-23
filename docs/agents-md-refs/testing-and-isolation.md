@@ -73,7 +73,26 @@ release after exit. Never change the developer host.
 
 ## Test & CI Craft Rules
 
-Apply the [engineering review rubric](engineering-craft.md) to tests and CI.
+Apply the [engineering review rubric](engineering-craft.md) and reuse the
+[shared test primitives](engineering-craft.md#shared-test-primitives).
+
+### Test placement and execution
+
+Keep each test target within one layer and one `required-features` set. Route
+`pure-logic` to [Quality](../../.github/workflows/quality.yml), `cross-os-offline`
+to [cross-OS contracts](../../.github/workflows/cross-os-contracts.yml) and
+`live-engine/consumer` to [engine tests](../../.github/workflows/engine-tests.yml)
+and dedicated drivers. Before trimming the `.crate`, migrate all dependent consumers,
+then derive exclusions from the complete set of [Cargo.toml](../../Cargo.toml)
+`[[test]]` targets requiring `engine-tests`.
+
+Keep `.github/test-inventory.json` accurate and pass `.github/scripts/check-test-inventory.py`.
+Run `.github/scripts/check-test-hygiene.py` on the current tree only, never in
+`--range` history checks. Register the actual caller of every `#[ignore]` in the
+inventory. Cap manual witnesses and review each exception. Never use an unregistered
+environment check to return success early and bypass ignore or nonzero execution
+checks. Run embedded tests in `examples/` and `.github/diagnostics/` in CI and
+verify exact test names and pass counts.
 
 - Use controlled local or loopback fixtures or fixed, digest-verified artifacts for
   blocking CI and release gates. Restrict live public probes such as wallpaper and
@@ -94,6 +113,35 @@ Apply the [engineering review rubric](engineering-craft.md) to tests and CI.
   undeclared, renamed or missing entries. Listing only accounts for ignores in ordinary shards.
   It proves neither execution nor success. Each required case must pass under
   its dedicated driver with every required assertion.
+
+### Native fixtures and diagnostics
+
+- Give multi-step failures `&'static str` labels. Report ambiguous internal routes
+  or causes as `unknown`. Check `omit_log` before lazily calling private accessors
+  such as `body_bytes()` and unit-test zero calls on omission. Classify logs only
+  with static allowlisted terms matched at word boundaries on the same line.
+  Compare private bytes without printing values. Use synthetic sentinel negative
+  controls to test redaction on failure.
+- Guard child processes and state roots with RAII. On both `Err` and panic,
+  `Drop` must stop owned children and verify lease release before deleting state.
+  Preserve the fixture if cleanup is uncertain. Handle exit races (`ESRCH` or
+  `NotFound`) during process polling without masking other errors.
+- Budget heavy QEMU requests from measured timings. Synchronize concurrent write
+  and retry mocks on a server-side accept barrier instead of sleeping.
+- For reconciled writes such as `ConfigurationSaveReport`, assert dispatch, HTTP
+  response completeness and readback separately. A GUI reload can interrupt the
+  response while readback confirms the effect. Record both outcomes. Fail a
+  required write on missing dispatch or contradictory readback.
+
+### Multi-node topology
+
+For `startedAt` continuity, set `num_connections(1)` on both ends and assert both
+readbacks. For one-way dialing with discovery disabled, register the non-dialing
+`addresses=["dynamic"]` listener unpaused first, then register the dialer unpaused.
+
+When both sides have concrete dial addresses and continuity is outside the test,
+join folders and register peers with everyone `paused(true)`. Resume all nodes
+only after every registration completes.
 
 ## Platform and effect evidence
 

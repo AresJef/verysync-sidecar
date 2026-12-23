@@ -67,9 +67,29 @@ outgoing commits with `python3 -B .github/scripts/check-repo-hygiene.py --range 
 after replacing the placeholder. A clean tip can conceal removed private content.
 Block the push on missing history, unavailable checks or findings.
 
-Branches under `ci/release/**` run Quality,
+Pushes to `ci/release/**` run Quality,
 [cross-OS contracts](../../.github/workflows/cross-os-contracts.yml), repository hygiene and
 [package compatibility](../../.github/workflows/package-compatibility.yml).
+
+Changes to `.github/scripts/**`, `.github/native-shards.json` or the
+[release workflow](../../.github/workflows/release.yml) also trigger its `contracts`
+job. Only a manual dispatch on `main` can run `publish`.
+
+Require [repository hygiene](../../.github/workflows/repo-hygiene.yml) to pass
+tree and history leak checks, `.github/scripts/check-test-inventory.py` and the
+current-tree guard `.github/scripts/check-test-hygiene.py`. The release verifier
+must require all of them.
+
+For nine-lane candidate verification, keep the manual
+[platform matrix](../../.github/workflows/platform-matrix.yml) default at
+`tier=full` and still pass `-f tier=full` explicitly on the CLI. Select `core`
+explicitly for debugging only.
+
+Set `retention-days` explicitly to `1..=14` on every `upload-artifact` step.
+Seven days reduces accumulation against the free 500 MB allowance. Check available
+storage before dispatch regardless of retention. If `native-frozen-package` expires,
+regenerate the [engine test](../../.github/workflows/engine-tests.yml) catalog and
+rerun the entire round. Never combine job results across catalog generations.
 
 Use [publish-github-release.py](../../.github/scripts/publish-github-release.py) `plan`
 to determine Tier 0 or Tier 1. It calls [release_domains.py](../../.github/scripts/release_domains.py)
