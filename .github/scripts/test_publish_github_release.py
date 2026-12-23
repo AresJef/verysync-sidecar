@@ -254,18 +254,33 @@ class HostedEvidence(unittest.TestCase):
 
 class ArtifactRetention(unittest.TestCase):
     def check_uploads(self, workflow):
-        # Inspect each upload's own with block, including steps starting with a name.
+        # Count references independently so unsupported YAML cannot silently skip a step.
+        lines = [re.sub(r"(?:^|\s+)#.*$", "", line).rstrip() for line in workflow.splitlines()]
+        content = "\n".join(line for line in lines if line)
+        candidates = content.lower().count("actions/upload-artifact")
         uploads = 0
-        for step in re.split(r"(?m)(?=^ +- )", workflow):
-            if not re.search(r"""(?im)^ *(?:- +)?uses: +['"]?actions/upload-artifact@""", step):
+        for step in re.split(r"(?m)(?=^ *-(?: +|$))", content):
+            if "actions/upload-artifact" not in step.lower():
                 continue
-            uploads += 1
-            inputs = re.search(r"(?m)^([ ]+)with: *\n((?:\1 [^\n]*(?:\n|$))+)", step)
-            self.assertIsNotNone(inputs, step)
-            indent = inputs[1] + "  "
-            values = re.findall(rf"(?m)^{indent}retention-days: *([^#\n]*)", inputs[2])
+            # Normalize the first mapping key to the same indentation as its siblings.
+            step = re.sub(r"^ *- +", lambda match: " " * len(match[0]), step)
+            action = re.search(
+                r"""(?im)^( *)(?:uses|'uses'|"uses") *: *(?:\n\1 +)?"""
+                r"""(['"]?)actions/upload-artifact@[^'"\s]+\2$""", step)
+            self.assertIsNotNone(action, "Use a block step with a literal upload action:\n" + step)
+            indent = action[1]
+            inputs = re.findall(
+                rf"""(?m)^{indent}(?:with|'with'|"with") *:\n((?:{indent} +[^\n]*(?:\n|$))+)""", step)
+            self.assertEqual(len(inputs), 1, "Expected one upload with block:\n" + step)
+            block = inputs[0]
+            child_indent = block[:len(block) - len(block.lstrip(" "))]
+            values = re.findall(
+                rf"""(?m)^{child_indent}(?:retention-days|'retention-days'|"retention-days") *: *(.*)$""",
+                block)
             self.assertEqual(len(values), 1, step)
-            self.assertRegex(values[0].strip(), r"^(?:[1-9]|1[0-4])$")
+            self.assertRegex(values[0], r"""^(['"]?)(?:[1-9]|1[0-4])\1$""")
+            uploads += 1
+        self.assertEqual(uploads, candidates, "Use one literal upload reference per block step")
         return uploads
 
     def test_all_workflow_uploads_have_bounded_retention(self):
@@ -274,6 +289,27 @@ class ArtifactRetention(unittest.TestCase):
             with self.subTest(workflow=path.name):
                 count += self.check_uploads(path.read_text(encoding="utf-8"))
         self.assertGreater(count, 0)
+
+    def test_upload_yaml_variants(self):
+        for key in ("uses:", "uses :", "uses:\n          ", '"uses":', "'uses':"):
+            for quote in ("", "'", '"'):
+                action = f"      - {key} {quote}actions/upload-artifact@v6{quote} # pinned\n"
+                step = action + "        with: # inputs\n\n          name: example\n\n"
+                for days in (1, 7, 14):
+                    with self.subTest(key=key, quote=quote, days=days):
+                        value = f"          retention-days: {quote}{days}{quote} # days\n"
+                        self.assertEqual(self.check_uploads(step + value), 1)
+                for invalid in ("", "          retention-days: 90\n", "          retention-days: 0\n"):
+                    with self.subTest(key=key, quote=quote, invalid=invalid), self.assertRaises(AssertionError):
+                        self.check_uploads(step + invalid)
+
+    def test_unparsed_upload_references_fail_closed(self):
+        valid = "  - uses: actions/upload-artifact@v6\n    with:\n      retention-days: 7\n"
+        self.assertEqual(self.check_uploads("# actions/upload-artifact@v6\n" + valid), 1)
+        for extra in ("  - {uses: actions/upload-artifact@v6}\n",
+                      "      name: actions/upload-artifact@v6\n"):
+            with self.subTest(extra=extra), self.assertRaises(AssertionError):
+                self.check_uploads(valid + extra)
 
     def test_invalid_retention_cannot_use_another_steps_limit(self):
         upload = "      - uses: actions/upload-artifact@v6\n        with:\n          name: example\n"

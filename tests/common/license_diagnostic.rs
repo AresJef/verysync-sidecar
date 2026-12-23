@@ -264,11 +264,22 @@ fn has_settings_failure(bytes: &[u8]) -> bool {
         })
 }
 
+fn settings_filename_boundary(before: &[u8], after: &[u8]) -> bool {
+    // Decode only the adjacent scalar. Invalid bytes elsewhere must not hide a match.
+    let left = (1..=before.len().min(4)).find_map(|width| {
+        std::str::from_utf8(&before[before.len() - width..])
+            .ok()?
+            .chars()
+            .next_back()
+    });
+    let right = (1..=after.len().min(4))
+        .find_map(|width| std::str::from_utf8(&after[..width]).ok()?.chars().next());
+    let identifier = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.');
+    !left.is_some_and(|c| identifier(c) || c == '-') && !right.is_some_and(identifier)
+}
+
 fn contains_marker(bytes: &[u8], marker: &[u8]) -> bool {
     let identifier = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
-    let filename = marker == b"setting.dat";
-    let left = |byte: &u8| identifier(byte) || (filename && matches!(byte, b'.' | b'-'));
-    let right = |byte: &u8| identifier(byte) || (filename && *byte == b'.');
     // Punctuation delimits its own edge. The index-v prefix accepts a version suffix.
     let check_left = marker.first().is_some_and(identifier);
     let check_right = marker != b"index-v" && marker.last().is_some_and(identifier);
@@ -276,8 +287,14 @@ fn contains_marker(bytes: &[u8], marker: &[u8]) -> bool {
         .windows(marker.len())
         .enumerate()
         .any(|(start, window)| {
-            window.eq_ignore_ascii_case(marker)
-                && (!check_left || start == 0 || !left(&bytes[start - 1]))
-                && (!check_right || !bytes.get(start + marker.len()).is_some_and(right))
+            if !window.eq_ignore_ascii_case(marker) {
+                return false;
+            }
+            let end = start + marker.len();
+            if marker == b"setting.dat" {
+                return settings_filename_boundary(&bytes[..start], &bytes[end..]);
+            }
+            (!check_left || start == 0 || !identifier(&bytes[start - 1]))
+                && (!check_right || !bytes.get(end).is_some_and(identifier))
         })
 }
