@@ -1,0 +1,369 @@
+{
+  "targets": {
+    "admin_contract": {
+      "layer": "pure-logic",
+      "packaged": true
+    },
+    "admission_fixture": {
+      "layer": "pure-logic",
+      "packaged": false
+    },
+    "authentication_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "browser_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "cache": {
+      "layer": "cross-os-offline",
+      "packaged": true
+    },
+    "cache_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "client_contract": {
+      "layer": "cross-os-offline",
+      "packaged": true
+    },
+    "configuration_engine": {
+      "layer": "live-engine",
+      "packaged": false,
+      "offline_module": "gui_write_tests"
+    },
+    "control_contract": {
+      "layer": "pure-logic",
+      "packaged": true
+    },
+    "control_reliability_engine": {
+      "layer": "live-engine",
+      "packaged": false,
+      "consumer": "package-compatibility.yml"
+    },
+    "control_workflows_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "delivery_constructor_allocations": {
+      "layer": "pure-logic",
+      "packaged": true
+    },
+    "disk_full_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "download": {
+      "layer": "cross-os-offline",
+      "packaged": true
+    },
+    "download_catalog": {
+      "layer": "pure-logic",
+      "packaged": false,
+      "driver": "engine-tests.yml:artifact-catalog"
+    },
+    "download_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "engine_control": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "file_history_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "file_transfer_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "files_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "host_control_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "ldap_trusted_ca_engine": {
+      "layer": "live-engine",
+      "packaged": false,
+      "additional_driver": "upstream-live-probes.yml"
+    },
+    "lifetime_probes": {
+      "layer": "live-engine",
+      "packaged": false,
+      "driver": "native-shards.json:lifetime_probe"
+    },
+    "local_api_contract": {
+      "layer": "cross-os-offline",
+      "packaged": true
+    },
+    "local_sync_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "maintenance_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "managed_contract": {
+      "layer": "cross-os-offline",
+      "packaged": true
+    },
+    "managed_instance": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "managed_lifetime": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "network": {
+      "layer": "live-engine",
+      "additional_driver": "run-official-tracker-test.py",
+      "packaged": false
+    },
+    "peer_contract": {
+      "layer": "pure-logic",
+      "packaged": true
+    },
+    "peers_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "resource_usage_engine": {
+      "layer": "live-engine",
+      "packaged": false,
+      "driver": "resource-collection.yml"
+    },
+    "runtime_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "sync_contract": {
+      "layer": "pure-logic",
+      "packaged": true
+    },
+    "sync_observation": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "transport_contract": {
+      "layer": "cross-os-offline",
+      "packaged": true
+    },
+    "upgrade_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "upgrade_receipt_contract": {
+      "layer": "pure-logic",
+      "packaged": true
+    },
+    "wallpaper_engine": {
+      "layer": "live-engine",
+      "packaged": false
+    },
+    "windows_lifetime_probes": {
+      "layer": "live-engine",
+      "packaged": false,
+      "driver": "native-shards.json:lifetime_probe"
+    }
+  },
+  "ignored": [
+    {
+      "target": "lib",
+      "name": "managed::cache::windows_system_creates_and_reopens_the_real_cache_lease",
+      "source": "src/managed/cache.rs",
+      "cfg": [
+        "feature=\"download\"",
+        "all(test,windows)"
+      ],
+      "caller_kind": "driver",
+      "match": "exact",
+      "caller": ".github/scripts/run-windows-managed-permissions.ps1",
+      "filter": "windows_system_creates_and_reopens_the_real_cache_lease"
+    },
+    {
+      "target": "lib",
+      "name": "managed::instance::instance_regressions::deep_repair_queued_shutdown_never_dispatches_to_the_replacement",
+      "source": "src/managed/instance_regressions.rs",
+      "cfg": [
+        "all(test,feature=\"engine-tests\")"
+      ],
+      "caller_kind": "driver",
+      "match": "prefix",
+      "caller": ".github/scripts/run-isolated-engine-tests.py",
+      "filter": "instance_regressions::deep_repair_"
+    },
+    {
+      "target": "lib",
+      "name": "managed::instance::instance_regressions::deep_repair_force_wait_distinguishes_normal_forced_and_missing",
+      "source": "src/managed/instance_regressions.rs",
+      "cfg": [
+        "all(test,feature=\"engine-tests\")"
+      ],
+      "caller_kind": "driver",
+      "match": "prefix",
+      "caller": ".github/scripts/run-isolated-engine-tests.py",
+      "filter": "instance_regressions::deep_repair_"
+    },
+    {
+      "target": "lib",
+      "name": "managed::instance::instance_regressions::deep_repair_stopped_provenance_tracks_the_new_program_and_failed_run",
+      "source": "src/managed/instance_regressions.rs",
+      "cfg": [
+        "all(test,feature=\"engine-tests\")"
+      ],
+      "caller_kind": "driver",
+      "match": "prefix",
+      "caller": ".github/scripts/run-isolated-engine-tests.py",
+      "filter": "instance_regressions::deep_repair_"
+    },
+    {
+      "target": "lib",
+      "name": "managed::instance::instance_regressions::deep_repair_cancelled_preparation_never_recertifies_the_previous_owner",
+      "source": "src/managed/instance_regressions.rs",
+      "cfg": [
+        "all(test,feature=\"engine-tests\")"
+      ],
+      "caller_kind": "driver",
+      "match": "prefix",
+      "caller": ".github/scripts/run-isolated-engine-tests.py",
+      "filter": "instance_regressions::deep_repair_"
+    },
+    {
+      "target": "lib",
+      "name": "managed::instance::instance_regressions::deep_repair_pipe_is_refused_before_start_and_lease_can_be_reacquired",
+      "source": "src/managed/instance_regressions.rs",
+      "cfg": [
+        "all(test,feature=\"engine-tests\")",
+        "unix"
+      ],
+      "caller_kind": "driver",
+      "match": "prefix",
+      "caller": ".github/scripts/run-isolated-engine-tests.py",
+      "filter": "instance_regressions::deep_repair_"
+    },
+    {
+      "target": "lib",
+      "name": "managed::instance::instance_regressions::deep_repair_macos_state_and_backup_refuse_inherited_read_grants",
+      "source": "src/managed/instance_regressions.rs",
+      "cfg": [
+        "all(test,feature=\"engine-tests\")",
+        "target_os=\"macos\""
+      ],
+      "caller_kind": "driver",
+      "match": "prefix",
+      "caller": ".github/scripts/run-isolated-engine-tests.py",
+      "filter": "instance_regressions::deep_repair_"
+    },
+    {
+      "target": "lib",
+      "name": "managed::native::windows::tests::windows_rejects_the_foreign_owner_before_mutating_directory_or_file",
+      "source": "src/managed/native/windows.rs",
+      "cfg": [
+        "windows",
+        "test"
+      ],
+      "caller_kind": "driver",
+      "match": "exact",
+      "caller": ".github/scripts/run-windows-managed-permissions.ps1",
+      "filter": "windows_rejects_the_foreign_owner_before_mutating_directory_or_file"
+    },
+    {
+      "target": "file_transfer_engine",
+      "name": "production_reliability::production_reliability_continuous",
+      "source": "tests/file_transfer_engine/production_reliability.rs",
+      "cfg": [],
+      "caller_kind": "driver",
+      "match": "exact",
+      "caller": ".github/scripts/run-production-reliability.py"
+    },
+    {
+      "target": "transport_contract",
+      "name": "private_receipt_observer_child",
+      "source": "tests/transport_contract.rs",
+      "cfg": [],
+      "caller_kind": "subprocess",
+      "match": "exact",
+      "caller": "tests/transport_contract/local_sync_workflow_contracts.rs"
+    },
+    {
+      "target": "transport_contract",
+      "name": "control_process_contracts::control_receipt_child",
+      "source": "tests/transport_contract/control_process_contracts.rs",
+      "cfg": [],
+      "caller_kind": "subprocess",
+      "match": "exact",
+      "caller": "tests/transport_contract/control_process_contracts.rs"
+    },
+    {
+      "target": "transport_contract",
+      "name": "download_receipt_controls::download_receipt_witness_ordinary_baseline",
+      "source": "tests/transport_contract/download_receipt_controls.rs",
+      "cfg": [],
+      "caller_kind": "manual_witness",
+      "match": "exact",
+      "caller": null
+    },
+    {
+      "target": "transport_contract",
+      "name": "download_receipt_controls::download_receipt_windows_same_call_recovery_after_rollback",
+      "source": "tests/transport_contract/download_receipt_controls.rs",
+      "cfg": [
+        "windows"
+      ],
+      "caller_kind": "manual_witness",
+      "match": "exact",
+      "caller": null
+    },
+    {
+      "target": "upgrade_engine",
+      "name": "upgrade_receipt_native::upgrade_process_contracts::upgrade_receipt_child",
+      "source": "tests/upgrade_engine/upgrade_process_contracts.rs",
+      "cfg": [],
+      "caller_kind": "subprocess",
+      "match": "exact",
+      "caller": "tests/upgrade_engine/upgrade_process_contracts.rs"
+    },
+    {
+      "target": "upgrade_engine",
+      "name": "upgrade_receipt_native::reopen_private_upgrade_receipt_child",
+      "source": "tests/upgrade_engine/receipt_native/checkpoint.rs",
+      "cfg": [],
+      "caller_kind": "subprocess",
+      "match": "exact",
+      "caller": "tests/upgrade_engine/receipt_native/checkpoint.rs"
+    },
+    {
+      "target": "upgrade_engine",
+      "name": "upgrade_receipt_native::stopped_cli_blocked_check_preserves_actual_nonzero_exit_with_no_installation",
+      "source": "tests/upgrade_engine/receipt_native/blocked_cli.rs",
+      "cfg": [],
+      "caller_kind": "driver",
+      "match": "prefix",
+      "caller": ".github/scripts/run-isolated-engine-tests.py",
+      "filter": "stopped_cli_blocked_check"
+    }
+  ],
+  "copies": {
+    "windows-sdk-wire.yml": {
+      "fixture": {
+        "examples/paired_wire_diagnostic.rs": ".github/diagnostics/hyperv-wire/paired_wire.rs"
+      },
+      "sender": {
+        "examples/paired_wire_diagnostic.rs": ".github/diagnostics/hyperv-wire/paired_wire.rs"
+      }
+    },
+    "windows-arm64-sdk-wire.yml": {
+      "native-wire": {
+        "examples/paired_wire_arm64_diagnostic.rs": ".github/diagnostics/hyperv-wire/paired_wire.rs",
+        "examples/paired_wire_arm64.rs": ".github/diagnostics/hyperv-wire/paired_wire_arm64.rs"
+      }
+    }
+  }
+}

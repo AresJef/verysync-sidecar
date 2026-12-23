@@ -14,6 +14,8 @@ STDLIB_TESTS = (
     "test_check_doc_snippets.py",
     "test_check_migration_reconciliation.py",
     "test_check_repo_hygiene.py",
+    "test_check_test_hygiene.py",
+    "test_check_test_inventory.py",
     "test_consumer_harness.py",
     "test_control_candidate_compatibility.py",
     "test_host_test_cargo.py",

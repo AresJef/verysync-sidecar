@@ -828,6 +828,18 @@ mod gui_write_tests {
         }
     }
 
+    fn transport() -> Error {
+        // An invalid URL fails during request construction, before any dispatch.
+        Error::Transport {
+            operation: "GUI readback",
+            source: reqwest::Client::new()
+                .get("http://")
+                .build()
+                .unwrap_err()
+                .without_url(),
+        }
+    }
+
     fn interrupted() -> Result<Option<()>> {
         Err(Error::MutationOutcomeUnknown {
             operation: "GUI save",
@@ -853,20 +865,47 @@ mod gui_write_tests {
     }
 
     #[test]
+    fn truncated_authentication_headers_do_not_establish_a_complete_refusal() {
+        for status in [401, 403] {
+            let mut write = dispatched(false);
+            write.status = Some(status);
+            assert!(validate_gui_write_report(
+                write,
+                &interrupted(),
+                Some(true),
+                Completed,
+                true,
+                None
+            ));
+            write.response_complete = true;
+            assert!(!validate_gui_write_report::<()>(
+                write,
+                &Err(Error::Authentication { status }),
+                Some(true),
+                Completed,
+                true,
+                None
+            ));
+        }
+    }
+
+    #[test]
     fn transient_readback_can_leave_either_reply_unconfirmed() {
         for (write, reply) in [
             (dispatched(true), Ok(Some(()))),
             (dispatched(false), interrupted()),
             (dispatched(false), Err(timeout())),
         ] {
-            assert!(validate_gui_write_report(
-                write,
-                &reply,
-                None,
-                Unconfirmed,
-                false,
-                Some(&timeout())
-            ));
+            for error in [timeout(), transport()] {
+                assert!(validate_gui_write_report(
+                    write,
+                    &reply,
+                    None,
+                    Unconfirmed,
+                    false,
+                    Some(&error)
+                ));
+            }
         }
     }
 
@@ -884,6 +923,16 @@ mod gui_write_tests {
                 Err(Error::Authentication { status: 401 }),
             ),
         ] {
+            for error in [timeout(), transport()] {
+                assert!(!validate_gui_write_report(
+                    write,
+                    &reply,
+                    None,
+                    Unconfirmed,
+                    false,
+                    Some(&error)
+                ));
+            }
             assert!(!validate_gui_write_report(
                 write,
                 &reply,
@@ -901,6 +950,7 @@ mod gui_write_tests {
             (Some(false), GoalNotMet, true, None),
             (Some(true), Completed, false, None),
             (Some(true), Completed, true, Some(timeout())),
+            (Some(true), Completed, true, Some(transport())),
             (Some(true), Unconfirmed, true, None),
             (
                 None,
@@ -911,14 +961,19 @@ mod gui_write_tests {
             (None, Unconfirmed, false, None),
             (None, GoalNotMet, false, Some(timeout())),
         ] {
-            assert!(!validate_gui_write_report(
-                dispatched(true),
-                &Ok(Some(())),
-                matched,
-                completion,
-                present,
-                error.as_ref()
-            ));
+            for (write, reply) in [
+                (dispatched(true), Ok(Some(()))),
+                (dispatched(false), interrupted()),
+            ] {
+                assert!(!validate_gui_write_report(
+                    write,
+                    &reply,
+                    matched,
+                    completion,
+                    present,
+                    error.as_ref()
+                ));
+            }
         }
     }
 }

@@ -50,3 +50,12 @@ jobs:
           fi
           cargo +1.99.1 test --test client_contract --test transport_contract --test managed_contract --test local_api_contract --locked --offline -- --test-threads=1 | tee "$RUNNER_TEMP/contracts.log"
           python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/contracts.log" --expect-runs 4 "${ignored[@]}"
+          unset VERYSYNC_RECEIPT_TEST_STORE VERYSYNC_RECEIPT_TEST_ID
+          gui=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/vs-examples.XXXXXX")
+          trap 'rm -f "$gui"' EXIT
+          receipt=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/vs-examples.XXXXXX")
+          trap 'rm -f "$gui" "$receipt"' EXIT
+          cargo +1.99.1 test --example gui_listener_recovery --locked --offline -- --test-threads=1 | tee "$gui"
+          python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$gui" --expect-passed 2 --expect-test tests::event_buffer_coalesces_progress_and_counts_overflow --expect-test tests::a_new_operation_cannot_overwrite_an_existing_receipt
+          cargo +1.99.1 test --example receipt_retention --locked --offline -- --test-threads=1 | tee "$receipt"
+          python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$receipt" --expect-passed 2 --expect-test tests::only_expired_terminal_unreferenced_receipt_is_selected --expect-test tests::reopen_fixture_process
