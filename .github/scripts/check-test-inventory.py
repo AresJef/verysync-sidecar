@@ -52,10 +52,12 @@ def attributes(parts, conditions=()):
     """Expand nested cfg_attr without losing the predicate of a test."""
     if parts[:2] != ["cfg_attr", "("]:
         text = "".join(parts)
+        if parts[:1] == ["cfg"]:
+            require(parts[1:2] == ["("] and closing(parts, 1) == len(parts) - 1, f"unsupported cfg: {text}")
         if conditions:
-            if re.match(r"^(?:\w+::)*(?:ignore|path|cfg)\b", text):
+            if re.match(r"^(?:::)?(?:\w+::)*(?:ignore|path|cfg)\b", text):
                 raise ValueError(f"unsupported conditional path, cfg or ignored tests: {text}")
-            if re.match(r"^(?:\w+::)*test\b", text):
+            if re.match(r"^(?:::)?(?:\w+::)*test\b", text):
                 yield from (f"cfg({condition})" for condition in conditions)
         yield text
         return
@@ -76,7 +78,7 @@ def attributes(parts, conditions=()):
 
 def ignored(attrs):
     for attr in attrs:
-        if re.match(r"^(?:\w+::)*ignore(?:$|=|\()", attr):
+        if re.match(r"^(?:::)?(?:\w+::)*ignore(?:$|=|\()", attr):
             yield attr
 
 
@@ -135,7 +137,7 @@ def parse(path, text):
             cfg += local_cfg
             if word == "fn":
                 ignores = list(ignored(attrs[i]))
-                test = any(re.match(r'^(?:\w+::)*test(?:$|\()', a) for a in attrs[i])
+                test = any(re.match(r'^(?:::)?(?:\w+::)*test(?:$|\()', a) for a in attrs[i])
                 require(not ignores or (test and len(ignores) == 1), f"{path}: invalid ignore")
                 if test:
                     if items[i + 1] in MANUAL:
@@ -200,6 +202,7 @@ def graph(files, root):
         inherited += tuple(source.crate_cfg)
         for names, cfg, ignores, index in source.tests:
             name = "::".join(prefix + names)
+            require(name not in crate.tests, f"{root}: duplicate test {name}")
             crate.tests[name] = (path, inherited + cfg, ignores, index)
         for names, cfg, module, explicit, rust in source.edges:
             base = Path(path).parent
@@ -234,6 +237,18 @@ class Step:
     options: list
 
 
+def yaml_string(value):
+    if value.startswith("'"):
+        match = re.fullmatch(r"'((?:[^']|'')*)'(?: +#.*)?", value)
+        require(match, "unsupported quoted scalar")
+        return match[1].replace("''", "'")
+    if value.startswith('"'):
+        result, end = json.JSONDecoder().raw_decode(value)
+        require(re.fullmatch(r"(?: +#.*)?", value[end:]), "invalid quoted scalar")
+        return result
+    return re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
+
+
 def steps(text, action=False):
     """Read the repository's indented step lists, literal and folded run scalars."""
     job = "action" if action else None
@@ -247,7 +262,7 @@ def steps(text, action=False):
         if not action and re.fullmatch(r"  [\w-]+:", line):
             job = line.strip()[:-1]
             in_steps = False
-        if line == " " * (indent - 2) + "steps:":
+        if re.fullmatch(" " * (indent - 2) + r"steps:(?: +#.*)? *", line):
             in_steps = True
         if not in_steps or not line.startswith(" " * indent + "- "):
             continue
@@ -262,13 +277,25 @@ def steps(text, action=False):
             if field_line.startswith("name: "):
                 name = field_line[6:]
             elif field_line.startswith("run: "):
-                run = field_line[5:]
-                if run in ("|", "|-", ">", ">-"):
+                run = field_line[5:].strip()
+                if run.startswith(("'", '"')):
+                    run = yaml_string(run)
+                elif run.startswith(("|", ">")):
+                    require(re.fullmatch(r"([|>])[-+]?(?:\s+#.*)?", run), f"unsupported run scalar {run}")
+                    width = None
                     body = []
                     for sub in fields[j + 1:]:
-                        if sub and not sub.startswith("  "):
+                        if not sub.strip():
+                            body.append("")
+                            continue
+                        spaces = len(sub) - len(sub.lstrip(" "))
+                        if not spaces:
                             break
-                        body.append(sub[2:])
+                        if width is None:
+                            width = spaces
+                        require(spaces >= width, "invalid run indentation")
+                        body.append(sub[width:])
+                    require(width, "empty run block")
                     run = (" " if run.startswith(">") else "\n").join(body)
                 run = re.sub(r"[\\`]\n\s*", " ", run)
                 commands.extend(s.strip() for s in run.splitlines()
@@ -310,27 +337,48 @@ def active_step(workflow, step):
     return False
 
 
+def check_variables(args, key, start, isolated):
+    workflow, job = key
+    for i in range(start + 1, len(args)):
+        value = args[i]
+        if value == "--":
+            break
+        if "$" not in value:
+            continue
+        flag = args[i - 1]
+        if isolated:
+            if (flag, value) in {("--toolchain", "$TEST_TOOLCHAIN"), ("--cargo", "$VERYSYNC_CARGO"),
+                                 ("--cargo", "$VERYSYNC_HOST_TEST_CARGO_SHIM")}:
+                continue
+            if flag == "--evidence-dir" and re.fullmatch(r"(?:\$RUNNER_TEMP|\$\{\{ runner\.temp \}\})/[\w-]+", value):
+                continue
+        elif i == start + 1 and value in ("+$TEST_TOOLCHAIN", "+$toolchain", "+$env:TEST_TOOLCHAIN"):
+            continue
+        elif flag == "--manifest-path" and value in (
+                "$peer", "$dev/Cargo.toml", "$RUNNER_TEMP/upgrade/consumer/Cargo.toml",
+                "$RUNNER_TEMP/pr-build/unpacked/verysync-sidecar-${{ needs.package.outputs.version }}/Cargo.toml"):
+            continue
+        elif workflow == "production-continuity.yml" and (
+                (flag == "--target-dir" and value in ("$RUNNER_TEMP/pr-package-a", "$RUNNER_TEMP/pr-package-b",
+                                                      "$RUNNER_TEMP/pr-build/target"))
+                or (job == "calibration" and flag == "--lib" and value == "$case")):
+            continue
+        elif workflow == "platform-matrix.yml" and flag == "--target" and value == "$env:LEGACY_RUST_TARGET":
+            continue
+        raise ValueError(f"{key}: dynamic selector expansion {value}")
+
+
 def validate_selectors(args, key, valid, copies, bound, step, selected):
     workflow, job = key
     if args[:2] == ["python", ".github/scripts/verify-acceptance-node.py"]:
         return False
-    isolated = ".github/scripts/run-isolated-engine-tests.py" in args
-    cargo = any(a in ("cargo", "$VERYSYNC_CARGO", "(cargo") for a in args)
-    if cargo or isolated:
-        require(not any("[@" in a or "[*" in a or a == "$*" for a in args)
-                and ("$@" not in args or (workflow == "package-compatibility.yml" and "$target" in args)),
-                f"{key}: dynamic selector expansion")
-    for i, arg in enumerate(args):
-        if arg == "--":
-            break
-        flag, equal, name = arg.partition("=")
-        if flag not in ("--test", "--example", "--test-target"):
-            continue
-        require((isolated if flag == "--test-target" else cargo), f"{key}: unknown selector command {args}")
-        if not equal:
-            require(i + 1 < len(args), f"{key}: missing {flag} argument")
-            name = args[i + 1]
-        if name == "$target" and workflow == "package-compatibility.yml":
+    driver = ".github/scripts/run-isolated-engine-tests.py"
+    commands = {"cargo", "$VERYSYNC_CARGO", "(cargo", driver}
+    start = next((i for i, arg in enumerate(args) if arg in commands and (not i or args[i - 1] != "--cargo")), None)
+    isolated = start is not None and args[start] == driver
+    cargo = start is not None and not isolated
+    if start is not None:
+        if key == ("package-compatibility.yml", "package") and "$@" in args:
             executable(args, key)
             require(args == ["cargo", "+1.89.0", "test", "--locked", "--offline", "$@", "--test",
                              "$target", "$test_name", "--", "--exact", "--nocapture"]
@@ -338,6 +386,19 @@ def validate_selectors(args, key, valid, copies, bound, step, selected):
                     and "run_consumer_test() {" in step.lines and "shift 2" in step.lines,
                     "invalid consumer dispatch")
             return True
+        check_variables(args, key, start, isolated)
+        require(not any("[@" in a or "[*" in a or a in ("$*", "$@") for a in args),
+                f"{key}: dynamic selector expansion")
+    for i, arg in enumerate(args):
+        if arg == "--":
+            break
+        flag, equal, name = arg.partition("=")
+        if flag not in ("--test", "--example", "--test-target"):
+            continue
+        require(isolated if flag == "--test-target" else cargo, f"{key}: unknown selector command {args}")
+        if not equal:
+            require(i + 1 < len(args), f"{key}: missing {flag} argument")
+            name = args[i + 1]
         kind = "example" if flag == "--example" else "test"
         if kind == "example" and f"examples/{name}.rs" in copies:
             require(bound == copies, f"{key}: missing prior diagnostic copy")
@@ -368,7 +429,8 @@ def validate_selectors(args, key, valid, copies, bound, step, selected):
                 features = {"download"} if name != "download_catalog" else {"engine-tests", "download"}
                 require("--features" in args and features <= set(args[args.index("--features") + 1].split(",")),
                         f"{name}: inactive download gate")
-            selected[key].add(name)
+            if selected is not None:
+                selected[key][name].append(args)
     return False
 
 
@@ -382,7 +444,7 @@ def selectors(workflows, manifest, policy, crates):
             path = target.get("path", f"{kind}s/{name}.rs")
             require((ROOT / path).is_file(), f"missing {kind} {path}")
             valid[kind].add(name)
-    selected = defaultdict(set)
+    selected = defaultdict(lambda: defaultdict(list))
     jobs = defaultdict(list)
     bindings = {}
     for workflow, text in workflows.items():
@@ -390,7 +452,7 @@ def selectors(workflows, manifest, policy, crates):
             require(not re.search(r"^    (?:if|continue-on-error):", text, re.M),
                     f"{workflow}: conditional or optional job")
         if workflow == "cross-os-contracts.yml":
-            matrix = text.partition("  cross-os-offline:\n")[2].partition("    steps:\n")[0]
+            matrix = text.partition("  cross-os-offline:\n")[2].partition("    steps:")[0]
             require(matrix.endswith("    strategy:\n      fail-fast: false\n      matrix:\n"
                                     "        runner: [ubuntu-latest, macos-15, windows-2025]\n")
                     and "    runs-on: ${{ matrix.runner }}" in matrix.splitlines(), "offline OS matrix")
@@ -423,20 +485,20 @@ def selectors(workflows, manifest, policy, crates):
                     require(active and consumer and args[1] in crates and args[2] in crates[args[1]].tests
                             and args[3:] == features,
                             f"{key}: invalid consumer {line}")
-                    selected[key].add(args[1])
+                    selected[key][args[1]].append(args)
                     continue
-                if not any(marker in line for marker in ("--test", "--example", "cargo ", "$VERYSYNC_CARGO")):
+                if not re.search(r"--test|--example|\bcargo\b|\$VERYSYNC_CARGO|run-isolated-engine-tests\.py", line):
                     continue
                 if workflow in ("quality.yml", "cross-os-contracts.yml", "engine-tests.yml",
                                 "package-compatibility.yml") and line.startswith("cargo "):
                     require("||" not in line, f"{key}: ignored failure")
                 for args in shell_commands(line):
                     dispatch = validate_selectors(args, key, valid, copies, bindings.get(key), step,
-                                                  selected if active else defaultdict(set))
+                                                  selected if active else None)
                     consumer = consumer or dispatch
     expected = {(w, j): copies for w, spec in policy["copies"].items() for j, copies in spec.items()}
     require(bindings == expected, "missing diagnostic copies")
-    same(selected["package-compatibility.yml", "package"],
+    same(set(selected["package-compatibility.yml", "package"]),
          {"control_contract", "control_reliability_engine", "upgrade_receipt_contract"}, "package consumers")
     return jobs, selected
 
@@ -474,6 +536,7 @@ def cross_prelude(lines):
 
 
 def examples(jobs, files):
+    targets = {name: graph(files, f"examples/{name}.rs") for name in ("gui_listener_recovery", "receipt_retention")}
     for job, version in (("quality", "1.99.1"), ("msrv", "1.89.0"), ("cross-os-offline", "1.99.1")):
         cross = job == "cross-os-offline"
         workflow = "cross-os-contracts.yml" if cross else "quality.yml"
@@ -486,7 +549,7 @@ def examples(jobs, files):
             cleanup = '"$gui"' if var == "gui" else '"$gui" "$receipt"'
             expected.append(f"trap 'rm -f {cleanup}' EXIT")
         for target, var in (("gui_listener_recovery", "gui"), ("receipt_retention", "receipt")):
-            tests = graph(files, f"examples/{target}.rs").tests
+            tests = targets[target].tests
             require(len(tests) == 2, f"{target}: expected two unit tests")
             flags = " --offline" if cross else ""
             expected.append(f'cargo +{version} test --example {target} --locked{flags} '
@@ -499,12 +562,14 @@ def examples(jobs, files):
         else:
             require(lines[1:] == expected, f"{job}: unexpected example commands")
 
+    return set().union(*(target.files for target in targets.values()))
 
-def diagnostics(jobs, files):
+
+def diagnostics(jobs, files, crates):
     for kind in ("inventory", "hygiene"):
         lines = mandatory(jobs, ("repo-hygiene.yml", "hygiene"), f"Check test {kind}", [])
         require(lines == [f"python3 -B -S .github/scripts/check-test-{kind}.py"], f"invalid {kind} step")
-    examples(jobs, files)
+    example_files = examples(jobs, files)
 
     def commands(workflow, job):
         return [line for step in jobs[workflow, job] for line in step.lines]
@@ -523,7 +588,8 @@ def diagnostics(jobs, files):
     catalog = commands("engine-tests.yml", "artifact-catalog")
     prepare = 'cargo +1.89.0 test --example prepare_engine --features engine-tests,download --locked | tee "$RUNNER_TEMP/catalog.log"'
     verify = 'python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/catalog.log"'
-    require(len(graph(files, "tests/fixtures/prepare_engine.rs").tests) == 2 and
+    prepare_engine = graph(files, "tests/fixtures/prepare_engine.rs")
+    require(len(prepare_engine.tests) == 2 and
             any(a == prepare and b == verify for a, b in zip(catalog, catalog[1:])), "missing preparation tests")
     require("python -B .github/resource-intel-bounds/test_gate.py" in commands("resource-collection.yml", "intel")
             and (GITHUB / "resource-intel-bounds/test_gate.py").is_file(), "missing resource test_gate")
@@ -537,8 +603,15 @@ def diagnostics(jobs, files):
     wire = graph(files, WIRE + "/paired_wire.rs")
     peer = graph(files, PEER + "/src/lib.rs")
     require(len(wire.tests) == 3 and len(peer.tests) == 2, "diagnostic test counts")
+    test_files = prepare_engine.files.union(*(crate.files for crate in crates.values()))
     for path, source in files.items():
-        if path.startswith(".github/diagnostics/") and source.tests:
+        if not source.tests:
+            continue
+        if path.startswith("examples/"):
+            require(path in example_files, f"uncovered example tests {path}")
+        elif path.startswith("tests/"):
+            require(path in test_files, f"uncovered test file {path}")
+        elif path.startswith(".github/diagnostics/"):
             require(path in wire.files | peer.files, f"uncovered diagnostic {path}")
     for job in ("native-wire", "fixture", "sender"):
         arm = job == "native-wire"
@@ -584,7 +657,78 @@ def isolated_download_targets():
     raise ValueError("missing isolated feature selection")
 
 
-def check_targets(crates, files, policy, manifest, cases, jobs, selected):
+@cache
+def cfg_matches(expression, config):
+    """Consume every operand, including unreachable branches of any/all."""
+    system, arch, features = config
+    parts = iter(tokens(expression))
+    error = f"unsupported cfg({expression})"
+
+    def predicate(word):
+        if word == "test":
+            return True
+        if word == "unix":
+            return system in ("linux", "macos")
+        if word == "windows":
+            return system == "windows"
+        if word in ("target_os", "target_arch", "feature"):
+            require(next(parts, None) == "=", error)
+            value = literal(next(parts, ""))
+            if word == "feature":
+                return value in features
+            return value == (system if word == "target_os" else arch)
+        require(word in ("all", "any", "not") and next(parts, None) == "(", error)
+        results = []
+        item = next(parts, None)
+        while item != ")":
+            results.append(predicate(item))
+            item = next(parts, None)
+            if item == ")":
+                break
+            require(item == ",", error)
+            item = next(parts, None)
+        if word == "not":
+            require(len(results) == 1, error)
+            return not results[0]
+        return all(results) if word == "all" else any(results)
+
+    result = predicate(next(parts, None))
+    require(next(parts, None) is None, error)
+    return result
+
+
+def cargo_features(manifest, args):
+    available = manifest["features"]
+    if "--" in args:
+        args = args[:args.index("--")]
+    enabled = set() if "--no-default-features" in args else {"default"}
+    for i, arg in enumerate(args):
+        if arg == "--features":
+            enabled.update(re.split(r"[, ]+", args[i + 1]))
+    require(enabled <= available.keys(), f"unsupported Cargo features {enabled - available.keys()}")
+    pending = list(enabled)
+    while pending:
+        for feature in available[pending.pop()]:
+            if feature in available and feature not in enabled:
+                enabled.add(feature)
+                pending.append(feature)
+    return frozenset(enabled)
+
+
+def workflow_platforms(workflows, key, runners):
+    workflow, job = key
+    if workflow == "cross-os-contracts.yml":
+        return {runners[r] for r in ("ubuntu-latest", "macos-15", "windows-2025")}
+    if workflow == "upstream-live-probes.yml":
+        return {platform for platform in runners.values() if (platform[0] == "macos") == (job == "probe-macos")}
+    body = workflows[workflow].partition(f"  {job}:\n")[2]
+    body = re.split(r"^  [\w-]+:", body, maxsplit=1, flags=re.M)[0]
+    labels = re.findall(r"^ +(?:runs-on|(?:- )?runner): ([\w.-]+)$", body, re.M)
+    require(labels and all(label in runners for label in labels), f"{key}: unknown runner")
+    return {runners[label] for label in labels}
+
+
+def check_targets(crates, files, policy, manifest, cases, selected):
     same(set(policy), set(crates), "test targets")
     declared = {t["name"]: t for t in manifest["test"]}
     require(len(declared) == len(manifest["test"]), "duplicate Cargo test")
@@ -597,14 +741,12 @@ def check_targets(crates, files, policy, manifest, cases, jobs, selected):
                     target["path"] == f"tests/fixtures/{target['name']}.rs", "fixture feature or path")
     require({"prepare_engine", "native_folder_opener"} <= {t["name"] for t in manifest["example"]},
             "missing fixture examples")
-    filters = defaultdict(set)
-    for case in cases:
-        if case["kind"] in ("isolated_cargo_test", "bounded_disk_full"):
-            target = case["target"]
-            require(target in crates and policy[target]["layer"] == "live-engine",
-                    f"invalid native shard target {target}")
-            filters[target].add(case.get("test_filter", ""))
     download_targets = isolated_download_targets()
+    native_targets = {case["target"] for case, _ in cases
+                      if case["kind"] in ("isolated_cargo_test", "bounded_disk_full")}
+    for target in native_targets:
+        require(target in crates and policy[target]["layer"] == "live-engine",
+                f"invalid native shard target {target}")
     for name, crate in crates.items():
         spec = policy[name]
         path = f"tests/{name}.rs"
@@ -652,31 +794,11 @@ def check_targets(crates, files, policy, manifest, cases, jobs, selected):
             require(driver == "resource-collection.yml" and all(
                 name in selected[driver, job] for job in ("collect", "intel")), "resource driver")
         else:
-            require(filters[name], f"{name}: no native shard")
+            require(name in native_targets, f"{name}: no native shard")
             if name == "network":
-                script = spec["additional_driver"]
-                require(script == "run-official-tracker-test.py" and any(
-                    line.startswith(f"python .github/scripts/{script} ")
-                    for (w, _), group in jobs.items() if w == "upstream-live-probes.yml"
-                    for step in group for line in step.lines), "missing tracker workflow")
-                commands = python_commands((GITHUB / "scripts" / script).read_text("utf-8"))
-                for cmd in commands:
-                    if cmd.startswith("command = ["):
-                        match = re.search(r"'--test', 'network', '([\w:]+)'", cmd)
-                        if match:
-                            filters[name].add(match[1])
+                require(spec["additional_driver"] == "run-official-tracker-test.py", "tracker driver")
             if name == "ldap_trusted_ca_engine":
-                workflow = spec["additional_driver"]
-                require(workflow == "upstream-live-probes.yml" and any(
-                    line.startswith("python .github/scripts/run-isolated-engine-tests.py ")
-                    and "--test-target ldap_trusted_ca_engine " in line and "--test-filter live_public_ca_ " in line
-                    for (w, _), group in jobs.items() if w == workflow for step in group for line in step.lines
-                ), "LDAP live filter")
-                filters[name].add("live_public_ca_")
-            for selector in filters[name]:
-                require(any(selector in test for test in crate.tests), f"{name}: stale filter {selector}")
-            for test in crate.tests:
-                require(any(selector in test for selector in filters[name]), f"{name}: uncovered {test}")
+                require(spec["additional_driver"] == "upstream-live-probes.yml", "LDAP live driver")
         if name == "control_reliability_engine":
             require(spec["consumer"] == "package-compatibility.yml" and
                     name in selected[spec["consumer"], "package"], "missing offline package consumer")
@@ -686,13 +808,130 @@ def check_targets(crates, files, policy, manifest, cases, jobs, selected):
     same(set(declared), {n for n, c in crates.items() if c.features}, "Cargo engine targets")
 
 
+def dedicated_drivers(jobs):
+    tracker = "run-official-tracker-test.py"
+    commands = python_commands((GITHUB / "scripts" / tracker).read_text("utf-8"))
+    selectors = [match[1] for cmd in commands if cmd.startswith("command = [")
+                 if (match := re.search(r"'--test', 'network', '([\w:]+)'", cmd))]
+    require(len(selectors) == 1, "missing tracker selector")
+    live = set()
+    isolated = "python .github/scripts/run-isolated-engine-tests.py "
+    for key, group in jobs.items():
+        workflow, _ = key
+        lines = (line for step in group for line in step.lines)
+        if workflow == "upstream-live-probes.yml":
+            for line in lines:
+                if line.startswith(f"python .github/scripts/{tracker} "):
+                    live.add("network")
+                    yield key, "network", selectors[0], False
+                elif (line.startswith(isolated) and "--test-target ldap_trusted_ca_engine " in line
+                      and "--test-filter live_public_ca_ " in line):
+                    live.add("ldap_trusted_ca_engine")
+                    yield key, "ldap_trusted_ca_engine", "live_public_ca_", False
+        elif key == ("engine-tests.yml", "windows-browser-integration"):
+            browser = "subprocess.run([sys.executable, '.github/scripts/run-windows-browser-tests.py',"
+            if any(line.startswith(browser) for line in lines):
+                yield key, "browser_engine", "actual_windows_native_browser", False
+        elif key == ("engine-tests.yml", "linux-host-privileged") or workflow == "packet-qos-validation.yml":
+            for line in lines:
+                if not line.startswith(isolated):
+                    continue
+                args = shlex.split(line)
+                require("--cargo $VERYSYNC_HOST_TEST_CARGO_SHIM --test-target host_control_engine" in " ".join(args)
+                        and "--test-filter" in args, f"{key}: invalid host driver")
+                yield key, "host_control_engine", args[args.index("--test-filter") + 1], True
+    same(live, {"network", "ldap_trusted_ca_engine"}, "live workflows")
+
+
+def coverage(crates, files, manifest, cases, jobs, selected, workflows, runners):
+    # Keep each filter attached to the configurations that actually execute it.
+    runs = defaultdict(lambda: defaultdict(set))
+
+    def record(target, selector, platforms, features, *, exact=False):
+        tests = crates[target].tests
+        if exact:
+            matches = [selector] if selector in tests else []
+        else:
+            matches = [test for test in tests if selector in test]
+        require(matches, f"{target}: stale filter {selector}")
+        for test in matches:
+            runs[target][test].update((*platform, features) for platform in platforms)
+
+    download_targets = isolated_download_targets()
+    engine_features = cargo_features(manifest, ["--features", "engine-tests"])
+    download = cargo_features(manifest, ["--features", "engine-tests,download"])
+    host = cargo_features(manifest, ["--features", "host-configuration-tests"])
+    for case, (system, arch) in cases:
+        if case["kind"] == "lifetime_probe":
+            target = "windows_lifetime_probes" if system == "windows" else "lifetime_probes"
+            record(target, f"{system}_lifetime_case", [(system, arch)], engine_features)
+        elif case["kind"] in ("isolated_cargo_test", "bounded_disk_full"):
+            target = case["target"]
+            features = download if target in download_targets else engine_features
+            record(target, case.get("test_filter", ""), [(system, arch)], features)
+
+    for key, targets in selected.items():
+        workflow, _ = key
+        if workflow not in ("quality.yml", "cross-os-contracts.yml", "resource-collection.yml",
+                            "engine-tests.yml", "package-compatibility.yml"):
+            continue
+        platforms = workflow_platforms(workflows, key, runners)
+        for target, commands in targets.items():
+            for args in commands:
+                selector = ""
+                if args[0] == "run_consumer_test":
+                    selector = args[2]
+                elif target == "host_control_engine":
+                    selector = args[args.index(target) + 1]
+                features = cargo_features(manifest, args)
+                record(target, selector, platforms, features, exact=args[0] == "run_consumer_test")
+
+    for key, target, selector, exact in dedicated_drivers(jobs):
+        features = host if target == "host_control_engine" else engine_features
+        record(target, selector, workflow_platforms(workflows, key, runners), features, exact=exact)
+
+    # The Windows lifetime case starts this exact test in its own binary.
+    target = "windows_lifetime_probes"
+    source = "".join(files[f"tests/{target}.rs"].items)
+    require('.args(["--exact","windows::windows_probe_host","--nocapture","--test-threads=1",])' in source
+            and "Owner::start(" in source, "missing Windows lifetime child")
+    runs[target]["windows::windows_probe_host"].update(runs[target]["windows::windows_lifetime_case"])
+
+    # The root lifetime tests intentionally fail when a driver targets the wrong OS.
+    guards = {
+        ("windows_lifetime_probes", "windows_lifetime_case"): ('not(windows)',),
+        ("lifetime_probes", "linux_lifetime_case"): ('not(target_os="linux")',),
+        ("lifetime_probes", "macos_lifetime_case"): ('not(target_os="macos")',),
+    }
+    covered = defaultdict(dict)
+    for target, crate in crates.items():
+        for test, (_, cfg, _, _) in crate.tests.items():
+            if guards.get((target, test)) == cfg:
+                continue
+            configs = {config for config in runs[target][test]
+                       if all([cfg_matches(expr, config) for expr in cfg])}
+            require(configs, f"{target}: uncovered {test} cfg={cfg}")
+            covered[target][test] = configs
+    return covered
+
+
 def projections(crates, policy, includes, resource_workflow):
     resource = crates["resource_usage_engine"].files - {"tests/resource_usage_engine.rs"}
-    trigger = re.search(r"^on:\n(?:  .+\n)*?  pull_request:\n    paths:\n((?:      - .+\n)+)",
+    trigger = re.search(r"^on:\n(?:  .+\n)*?  pull_request:\n    paths:\n",
                         resource_workflow, re.M)
-    require(trigger and "      - tests/resource_usage_engine.rs" in trigger[1].splitlines(),
-            "missing resource pull_request.paths")
-    paths = set(re.findall(r"^      - (tests/common/.*\.rs)$", trigger[1], re.M))
+    require(trigger, "missing resource pull_request.paths")
+    paths = set()
+    for line in resource_workflow[trigger.end():].splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith("      "):
+            break
+        require(line.startswith("      - "), "unsupported resource path")
+        pattern = yaml_string(line[8:].strip())
+        require(not pattern.startswith("!"), "unsupported resource exclusion")
+        paths.add(pattern)
+    require("tests/resource_usage_engine.rs" in paths, "missing resource pull_request.paths")
+    paths = {p for p in paths if p.startswith("tests/common/") and p.endswith(".rs")}
     same(resource, {p for p in RESOURCE if p.startswith("tests/common/")}, "resource inputs")
     same(resource, paths, "resource workflow")
     expected = set()
@@ -700,9 +939,12 @@ def projections(crates, policy, includes, resource_workflow):
         if spec["packaged"]:
             expected.update(crates[name].files)
     packaged = set()
+    patterns = []
     for pattern in includes:
+        require(".." not in pattern.split("/"), "unsupported package traversal")
+        pattern = posixpath.normpath(pattern.lstrip("/"))
         require(not pattern.startswith("!"), "unsupported package exclusion")
-        pattern = pattern.lstrip("/")
+        patterns.append(pattern)
         if pattern.startswith("tests/") or pattern == "tests":
             for path in ROOT.glob(pattern):
                 matches = path.rglob("*") if path.is_dir() else [path]
@@ -711,17 +953,17 @@ def projections(crates, policy, includes, resource_workflow):
             require(not re.search(r"[*?\[]", pattern.split("/")[0]), "unbounded package root")
     same(packaged, {p for p in expected if p.startswith("tests/")}, "packaged tests")
     for path in expected - packaged:
-        require(any(ROOT / path in ROOT.glob(pattern.lstrip("/")) for pattern in includes),
+        require(any(ROOT / path in ROOT.glob(pattern) for pattern in patterns),
                 f"missing packaged dependency {path}")
 
 
-def subprocess_caller(source, name):
+def subprocess_caller(source, name, caller, crate, configs):
     items = source.items
     short = name.split("::")[-1]
     quoted = f'"{name}"'
     parents = []
-    for names, _, ignores, index in source.tests:
-        if not ignores and names[-1] != short:
+    for parent, (path, _, ignores, index) in crate.tests.items():
+        if path == caller and not ignores and parent != name and configs[parent] & configs[name]:
             start = items.index("{", index)
             parents.append("".join(items[start:closing(items, start)]))
     for i, item in enumerate(items):
@@ -786,7 +1028,7 @@ def driver(entry, cases):
     return any(cmd.startswith(prefix) and repr(selector) in cmd and "'--ignored'" in cmd for cmd in commands)
 
 
-def check_ignored(files, crates, entries, cases):
+def check_ignored(files, crates, entries, cases, covered):
     found = {(target, name): (path, cfg, attrs[0]) for target, crate in crates.items()
              for name, (path, cfg, attrs, _) in crate.tests.items() if attrs}
     all_sites = {(path, index) for path, source in files.items()
@@ -811,7 +1053,8 @@ def check_ignored(files, crates, entries, cases):
             manual.add(short)
         elif entry["caller_kind"] == "subprocess":
             require(caller in crates[target].files and entry["match"] == "exact"
-                    and subprocess_caller(files[caller], name), f"{name}: missing parent launch")
+                    and subprocess_caller(files[caller], name, caller, crates[target], covered[target]),
+                    f"{name}: missing parent launch")
         else:
             require(entry["caller_kind"] == "driver" and driver(entry, cases), f"{name}: missing driver")
     same(manual, set(MANUAL), "manual witnesses")
@@ -833,15 +1076,19 @@ def inputs():
 
 
 def check(files, policy, manifest, shards, workflows):
+    for path in files:
+        require(not re.fullmatch(r"tests/[^/]+/main\.rs", path), f"unsupported directory test crate {path}")
     crates = {Path(path).stem: graph(files, path) for path in files
               if path.startswith("tests/") and path.count("/") == 1}
+    runners = {p["runner"]: (p["os"], p["rust"].split("-")[0]) for p in shards["platforms"]}
+    runners["ubuntu-latest"] = ("linux", "x86_64")
     cases = []
     platforms = defaultdict(set)
     for row in native.matrix(shards)["include"]:
         platform, active = native.select(shards, row["package"], row["shard"])
         for case in active:
             platforms[case["kind"]].add(platform["os"])
-        cases.extend(active)
+            cases.append((case, runners[platform["runner"]]))
     require({"managed_repair", "upgrade_blocked_cli"} <= platforms.keys(),
             "missing ignored test driver in native matrix")
     require("windows" in platforms["windows_managed_permissions"], "missing Windows permissions driver")
@@ -855,10 +1102,12 @@ def check(files, policy, manifest, shards, workflows):
             and f"'--test', '{target}', '{selector}', '--', '--test-threads=1']" in cmd
             for cmd in python_commands(script.read_text("utf-8"))), f"{system}: inactive lifetime driver")
     jobs, selected = selectors(workflows, manifest, policy, crates)
-    check_targets(crates, files, policy["targets"], manifest, cases, jobs, selected)
+    check_targets(crates, files, policy["targets"], manifest, cases, selected)
+    covered = coverage(crates, files, manifest, cases, jobs, selected, workflows, runners)
     projections(crates, policy["targets"], manifest["package"]["include"], workflows["resource-collection.yml"])
-    check_ignored(files, dict(crates, lib=graph(files, "src/lib.rs")), policy["ignored"], cases)
-    diagnostics(jobs, files)
+    check_ignored(files, dict(crates, lib=graph(files, "src/lib.rs")), policy["ignored"],
+                  [case for case, _ in cases], covered)
+    diagnostics(jobs, files, crates)
 
 
 if __name__ == "__main__":

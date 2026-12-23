@@ -6,6 +6,14 @@ import unittest
 guard = import_module("check-test-inventory")
 
 
+APPROVED_MANUAL = {
+    "download_receipt_witness_ordinary_baseline":
+        ((), "run the single-call witness baseline explicitly"),
+    "download_receipt_windows_same_call_recovery_after_rollback":
+        (("windows",), "run the Windows ARM64 same-call recovery witness explicitly"),
+}
+
+
 class Inventory(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -39,10 +47,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(sum(t["packaged"] for t in targets.values()), 12)
         self.assertFalse(targets["admission_fixture"]["packaged"])
         self.assertEqual(len(self.policy["ignored"]), 16)
-        self.assertEqual(set(guard.MANUAL), {
-            "download_receipt_witness_ordinary_baseline",
-            "download_receipt_windows_same_call_recovery_after_rollback",
-        })
+        self.assertEqual(guard.MANUAL, APPROVED_MANUAL)
 
     def test_encoding(self):
         for data in (b'{}\r\n', b'{}\0', b'"\xff"', b'"\xc3\xa9"'):
@@ -71,7 +76,8 @@ class Inventory(unittest.TestCase):
             self.files[path] = self.original[0][path]
 
     def test_ignored_attributes(self):
-        for attr in ("ignore", 'ignore = "later"', "some::ignore", "cfg_attr(unix, ignore)",
+        for attr in ("ignore", 'ignore = "later"', "some::ignore", "::std::prelude::v1::ignore",
+                     "cfg_attr(unix, ignore)", "cfg_attr(test, ::std::ignore)",
                      'cfg_attr(all(test, windows), allow(dead_code), foo::ignore = "reason")'):
             with self.assertRaisesRegex(ValueError, "ignored tests"):
                 self.change_source("tests/cache.rs", "", f"#[test] #[{attr}] fn surprise() {{}}\n")
@@ -80,9 +86,18 @@ class Inventory(unittest.TestCase):
 
     def test_manual_witness_cannot_expand_or_change_reason(self):
         path = "tests/transport_contract/download_receipt_controls.rs"
-        self.change_source(path, "witness baseline explicitly", "witness baseline differently")
-        with self.assertRaisesRegex(ValueError, "manual witness"):
-            self.check()
+        for name, (cfg, reason) in APPROVED_MANUAL.items():
+            with self.subTest(name=name):
+                self.change_source(path, reason, reason + " changed")
+                with self.assertRaisesRegex(ValueError, "manual witness"):
+                    self.check()
+                attrs = f'#[tokio::test]\n#[ignore = "{reason}"]'
+                if cfg:
+                    attrs = "#[cfg(windows)]\n" + attrs
+                with self.assertRaisesRegex(ValueError, "manual witness|source or cfg mismatch"):
+                    changed = attrs.replace("windows", "unix") if cfg else "#[cfg(unix)]\n" + attrs
+                    self.change_source(path, attrs, changed)
+                    self.check()
         self.change_source(path, "", '#[test] #[ignore = "manual"] fn third() {}\n')
         row = next(e for e in self.policy["ignored"] if e["caller_kind"] == "manual_witness")
         self.policy["ignored"].append(dict(row, name="download_receipt_controls::third"))
@@ -138,10 +153,11 @@ class Inventory(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "packaged tests"):
                 self.check()
             includes.append(path)
-        includes.append("/tests/admission_fixture.rs")
-        with self.assertRaisesRegex(ValueError, "packaged tests"):
-            self.check()
-        includes.pop()
+        for prefix in ("/", "./", "././", "/./", "../", "tests/../"):
+            includes.append(prefix + "tests/admission_fixture.rs")
+            with self.assertRaisesRegex(ValueError, "packaged tests|package traversal"):
+                self.check()
+            includes.pop()
         for macro in ("include", "include_str", "include_bytes"):
             self.change_source("tests/client_contract.rs", "", f'#[cfg(windows)] {macro}!("common/test_scripts.rs");\n')
             with self.assertRaisesRegex(ValueError, "packaged tests"):
@@ -294,3 +310,104 @@ class Inventory(unittest.TestCase):
         for bypass in ('if [[ "$RUNNER_OS" == Windows ]]; then exit 0; fi', "set -e +o pipefail",
                        "false || exit 0", "return 0"):
             self.reject_workflow(workflow, "          unset VERYSYNC", f"          {bypass}\n          unset VERYSYNC")
+
+    def test_uncovered_rust_files(self):
+        for path, message in (
+            ("examples/manage_owned.rs", "uncovered example tests"),
+            ("tests/fixtures/native_folder_opener.rs", "uncovered test file"),
+            ("tests/probes/orphan.rs", "uncovered test file"),
+            ("tests/new_suite/main.rs", "unsupported directory test crate"),
+        ):
+            with self.subTest(path=path):
+                source = (guard.ROOT / path).read_text("utf-8") if path in self.files else ""
+                self.files[path] = guard.parse(path, source + "\n#[test] fn orphan() {}")
+                with self.assertRaisesRegex(ValueError, message):
+                    self.check()
+                self.files = self.original[0].copy()
+
+    def test_absolute_test_attributes(self):
+        for attr in ("::tokio::test", "::core::prelude::v1::test", "cfg_attr(test, ::tokio::test)"):
+            self.change_source("tests/peers_engine.rs", "", f"#[{attr}] async fn orphan() {{}}\n")
+            with self.assertRaisesRegex(ValueError, "peers_engine: uncovered orphan"):
+                self.check()
+
+    def test_run_scalars_and_expansions(self):
+        for workflow, indent in (("acceptance-node-validation.yml", "    "), ("action.yml", "  ")):
+            marker = indent + "steps:"
+            command = "cargo test --example missing"
+            for scalar in (f"'{command}'", f'"{command}"', "| # note", "|+", "|", ">-", ">+ # note",
+                           "|2", 'args="--example missing"; cargo build $args --locked',
+                           "python .github/scripts/run-isolated-engine-tests.py $args"):
+                with self.subTest(workflow=workflow, scalar=scalar):
+                    run = scalar
+                    if scalar.startswith(("|", ">")):
+                        run += f"\n{indent}     {command}"
+                    self.reject_workflow(workflow, marker, f"{marker} # note\n{indent}  - run: {run}")
+            step = f"{marker}\n{indent}  - run: |\n{indent}     "
+            self.reject_workflow(workflow, marker, step + 'args="--example missing"\n'
+                                 + indent + '     cargo build "$args" --locked')
+            self.workflows[workflow] = self.workflows[workflow].replace(
+                marker, f"{marker} # note\n{indent}  - run: 'cargo build --example \"acceptance_node\"'")
+            self.check()
+
+    def test_negative_resource_patterns(self):
+        last = "      - .github/workflows/resource-collection.yml"
+        for pattern in ("'!tests/common/net.rs'", '"!tests/common/**"', "'!tests/resource_usage_engine.rs'"):
+            self.reject_workflow("resource-collection.yml", last, f"{last}\n\n      # excluded\n      - {pattern}")
+
+    def test_filter_and_platform_must_match_together(self):
+        path = "tests/network/local_announcement_cases.rs"
+        name = "probe_pending_device_after_unknown_native_announcement_windows"
+        for cfg in ("windows", 'target_arch="aarch64"', 'target_os="macos"'):
+            self.change_source(path, "", f"#[cfg({cfg})] #[test] fn {name}() {{}}\n")
+            with self.assertRaisesRegex(ValueError, f"network: uncovered .*{name}"):
+                self.check()
+        self.change_source(path, "", f'#[cfg(target_os="linux")] #[test] fn {name}() {{}}\n')
+        self.check()
+
+    def test_feature_coverage(self):
+        for path, name, error in (
+            ("tests/peers_engine/invitations.rs", "download_invitation", "peers_engine: uncovered invitations::"),
+            ("tests/admin_contract.rs", "hidden_download_test", "admin_contract: uncovered "),
+        ):
+            self.change_source(path, "", f'#[cfg(feature="download")] #[test] fn {name}() {{}}\n')
+            with self.assertRaisesRegex(ValueError, error + name):
+                self.check()
+            self.files[path] = self.original[0][path]
+        workflow = self.workflows["quality.yml"]
+        line = next(line for line in workflow.splitlines() if "test --no-default-features" in line)
+        self.workflows["quality.yml"] = workflow.replace(line, "")
+        with self.assertRaisesRegex(ValueError, 'transport_contract: uncovered .*not\\(feature="tls"'):
+            self.check()
+
+    def test_unreachable_subprocess_parent(self):
+        path = "tests/transport_contract/local_sync_workflow_contracts.rs"
+        parent = "new_receipt_is_reopened_by_a_separate_process_with_zero_writes"
+        self.change_source(path, "async fn " + parent, '#[cfg(feature="download")] async fn ' + parent)
+        with self.assertRaisesRegex(ValueError, "transport_contract: uncovered .*" + parent):
+            self.check()
+
+    def test_subprocess_parent_and_child_need_a_common_config(self):
+        parent = "async fn new_receipt_is_reopened_by_a_separate_process_with_zero_writes"
+        self.change_source("tests/transport_contract/local_sync_workflow_contracts.rs",
+                           parent, "#[cfg(unix)] " + parent)
+        child = "async fn private_receipt_observer_child"
+        self.change_source("tests/transport_contract.rs", child, "#[cfg(windows)] " + child)
+        entry = next(row for row in self.policy["ignored"] if row["name"] == "private_receipt_observer_child")
+        entry["cfg"] = ["windows"]
+        with self.assertRaisesRegex(ValueError, "private_receipt_observer_child: missing parent launch"):
+            self.check()
+
+    def test_unsupported_cfg(self):
+        for cfg in ('target_env="musl"', 'any(test,target_env="musl")', 'not(test,unix)', 'all(test,,unix)', 'test()'):
+            self.change_source("tests/admin_contract.rs", "", f"#[cfg({cfg})] #[test] fn unknown() {{}}\n")
+            with self.assertRaisesRegex(ValueError, "unsupported cfg"):
+                self.check()
+
+    def test_dedicated_platform_drivers(self):
+        self.reject_workflow("engine-tests.yml", "run-windows-browser-tests.py", "missing.py")
+        self.reject_workflow("packet-qos-validation.yml", "--test-filter packet_qos_cases::native_packet",
+                             "--test-filter packet_qos_cases::unused_packet")
+        self.change_source("tests/windows_lifetime_probes.rs", '"windows::windows_probe_host"', '"missing"')
+        with self.assertRaisesRegex(ValueError, "missing Windows lifetime child"):
+            self.check()
