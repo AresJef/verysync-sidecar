@@ -73,8 +73,8 @@ class Inventory(unittest.TestCase):
     def test_ignored_attributes(self):
         for attr in ("ignore", 'ignore = "later"', "some::ignore", "cfg_attr(unix, ignore)",
                      'cfg_attr(all(test, windows), allow(dead_code), foo::ignore = "reason")'):
-            self.change_source("tests/cache.rs", "", f"#[test] #[{attr}] fn surprise() {{}}\n")
             with self.assertRaisesRegex(ValueError, "ignored tests"):
+                self.change_source("tests/cache.rs", "", f"#[test] #[{attr}] fn surprise() {{}}\n")
                 self.check()
         self.assertFalse(guard.parse("stub.rs", '#[serde(rename = "ignore")] struct Stub;').tests)
 
@@ -180,3 +180,117 @@ class Inventory(unittest.TestCase):
                              ('tee "$receipt"', 'tee "$gui"'), ("unset VERYSYNC", "echo VERYSYNC"),
                              ("tests::reopen_fixture_process", "tests::wrong")):
                 self.reject_workflow(workflow, old, new)
+
+    def test_cargo_discovery_and_driver_feature_sets(self):
+        for option in ("autotests", "autoexamples"):
+            self.manifest["package"][option] = False
+            with self.assertRaisesRegex(ValueError, "unresolved"):
+                self.check()
+            del self.manifest["package"][option]
+        for name in ("cache_engine", "peers_engine"):
+            target = next(t for t in self.manifest["test"] if t["name"] == name)
+            original = target["required-features"]
+            target["required-features"] = list(set(original) ^ {"download"})
+            with self.assertRaisesRegex(ValueError, "driver features"):
+                self.check()
+            target["required-features"] = original
+        self.change_source("tests/peers_engine.rs", "", "use verysync_sidecar::ProgramCache;\n")
+        with self.assertRaisesRegex(ValueError, "download API"):
+            self.check()
+        self.files["tests/peers_engine.rs"] = self.original[0]["tests/peers_engine.rs"]
+        for cfg in ('all(feature = "download")', 'not(feature = "tls")'):
+            self.change_source("tests/client_contract.rs", "", f"#![cfg({cfg})]\n")
+            with self.assertRaisesRegex(ValueError, "whole-crate"):
+                self.check()
+
+    def test_conditional_witnesses_and_tests(self):
+        path = "tests/transport_contract/download_receipt_controls.rs"
+        reason = 'ignore = "run the single-call witness baseline explicitly"'
+        for replacement in (f"cfg_attr(windows, {reason})", f"cfg_attr(test, cfg_attr(unix, {reason}))"):
+            with self.assertRaisesRegex(ValueError, "conditional"):
+                self.change_source(path, reason, replacement)
+                self.check()
+        for attr in ("cfg_attr(test, test)", "cfg_attr(unix, cfg_attr(test, tokio::test))"):
+            self.change_source("tests/peers_engine.rs", "", f"#[{attr}] fn orphan() {{}}\n")
+            with self.assertRaisesRegex(ValueError, "uncovered"):
+                self.check()
+
+    def test_conditional_module_paths_exclusions_and_triggers(self):
+        for path in ("tests/client_contract.rs", "tests/resource_usage_engine.rs"):
+            for attr in ('path="test_scripts.rs"', 'cfg_attr(test, path="test_scripts.rs")'):
+                with self.assertRaisesRegex(ValueError, "conditional path"):
+                    self.change_source(path, "", f"pub mod common {{ #[cfg_attr(windows, {attr})] pub mod net; }}\n")
+                    self.check()
+        self.reject_workflow("resource-collection.yml", "    paths:", "    paths-ignore:")
+        self.manifest["package"]["include"].append("!/tests/common/net.rs")
+        with self.assertRaisesRegex(ValueError, "package exclusion"):
+            self.check()
+
+    def test_inactive_native_and_dedicated_drivers(self):
+        cases = [c for shard in self.shards["shards"] for c in shard["cases"]]
+        invitations = next(c for c in cases if c.get("test_filter") == "invitations::")
+        invitations.update(platforms=["linux-amd64-standard"], os=["windows"])
+        with self.assertRaisesRegex(ValueError, "uncovered"):
+            self.check()
+        self.shards = deepcopy(self.original[3])
+        cases = self.shards["shards"][0]["cases"]
+        cases[:] = [c for c in cases if c["kind"] != "managed_repair"]
+        with self.assertRaisesRegex(ValueError, "ignored test driver"):
+            self.check()
+        self.shards = deepcopy(self.original[3])
+        self.reject_workflow("production-continuity.yml", "run-production-reliability.py --scope hosted", "echo")
+        self.reject_workflow("engine-tests.yml", "run-native-shard.py --platform", "inactive --platform")
+        self.reject_workflow("engine-tests.yml", "run-native-shard.py --matrix", "inactive --matrix")
+        cases = self.shards["shards"][0]["cases"]
+        next(c for c in cases if c["kind"] == "lifetime_probe")["os"] = ["linux"]
+        with self.assertRaisesRegex(ValueError, "lifetime driver"):
+            self.check()
+
+    def test_child_execution_belongs_to_called_method(self):
+        path = "tests/transport_contract/control_process_contracts.rs"
+        for old, new in (('"--nocapture"', '"--list"'),
+                         ("Ok(Self(", "unimplemented!() } fn unused() { Ok(Self("),
+                         ("Actor::start(", "Actor::other(")):
+            if old == "Actor::start(":
+                source = (guard.ROOT / path).read_text("utf-8")
+                self.files[path] = guard.parse(path, source.replace(old, new))
+            else:
+                self.change_source(path, old, new)
+            with self.assertRaisesRegex(ValueError, "parent launch"):
+                self.check()
+
+    def test_shell_boundaries_and_quoted_options(self):
+        workflow = "acceptance-node-validation.yml"
+        for command in ('cargo test "--example=missing"', 'cargo test "--example" "$unknown"',
+                        'args=(--example "$target"); cargo build "${args[@]}" --locked',
+                        'cargo test --lib -- --list && cargo test --test missing',
+                        'cargo test --lib -- --list; cargo test "--test=missing"'):
+            self.reject_workflow(workflow, 'cargo +"$TEST_TOOLCHAIN" build --example acceptance_node --locked', command)
+        self.workflows[workflow] = self.workflows[workflow].replace("--example acceptance_node", '"--example=acceptance_node"')
+        self.check()
+
+    def test_disabled_workflow_steps(self):
+        for workflow, marker in (
+            ("quality.yml", "- run: cargo +1.99.1 test --lib"),
+            ("engine-tests.yml", "- name: Exercise offline preparation"),
+            ("resource-collection.yml", "- name: Calibrate the Intel resident"),
+            ("windows-arm64-sdk-wire.yml", "- name: Build the exact native Rust receiver"),
+        ):
+            self.reject_workflow(workflow, marker, "- if: false\n        " + marker[2:])
+
+    def test_execution_and_log_provenance(self):
+        self.reject_workflow("quality.yml", "--test admission_fixture --locked",
+                             "--test admission_fixture --locked -- --list")
+        self.reject_workflow("package-compatibility.yml", 'test --locked --offline "$@"', 'build --locked --offline "$@"')
+        self.reject_workflow("resource-collection.yml", "collect-native-resources.py --stage all", "inactive")
+        self.reject_workflow("resource-collection.yml", "run.sh collect", "run.sh prepare")
+        for workflow in ("windows-arm64-sdk-wire.yml", "windows-sdk-wire.yml"):
+            self.reject_workflow(workflow, '--verify-libtest-log "$', '--verify-libtest-log "stale.log" "$')
+            self.reject_workflow(workflow, "TEMP/wire.log", "TEMP/stale.log")
+
+    def test_os_matrix_and_cross_platform_control_flow(self):
+        workflow = "cross-os-contracts.yml"
+        self.reject_workflow(workflow, "    steps:", "        exclude:\n          - runner: windows-2025\n    steps:")
+        for bypass in ('if [[ "$RUNNER_OS" == Windows ]]; then exit 0; fi', "set -e +o pipefail",
+                       "false || exit 0", "return 0"):
+            self.reject_workflow(workflow, "          unset VERYSYNC", f"          {bypass}\n          unset VERYSYNC")

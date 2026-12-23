@@ -15,6 +15,8 @@ class TestHygiene(unittest.TestCase):
             'tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))',
             'UdpSocket::bind(SocketAddr::from(([127,0,0,1], 0u16)))',
             'UdpSocket::bind((ip, 0_u16,))',
+            'TcpListener::bind((ip, (0u16)))',
+            'UdpSocket::bind(SocketAddr::from((ip, ((0_u16)),)))',
             'assert_ne!(address.port(), 18886)',
             'assert_ne![18_886u16, address.port()]',
             'assert_ne!(18886u16, port)',
@@ -46,6 +48,8 @@ class TestHygiene(unittest.TestCase):
             /* rx.try_recv().is_err() */
             let text = r#"assert_ne!(port, 18886)"#;
             TcpListener::bind(address);
+            UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0));
+            TcpListener::bind((Ipv4Addr::new(127, 0, 1, 0), port));
             UdpSocket::bind(([127,0,0,1], port));
             rx.try_recv().ok();
             rx.try_recv()?;

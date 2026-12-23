@@ -57,12 +57,28 @@ def ephemeral(args):
     for i, word in enumerate(args):
         if re.search(r':0"#*$', word):
             return True
-        if word == "(":
-            group = args[i + 1:end(args, i)]
-            if group and group[-1] == ",":
-                group.pop()
-            if len(group) >= 3 and group[-2] == "," and group[-1] in {"0", "0u16", "0_u16"}:
-                return True
+        if word != "(" or i == 0 or args[i - 1] not in ("(", ",", "[", "{"):
+            continue
+        # Only a tuple expression can supply an address pair. Constructor
+        # argument lists can end in unrelated zeros (IPv6 flow and scope).
+        stop = end(args, i)
+        j = i + 1
+        commas = []
+        while j < stop:
+            if args[j] in CLOSE:
+                j = end(args, j)
+            elif args[j] == "," and j != stop - 1:
+                commas.append(j)
+            j += 1
+        if len(commas) != 1:
+            continue
+        port = args[commas[0] + 1:stop]
+        if port[-1:] == [","]:
+            port.pop()
+        while port[:1] == ["("] and end(port, 0) == len(port) - 1:
+            port = port[1:-1]
+        if len(port) == 1 and port[0] in {"0", "0u16", "0_u16"}:
+            return True
     return False
 
 
