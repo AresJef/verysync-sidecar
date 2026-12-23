@@ -411,3 +411,74 @@ class Inventory(unittest.TestCase):
         self.change_source("tests/windows_lifetime_probes.rs", '"windows::windows_probe_host"', '"missing"')
         with self.assertRaisesRegex(ValueError, "missing Windows lifetime child"):
             self.check()
+
+    def test_folded_script_boundaries(self):
+        for workflow, indent in (("acceptance-node-validation.yml", "    "), ("action.yml", "  ")):
+            marker = indent + "steps:"
+            body = indent + "      "
+            step = f"{marker}\n{indent}  - name: Review\n{indent}    shell: bash\n{indent}    run: >- # folded\n{body}"
+            for first, second in (("# selected tests", "cargo build $args --locked"),
+                                  ("cargo test --lib -- --list", "cargo build --example ghost")):
+                for separator in ("\n\n" + body, "\n" + body + "  "):
+                    with self.subTest(workflow=workflow, first=first, separator=separator):
+                        self.reject_workflow(workflow, marker, step + first + separator + second)
+            valid = step + "cargo build --example\n" + body + "acceptance_node --locked"
+            self.workflows[workflow] = self.workflows[workflow].replace(marker, valid)
+            self.check()
+        self.assertEqual(guard.fold_block(["first", "  indented", "next", "", "", "last"]),
+                         "first\n  indented\nnext\n\nlast")
+
+    def test_equivalent_driver_paths(self):
+        for workflow, indent in (("acceptance-node-validation.yml", "    "), ("action.yml", "  ")):
+            marker = indent + "steps:"
+            original = self.workflows[workflow]
+            for base in (".github/scripts", "./.github/scripts", ".github/scripts/.", ".github/other/../scripts"):
+                with self.subTest(workflow=workflow, base=base):
+                    prefix = f"{marker}\n{indent}  - run: |\n{indent}      "
+                    driver = f"python {base}/run-isolated-engine-tests.py"
+                    bad = prefix + f'args="--test-target ghost"\n{indent}      {driver} $args'
+                    self.reject_workflow(workflow, marker, bad)
+                    valid = prefix + driver + ' --toolchain "$TEST_TOOLCHAIN" --test-target engine_control'
+                    self.workflows[workflow] = original.replace(marker, valid)
+                    self.check()
+                    self.workflows[workflow] = original
+        name = "acceptance-node-validation.yml"
+        self.workflows[name] = self.workflows[name].replace(
+            "python .github/scripts/verify-acceptance-node.py", "python ./.github/scripts/verify-acceptance-node.py")
+        self.check()
+
+    def test_catalog_positional_filters(self):
+        self.change_source("tests/download_catalog.rs", "",
+                           '#[cfg(feature="download")] #[test] fn catalog_format_regression() {}\n')
+        self.check()
+        command = "--test download_catalog --locked -- --nocapture"
+        for replacement in ("--test download_catalog every_fixed_official_archive --locked -- --nocapture",
+                            command + " every_fixed_official_archive",
+                            "--test download_catalog --locked -- every_fixed_official_archive --nocapture"):
+            self.reject_workflow("engine-tests.yml", command, replacement)
+
+    def test_resource_prebuild_never_grants_execution(self):
+        workflow = "resource-collection.yml"
+        command = "cargo +\"$TEST_TOOLCHAIN\" test --release --no-run --features engine-tests,download"
+        self.change_source("tests/admin_contract.rs", "",
+                           '#[cfg(feature="download")] #[test] fn hidden_download_test() {}\n')
+        extra = "cargo +1.89.0 test --no-run --features engine-tests,download --test admin_contract --locked"
+        self.reject_workflow(workflow, command, extra + "\n      - run: " + command)
+        self.files["tests/admin_contract.rs"] = self.original[0]["tests/admin_contract.rs"]
+        path = "tests/resource_usage_engine.rs"
+        self.change_source(path, "", '#[cfg(not(feature="default"))] #[test] fn no_defaults() {}\n')
+        with self.assertRaisesRegex(ValueError, "resource_usage_engine: uncovered no_defaults"):
+            self.check()
+        self.reject_workflow(workflow, command, command + " --no-default-features")
+        self.change_source(path, "", '#[cfg(all(feature="tls",feature="download"))] #[test] fn defaults() {}\n')
+        self.check()
+
+    def test_preparation_fixture_configuration(self):
+        path = "tests/fixtures/prepare_engine.rs"
+        for name in ("fn both_catalogs_are_selectable", "async fn offline_receipts_and_no_clobber"):
+            for cfg, error in (("windows", "prepare_engine: uncovered"), ('target_env="musl"', "unsupported cfg")):
+                self.change_source(path, name, f"#[cfg({cfg})] {name}")
+                with self.assertRaisesRegex(ValueError, error):
+                    self.check()
+            self.change_source(path, name, f'#[cfg(all(target_os="linux",feature="download"))] {name}')
+            self.check()

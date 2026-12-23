@@ -249,6 +249,23 @@ def yaml_string(value):
     return re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
 
 
+def fold_block(lines):
+    """Fold adjacent ordinary lines, retaining paragraphs and indented script lines."""
+    result = []
+    previous = None
+    for i, line in enumerate(lines):
+        if not line:
+            continue
+        if previous is not None:
+            breaks = i - previous - 1
+            if line.startswith((" ", "\t")) or lines[previous].startswith((" ", "\t")):
+                breaks += 1
+            result.append("\n" * breaks if breaks else " ")
+        result.append(line)
+        previous = i
+    return "".join(result)
+
+
 def steps(text, action=False):
     """Read the repository's indented step lists, literal and folded run scalars."""
     job = "action" if action else None
@@ -296,7 +313,7 @@ def steps(text, action=False):
                         require(spaces >= width, "invalid run indentation")
                         body.append(sub[width:])
                     require(width, "empty run block")
-                    run = (" " if run.startswith(">") else "\n").join(body)
+                    run = fold_block(body) if run.startswith(">") else "\n".join(body)
                 run = re.sub(r"[\\`]\n\s*", " ", run)
                 commands.extend(s.strip() for s in run.splitlines()
                                 if s.strip() and not s.lstrip().startswith("#"))
@@ -370,12 +387,14 @@ def check_variables(args, key, start, isolated):
 
 def validate_selectors(args, key, valid, copies, bound, step, selected):
     workflow, job = key
-    if args[:2] == ["python", ".github/scripts/verify-acceptance-node.py"]:
+    if (args[0] == "python" and len(args) > 1
+            and posixpath.normpath(args[1]) == ".github/scripts/verify-acceptance-node.py"):
         return False
     driver = ".github/scripts/run-isolated-engine-tests.py"
-    commands = {"cargo", "$VERYSYNC_CARGO", "(cargo", driver}
-    start = next((i for i, arg in enumerate(args) if arg in commands and (not i or args[i - 1] != "--cargo")), None)
-    isolated = start is not None and args[start] == driver
+    commands = {"cargo", "$VERYSYNC_CARGO", "(cargo"}
+    start = next((i for i, arg in enumerate(args) if (not i or args[i - 1] != "--cargo")
+                  and (arg in commands or posixpath.normpath(arg) == driver)), None)
+    isolated = start is not None and args[start] not in commands
     cargo = start is not None and not isolated
     if start is not None:
         if key == ("package-compatibility.yml", "package") and "$@" in args:
@@ -406,20 +425,9 @@ def validate_selectors(args, key, valid, copies, bound, step, selected):
             require(name in valid[kind], f"{key}: unresolved {flag} {name}")
         if args[0] != "cargo" or args[2:3] != ["test"]:
             continue
-        if workflow in ("quality.yml", "cross-os-contracts.yml") and kind == "test":
-            # No positional libtest filter may silently select zero cases.
-            for j, value in enumerate(args[3:], 3):
-                if value == "--":
-                    require(args[j + 1:] == ["--test-threads=1"], f"{key}: unsupported libtest flags")
-                    break
-                if args[j - 1] in ("--test", "--features"):
-                    continue
-                require(value in ("--test", "--lib", "--locked", "--offline", "--features",
-                                  "--no-default-features") or value.startswith("--test="),
-                        f"{key}: unsupported Cargo test filter {value}")
         if workflow == "resource-collection.yml":
-            require("--no-run" in args and "--features" in args and
-                    args[args.index("--features") + 1] == "engine-tests,download", "resource prebuild")
+            require(args[3:] == ["--release", "--no-run", "--features", "engine-tests,download",
+                                 "--test", "resource_usage_engine", "--locked"], "resource prebuild")
         elif workflow == "platform-matrix.yml" and "--no-run" in args:
             continue
         else:
@@ -565,7 +573,7 @@ def examples(jobs, files):
     return set().union(*(target.files for target in targets.values()))
 
 
-def diagnostics(jobs, files, crates):
+def diagnostics(jobs, files, crates, workflows, runners, manifest):
     for kind in ("inventory", "hygiene"):
         lines = mandatory(jobs, ("repo-hygiene.yml", "hygiene"), f"Check test {kind}", [])
         require(lines == [f"python3 -B -S .github/scripts/check-test-{kind}.py"], f"invalid {kind} step")
@@ -581,16 +589,17 @@ def diagnostics(jobs, files, crates):
             in commands("engine-tests.yml", "artifact-catalog"), "missing native matrix expansion")
     require(any(line.startswith("python .github/scripts/run-production-reliability.py --scope hosted ")
                 for line in commands("production-continuity.yml", "hosted")), "missing production driver")
-    require(any(line.startswith("python .github/scripts/collect-native-resources.py --stage all ")
-                for line in commands("resource-collection.yml", "collect"))
-            and "bash .github/resource-intel-bounds/run.sh collect" in commands("resource-collection.yml", "intel"),
-            "missing resource collection")
     catalog = commands("engine-tests.yml", "artifact-catalog")
     prepare = 'cargo +1.89.0 test --example prepare_engine --features engine-tests,download --locked | tee "$RUNNER_TEMP/catalog.log"'
     verify = 'python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/catalog.log"'
     prepare_engine = graph(files, "tests/fixtures/prepare_engine.rs")
     require(len(prepare_engine.tests) == 2 and
             any(a == prepare and b == verify for a, b in zip(catalog, catalog[1:])), "missing preparation tests")
+    platforms = workflow_platforms(workflows, ("engine-tests.yml", "artifact-catalog"), runners)
+    features = cargo_features(manifest, shlex.split(prepare))
+    configs = {(*platform, features) for platform in platforms}
+    for test, (_, cfg, _, _) in prepare_engine.tests.items():
+        matching_configs("prepare_engine", test, cfg, configs)
     require("python -B .github/resource-intel-bounds/test_gate.py" in commands("resource-collection.yml", "intel")
             and (GITHUB / "resource-intel-bounds/test_gate.py").is_file(), "missing resource test_gate")
     discovery = f"python3 -B -m unittest discover -s {WIRE} -p test_receive_headers.py"
@@ -843,6 +852,38 @@ def dedicated_drivers(jobs):
     same(live, {"network", "ldap_trusted_ca_engine"}, "live workflows")
 
 
+def matching_configs(target, test, cfg, configs):
+    matches = {config for config in configs if all([cfg_matches(expr, config) for expr in cfg])}
+    require(matches, f"{target}: uncovered {test} cfg={cfg}")
+    return matches
+
+
+def cargo_filter(key, target, args):
+    """Accept only modeled filters on commands credited with execution."""
+    if args[0] == "run_consumer_test":
+        return args[2]
+    if key == ("engine-tests.yml", "linux-host-privileged") and target == "host_control_engine":
+        require(args[3:-1] == ["--locked", "--offline", "--features", "host-configuration-tests",
+                               "--test", target] and not args[-1].startswith("-"), "invalid host controls")
+        return args[-1]
+    i = 3
+    while i < len(args):
+        value = args[i]
+        if value == "--":
+            expected = ["--nocapture"] if key == ("engine-tests.yml", "artifact-catalog") else ["--test-threads=1"]
+            require(args[i + 1:] == expected, f"{key}: unsupported libtest flags")
+            break
+        if value in ("--test", "--features") or (key == ("package-compatibility.yml", "package")
+                                                  and value == "--manifest-path"):
+            require(i + 1 < len(args) and not args[i + 1].startswith("-"), f"{key}: missing {value} value")
+            i += 2
+            continue
+        require(value in ("--lib", "--locked", "--offline", "--no-default-features")
+                or value.startswith("--test="), f"{key}: unsupported Cargo test filter {value}")
+        i += 1
+    return ""
+
+
 def coverage(crates, files, manifest, cases, jobs, selected, workflows, runners):
     # Keep each filter attached to the configurations that actually execute it.
     runs = defaultdict(lambda: defaultdict(set))
@@ -870,19 +911,27 @@ def coverage(crates, files, manifest, cases, jobs, selected, workflows, runners)
             features = download if target in download_targets else engine_features
             record(target, case.get("test_filter", ""), [(system, arch)], features)
 
+    # The collection drivers run the isolated resource suite with default features.
+    # Their separate --no-run prebuilds only establish the prerequisites.
+    for job in ("collect", "intel"):
+        key = "resource-collection.yml", job
+        lines = [line for step in jobs[key] for line in step.lines]
+        if job == "collect":
+            active = any(line.startswith("python .github/scripts/collect-native-resources.py --stage all ")
+                         for line in lines)
+        else:
+            active = "bash .github/resource-intel-bounds/run.sh collect" in lines
+        require(active, f"{job}: missing resource collection")
+        record("resource_usage_engine", "", workflow_platforms(workflows, key, runners), download)
+
     for key, targets in selected.items():
         workflow, _ = key
-        if workflow not in ("quality.yml", "cross-os-contracts.yml", "resource-collection.yml",
-                            "engine-tests.yml", "package-compatibility.yml"):
+        if workflow not in ("quality.yml", "cross-os-contracts.yml", "engine-tests.yml", "package-compatibility.yml"):
             continue
         platforms = workflow_platforms(workflows, key, runners)
         for target, commands in targets.items():
             for args in commands:
-                selector = ""
-                if args[0] == "run_consumer_test":
-                    selector = args[2]
-                elif target == "host_control_engine":
-                    selector = args[args.index(target) + 1]
+                selector = cargo_filter(key, target, args)
                 features = cargo_features(manifest, args)
                 record(target, selector, platforms, features, exact=args[0] == "run_consumer_test")
 
@@ -908,10 +957,7 @@ def coverage(crates, files, manifest, cases, jobs, selected, workflows, runners)
         for test, (_, cfg, _, _) in crate.tests.items():
             if guards.get((target, test)) == cfg:
                 continue
-            configs = {config for config in runs[target][test]
-                       if all([cfg_matches(expr, config) for expr in cfg])}
-            require(configs, f"{target}: uncovered {test} cfg={cfg}")
-            covered[target][test] = configs
+            covered[target][test] = matching_configs(target, test, cfg, runs[target][test])
     return covered
 
 
@@ -1107,7 +1153,7 @@ def check(files, policy, manifest, shards, workflows):
     projections(crates, policy["targets"], manifest["package"]["include"], workflows["resource-collection.yml"])
     check_ignored(files, dict(crates, lib=graph(files, "src/lib.rs")), policy["ignored"],
                   [case for case, _ in cases], covered)
-    diagnostics(jobs, files, crates)
+    diagnostics(jobs, files, crates, workflows, runners, manifest)
 
 
 if __name__ == "__main__":
