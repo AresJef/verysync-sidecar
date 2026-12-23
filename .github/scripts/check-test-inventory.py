@@ -570,14 +570,19 @@ def examples(jobs, files):
         else:
             require(lines[1:] == expected, f"{job}: unexpected example commands")
 
-    return set().union(*(target.files for target in targets.values()))
+    return targets.values()
+
+
+def test_sites(crates):
+    # Data includes contribute to package and resource inputs but compile no tests.
+    return {(path, index) for crate in crates for path, _, _, index in crate.tests.values()}
 
 
 def diagnostics(jobs, files, crates, workflows, runners, manifest):
     for kind in ("inventory", "hygiene"):
         lines = mandatory(jobs, ("repo-hygiene.yml", "hygiene"), f"Check test {kind}", [])
         require(lines == [f"python3 -B -S .github/scripts/check-test-{kind}.py"], f"invalid {kind} step")
-    example_files = examples(jobs, files)
+    example_sites = test_sites(examples(jobs, files))
 
     def commands(workflow, job):
         return [line for step in jobs[workflow, job] for line in step.lines]
@@ -612,16 +617,18 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
     wire = graph(files, WIRE + "/paired_wire.rs")
     peer = graph(files, PEER + "/src/lib.rs")
     require(len(wire.tests) == 3 and len(peer.tests) == 2, "diagnostic test counts")
-    test_files = prepare_engine.files.union(*(crate.files for crate in crates.values()))
+    integration_sites = test_sites([prepare_engine, *crates.values()])
+    diagnostic_sites = test_sites([wire, peer])
     for path, source in files.items():
         if not source.tests:
             continue
+        sites = {(path, index) for _, _, _, index in source.tests}
         if path.startswith("examples/"):
-            require(path in example_files, f"uncovered example tests {path}")
+            require(sites <= example_sites, f"uncovered example tests {path}")
         elif path.startswith("tests/"):
-            require(path in test_files, f"uncovered test file {path}")
+            require(sites <= integration_sites, f"uncovered test file {path}")
         elif path.startswith(".github/diagnostics/"):
-            require(path in wire.files | peer.files, f"uncovered diagnostic {path}")
+            require(sites <= diagnostic_sites, f"uncovered diagnostic {path}")
     for job in ("native-wire", "fixture", "sender"):
         arm = job == "native-wire"
         lines = commands("windows-arm64-sdk-wire.yml" if arm else "windows-sdk-wire.yml", job)
@@ -1068,13 +1075,18 @@ def driver(entry, cases):
     if selector == "stopped_cli_blocked_check":
         return any(c["kind"] == "upgrade_blocked_cli" and c["target"] == entry["target"]
                    and c["test_filter"] == selector and c["args"] == ["--blocked-upgrade-check"]
-                   for c in cases) and any(cmd.startswith("if args.blocked_upgrade_check:\n    command += ['--ignored']")
+                   for c, _ in cases) and any(cmd.startswith("if args.blocked_upgrade_check:\n    command += ['--ignored']")
                                            for cmd in commands)
     prefix = "command = [" if entry["match"] == "prefix" else "isolate_child(["
     return any(cmd.startswith(prefix) and repr(selector) in cmd and "'--ignored'" in cmd for cmd in commands)
 
 
-def check_ignored(files, crates, entries, cases, covered):
+def check_ignored(files, crates, entries, cases, covered, manifest):
+    # Only the dedicated invocations run these ignored library tests.
+    lib_drivers = {
+        ".github/scripts/run-isolated-engine-tests.py": ("managed_repair", "engine-tests"),
+        ".github/scripts/run-windows-managed-permissions.ps1": ("windows_managed_permissions", "download"),
+    }
     found = {(target, name): (path, cfg, attrs[0]) for target, crate in crates.items()
              for name, (path, cfg, attrs, _) in crate.tests.items() if attrs}
     all_sites = {(path, index) for path, source in files.items()
@@ -1103,6 +1115,12 @@ def check_ignored(files, crates, entries, cases, covered):
                     f"{name}: missing parent launch")
         else:
             require(entry["caller_kind"] == "driver" and driver(entry, cases), f"{name}: missing driver")
+            if target == "lib":
+                require(caller in lib_drivers, f"{name}: unsupported library driver")
+                kind, feature = lib_drivers[caller]
+                features = cargo_features(manifest, ["--features", feature])
+                configs = {(*platform, features) for case, platform in cases if case["kind"] == kind}
+                matching_configs(target, name, cfg, configs)
     same(manual, set(MANUAL), "manual witnesses")
 
 
@@ -1152,7 +1170,7 @@ def check(files, policy, manifest, shards, workflows):
     covered = coverage(crates, files, manifest, cases, jobs, selected, workflows, runners)
     projections(crates, policy["targets"], manifest["package"]["include"], workflows["resource-collection.yml"])
     check_ignored(files, dict(crates, lib=graph(files, "src/lib.rs")), policy["ignored"],
-                  [case for case, _ in cases], covered)
+                  cases, covered, manifest)
     diagnostics(jobs, files, crates, workflows, runners, manifest)
 
 

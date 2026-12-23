@@ -1,6 +1,7 @@
 """Mutate the same in-memory inputs used by the current-tree inventory guard."""
 from copy import deepcopy
 from importlib import import_module
+import posixpath
 import unittest
 
 guard = import_module("check-test-inventory")
@@ -114,6 +115,45 @@ class Inventory(unittest.TestCase):
         row["filter"] = "deep_repair_"
         with self.assertRaisesRegex(ValueError, "missing driver"):
             self.check()
+
+    def test_managed_repair_driver_cfg(self):
+        row = next(e for e in self.policy["ignored"] if "deep_repair_macos_" in e["name"])
+        old = '#[cfg(target_os = "macos")]'
+        original = row["cfg"]
+        for extra, error in (
+            ('target_arch="aarch64"', None),
+            ('feature="download"', "lib: uncovered"),
+            ('target_env="musl"', "unsupported cfg"),
+        ):
+            with self.subTest(extra=extra):
+                self.change_source(row["source"], old, old + f"\n#[cfg({extra})]")
+                row["cfg"] = original + [extra]
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        self.check()
+                else:
+                    self.check()
+
+    def test_managed_repair_requires_matching_platform(self):
+        repair = next(case for shard in self.shards["shards"] for case in shard["cases"]
+                      if case["kind"] == "managed_repair")
+        repair["os"] = ["linux", "windows"]
+        with self.assertRaisesRegex(ValueError, "lib: uncovered .*deep_repair_macos_"):
+            self.check()
+
+    def test_windows_permissions_driver_features(self):
+        row = next(e for e in self.policy["ignored"] if "windows_rejects_the_foreign" in e["name"])
+        old = '#[ignore = "requires a disposable Windows service-owned ACL fixture"]'
+        original = row["cfg"]
+        for feature in ("download", "engine-tests"):
+            extra = f'feature="{feature}"'
+            self.change_source(row["source"], old, f"#[cfg({extra})]\n" + old)
+            row["cfg"] = original + [extra]
+            if feature == "download":
+                self.check()
+            else:
+                with self.assertRaisesRegex(ValueError, "lib: uncovered"):
+                    self.check()
 
     def test_filters(self):
         path = "tests/peers_engine.rs"
@@ -324,6 +364,36 @@ class Inventory(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.check()
                 self.files = self.original[0].copy()
+
+    def test_data_includes_do_not_register_tests(self):
+        for root, child, error in (
+            ("examples/gui_listener_recovery.rs", "examples/manage_owned.rs", "uncovered example tests"),
+            ("tests/fixtures/prepare_engine.rs", "tests/fixtures/native_folder_opener.rs", "uncovered test file"),
+            ("tests/fixtures/prepare_engine.rs", "tests/probes/linux_lifetime_owner.rs", "uncovered test file"),
+            (guard.PEER + "/src/lib.rs", guard.PEER + "/src/main.rs", "uncovered diagnostic"),
+        ):
+            for macro, typ in (("include_str", "str"), ("include_bytes", "[u8]")):
+                with self.subTest(child=child, macro=macro):
+                    self.files = self.original[0].copy()
+                    path = guard.ROOT / child
+                    relative = posixpath.relpath(child, posixpath.dirname(root))
+                    data = f'\nconst _: &{typ} = {macro}!("{relative}");'
+                    self.files[root] = guard.parse(root, (guard.ROOT / root).read_text("utf-8") + data)
+                    self.files[child] = guard.parse(child, path.read_text("utf-8") + "\n#[test] fn orphan() {}")
+                    crate = guard.graph(self.files, root)
+                    self.assertIn(child, crate.files)
+                    self.assertNotIn("orphan", crate.tests)
+                    with self.assertRaisesRegex(ValueError, error):
+                        self.check()
+
+    def test_compiled_fixture_tests_are_registered(self):
+        root = "tests/fixtures/prepare_engine.rs"
+        child = "tests/fixtures/controls.rs"
+        self.files[child] = guard.parse(child, "#[test] fn child() {}")
+        for edge in ('mod controls;', 'include!("controls.rs");'):
+            with self.subTest(edge=edge):
+                self.files[root] = guard.parse(root, "#[test] fn parent() {} " + edge)
+                self.check()
 
     def test_absolute_test_attributes(self):
         for attr in ("::tokio::test", "::core::prelude::v1::test", "cfg_attr(test, ::tokio::test)"):
