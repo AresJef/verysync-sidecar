@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.2.0] - 2026-12-21
+## [0.2.0] - 2026-12-23
 
 Version 0.2.0 is the first public release to combine the capabilities developed
 for the unpublished 0.1.2 crate with the restructured 0.2.0 architecture and API.
