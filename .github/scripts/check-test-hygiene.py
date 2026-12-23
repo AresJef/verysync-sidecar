@@ -57,7 +57,7 @@ def ephemeral(args):
     for i, word in enumerate(args):
         if re.search(r':0"#*$', word):
             return True
-        if word != "(" or i == 0 or args[i - 1] not in ("(", ",", "[", "{"):
+        if word != "(" or i == 0 or args[i - 1] not in ("(", ",", "[", "{", "&"):
             continue
         # Only a tuple expression can supply an address pair. Constructor
         # argument lists can end in unrelated zeros (IPv6 flow and scope).
