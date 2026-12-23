@@ -78,11 +78,13 @@ Apply the [engineering review rubric](engineering-craft.md) and reuse the
 
 ### Test placement and execution
 
-Keep each test target within one layer and one `required-features` set. Route
-`pure-logic` to [Quality](../../.github/workflows/quality.yml), `cross-os-offline`
-to [cross-OS contracts](../../.github/workflows/cross-os-contracts.yml) and
-`live-engine/consumer` to [engine tests](../../.github/workflows/engine-tests.yml)
-and dedicated drivers. Before trimming the `.crate`, migrate all dependent consumers,
+Keep each test target within one of three layers and one `required-features` set.
+Route `pure-logic` to [Quality](../../.github/workflows/quality.yml)
+unless the inventory specifies a dedicated `driver`. Route `cross-os-offline` to
+[cross-OS contracts](../../.github/workflows/cross-os-contracts.yml) and
+`live-engine` to [engine tests](../../.github/workflows/engine-tests.yml) and
+dedicated drivers, with an optional `consumer` workflow for `live-engine` targets.
+Before trimming the `.crate`, migrate all dependent consumers,
 then derive exclusions from the complete set of [Cargo.toml](../../Cargo.toml)
 `[[test]]` targets requiring `engine-tests`.
 
