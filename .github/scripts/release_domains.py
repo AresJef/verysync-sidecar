@@ -129,6 +129,11 @@ BLOCK = re.compile(r"/\*|\*/")
 
 
 def tokens(text):
+    return (word for word, _ in tokens_with_lines(text))
+
+
+def tokens_with_lines(text):
+    line = 1
     offset = 0
     while offset < len(text):
         match = TOKEN.match(text, offset)
@@ -143,7 +148,9 @@ def tokens(text):
                 depth += 1 if marker[0] == "/*" else -1
                 offset = marker.end()
         elif not item.isspace() and not item.startswith("//"):
-            yield item.removeprefix("r#") if '"' not in item else item
+            word = item.removeprefix("r#") if '"' not in item else item
+            yield word, line
+        line += text.count("\n", match.start(), offset)
 
 
 def literal(token):

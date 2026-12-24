@@ -41,6 +41,52 @@ def run_tests(command, work, expected):
     verify(result.stdout, expected)
 
 
+EVIDENCE = (
+    "OperationSummary<'_, ()>",
+    "operation::PreparedControlOperation",
+    "managed::UpgradeReceipt",
+    "managed::ManagedRestartReport",
+    "admin::PreferenceReport",
+)
+
+
+def verify_discard(result, expected):
+    hits = []
+    for line in result.stderr.splitlines():
+        diagnostic = json.loads(line)
+        if diagnostic["level"] != "error":
+            continue
+        code = diagnostic.get("code")
+        if not code and not diagnostic["spans"]:  # rustc's final error count
+            continue
+        if not code or code["code"] != "unused_must_use":
+            raise ValueError(line)
+        span, = [s for s in diagnostic["spans"] if s["is_primary"]]
+        hits.append(span["line_start"])
+    if result.returncode != 1 or sorted(hits) != expected:
+        raise ValueError(f"expected unused_must_use on {expected}, got {result.returncode}: {result.stderr}")
+
+
+def probe_evidence(tool, work, library):
+    command = ["rustc", tool, "--edition=2021", "--crate-type=lib", "--emit=metadata",
+               "--error-format=json", "-D", "unused_must_use", "--extern",
+               f"verysync_sidecar={library}", "-L", f"dependency={ROOT}/target/debug/deps", "-"]
+    for consume in (True, False):
+        prefix = "let _ = " if consume else ""
+        source = "".join(
+            f"pub fn probe{i}(value: verysync_sidecar::{kind}) {{ {prefix}pass(value); }}\n"
+            for i, kind in enumerate(EVIDENCE)
+        )
+        source += "fn pass<T>(value: T) -> T { value }"
+        result = subprocess.run(command, input=source, cwd=work, text=True, capture_output=True)
+        if consume:
+            if result.returncode:
+                raise ValueError(result.stderr)
+        else:
+            verify_discard(result, list(range(1, len(EVIDENCE) + 1)))
+    print(f"consumed={len(EVIDENCE)} discarded=unused_must_use {EVIDENCE}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--toolchain", required=True)
@@ -79,6 +125,7 @@ def main():
             if file.endswith(".rlib"):
                 libraries[item["target"]["name"]] = file
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as work:
+        probe_evidence(tool, work, libraries["verysync_sidecar"])
         guide = Path(work) / "examples.md"
         guide.write_text("\n".join(blocks))
         command = ["rustdoc", tool, "--test", "--edition", "2021", str(guide),

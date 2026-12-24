@@ -1,5 +1,6 @@
 """Exercise guide classification and fail-closed Rustdoc accounting."""
 from pathlib import Path
+import json
 import runpy
 import unittest
 import subprocess
@@ -61,3 +62,18 @@ class GuideTests(unittest.TestCase):
         with patch("subprocess.run", return_value=failure), patch("builtins.print"):
             with self.assertRaises(subprocess.CalledProcessError):
                 CHECK["run_tests"](["rustdoc"], ".", 1)
+
+    def test_discarded_evidence_requires_one_lint_at_each_site(self):
+        def result(lines, status=1, code="unused_must_use"):
+            errors = [json.dumps({"level": "error", "code": {"code": code},
+                                  "spans": [{"is_primary": True, "line_start": line}]})
+                      for line in lines]
+            return subprocess.CompletedProcess(["rustc"], status, stderr="\n".join(errors))
+
+        expected = [1, 2, 3, 4, 5]
+        self.assertEqual(len(CHECK["EVIDENCE"]), len(expected))
+        CHECK["verify_discard"](result(expected), expected)
+        for invalid in (result(expected, 0), result(expected, 101), result(expected, code="E0425"),
+                        result(expected[:-1]), result([1, 2, 3, 4, 4]), result(expected + [6])):
+            with self.assertRaises(ValueError):
+                CHECK["verify_discard"](invalid, expected)

@@ -1,6 +1,6 @@
 """Verify independent consumer inputs without building or running the engine."""
+from importlib import import_module
 from pathlib import Path
-import re
 import runpy
 import subprocess
 import tarfile
@@ -104,19 +104,16 @@ class ConsumerHarness(unittest.TestCase):
 
     def test_exact_transitive_sources_and_receipt_hashes(self):
         tests = ROOT / "tests"
+        inventory = import_module("check-test-inventory")
+        sources = inventory.sources()
         for targets, names in [
             (["upgrade_engine.rs", "upgrade_receipt_contract.rs"], UPGRADE["UPGRADE_TESTS"]),
             (["file_transfer_engine.rs"], PRODUCTION["TRANSFER_TESTS"]),
         ]:
             required = set()
-            while targets:
-                name = targets.pop()
-                if name in required:
-                    continue
-                required.add(name)
-                source = tests / name
-                for path in re.findall(r'(?:#\[path = |include!\()"([^"]+)"', source.read_text(encoding="utf-8")):
-                    targets.append((source.parent / path).resolve().relative_to(tests).as_posix())
+            for target in targets:
+                closure = inventory.graph(sources, f"tests/{target}").files
+                required.update(Path(path).relative_to("tests").as_posix() for path in closure)
             self.assertCountEqual(names, required)
         head = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
         hashes = harness.copy_tests(ROOT, head, self.work / "tests", UPGRADE["UPGRADE_TESTS"])

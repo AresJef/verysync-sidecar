@@ -1,8 +1,12 @@
-"""In-memory controls only. No sockets are opened."""
+"""Exercise both source checkers without opening sockets."""
 from importlib import import_module
+import io
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
-check = import_module("check-test-hygiene").check
+guard = import_module("check-test-hygiene")
 
 
 class TestHygiene(unittest.TestCase):
@@ -24,29 +28,111 @@ class TestHygiene(unittest.TestCase):
             'assert_ne![18_886u16, address.port()]',
             'assert_ne!(18886u16, port)',
             'assert_ne!(port, 18_886)',
-            'rx.try_recv()\n.is_err()',
-            'rx.try_recv /* note */ ().unwrap_err()',
-            'rx.try_recv().expect_err("empty")',
+            'TcpStream::connect("127.0.0.1:18886")',
+            'ManagementEndpoint::http("http://127.0.0.1:18886")',
+            'socket.connect(("localhost", 21_027u16))',
+            'TcpListener::bind(("localhost", 18886))',
+            'UdpSocket::bind("[::1]:21027")',
+            'SocketAddrV4::new(ip, 0)',
+            'SocketAddrV6::new(ip, 0, flow, scope)',
+            'SocketAddr::new(ip, 21027)',
+            'assert_ne!(address.port(), 21027)',
         ):
-            with self.subTest(source=source), self.assertRaises(ValueError):
-                check("tests/fixture.rs", source)
+            with self.subTest(source=source):
+                self.assertEqual(guard.rust_findings("tests/x.rs", source), [("tests/x.rs", 1, "port")])
+
+    def test_channel_errors(self):
+        for suffix in ("is_err()", "unwrap_err()", 'expect_err("empty")', "err().is_some()"):
+            source = "/* a\nb */ rx.try_recv /* note */ ()\n." + suffix
+            self.assertEqual(guard.rust_findings("tests/x.rs", source), [("tests/x.rs", 2, "channel")])
 
     def test_allocator_is_not_a_file_or_function_exemption(self):
-        body = """
-        fn bind_loopback_excluding_default() {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-            if listener.local_addr()?.port() != 18886 { return Ok(listener); }
+        for path, functions in guard.ALLOCATORS.items():
+            source = (guard.ROOT / path).read_text(encoding="utf-8")
+            self.assertEqual(guard.rust_findings(path, source), [])
+            for function in functions:
+                start = source.index("fn " + function)
+                index = source.index("if !matches!", start)
+                for extra in ("TcpListener::bind(addr)?;", "return Ok(listener);"):
+                    with self.subTest(path=path, function=function, extra=extra):
+                        bad = source[:index] + extra + source[index:]
+                        self.assertIn("allocator", [rule for _, _, rule in guard.rust_findings(path, bad)])
+                for old, new in (("18886 | 21027", "18886"), ("0..16", "0..")):
+                    bad = source[:start] + source[start:].replace(old, new, 1)
+                    self.assertIn("allocator", [rule for _, _, rule in guard.rust_findings(path, bad)])
+            extra = '\n#[test] fn x(){ TcpListener::bind((ip, 0)); }'
+            self.assertEqual(guard.rust_findings(path, source + extra)[-1][2], "port")
+
+    def test_test_context_and_external_helpers(self):
+        source = """fn ordinary() { TcpListener::bind((ip, 0)); }
+#[cfg(all(test, unix))] mod nested {
+    fn helper() { rx.try_recv().is_err(); }
+}
+#[tokio::test] async fn empty() { /* nothing */ }
+#[test] fn conditional() {
+    let Some(_) = env::var_os("UNSET") else { return Ok(()); };
+}
+"""
+        for path in ("src/x.rs", "examples/x.rs", ".github/diagnostics/x.rs"):
+            expected = [(5, "empty"), (7, "environment")]
+            expected.insert(0, (3, "channel") if path.startswith("src/") else (1, "port"))
+            self.assertEqual(sorted(guard.rust_findings(path, source)), [(path, *e) for e in expected])
+        files = {
+            "src/lib.rs": '#[cfg(test)] #[path="extra.rs"] mod x; mod ordinary;',
+            "src/extra.rs": "mod helper;",
+            "src/extra/helper.rs": "fn helper() { rx.try_recv().is_err(); }",
+            "src/ordinary.rs": "fn ordinary() {}",
         }
-        """
-        path = "tests/common/net.rs"
-        check(path, body)
-        extra = 'TcpListener::bind("127.0.0.1:0");'
-        for source in (body + extra, body.rstrip()[:-1] + extra + "}", body.replace("!=", "==")):
-            with self.assertRaises(ValueError):
-                check(path, source)
+        graph = {p: guard.inventory.parse(p, text) for p, text in files.items()}
+        self.assertEqual(guard.external_tests(graph), {"src/extra.rs", "src/extra/helper.rs"})
+        path = "src/extra/helper.rs"
+        self.assertEqual(guard.rust_findings(path, files[path], True), [(path, 1, "channel")])
+
+    def test_python_ast(self):
+        path = ".github/scripts/venv_tests/test_x.py"
+        for line, rule, body in (
+            (1, "empty", "def test_x(): pass"),
+            (1, "empty", "async def test_x(): ..."),
+            (1, "empty", 'def test_x(): "documentation"'),
+            (1, "skip", '@unittest.skip("later")\ndef test_x(): verify()'),
+            (2, "skip", 'def test_x(self):\n self.skipTest("later")'),
+            (3, "exception", "def test_x():\n try: run()\n except: pass"),
+            (3, "exception", "def test_x():\n try: run()\n except Exception: pass"),
+            (2, "environment", 'def test_x():\n if not os.getenv("FIXTURE"): return'),
+            (2, "environment", 'def test_x():\n if "X" not in os.environ: return'),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(list(guard.python_findings(path, body)), [(path, line, rule)])
+        good = """
+@unittest.skipUnless(sys.platform == "darwin", "requires Darwin reusable pages")
+class Cases:
+    def log_message(self): pass
+    @unittest.skipIf(os.name == "nt", "symlink creation can require Windows privileges")
+    def test_x(self):
+        if not os.getenv("X"): raise RuntimeError()
+        self.assertTrue(run())
+"""
+        self.assertEqual(list(guard.python_findings(path, good)), [])
+
+    def test_current_tree_sorted_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(guard, "ROOT", Path(directory)):
+            for name, source in {
+                "src/lib.rs": "#[test] fn x() {}",
+                ".github/new/test_x.py": "def test_x(): pass",
+                "tools/test_x.py": "def test_x(): pass",
+            }.items():
+                path = guard.ROOT / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source, encoding="utf-8")
+            with patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(guard.main(), 1)
+            self.assertEqual(output.getvalue().splitlines(), [
+                ".github/new/test_x.py:1 [empty] empty test -> exercise and verify the contract",
+                "src/lib.rs:1 [empty] empty test -> exercise and verify the contract",
+            ])
 
     def test_safe(self):
-        check("tests/fixture.rs", '''
+        findings = guard.rust_findings("tests/fixture.rs", '''
             // TcpListener::bind("127.0.0.1:0")
             /* rx.try_recv().is_err() */
             let text = r#"assert_ne!(port, 18886)"#;
@@ -56,6 +142,14 @@ class TestHygiene(unittest.TestCase):
             UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0));
             TcpListener::bind((Ipv4Addr::new(127, 0, 1, 0), port));
             UdpSocket::bind(([127,0,0,1], port));
+            assert_ne!(bytes.len(), 18886);
+            ensure(port != 18886, "refuse the default management port")?;
+            json!({"port":21027,"address":"127.0.0.1:18886"});
+            #[test] fn parent() {
+                let Some(_) = env::var_os("ROLE") else { exercise(); return; };
+                if env::var("REQUIRED").is_err() { return Err(missing()); }
+            }
             rx.try_recv().ok();
             rx.try_recv()?;
         ''')
+        self.assertEqual(findings, [])

@@ -995,22 +995,43 @@ async fn changed_generation_cannot_supply_result_pages_for_original_receipt() ->
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObservationBoundary {
+    Same,
+    ChangedGeneration,
+    MissingGeneration,
+    ChangedRun,
+    ChangedSnapshot,
+    IdentityChanged,
+    ReadFailed,
+    Deadline,
+}
+
+impl ObservationBoundary {
+    fn check_error(self, error: &Error) {
+        match self {
+            Self::ChangedGeneration
+            | Self::MissingGeneration
+            | Self::ChangedRun
+            | Self::ChangedSnapshot => {
+                assert!(matches!(error, Error::InvalidConfiguration { .. }));
+            }
+            Self::IdentityChanged => assert!(matches!(error, Error::IdentityMismatch { .. })),
+            Self::ReadFailed => {
+                assert!(matches!(error, Error::Http { response } if response.status() == 503))
+            }
+            Self::Deadline => assert!(matches!(error, Error::Timeout { .. })),
+            Self::Same => unreachable!(),
+        }
+    }
+}
+
 #[tokio::test]
 async fn result_pages_only_credit_the_acknowledged_generation_and_run() -> TestResult {
     use std::error::Error as _;
     use verysync_sidecar::{sync::LocalSyncActionRange, OperationCompletion};
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Boundary {
-        Same,
-        ChangedGeneration,
-        MissingGeneration,
-        ChangedRun,
-        IdentityChanged,
-        ReadFailed,
-        Deadline,
-    }
-    use Boundary::*;
+    use ObservationBoundary::*;
     let generation = || run_generation("generation-one");
     let terminal = || run_terminal("run-a", 3, 3, 0, 1);
     let selection = LocalSyncSelection::including(vec![
@@ -1064,7 +1085,7 @@ async fn result_pages_only_credit_the_acknowledged_generation_and_run() -> TestR
                             ..terminal()
                         },
                     ]),
-                    Same => unreachable!(),
+                    Same | ChangedSnapshot => unreachable!(),
                 }
                 break;
             }
@@ -1109,10 +1130,10 @@ async fn result_pages_only_credit_the_acknowledged_generation_and_run() -> TestR
             println!("result_pages {name} request {} {request}", i + 1);
         }
         assert_eq!(retained, action_ids[..disputed], "{name}");
-        assert!(
-            debug.contains(&format!("verified_completed: {disputed},")),
-            "{name}: {debug}"
-        );
+        let effect = report.operation_summary().effect;
+        assert_eq!(effect.verified_completed, disputed as u64, "{name}");
+        assert_eq!(effect.observed_rows, disputed, "{name}");
+        assert_eq!(effect.terminal_verified, disputed > 0, "{name}");
         assert_eq!(
             writes,
             ["POST /prefix/rest/localsync/jobs/job-a/run HTTP/1.1"]
@@ -1145,7 +1166,6 @@ async fn result_pages_only_credit_the_acknowledged_generation_and_run() -> TestR
                 "{name}",
             );
         }
-        let display = report.to_string();
         match boundary {
             Same => {
                 assert_eq!(report.outcome, LocalSyncRunOutcome::Completed);
@@ -1156,36 +1176,17 @@ async fn result_pages_only_credit_the_acknowledged_generation_and_run() -> TestR
                     (3, 0, 0)
                 );
                 assert!(report.observation_error.is_none());
-                assert!(display.contains("its action results were verified"));
             }
             _ => {
                 assert!(report.selected_summary.is_none());
                 if disputed == 0 {
                     assert_eq!(report.outcome, LocalSyncRunOutcome::Unconfirmed);
                     assert_eq!(report.completion(), OperationCompletion::Unconfirmed);
-                    assert!(display.starts_with("No successful selected actions were verified."));
                 } else {
                     assert_eq!(report.outcome, LocalSyncRunOutcome::PartiallyCompleted);
                     assert_eq!(report.completion(), OperationCompletion::PartiallyCompleted);
-                    assert!(display.starts_with("Verified 1 successful selected action."));
                 }
-                assert!(
-                    display.contains("VerySync's summary for the full preview reports 3 completed")
-                        == (disputed > 0)
-                );
-                let error = report.observation_error.as_ref().unwrap();
-                match boundary {
-                    ChangedGeneration | MissingGeneration => {
-                        assert!(error.to_string().contains("engine generation changed"));
-                    }
-                    ChangedRun => {
-                        assert!(error.to_string().contains("not from the acknowledged run"));
-                    }
-                    IdentityChanged => assert!(matches!(error, Error::IdentityMismatch { .. })),
-                    ReadFailed => assert!(error.to_string().contains("503")),
-                    Deadline => assert!(matches!(error, Error::Timeout { .. })),
-                    Same => unreachable!(),
-                }
+                boundary.check_error(report.observation_error.as_ref().unwrap());
             }
         }
     }
@@ -1347,6 +1348,7 @@ async fn zero_page_cancellation_requires_a_verified_terminal() -> TestResult {
         operation::OperationDispatch, operation::OperationNextStep,
         operation::OperationObservation, operation::OperationReply, OperationCompletion,
     };
+    use ObservationBoundary::*;
 
     const STATUS: &str = "GET /prefix/rest/system/status HTTP/1.1";
     const RUN: &str = "GET /prefix/rest/localsync/jobs/job-a/run HTTP/1.1";
@@ -1363,13 +1365,13 @@ async fn zero_page_cancellation_requires_a_verified_terminal() -> TestResult {
             "C2 changed generation",
             run_generation("replacement-generation"),
             None,
-            Some("engine generation changed"),
+            Some(ChangedGeneration),
         ),
         (
             "C3 HTTP 503",
             original(),
             Some(Reply::status(503)),
-            Some("HTTP 503"),
+            Some(ReadFailed),
         ),
         (
             "C3 deadline",
@@ -1378,25 +1380,25 @@ async fn zero_page_cancellation_requires_a_verified_terminal() -> TestResult {
                 delay: Duration::from_secs(3),
                 ..run_cancelled()
             }),
-            Some("time limit expired"),
+            Some(Deadline),
         ),
         (
             "C3 missing generation",
             identity(),
             None,
-            Some("engine generation changed"),
+            Some(MissingGeneration),
         ),
         (
             "C3 different run",
             original(),
             Some(run_terminal("run-b", 0, 0, 0, 2)),
-            Some("not from the acknowledged run"),
+            Some(ChangedRun),
         ),
         (
             "C3 different snapshot",
             original(),
             Some(run_terminal("run-a", 0, 0, 0, 2)),
-            Some("terminal snapshot changed"),
+            Some(ChangedSnapshot),
         ),
     ] {
         let mut replies = connection();
@@ -1426,7 +1428,7 @@ async fn zero_page_cancellation_requires_a_verified_terminal() -> TestResult {
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
-        let timeout = if case == "C3 deadline" { 2 } else { 8 };
+        let timeout = if cause == Some(Deadline) { 2 } else { 8 };
         let report = client
             .local_sync()
             .execute_preview(
@@ -1465,7 +1467,6 @@ async fn zero_page_cancellation_requires_a_verified_terminal() -> TestResult {
         assert_eq!(original_reply.id.as_str(), "run-a");
         assert!(report.receipt.is_some());
         assert!(report.results.is_empty());
-        assert!(debug.contains("verified_completed: 0,"));
         let summary = report.operation_summary();
         assert_eq!(summary.dispatch, OperationDispatch::Dispatched);
         assert_eq!(
@@ -1483,17 +1484,10 @@ async fn zero_page_cancellation_requires_a_verified_terminal() -> TestResult {
                 summary.observation_error.unwrap(),
                 report.observation_error.as_ref().unwrap()
             ));
-            assert!(report
-                .observation_error
-                .as_ref()
-                .unwrap()
-                .to_string()
-                .contains(cause));
+            cause.check_error(report.observation_error.as_ref().unwrap());
             assert!(report.terminal.is_none() && report.selected_summary.is_none());
             assert_eq!(report.outcome, LocalSyncRunOutcome::Unconfirmed);
             assert_eq!(report.completion(), OperationCompletion::Unconfirmed);
-            assert!(display.starts_with("No successful selected actions were verified."));
-            assert!(!display.contains("was cancelled") && !display.contains("reports 0 completed"));
         } else {
             assert_eq!(summary.observation, OperationObservation::OriginalOperation);
             assert_eq!(
@@ -1506,7 +1500,7 @@ async fn zero_page_cancellation_requires_a_verified_terminal() -> TestResult {
             assert_eq!(report.selected_summary.as_ref().unwrap().skipped, 2);
             assert_eq!(report.outcome, LocalSyncRunOutcome::Cancelled);
             assert_eq!(report.completion(), OperationCompletion::GoalNotMet);
-            assert!(report.observation_error.is_none() && display.contains("run was cancelled"));
+            assert!(report.observation_error.is_none());
         }
     }
     Ok(())

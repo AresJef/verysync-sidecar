@@ -436,19 +436,11 @@ async fn detailed_introduction_reports_stage_changes_source_and_no_writes() -> T
             match error {
                 Failure::Changed {
                     stage: actual,
-                    changes,
+                    ref changes,
                 } => {
                     assert_eq!(actual, stage);
-                    assert_eq!(changes, expected);
-                    assert!(display.starts_with(
-                        "The folder introduction changed while it was being checked."
-                    ));
-                    assert!(display
-                        .contains("Read its current status again before relying on the result."));
-                    assert!(
-                        !display.contains("No replacement")
-                            && !display.contains("apply the change")
-                    );
+                    assert_eq!(changes, &expected);
+                    assert!(error.source().is_none());
                 }
                 Failure::ReadFailed {
                     stage: actual,

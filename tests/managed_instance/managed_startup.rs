@@ -254,9 +254,11 @@ async fn managed_start_separates_created_from_ready_and_keeps_legacy_cause() -> 
         error.cause(),
         Error::Timeout { .. } | Error::ManagedProcessExited { .. }
     ));
-    let english = error.to_string();
-    assert!(english.contains("The owned core started, but authenticated readiness failed."));
-    println!("workflow already created: {english}");
+    let source = std::error::Error::source(&error)
+        .and_then(|cause| cause.downcast_ref::<Error>())
+        .expect("startup must retain its SDK cause");
+    assert!(std::ptr::eq(source, error.cause()));
+    println!("workflow already created: {error}");
     wait_no_processes(&case.binary).await?;
     wait_state_available(&case.state).await?;
     assert!(

@@ -9,7 +9,7 @@ import unittest
 
 from unittest.mock import patch
 
-from release_domains import SITE_LAYOUTS, compute_release_digest
+from release_domains import SITE_LAYOUTS, compute_release_digest, tokens, tokens_with_lines
 
 MANIFEST = '[package]\nname = "verysync-sidecar"\nversion = "0.1.0"\n'
 ROOT = '[[package]]\nname = "verysync-sidecar"\nversion = "0.1.0"\n'
@@ -22,6 +22,12 @@ DOMAIN = ".github/scripts/release_domains.py"
 
 
 class ReleaseDomains(unittest.TestCase):
+    def test_token_lines_across_literals_and_nested_comments(self):
+        text = 'r#first // x\n/* a\n /* b */ */ r#"c\nd"#\nlast'
+        expected = [("first", 1), ('r#"c\nd"#', 3), ("last", 5)]
+        self.assertEqual(list(tokens_with_lines(text)), expected)
+        self.assertEqual(list(tokens(text)), [word for word, _ in expected])
+
     def git(self, *args):
         return subprocess.check_output(["git", "-C", self.repo, *args], text=True).strip()
 

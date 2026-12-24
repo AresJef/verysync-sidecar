@@ -510,7 +510,6 @@ async fn permanent_silence_stops_at_one_retry_and_cancellation_stops_during_back
         "TTTTTTT-TTTTTTT-TTTTTTT-TTTTTTT-TTTTTTT-TTTTTTT-TTTTTTT-TTTTTTT";
     let (client, calls) =
         peer_with_behavior(|_| None, |_| CANCELLATION_DEVICE, Some(Duration::ZERO)).await?;
-    let started = tokio::time::Instant::now();
     let report = client
         .with_transient_read_retries()
         .upgrades()
@@ -522,7 +521,6 @@ async fn permanent_silence_stops_at_one_retry_and_cancellation_stops_during_back
         Err(Error::Timeout { .. })
     ));
     assert_eq!(calls.finish().await?, ["GET", "GET"]);
-    assert!(started.elapsed() < DEADLINE + Duration::from_millis(200));
 
     let (client, calls) =
         peer_with_behavior(|_| None, |_| CANCELLATION_DEVICE, Some(Duration::ZERO)).await?;

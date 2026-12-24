@@ -141,11 +141,17 @@ async fn main() -> Result {
     }
     // Never reuse, empty, delete or adopt an existing application directory.
     builder.create(&root)?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-    let port = listener.local_addr()?.port();
-    if port == 18886 {
-        return Err("The selected port is reserved for the user instance. The test program was not started.".into());
+    fn bind_loopback_excluding_default() -> io::Result<TcpListener> {
+        for _ in 0..16 {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            if !matches!(listener.local_addr()?.port(), 18886 | 21027) {
+                return Ok(listener);
+            }
+        }
+        Err(io::ErrorKind::AddrNotAvailable.into())
     }
+    let listener = bind_loopback_excluding_default()?;
+    let port = listener.local_addr()?.port();
     let endpoint = ManagementEndpoint::http(&format!("http://127.0.0.1:{port}"))?;
     let options = ManagedOptions::new(program, root.join("state"), endpoint)?;
     // The SDK authenticates the selected fresh identity after binding; a port

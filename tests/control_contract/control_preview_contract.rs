@@ -647,18 +647,26 @@ async fn package_consumer_requires_approval_before_one_scoped_write() -> TestRes
         for private in [endpoint, DEVICE, KEY, NEW_LABEL, "test-a"] {
             assert!(!rendered.contains(private));
         }
-        assert!(rendered.contains("The preview sent no changes."));
+        assert!(!rendered.trim().is_empty());
         let state = fixture.finish().await?;
         assert_eq!(state.writes(false).len(), expected_writes);
         assert!(state.writes(true).is_empty());
+        let folder_methods: Vec<_> = state
+            .requests
+            .iter()
+            .filter(|(_, _, path)| path == "/rest/config/folders/test-a")
+            .map(|(_, method, _)| method.as_str())
+            .collect();
+        assert_eq!(folder_methods.first(), Some(&"GET"));
         let actual = &state.folder_items["test-a"];
         if approval {
-            assert!(rendered.contains("The device reports the requested value."));
+            assert!(folder_methods.contains(&"PATCH"));
+            assert_eq!(folder_methods.last(), Some(&"GET"));
             assert_eq!(actual["label"], NEW_LABEL);
             assert_eq!(actual["paused"], true);
             assert_eq!(actual["future"], 17);
         } else {
-            assert!(rendered.contains("closed without sending any changes"));
+            assert!(folder_methods.iter().all(|method| *method == "GET"));
             assert_eq!(actual["label"], "Old label");
             assert_eq!(actual["paused"], false);
         }

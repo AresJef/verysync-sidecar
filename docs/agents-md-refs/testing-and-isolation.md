@@ -1,3 +1,5 @@
+Aligned with: test-craft v1.0.0
+
 # Testing and isolation
 
 ## Worktree and fixture ownership
@@ -26,10 +28,7 @@ for each test instance. Verify ownership before any process operation. Never kil
 
 The `prepare_engine` example lives in `tests/fixtures/prepare_engine.rs`.
 Set `VERYSYNC_TEST_SCRIPTS_DIR` to the absolute checkout path of `.github/scripts/`
-when testing an unpacked crate. H8 keeps standard-library discovery independent
-of installed packages. Run `python3 -B -S -m unittest discover -s .github/scripts -p 'test_*.py'`.
-Run discovery separately under `.github/scripts/venv_tests/` with its fixture
-dependencies installed in a dedicated virtual environment.
+when testing an unpacked crate.
 
 1. Follow the [fixture instructions](../../CONTRIBUTING.md). Select the exact v2.33.2
    catalog package. Run `cargo +1.89.0 run --example prepare_engine --features engine-tests,download --locked -- --package "$PACKAGE" --parent "$PRIVATE_PARENT"`
@@ -40,8 +39,9 @@ dependencies installed in a dedicated virtual environment.
    same preparation receipt. Verify path, digest and architecture before launch.
    Choose a new private absolute evidence directory and fetch locked dependencies.
 3. Run `python3 -B .github/scripts/run-isolated-engine-tests.py --toolchain 1.89.0 --test-target engine_control --evidence-dir "$EVIDENCE_DIR"`.
-   Select the actual target and mechanism for other cases. Keep the wrapper's
-   non-forwarding HTTP 403 loopback proxy. Preserve the separate unit test in
+   Select the actual target and mechanism for other cases. Keep the default
+   HTTP 403 loopback proxy. Enable only the selected driver's explicit routes.
+   Preserve the separate unit test in
    `.github/scripts/test_run_isolated_engine_tests.py` that checks HTTP and CONNECT
    against a loopback canary and verifies that proxy records omit credentials.
    Verify expected test names, counts and effects.
@@ -76,25 +76,95 @@ release after exit. Never change the developer host.
 Apply the [engineering review rubric](engineering-craft.md) and reuse the
 [shared test primitives](engineering-craft.md#shared-test-primitives).
 
+### Fast checks from the worktree root
+
+Use Python 3.11 or later. The local commands below share the checks and result
+verifiers used by [repository hygiene](../../.github/workflows/repo-hygiene.yml),
+[Quality](../../.github/workflows/quality.yml) and
+[cross-OS contracts](../../.github/workflows/cross-os-contracts.yml).
+
+- `python3 -B -S .github/scripts/run-fast-checks.py guards` runs the inventory,
+  test hygiene, repository tree checks and standard-library tests. To isolate
+  the last step, run `python3 -B -S .github/scripts/run-python-tests.py --start-dir .github/scripts --pattern 'test_*.py' -v`.
+  Inspect actual passes, skips and expected failures. Only use
+  `--allow-platform-skips` where the workflow and runner register the platform,
+  case and reason.
+- `python3 -B -S .github/scripts/run-fast-checks.py cargo -- cargo +1.99.1 test --test sync_contract --locked --offline`
+  checks one target. Copy the exact named helpers and expectations from its
+  workflow when a suite has ignores or a fixed set of cases.
+- After fetching locked dependencies, run
+  `python3 -B -S .github/scripts/run-fast-checks.py local` for guards and both
+  toolchains' offline Quality tests. Use `--toolchain 1.89.0` for an MSRV-only
+  iteration. Complete Quality separately, including the networked audit.
+- Optional fixture tests under `.github/scripts/venv_tests/` use a dedicated
+  virtual environment per driver. Follow the [native setup](../../.github/actions/prepare-native-shard/action.yml)
+  for LDAP and management TLS or [production continuity](../../.github/workflows/production-continuity.yml)
+  for resource sampling. Use that interpreter without `-S` with
+  `.github/scripts/run-python-tests.py --start-dir .github/scripts/venv_tests --pattern <driver-test-file>`.
+  A selected driver requires its dependencies and actual test passes.
+
+Start offline runs without inherited fixture overrides. The `local` command
+clears child selectors for launcher, cache, staging and receipt fixtures and
+the packaged preview and reopen executable paths. Only the owning parent sets
+`VERYSYNC_RECEIPT_TEST_STORE` and `VERYSYNC_RECEIPT_TEST_ID`. Keep
+`VERYSYNC_S29_TRACE_DIR`, `VERYSYNC_S31_TRACE_REOPEN` and
+`VERYSYNC_S29_PHASE_DIR` unset outside the trace driver. The first two enable
+calibration independently of the phase directory used for observer barriers.
+Keep `tests/common/process_window.rs` in the archive for packaged receipt tests.
+
 ### Test placement and execution
 
-Keep each test target within one of three layers and one `required-features` set.
-Route `pure-logic` to [Quality](../../.github/workflows/quality.yml)
-unless the inventory specifies a dedicated `driver`. Route `cross-os-offline` to
-[cross-OS contracts](../../.github/workflows/cross-os-contracts.yml) and
-`live-engine` to [engine tests](../../.github/workflows/engine-tests.yml) and
-dedicated drivers, with an optional `consumer` workflow for `live-engine` targets.
-Before trimming the `.crate`, migrate all dependent consumers,
-then derive exclusions from the complete set of [Cargo.toml](../../Cargo.toml)
-`[[test]]` targets requiring `engine-tests`.
+Assign each Rust target one layer and one `required-features` set in the
+[inventory](../../.github/test-inventory.json). Use its named driver for
+specialized cases and its consumer workflow for package checks.
 
-Keep `.github/test-inventory.json` accurate and pass `.github/scripts/check-test-inventory.py`.
-Run `.github/scripts/check-test-hygiene.py` on the current tree only, never in
-`--range` history checks. Register the actual caller of every `#[ignore]` in the
-inventory. Cap manual witnesses and review each exception. Never use an unregistered
-environment check to return success early and bypass ignore or nonzero execution
-checks. Run embedded tests in `examples/` and `.github/diagnostics/` in CI and
-verify exact test names and pass counts.
+| Layer | Evidence and route |
+| --- | --- |
+| `pure-logic` | Run deterministic contracts in Quality or the registered driver. |
+| `cross-os-offline` | Run local fixtures without an engine on every cross-OS runner. |
+| `fixed-artifact` | Verify pinned downloads against catalog digests in the engine workflow's artifact-catalog job. Preparation launches nothing. |
+| `live-engine` | Use [engine tests](../../.github/workflows/engine-tests.yml) or the assigned isolated driver. Verify effects independently. |
+
+Before trimming the `.crate`, migrate all dependent consumers, then derive
+exclusions from the complete set of [Cargo.toml](../../Cargo.toml) `[[test]]`
+targets requiring `engine-tests`.
+
+Run `python3 -B -S .github/scripts/check-test-inventory.py` to reconcile module
+reachability, packaging, ignores and active CI callers. Run
+`python3 -B -S .github/scripts/check-test-hygiene.py` on the current tree,
+including uncommitted files. Follow each `path:line [rule]` diagnostic, correct
+the fixture or assertion and rerun guards. For a false positive, add a failing
+control and a legitimate counterexample before narrowing the rule. Keep the
+public history `--range` check independent. Never return success for a missing
+fixture. Verify exact test names and pass counts for examples and diagnostics.
+
+### Ignored cases and their owners
+
+Register every `#[ignore]` in the inventory with its exact target, source,
+conditions and caller. The parent test owns each `subprocess` helper and must
+verify its result. The named `driver` owns privileged or specialized cases and
+their cleanup. The `package_consumer` job runs selected cases against the frozen
+archive. The two `manual_witness` cases below are the full allowance. Both are
+in `transport_contract` under `download_receipt_controls`. Run each by full
+name with `--ignored --exact --nocapture` and require one pass.
+
+- The download contract maintainer owns `download_receipt_witness_ordinary_baseline`.
+  Use a private temporary target and the loopback fixture. Review initial
+  staging readiness, one body attempt and arrival, publication and the receipt.
+  This baseline cannot establish Windows sharing-violation recovery.
+- The Windows ARM64 fixture operator owns
+  `download_receipt_windows_same_call_recovery_after_rollback`. Require a native
+  Windows ARM64 host and a coordinated handle holder. Supply the private
+  `VERYSYNC_DOWNLOAD_WITNESS_LOCK_ROOT`, `VERYSYNC_DOWNLOAD_WITNESS_HANDLE_LABEL`,
+  `VERYSYNC_DOWNLOAD_WITNESS_COORD_NONCE` and `VERYSYNC_DOWNLOAD_WITNESS_COORD_PORT`.
+  Verify holder identity, rollback before release, same-call recovery, one body
+  arrival, final digest, intact sentinel and cleanup.
+
+Recheck ownership, prerequisites and recorded evidence whenever the witness,
+its caller or its ignore changes. Reject missing evidence and additional manual
+exceptions. A normal suite that lists a witness as ignored provides no witness result.
+
+### Required checks
 
 - Use controlled local or loopback fixtures or fixed, digest-verified artifacts for
   blocking CI and release gates. Restrict live public probes such as wallpaper and

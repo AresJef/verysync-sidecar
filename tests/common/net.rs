@@ -8,7 +8,7 @@ use std::{
 pub fn bind_loopback_excluding_default() -> io::Result<TcpListener> {
     for _ in 0..16 {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        if listener.local_addr()?.port() != 18886 {
+        if !matches!(listener.local_addr()?.port(), 18886 | 21027) {
             return Ok(listener);
         }
     }

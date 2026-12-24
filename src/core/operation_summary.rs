@@ -231,31 +231,3 @@ pub(crate) fn access_refused(error: &Error) -> bool {
         Error::Authentication { .. } | Error::AccessDenied { .. } | Error::LicenseRequired { .. }
     )
 }
-
-#[cfg(test)]
-mod api_contract {
-    #[test]
-    fn core_evidence_is_must_use() {
-        for (source, name) in [
-            (include_str!("operation_summary.rs"), "OperationSummary"),
-            (
-                include_str!("control_operation.rs"),
-                "PreparedControlOperation",
-            ),
-            (
-                include_str!("../managed/upgrade_receipt.rs"),
-                "UpgradeReceipt",
-            ),
-            (
-                include_str!("../managed/restart.rs"),
-                "ManagedRestartReport",
-            ),
-            (include_str!("../admin/preferences.rs"), "PreferenceReport"),
-        ] {
-            assert!(
-                source.contains(&format!("#[must_use]\npub struct {name}")),
-                "{name}"
-            );
-        }
-    }
-}

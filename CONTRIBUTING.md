@@ -75,12 +75,11 @@ directory with mode 0700, and remove it with `rmdir "$TMPDIR"` after cleanup.
      --test-target engine_control --evidence-dir "<absolute-new-private-evidence-dir>"
    ```
 
-   The wrapper runs Cargo offline and starts a loopback proxy that rejects
-   requests with HTTP 403 without forwarding them. A separate test in
-   `.github/scripts/test_run_isolated_engine_tests.py`, run by `engine-tests.yml`,
-   uses a loopback canary to verify that the proxy forwards neither HTTP nor
-   CONNECT requests and checks that it records no credentials.
-   A wrapper run alone does not run that test.
+   The wrapper runs Cargo offline. Its default loopback proxy rejects requests
+   with HTTP 403. Dedicated fixtures can opt into specific routes. Repository
+   hygiene runs the separate HTTP and CONNECT canary and credential checks.
+   For local checks, follow `docs/agents-md-refs/testing-and-isolation.md` in
+   the source checkout.
    This cannot prove OS-wide isolation. Disable discovery, trackers, relay, NAT, external
    connections, tray and startup by default. Authenticate the private socket
    or loopback endpoint and verify the generated identity before any mutation.

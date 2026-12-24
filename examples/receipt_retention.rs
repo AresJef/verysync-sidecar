@@ -77,19 +77,7 @@ fn run(args: Vec<std::ffi::OsString>) -> ExampleResult<()> {
             );
         }
         [mode, path, id] if mode == "reopen" => {
-            let _lease = lock(Path::new(path), false)?;
-            let receipt = records(Path::new(path))?
-                .into_iter()
-                .map(|record| record.receipt())
-                .collect::<ExampleResult<Vec<_>>>()?
-                .into_iter()
-                .find(|receipt| receipt.id() == id)
-                .ok_or("The selected saved receipt was not found.")?;
-            println!(
-                "Recorded operation: {:?}. Original submission: {:?}.",
-                receipt.kind(),
-                receipt.submission()
-            );
+            let _ = reopen(Path::new(path), id)?;
         }
         [mode, path, cutoff, id] if mode == "apply" => {
             let cutoff = validate_cutoff(cutoff)?;
@@ -192,6 +180,23 @@ fn lock(root: &Path, exclusive: bool) -> ExampleResult<File> {
         );
     }
     Ok(file)
+}
+
+fn reopen(root: &Path, id: &std::ffi::OsStr) -> ExampleResult<ControlOperationReceipt> {
+    let _lease = lock(root, false)?;
+    let receipt = records(root)?
+        .into_iter()
+        .map(|record| record.receipt())
+        .collect::<ExampleResult<Vec<_>>>()?
+        .into_iter()
+        .find(|receipt| receipt.id() == id)
+        .ok_or("The selected saved receipt was not found.")?;
+    println!(
+        "Recorded operation: {:?}. Original submission: {:?}.",
+        receipt.kind(),
+        receipt.submission()
+    );
+    Ok(receipt)
 }
 
 fn records(root: &Path) -> ExampleResult<Vec<Record>> {
@@ -320,7 +325,11 @@ mod tests {
             .env("VERYSYNC_RECEIPT_TEST_ID", original_id)
             .output()?;
         assert!(child.status.success());
-        assert!(std::str::from_utf8(&child.stdout)?.contains("Original submission: Acknowledged"));
+        let output = std::str::from_utf8(&child.stdout)?;
+        assert!(output.lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|row| row["status"] == 200)
+        }));
+        assert!(!output.contains(original_id));
         assert_eq!(fs::read(root.join(STORE))?, before);
         attempt()?;
         assert_eq!(records(&root)?.len(), 4);
@@ -335,7 +344,19 @@ mod tests {
             .ok_or("missing fixture receipt store")?;
         let id =
             std::env::var_os("VERYSYNC_RECEIPT_TEST_ID").ok_or("missing fixture receipt ID")?;
-        run(vec!["reopen".into(), root, id])
+        use verysync_sidecar::operation::{ControlOperationKind, ControlSubmission};
+        let receipt = reopen(Path::new(&root), &id)?;
+        assert_eq!(receipt.kind(), ControlOperationKind::GuiListenerChange);
+        assert_eq!(
+            receipt.submission(),
+            ControlSubmission::Acknowledged { status: 200 }
+        );
+        assert_eq!(receipt.response_status(), Some(200));
+        println!(
+            "{}",
+            serde_json::json!({"status": receipt.response_status()})
+        );
+        Ok(())
     }
 
     fn json_receipt(index: usize) -> serde_json::Value {

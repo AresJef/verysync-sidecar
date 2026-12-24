@@ -144,7 +144,7 @@ and leave fault policy to the test. Rust paths below are relative to `tests/comm
 
 | Responsibility | Implementation and scope |
 | --- | --- |
-| Loopback sockets | [net.rs](../../tests/common/net.rs) excludes TCP port 18886 and UDP ports 18886 and 21027 and handles controlled test socket shutdown. |
+| Loopback sockets | Use [test_net](../../src/internal/mod.rs) for library tests and [net.rs](../../tests/common/net.rs) for integration fixtures. Both exclude ports 18886 and 21027. The latter also provides UDP allocation and controlled shutdown. |
 | HTTP | [http_wire.rs](../../tests/common/http_wire.rs) frames requests, [mock_server.rs](../../tests/common/mock_server.rs) scripts replies and bounds capture, [concurrent_http.rs](../../tests/common/concurrent_http.rs) owns concurrent servers and [http_proxy.rs](../../tests/common/http_proxy.rs) forwards requests. |
 | Fixture inputs and state | [env.rs](../../tests/common/env.rs) decodes fixture inputs, [test_scripts.rs](../../tests/common/test_scripts.rs) selects interpreters and script directories, [private_fixture_directory.rs](../../tests/common/private_fixture_directory.rs) protects directories and [setting_dat.rs](../../tests/common/setting_dat.rs) bounds native state reads. |
 | Engine ownership | [managed_fixture.rs](../../tests/common/managed_fixture.rs) selects fixed program options, [engine_fixture.rs](../../tests/common/engine_fixture.rs) supplies isolated engines and [lifecycle.rs](../../tests/common/lifecycle.rs) handles restart, shutdown and exit confirmation. |

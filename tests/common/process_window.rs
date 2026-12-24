@@ -44,6 +44,11 @@ fn event(case: &str, phase: &str, detail: Value) -> Result {
 }
 
 async fn calibrate(case: &str, phase: &str) -> Result {
+    if std::env::var_os("VERYSYNC_S31_TRACE_REOPEN").is_none()
+        && std::env::var_os("VERYSYNC_S29_TRACE_DIR").is_none()
+    {
+        return Ok(());
+    }
     let mut child = Command::new(std::env::current_exe()?)
         .arg("--list")
         .stdout(Stdio::null())
