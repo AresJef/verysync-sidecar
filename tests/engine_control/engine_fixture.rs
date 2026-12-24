@@ -245,24 +245,56 @@ with open(sys.argv[1], "xb") as lock:
             Ok(())
         }
 
+        async fn helper_output(home: &Path, script: &str) -> TestResult<String> {
+            run_tool(Path::new("/bin/sh"), home, &["-c", script], None).await
+        }
+
+        fn assert_stdout_overflow(result: TestResult<String>) {
+            let Err(error) = result else {
+                panic!("an incomplete helper response reached the caller");
+            };
+            assert_eq!(
+                error.downcast_ref::<io::Error>().map(io::Error::kind),
+                Some(io::ErrorKind::FileTooLarge)
+            );
+            assert!(!format!("{error:?}").contains("private-"));
+        }
+
+        #[tokio::test]
+        async fn helper_requires_complete_version_and_identity_output() -> TestResult {
+            let root = parent()?;
+            let exact =
+                helper_output(root.path(), r#"printf '%065519d\nverysync v2.33.2' 0"#).await?;
+            assert_eq!(exact.len(), 65_536);
+            assert!(baseline_version_output(&exact));
+            assert!(!baseline_version_output(&format!("{exact}0")));
+            assert_stdout_overflow(
+                helper_output(root.path(), r#"printf '%065519d\nverysync v2.33.20' 0"#).await,
+            );
+            let id = "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA";
+            let other = id.replace('A', "B");
+            let script = format!("printf '{id}\\n%065536d\\n{other}\\n' 0");
+            assert_stdout_overflow(helper_output(root.path(), &script).await);
+            Ok(())
+        }
+
         #[tokio::test]
         async fn helper_drains_both_pipes_and_limits_retained_stdout() -> TestResult {
             let root = parent()?;
-            let output = run_tool(
-                Path::new("/bin/sh"),
-                root.path(),
-                &[
-                    "-c",
-                    r#"head -c 262144 /dev/zero >&2 & err=$!
+            let script = r#"head -c 262144 /dev/zero >&2 & err=$!
+                       printf private-stdout-sentinel
                        head -c 262144 /dev/zero || exit 1
                        wait "$err" || exit 1
-                       echo private-stderr-sentinel >&2"#,
-                ],
-                None,
+                       echo private-stderr-sentinel >&2"#;
+            assert_stdout_overflow(helper_output(root.path(), script).await);
+            let output = helper_output(
+                root.path(),
+                r#"head -c 262144 /dev/zero >&2 || exit 1
+                       echo private-stderr-sentinel >&2
+                       printf 'verysync v2.33.2'"#,
             )
             .await?;
-            assert_eq!(output.len(), 65536);
-            assert!(output.bytes().all(|byte| byte == 0));
+            assert_eq!(output, "verysync v2.33.2");
             Ok(())
         }
 

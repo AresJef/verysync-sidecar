@@ -841,13 +841,18 @@ fn pipe_ready(pipe: &impl PipeHandle, remaining: Duration) -> io::Result<bool> {
     Ok(ready != 0)
 }
 
+enum DrainedOutput {
+    Complete(Vec<u8>),
+    Overflow,
+}
+
 fn drain_pipe(
     mut pipe: impl Read + PipeHandle + Send + 'static,
-    limit: usize,
+    capture_limit: Option<usize>,
     deadline: Instant,
-) -> io::Result<std::thread::JoinHandle<io::Result<Vec<u8>>>> {
+) -> io::Result<std::thread::JoinHandle<io::Result<DrainedOutput>>> {
     std::thread::Builder::new().spawn(move || {
-        let mut output = Vec::new();
+        let mut output = DrainedOutput::Complete(Vec::new());
         let mut buffer = [0; 8192];
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -868,7 +873,19 @@ fn drain_pipe(
             }
             match pipe.read(&mut buffer) {
                 Ok(0) => return Ok(output),
-                Ok(count) => output.extend_from_slice(&buffer[..count.min(limit - output.len())]),
+                Ok(count) => {
+                    // Discard stderr and keep draining after overflow. A partial
+                    // version or device identity must never reach the parser.
+                    if let (Some(limit), DrainedOutput::Complete(bytes)) =
+                        (capture_limit, &mut output)
+                    {
+                        if count > limit - bytes.len() {
+                            output = DrainedOutput::Overflow;
+                        } else {
+                            bytes.extend_from_slice(&buffer[..count]);
+                        }
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             }
@@ -886,10 +903,10 @@ async fn run_piped(
     let child = owned.child.as_mut().ok_or("missing helper")?;
     let stdout = drain_pipe(
         child.stdout.take().ok_or("missing stdout")?,
-        64 * 1024,
+        Some(64 * 1024),
         deadline,
     )?;
-    let stderr = drain_pipe(child.stderr.take().ok_or("missing stderr")?, 0, deadline)?;
+    let stderr = drain_pipe(child.stderr.take().ok_or("missing stderr")?, None, deadline)?;
     if let Some(password) = password {
         let mut input = child
             .stdin
@@ -911,7 +928,14 @@ async fn run_piped(
                 if !status.success() {
                     return Err("isolated engine helper failed; private output omitted".into());
                 }
-                return Ok(String::from_utf8(output)?);
+                let DrainedOutput::Complete(bytes) = output else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "Engine helper stdout exceeded 64 KiB",
+                    )
+                    .into());
+                };
+                return Ok(String::from_utf8(bytes)?);
             }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
