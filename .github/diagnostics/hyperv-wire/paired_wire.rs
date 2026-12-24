@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -125,10 +125,20 @@ fn sample(case: (u8, i64)) -> Vec<u8> {
         .collect()
 }
 
+fn bind_loopback_excluding_default() -> Result<TcpListener> {
+    for _ in 0..16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        if !matches!(listener.local_addr()?.port(), 18886 | 21027) {
+            return Ok(listener);
+        }
+    }
+    Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable).into())
+}
+
 fn managed(state: &Path, binary: &Path, sha: &str) -> Result<ManagedOptions> {
     let program = LocalProgram::new(binary.to_path_buf())?.expected_sha256(decode_sha(sha)?);
     if cfg!(windows) {
-        let candidate = TcpListener::bind(("127.0.0.1", 0))?;
+        let candidate = bind_loopback_excluding_default()?;
         let port = candidate.local_addr()?.port();
         ensure(port != 18886, "refuse the default management port")?;
         let endpoint = ManagementEndpoint::http(&format!("http://127.0.0.1:{port}/"))?;

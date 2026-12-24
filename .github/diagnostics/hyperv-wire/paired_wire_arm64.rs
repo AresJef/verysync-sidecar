@@ -385,7 +385,7 @@ async fn one_case(
     milestone(case, "case_start")?;
     let (_, dest) = addresses(case.0)?;
     let wire_ip = SocketAddr::new(dest, 47529);
-    let lease = TcpListener::bind(("127.0.0.1", 0))?;
+    let lease = bind_loopback_excluding_default()?;
     let backend = lease.local_addr()?;
     drop(lease);
     let source = root.join("source");

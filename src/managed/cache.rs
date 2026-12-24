@@ -694,7 +694,9 @@ pub(super) mod selection_tests {
             let a = OfficialProgram::from_pinned_manifest(spec.clone()).unwrap();
             spec.url = "https://example.invalid/B.zip".parse().unwrap();
             let b = OfficialProgram::from_pinned_manifest(spec).unwrap();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = crate::internal::test_net::bind_loopback_excluding_default_async()
+                .await
+                .unwrap();
             let source = format!("http://{}/archive", listener.local_addr().unwrap());
             let cache = ProgramCache::new(temp.path().join("cache"))
                 .unwrap()
@@ -766,7 +768,9 @@ pub(super) mod selection_tests {
                 .await
                 .unwrap();
         assert_eq!(fs::read(direct.program().path()).unwrap()[63], b'B');
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::internal::test_net::bind_loopback_excluding_default_async()
+            .await
+            .unwrap();
         let cache = ProgramCache::new(temp.path().join("cache"))
             .unwrap()
             .source_url(

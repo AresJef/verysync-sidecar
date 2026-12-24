@@ -431,7 +431,10 @@ mod tests {
             released.send(()).unwrap();
         });
         see_retired.await.unwrap();
-        assert!(see_release.try_recv().is_err());
+        assert_eq!(
+            see_release.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
         drop(admitted);
         see_release.await.unwrap();
         owner.join().unwrap();

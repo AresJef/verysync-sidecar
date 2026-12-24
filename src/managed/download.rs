@@ -732,7 +732,12 @@ pub(super) mod verified_transfer_tests {
         }
         writer.finish().unwrap();
         let bytes = fs::read(path).unwrap();
-        let asset = OfficialProgram::from_pinned_manifest(PinnedProgramSpec {
+        let asset = pinned_asset(&bytes, &binary, Sha256::digest(&bytes).into());
+        (asset, bytes, binary)
+    }
+
+    fn pinned_asset(bytes: &[u8], binary: &[u8], digest: [u8; 32]) -> OfficialProgram {
+        OfficialProgram::from_pinned_manifest(PinnedProgramSpec {
             version: "v2.33.2".into(),
             target: ProgramTarget::new(
                 ProgramOs::Linux,
@@ -741,13 +746,12 @@ pub(super) mod verified_transfer_tests {
             ),
             url: "https://example.invalid/root.zip".parse().unwrap(),
             archive_bytes: bytes.len() as u64,
-            archive_sha256: format!("{:x}", Sha256::digest(&bytes)),
-            binary_sha256: Some(format!("{:x}", Sha256::digest(&binary))),
+            archive_sha256: crate::internal::hex_digest::encode_lower(&digest),
+            binary_sha256: Some(format!("{:x}", Sha256::digest(binary))),
             format: ArchiveFormat::Zip,
             executable_name: "verysync".into(),
         })
-        .unwrap();
-        (asset, bytes, binary)
+        .unwrap()
     }
 
     #[cfg(unix)]
@@ -863,7 +867,9 @@ pub(super) mod verified_transfer_tests {
     }
 
     async fn listener() -> (TcpListener, Url) {
-        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = crate::internal::test_net::bind_loopback_excluding_default_async()
+            .await
+            .unwrap();
         let url = format!("http://{}/root.zip", server.local_addr().unwrap())
             .parse()
             .unwrap();
@@ -871,18 +877,78 @@ pub(super) mod verified_transfer_tests {
     }
     async fn serve(server: TcpListener, bytes: Vec<u8>, attempts: usize, truncate: bool) {
         for _ in 0..attempts {
-            let (mut stream, _) = server.accept().await.unwrap();
-            let mut request = [0; 4096];
-            let _ = stream.read(&mut request).await.unwrap();
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                bytes.len()
-            );
-            stream.write_all(header.as_bytes()).await.unwrap();
-            stream
-                .write_all(if truncate { &bytes[..20] } else { &bytes })
-                .await
-                .unwrap();
+            respond_once(&server, &bytes, truncate).await;
+        }
+    }
+
+    async fn respond_once(server: &TcpListener, bytes: &[u8], truncate: bool) {
+        let (mut stream, _) = server.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            assert!(request.len() < 16 * 1024);
+            request.push(stream.read_u8().await.unwrap());
+        }
+        assert!(request.starts_with(b"GET /root.zip HTTP/1.1\r\n"));
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        stream.write_all(header.as_bytes()).await.unwrap();
+        stream
+            .write_all(if truncate { &bytes[..20] } else { bytes })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn valid_archive_requires_the_exact_digest_without_retry_or_mirror() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = native::private_test_directory(temp.path());
+        let (asset, bytes, binary) = fixture(&root.join("input"));
+        let mut wrong = asset.archive_sha256();
+        wrong[0] ^= 1;
+        let mismatched = pinned_asset(&bytes, &binary, wrong);
+
+        for (name, pin) in [("verified", asset), ("rejected", mismatched)] {
+            let destination = root.join(name);
+            let (primary, url) = listener().await;
+            let (mirror, fallback) = listener().await;
+            let transfer = DownloadOptions::new(pin, &destination)
+                .unwrap()
+                .source_url(url)
+                .unwrap()
+                .fallback_sources([fallback])
+                .unwrap()
+                .prepare();
+            // Keep both leases through client completion, including queued connections.
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                let (_, result) = tokio::join!(respond_once(&primary, &bytes, false), transfer);
+                result
+            })
+            .await
+            .expect("one primary exchange must complete without another response");
+            for listener in [primary, mirror] {
+                let socket = listener.into_std().unwrap();
+                assert_eq!(
+                    socket.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            }
+            let target = destination.join("verysync");
+            if name == "verified" {
+                let program = result.unwrap();
+                assert_eq!(program.program().path(), target);
+                assert_eq!(fs::read(&target).unwrap(), binary);
+                let entries = fs::read_dir(&destination)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect::<Vec<_>>();
+                assert_eq!(entries, [target]);
+            } else {
+                assert!(matches!(result, Err(Error::DownloadRejected { .. })));
+                assert!(!target.try_exists().unwrap());
+                assert!(!destination.try_exists().unwrap());
+            }
         }
     }
 

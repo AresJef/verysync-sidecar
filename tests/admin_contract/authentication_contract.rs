@@ -239,28 +239,44 @@ generation_status(),generation_status(),Reply::json(serde_json::json!({"configIn
 async fn key_rotation_new_identity_mismatch_is_unknown_and_never_retried() -> TestResult {
     let version = linux_version;
     let other = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB";
-    let server = ScriptedServer::start(vec![
-        version(),
-        identity(),
-        identity(),
-        Reply::json(serde_json::json!({})),
-        version(),
-        Reply::json(serde_json::json!({"myID":other})),
-    ])
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = ScriptedServer::watch_for_extra_requests(
+        vec![
+            version(),
+            identity(),
+            identity(),
+            Reply::json(serde_json::json!({})),
+            version(),
+            Reply::json(serde_json::json!({"myID":other})),
+        ],
+        done_rx,
+    )
     .await?;
-    let client = Client::connect(server.options()?).await?;
-    let error = client
-        .admin()
-        .rotate_api_key(
-            ApiKey::new("synthetic-next-management-key")?,
-            Duration::from_secs(1),
+    let operation: verysync_sidecar::Result<_> = async {
+        let client = Client::connect(server.options()?).await?;
+        client
+            .admin()
+            .rotate_api_key(
+                ApiKey::new("synthetic-next-management-key")?,
+                Duration::from_secs(1),
+            )
+            .await
+    }
+    .await;
+    let signalled = done_tx.send(());
+    // Join before propagating setup or write failures. The script bounds each exchange.
+    let requests = server.finish().await.map_err(|watch| {
+        format!(
+            "client error: {:?}, watcher: {watch}",
+            operation.as_ref().err()
         )
-        .await
-        .unwrap_err();
+    })?;
+    signalled.map_err(|_| "watcher exited before client completion")?;
+    let error = operation.unwrap_err();
     assert!(
         matches!(error, Error::MutationOutcomeUnknown { source, .. } if matches!(*source, Error::IdentityMismatch { .. }))
     );
-    let requests = server.finish().await?;
+
     assert_eq!(requests.len(), 6);
     assert_eq!(
         requests.iter().filter(|r| r.starts_with("PATCH ")).count(),

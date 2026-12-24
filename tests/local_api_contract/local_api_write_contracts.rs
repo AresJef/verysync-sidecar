@@ -112,24 +112,41 @@ async fn local_api_create_serializes_clones_through_readback_and_preserves_expli
 async fn local_api_patch_is_scoped_and_failed_readback_stays_unknown_without_retry() -> TestResult {
     for label in [Some("changed"), Some("before"), None] {
         let readback = label.map_or_else(|| serde_json::json!({"id":"new-folder"}), folder);
-        let server = ScriptedServer::start(vec![
-            linux_version(),
-            identity(),
-            identity(),
-            Reply::json(folder("before")),
-            identity(),
-            Reply::json(serde_json::Value::Null),
-            identity(),
-            Reply::json(readback),
-        ])
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let server = ScriptedServer::watch_for_extra_requests(
+            vec![
+                linux_version(),
+                identity(),
+                identity(),
+                Reply::json(folder("before")),
+                identity(),
+                Reply::json(serde_json::Value::Null),
+                identity(),
+                Reply::json(readback),
+            ],
+            done_rx,
+        )
         .await?;
-        let client = LocalApiClient::connect(options(&server)?).await?;
-        let result = client
-            .update_folder(
-                &FolderId::parse("new-folder")?,
-                &FolderPatch::default().label("changed"),
+        let operation: verysync_sidecar::Result<_> = async {
+            let client = LocalApiClient::connect(options(&server)?).await?;
+            client
+                .update_folder(
+                    &FolderId::parse("new-folder")?,
+                    &FolderPatch::default().label("changed"),
+                )
+                .await
+        }
+        .await;
+        let signalled = done_tx.send(());
+        // Join before propagating setup or write failures. The script bounds each exchange.
+        let requests = server.finish().await.map_err(|watch| {
+            format!(
+                "client error: {:?}, watcher: {watch}",
+                operation.as_ref().err()
             )
-            .await;
+        })?;
+        signalled.map_err(|_| "watcher exited before client completion")?;
+        let result = operation;
         if let Some(label) = label {
             let reply = result?;
             assert_eq!(reply.configuration.id.as_str(), "new-folder");
@@ -137,7 +154,7 @@ async fn local_api_patch_is_scoped_and_failed_readback_stays_unknown_without_ret
         } else {
             assert!(matches!(result, Err(Error::MutationOutcomeUnknown { .. })));
         }
-        let requests = server.finish().await?;
+
         let patch = &requests[5];
         assert!(
             patch.starts_with("PATCH /prefix/rest/localapi/config/folders/new-folder HTTP/1.1\r\n")

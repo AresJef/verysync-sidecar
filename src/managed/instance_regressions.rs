@@ -2,7 +2,7 @@
 use super::*;
 use crate::{DatabaseCommand, LocalProgram, ManagementEndpoint, StateBackup, StateBackupOptions};
 use std::future::{poll_fn, Future};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::TcpListener;
 use std::task::Poll;
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -28,7 +28,7 @@ fn endpoint(listener: &TcpListener) -> TestResult<ManagementEndpoint> {
 }
 
 fn settings(program: LocalProgram, state: &Path) -> TestResult<ManagedOptions> {
-    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let socket = crate::internal::test_net::bind_loopback_excluding_default()?;
     Ok(ManagedOptions::new(program, state, endpoint(&socket)?)?)
 }
 
@@ -267,7 +267,7 @@ async fn deep_repair_cancelled_preparation_never_recertifies_the_previous_owner(
     assert!(exit.tree_stopped && exit.state_released && !exit.forced);
     let generation_file = path.join(GENERATION);
     let before = std::fs::read(&generation_file)?;
-    let blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let blocked = crate::internal::test_net::bind_loopback_excluding_default()?;
     let options = ManagedOptions::new(program, &path, endpoint(&blocked)?)?
         .startup_timeout(Duration::from_secs(30))?;
     let attempt = tokio::spawn(ManagedInstance::start(options));

@@ -418,33 +418,48 @@ async fn create_folder_preserves_defaults_and_never_posts_over_an_existing_id() 
 #[tokio::test]
 async fn modifying_request_failure_has_an_explicit_unknown_outcome_without_retry() -> TestResult {
     use verysync_sidecar::{folders::CreateFolderOptions, FolderId, PathStyle, TargetPath};
-    let server = ScriptedServer::start(vec![
-        linux_version(),
-        identity(),
-        identity(),
-        Reply::json(serde_json::json!({"folders":[]})),
-        Reply::json(serde_json::json!({"vendorDefault":true})),
-        Reply {
-            status: 500,
-            body: KEY.as_bytes().to_vec(),
-            headers: String::new(),
-            delay: Duration::ZERO,
-        },
-    ])
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = ScriptedServer::watch_for_extra_requests(
+        vec![
+            linux_version(),
+            identity(),
+            identity(),
+            Reply::json(serde_json::json!({"folders":[]})),
+            Reply::json(serde_json::json!({"vendorDefault":true})),
+            Reply {
+                status: 500,
+                body: KEY.as_bytes().to_vec(),
+                headers: String::new(),
+                delay: Duration::ZERO,
+            },
+        ],
+        done_rx,
+    )
     .await?;
-    let client = Client::connect(server.options()?).await?;
-    let options = CreateFolderOptions::new(
-        FolderId::parse("uncertain-folder")?,
-        TargetPath::remote(PathStyle::Unix, "/synthetic/uncertain")?,
-    );
-    let error = client.folders().create(&options).await.unwrap_err();
+    let operation: verysync_sidecar::Result<_> = async {
+        let client = Client::connect(server.options()?).await?;
+        let options = CreateFolderOptions::new(
+            FolderId::parse("uncertain-folder")?,
+            TargetPath::remote(PathStyle::Unix, "/synthetic/uncertain")?,
+        );
+        client.folders().create(&options).await
+    }
+    .await;
+    let signalled = done_tx.send(());
+    // Join before propagating setup or write failures. The script bounds each exchange.
+    let requests = server.finish().await.map_err(|watch| {
+        format!(
+            "client error: {:?}, watcher: {watch}",
+            operation.as_ref().err()
+        )
+    })?;
+    signalled.map_err(|_| "watcher exited before client completion")?;
+    let error = operation.unwrap_err();
     assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
     assert!(!format!("{error:?}").contains(KEY));
     assert!(!error.to_string().contains(KEY));
     assert_eq!(
-        server
-            .finish()
-            .await?
+        requests
             .iter()
             .filter(|request| request.starts_with("POST "))
             .count(),
@@ -829,4 +844,26 @@ fn assert_unregister_feedback(
         ));
     }
     assert_eq!(debug, format!("Error({display})"));
+}
+
+#[tokio::test]
+async fn extra_connection_before_completion_fails_the_watcher() -> TestResult {
+    let (mut done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = ScriptedServer::watch_for_extra_requests(Vec::new(), done_rx).await?;
+    let probe = tokio::time::timeout(Duration::from_secs(5), async {
+        let endpoint = url::Url::parse(&server.base)?;
+        let address = endpoint.socket_addrs(|| None)?[0];
+        let _extra = tokio::net::TcpStream::connect(address).await?;
+        // The watcher must fail while completion is still withheld.
+        done_tx.closed().await;
+        TestResult::Ok(())
+    })
+    .await;
+    let signalled = done_tx.send(());
+    let observed = server.finish().await;
+    probe??;
+    assert_eq!(signalled, Err(()));
+    let error = observed.unwrap_err();
+    assert!(!error.is::<tokio::task::JoinError>());
+    Ok(())
 }

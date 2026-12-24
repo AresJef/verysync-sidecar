@@ -1,44 +1,40 @@
 //! Public explicit program preparation contracts.
 #![cfg(feature = "download")]
 
-#[path = "common/net.rs"]
-pub mod test_net;
-use std::time::Duration;
+#[path = "common/http_wire.rs"]
+pub mod http_wire;
+use std::{io, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
     task::JoinHandle,
 };
 use verysync_sidecar::{releases::official_programs, DownloadOptions, Error};
 
-async fn source(status: u16, length: u64, stall: bool) -> (url::Url, JoinHandle<()>) {
-    let listener = crate::test_net::bind_loopback_excluding_default_async()
-        .await
-        .unwrap();
+async fn source() -> (url::Url, TcpListener) {
+    let listener = http_wire::bind().await.unwrap();
     let url = format!("http://{}/fixed-archive", listener.local_addr().unwrap())
         .parse()
         .unwrap();
+    (url, listener)
+}
+
+async fn respond(listener: TcpListener, status: u16, length: u64) -> io::Result<TcpStream> {
+    let (mut stream, _) = listener.accept().await?;
+    let request = http_wire::exact_headers(&mut stream, 16 * 1024).await?;
+    assert_eq!(request.lines().next(), Some("GET /fixed-archive HTTP/1.1"));
+    let header =
+        format!("HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+    stream.write_all(header.as_bytes()).await?;
+    Ok(stream)
+}
+
+async fn stalled_source(length: u64) -> (url::Url, JoinHandle<()>) {
+    let (url, listener) = source().await;
     let task = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = vec![0; 4096];
-        let _ = stream.read(&mut request).await;
-        let header = format!(
-            "HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
-        );
-        if stream.write_all(header.as_bytes()).await.is_err() {
-            return;
-        }
-        let bytes = [0; 64 * 1024];
-        let mut remaining = length;
-        while remaining > 0 {
-            let n = remaining.min(bytes.len() as u64) as usize;
-            if stream.write_all(&bytes[..n]).await.is_err() {
-                return;
-            }
-            remaining -= n as u64;
-            if stall {
-                std::future::pending::<()>().await;
-            }
-        }
+        let mut stream = respond(listener, 200, length).await.unwrap();
+        stream.write_all(&[0; 64 * 1024]).await.unwrap();
+        std::future::pending::<()>().await;
     });
     (url, task)
 }
@@ -57,23 +53,54 @@ async fn cleaned(path: &std::path::Path) {
 async fn http_length_and_checksum_failures_never_enable_a_program() {
     let root = tempfile::tempdir().unwrap();
     let asset = official_programs().unwrap().remove(0);
-    for (case, status, length) in [
-        ("status", 403, 0),
-        ("short", 200, 12),
-        ("digest", 200, asset.archive_bytes()),
+    let size = asset.archive_bytes();
+    for (case, status, declared, body_bytes) in [
+        ("status", 403, 0, 0),
+        ("short", 200, 12, 0),
+        ("oversized", 200, size + 1, 0),
+        ("digest", 200, size, size),
     ] {
         let destination = root.path().join(case);
-        let (url, server) = source(status, length, false).await;
-        let result = DownloadOptions::new(asset.clone(), &destination)
+        let (url, listener) = source().await;
+        let server = async {
+            let mut stream = respond(listener, status, declared).await.unwrap();
+            let mut sent = 0;
+            let bytes = [0; 64 * 1024];
+            while sent < body_bytes {
+                let count = (body_bytes - sent).min(bytes.len() as u64);
+                stream.write_all(&bytes[..count as usize]).await.unwrap();
+                sent += count;
+            }
+            // Hold the response open so EOF cannot masquerade as a length rejection.
+            let mut byte = [0];
+            use tokio::io::AsyncReadExt;
+            match stream.read(&mut byte).await {
+                Ok(0) => (),
+                Err(error) if http_wire::net::is_client_disconnect(&error) => (),
+                other => panic!("expected client disconnect, got {other:?}"),
+            }
+            sent
+        };
+        let transfer = DownloadOptions::new(asset.clone(), &destination)
             .unwrap()
             .source_url(url)
             .unwrap()
-            .prepare()
-            .await;
-        assert!(result.is_err());
+            .prepare();
+        let (result, sent) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(transfer, server)
+        })
+        .await
+        .expect("bounded rejection and peer disconnect");
         cleaned(&destination).await;
-        server.abort();
-        let _ = server.await;
+        assert_eq!(sent, body_bytes);
+        if status == 403 {
+            assert!(matches!(
+                result,
+                Err(Error::DownloadHttp { status: 403, .. })
+            ));
+        } else {
+            assert!(matches!(result, Err(Error::DownloadRejected { .. })));
+        }
     }
 }
 
@@ -83,7 +110,7 @@ async fn cancellation_and_deadline_clean_actual_partial_files() {
     let asset = official_programs().unwrap().remove(0);
     for timed in [false, true] {
         let destination = root.path().join(if timed { "deadline" } else { "cancel" });
-        let (url, server) = source(200, asset.archive_bytes(), true).await;
+        let (url, server) = stalled_source(asset.archive_bytes()).await;
         let options = DownloadOptions::new(asset.clone(), &destination)
             .unwrap()
             .source_url(url)
@@ -117,7 +144,7 @@ async fn cancellation_and_deadline_clean_actual_partial_files() {
         }
         cleaned(&destination).await;
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 }
 
@@ -131,7 +158,7 @@ fn runtime_shutdown_cleans_partial_files_without_a_running_executor() {
         .unwrap();
     runtime.block_on(async {
         let asset = official_programs().unwrap().remove(0);
-        let (url, _server) = source(200, asset.archive_bytes(), true).await;
+        let (url, _server) = stalled_source(asset.archive_bytes()).await;
         let transfer = tokio::spawn(
             DownloadOptions::new(asset, &destination)
                 .unwrap()

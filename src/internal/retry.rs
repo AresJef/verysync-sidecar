@@ -300,7 +300,7 @@ async fn missing_gui_socket_is_transient_only_during_socket_reload() {
 #[tokio::test]
 async fn pooled_http_disconnect_before_headers_allows_an_idempotent_read_retry() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpStream;
 
     async fn read_get(stream: &mut BufReader<TcpStream>) {
         let mut line = String::new();
@@ -316,7 +316,9 @@ async fn pooled_http_disconnect_before_headers_allows_an_idempotent_read_retry()
     }
 
     const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = crate::internal::test_net::bind_loopback_excluding_default_async()
+        .await
+        .unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let server = async {
         let mut pooled = BufReader::new(listener.accept().await.unwrap().0);

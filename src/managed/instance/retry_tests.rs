@@ -7,7 +7,6 @@ use crate::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
     time::Instant,
 };
 
@@ -44,7 +43,7 @@ impl Drop for Peer {
 
 impl Peer {
     async fn start(route: &'static str, gui: bool, fault: Fault, outer: bool) -> Self {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        let listener = crate::internal::test_net::bind_loopback_excluding_default_async()
             .await
             .unwrap();
         let address = listener.local_addr().unwrap();
