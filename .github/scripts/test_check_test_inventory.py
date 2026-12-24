@@ -58,6 +58,34 @@ class Inventory(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "catalog"):
             self.check()
 
+    def test_quality_groups_cannot_be_deleted_or_hidden_in_shell_blocks(self):
+        workflow = "quality.yml"
+        commands = [line for line in self.workflows[workflow].splitlines()
+                    if "- run:" in line and "run-fast-checks.py cargo" in line]
+        self.assertEqual(len(commands), 7)
+        for line in commands:
+            self.reject_workflow(workflow, line, "")
+            command = line.split("- run: ", 1)[1]
+            for before, after in (("if false; then", "fi"), ("set +e", "true")):
+                block = f"      - run: |\n          {before}\n          {command}\n          {after}"
+                self.reject_workflow(workflow, line, block)
+        default = next(line for line in commands if "+1.89.0 test --lib" in line)
+        self.reject_workflow(workflow, default, default.replace("--test admin_contract ", ""))
+        self.reject_workflow(workflow, default, default.replace("test --lib", "test --no-default-features --lib"))
+
+    def test_exact_producers_require_matching_verifiers(self):
+        for workflow, selector in (
+            ("package-compatibility.yml", '"$test_name"'),
+            ("packet-qos-validation.yml", "packet_qos_cases::native_packet_class_marks_owned_tcp_data_and_retains_real_files"),
+            ("packet-qos-validation.yml", "packet_qos_cases::native_ipv6_packet_class_marks_owned_tcp_data_and_retains_real_files"),
+        ):
+            for replacement in ("", "--exact-test wrong", "--filter " + selector):
+                self.reject_workflow(workflow, "--exact-test " + selector, replacement)
+        self.reject_workflow("package-compatibility.yml", '--exact --nocapture 2>&1 | tee "$log"',
+                             '--exact --nocapture 2>&1 | tee "$other"')
+        self.reject_workflow("packet-qos-validation.yml", "vs-owned-ipv6-packet-class/host-control-engine.log",
+                             "vs-owned-packet-class/host-control-engine.log")
+
     def test_fast_verifiers_are_mandatory(self):
         self.reject_workflow("quality.yml", "test --lib --test", "test --test")
         for suffix in (" | true", " || true", " ; true", " | tee log"):

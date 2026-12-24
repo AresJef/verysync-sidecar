@@ -75,7 +75,7 @@ jobs:
           --evidence-dir "${{ runner.temp }}/vs-owned-packet-class"
       - name: Require one actual case and all original selections
         run: |
-          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/vs-owned-packet-class/host-control-engine.log" --expect-passed 1 --expect-test packet_qos_cases::native_packet_class_marks_owned_tcp_data_and_retains_real_files
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/vs-owned-packet-class/host-control-engine.log" --expect-passed 1 --exact-test packet_qos_cases::native_packet_class_marks_owned_tcp_data_and_retains_real_files --expect-test packet_qos_cases::native_packet_class_marks_owned_tcp_data_and_retains_real_files
           python - <<'PY'
           import json, os
           from pathlib import Path
@@ -152,7 +152,7 @@ jobs:
           --evidence-dir "${{ runner.temp }}/vs-owned-ipv6-packet-class"
       - name: Require one actual case and all original selections
         run: |
-          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/vs-owned-ipv6-packet-class/host-control-engine.log" --expect-passed 1 --expect-test packet_qos_cases::native_ipv6_packet_class_marks_owned_tcp_data_and_retains_real_files
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/vs-owned-ipv6-packet-class/host-control-engine.log" --expect-passed 1 --exact-test packet_qos_cases::native_ipv6_packet_class_marks_owned_tcp_data_and_retains_real_files --expect-test packet_qos_cases::native_ipv6_packet_class_marks_owned_tcp_data_and_retains_real_files
           python - <<'PY'
           import json, os
           from pathlib import Path

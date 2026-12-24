@@ -403,6 +403,12 @@ def validate_selectors(args, key, valid, copies, bound, step, selected):
                     and 'local target="$1" test_name="$2" log="$proof/$1.log"' in step.lines
                     and "run_consumer_test() {" in step.lines and "shift 2" in step.lines,
                     "invalid consumer dispatch")
+            start = step.lines.index("run_consumer_test() {")
+            body = step.lines[start + 1:step.lines.index("}", start)]
+            verify = ('python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$log" '
+                      '--exact-test "$test_name" --expect-test "$test_name" --expect-passed 1')
+            require(any(line.endswith('-- --exact --nocapture 2>&1 | tee "$log"') for line in body)
+                    and body[-1:] == [verify], "missing exact consumer verification")
             return True
         check_variables(args, key, start, isolated)
         require(not any("[@" in a or "[*" in a or a in ("$*", "$@") for a in args),
@@ -523,6 +529,9 @@ def selectors(workflows, manifest, policy, crates):
                         "run-fast-checks.py" in line or re.search(r"\bcargo \+\S+ test\b", line)):
                     line = fast_command(line, key)
                     args = shlex.split(line)
+                    if workflow == "quality.yml" and "--example" not in args:
+                        require(len(step.lines) == 1 and not step.options,
+                                f"{key}: require standalone Quality test step")
                     if "--lib" in args:
                         selected[key]["lib"].append(args)
                 if line.startswith(("cp ", "Copy-Item ")) and "examples/" in line:
@@ -552,6 +561,31 @@ def selectors(workflows, manifest, policy, crates):
     same(set(selected["package-compatibility.yml", "package"]),
          {"control_contract", "control_reliability_engine", "upgrade_receipt_contract"}, "package consumers")
     return jobs, selected
+
+
+def quality_groups(selected, policy):
+    # Each build configuration must execute its own complete suite.
+    download = {"download", "cache"}
+    default = {name for name, spec in policy.items()
+               if spec["layer"] in ("pure-logic", "cross-os-offline")} - download
+    for job in ("quality", "msrv"):
+        groups = {"default": default, "download": download}
+        if job == "msrv":
+            groups["no-default"] = default
+        for args in selected["quality.yml", job]["lib"]:
+            flags = args[3:]
+            mode = "default"
+            if flags[:2] == ["--features", "download"]:
+                mode, flags = "download", flags[2:]
+            elif flags[:1] == ["--no-default-features"]:
+                mode, flags = "no-default", flags[1:]
+            require(mode in groups and flags[:1] == ["--lib"] and flags[-2:] == ["--locked", "--offline"],
+                    f"{job}: invalid or duplicate {mode} suite")
+            targets = flags[1:-2]
+            expected = groups.pop(mode)
+            require(targets[::2] == ["--test"] * len(expected) and set(targets[1::2]) == expected,
+                    f"{job}: incomplete {mode} suite")
+        require(not groups, f"{job}: missing Quality suites {sorted(groups)}")
 
 
 def mandatory(jobs, key, name, options):
@@ -906,7 +940,15 @@ def dedicated_drivers(jobs):
                 args = shlex.split(line)
                 require("--cargo $VERYSYNC_HOST_TEST_CARGO_SHIM --test-target host_control_engine" in " ".join(args)
                         and "--test-filter" in args, f"{key}: invalid host driver")
-                yield key, "host_control_engine", args[args.index("--test-filter") + 1], True
+                name = args[args.index("--test-filter") + 1]
+                if workflow == "packet-qos-validation.yml":
+                    directory = args[args.index("--evidence-dir") + 1].replace("${{ runner.temp }}", "$RUNNER_TEMP")
+                    verify = (f'python -B -S .github/scripts/run-native-shard.py --verify-libtest-log '
+                              f'"{directory}/host-control-engine.log" --expect-passed 1 '
+                              f'--exact-test {name} --expect-test {name}')
+                    require(any(step.lines[:1] == [verify] for step in group),
+                            f"{key}: missing exact packet verification")
+                yield key, "host_control_engine", name, True
     same(live, {"network", "ldap_trusted_ca_engine"}, "live workflows")
 
 
@@ -1225,6 +1267,7 @@ def check(files, policy, manifest, shards, workflows):
     check_targets(crates, files, policy["targets"], manifest, cases, selected)
     crates["lib"] = graph(files, "src/lib.rs")
     covered = coverage(crates, files, manifest, cases, jobs, selected, workflows, runners, policy["ignored"])
+    quality_groups(selected, policy["targets"])
     projections(crates, policy["targets"], manifest["package"]["include"], workflows["resource-collection.yml"])
     check_ignored(files, crates, policy["ignored"], cases, covered)
     diagnostics(jobs, files, crates, workflows, runners, manifest)

@@ -91,7 +91,7 @@ jobs:
                   echo "Packaged consumer was skipped or no test passed for $target" >&2
                   exit 1
                 fi
-                python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$log" --expect-test "$test_name" --expect-passed 1
+                python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$log" --exact-test "$test_name" --expect-test "$test_name" --expect-passed 1
               }
               run_consumer_test control_contract \
                 control_preview_contract::package_consumer_requires_approval_before_one_scoped_write

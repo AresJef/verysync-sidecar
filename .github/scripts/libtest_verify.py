@@ -19,27 +19,48 @@ def require(condition, message):
 
 def native_contract(target, system, test_filter=None, exact=(), data=None):
     """Use the same platform-specific helper and child policy for direct and shard runs."""
-    if exact:
-        return {"exact_tests": exact}
+    require(not (exact and test_filter is not None), "conflicting native selectors")
     if target == "managed-repair-regressions":
         return {"test_filter": REPAIR}
     if target == "resource_usage_engine":
         # The independent resource workflow has no native shard or nested helpers.
-        return {"test_filter": test_filter}
+        return {"test_filter": test_filter, "exact_tests": exact}
     if data is None:
         data = json.loads(MANIFEST.read_bytes())
-    matches = [case for shard in data["shards"] for case in shard["cases"]
-               if case["target"] == target and case.get("test_filter") == test_filter
-               and system in case.get("os", [system])]
+    cases = [case for shard in data["shards"] for case in shard["cases"]
+             if case["target"] == target and system in case.get("os", [system])]
+    matches = [case for case in cases if not exact and case.get("test_filter") == test_filter]
     require(len(matches) <= 1, "ambiguous native contract")
     case = matches[0] if matches else {}
-    prefix = "windows_" if system == "windows" else "unix_"
-    contract = {key: case[key] for key in ("child_summaries", "expected_passed", "runs", "check_cleanup")
-                if key in case}
-    if test_filter is not None:
+    contract = {key: case[key] for key in ("expected_passed", "runs", "check_cleanup") if key in case}
+    if exact:
+        contract["exact_tests"] = exact
+    elif test_filter is not None:
         contract["test_filter"] = test_filter
-    contract["allowed_ignored_helpers"] = (case.get("allowed_ignored_helpers", [])
-                                          + case.get(prefix + "ignored_helpers", []))
+
+    def selected(name):
+        return name in exact if exact else test_filter is None or test_filter in name
+
+    # Child evidence belongs to the parent, even when a direct invocation
+    # selects it with a different substring or a list of exact names.
+    children = []
+    for source in cases:
+        for entry in source.get("child_summaries", []):
+            if not selected(entry["parent"]):
+                continue
+            values = entry["summary"]
+            if (exact or test_filter is not None) and values[-1] == "outer_minus_one":
+                entry = {**entry, "summary": [*values[:-1], "same_binary_exact_child"]}
+            children.append(entry)
+    if children:
+        contract["child_summaries"] = children
+    prefix = "windows_" if system == "windows" else "unix_"
+    helpers = case.get("allowed_ignored_helpers", []) + case.get(prefix + "ignored_helpers", [])
+    if not matches:
+        helpers = [name for source in cases for name in
+                   source.get("allowed_ignored_helpers", []) + source.get(prefix + "ignored_helpers", [])
+                   if selected(name)]
+    contract["allowed_ignored_helpers"] = helpers
     return contract
 
 
@@ -93,7 +114,7 @@ class Run:
         else:
             require(not self.filtered, "unexpected filtered tests")
         if case.get("doc"):
-            require(any(not name.endswith(" - compile") for name in self.successes),
+            require(any(not name.endswith((" - compile", " - compile fail")) for name in self.successes),
                     "no executed doctest")
         if case.get("check_cleanup"):
             require(not self.filtered, "partial storage suite")
@@ -104,6 +125,12 @@ class Run:
             if values[4] == "outer_minus_one":
                 require(not self.filtered and not selector and not exact, "filtered parent of nested run")
                 entry = {**entry, "summary": [*values[:4], self.count - 1]}
+            elif values[4] == "same_binary_exact_child":
+                # Both summaries describe the same binary. The child runs one
+                # exact case, including when the parent ran a filtered subset.
+                require(selector or exact, "missing filtered parent selector")
+                total = self.count + self.filtered
+                entry = {**entry, "summary": [*values[:4], total - 1]}
             require(all(type(value) is int for value in entry["summary"]), "invalid child counts")
             expected.append(entry)
         require(self.children == expected, "nested cases differ from contract")

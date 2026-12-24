@@ -36,9 +36,12 @@ class LibtestEvidence(unittest.TestCase):
     def test_doc_requires_execution_with_spaces_and_lifetimes(self):
         compile_only = "src/../guide.rs - Item<'_>::new (line 45) - compile"
         real = "src/lib.rs - (line 12)"
-        cargo_result(log([compile_only, real]), {"doc": True})
-        with self.assertRaises(ValueError):
-            cargo_result(log([compile_only]), {"doc": True})
+        compile_fail = "src/lib.rs - (line 33) - compile fail"
+        for names in ([compile_only], [compile_fail], [compile_only, compile_fail]):
+            with self.subTest(names=names):
+                with self.assertRaises(ValueError):
+                    cargo_result(log(names), {"doc": True})
+                cargo_result(log([*names, real]), {"doc": True})
 
     def test_ignored_names_are_consumed_once_across_targets(self):
         case = {"allowed_ignored_helpers": ["helper"]}
@@ -64,6 +67,34 @@ class LibtestEvidence(unittest.TestCase):
         for text in (parent, parent.replace("\nok\n", "\n"), log(["parent"]) * 2):
             with self.assertRaises(ValueError):
                 verify_runs(text, case, 2)
+
+    def test_filtered_parents_retain_child_identity_multiplicity_and_counts(self):
+        upgrade = "upgrade_receipt_native::upgrade_process_contracts::"
+        parent = upgrade + "native_upgrade_reopen_after_three_real_initiator_exits"
+        child = upgrade + "upgrade_receipt_child"
+        ldap = ["offline_private_ca_ldaps_verifies_chain_hostname_password_and_exact_cleanup",
+                "offline_private_ca_starttls_refusal_with_same_certificate_ldaps_control"]
+        for target, names, children, total, prefix in (
+            ("upgrade_engine", [parent], [child] * 3, 29, "native_upgrade_reopen"),
+            ("ldap_trusted_ca_engine", ldap, ldap, 4, "offline_private_ca_"),
+            ("ldap_trusted_ca_engine", ldap[:1], ldap[:1], 4, "offline_private_ca_ldaps"),
+        ):
+            plain = log(names, filtered=total - len(names))
+            nested = plain
+            for name in names:
+                replay = "".join(log([item], filtered=total - 1) for item in children
+                                 if item == name or target == "upgrade_engine")
+                nested = nested.replace(f"test {name} ... ok", f"test {name} ... \n{replay}ok")
+            first = log(children[:1], filtered=total - 1)
+            for selection in ({"test_filter": prefix}, {"exact": names}):
+                case = native_contract(target, "linux", **selection)
+                with self.subTest(target=target, selection=selection):
+                    cargo_result(nested, case)
+                    for bad in (plain, nested.replace(first, "", 1),
+                                nested.replace(first, log(["wrong"], filtered=total - 1), 1),
+                                nested.replace(first, log(children[:1], filtered=total - 2), 1)):
+                        with self.assertRaises(ValueError):
+                            cargo_result(bad, case)
 
     def test_native_contracts_follow_platform_and_filter(self):
         linux = native_contract("ldap_trusted_ca_engine", "linux", "offline_")

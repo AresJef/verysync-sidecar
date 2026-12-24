@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -309,6 +310,38 @@ class NativeShards(unittest.TestCase):
                     log.write_text(bad)
                     with self.assertRaises(ValueError):
                         NATIVE.main()
+
+    def test_consumer_and_packet_verifiers_accept_only_the_produced_case(self):
+        workflows = NATIVE.ROOT / ".github/workflows"
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "case.log"
+            for workflow, count in (("package-compatibility", 1), ("packet-qos-validation", 2)):
+                lines = (workflows / (workflow + ".yml")).read_text().splitlines()
+                commands = [shlex.split(line) for line in lines if "--exact-test" in line]
+                self.assertEqual(len(commands), count)
+                for command in commands:
+                    selection = command[command.index("--exact-test") + 1]
+                    names = [selection]
+                    if workflow == "package-compatibility":
+                        script = "\n".join(lines).replace("\\\n", " ")
+                        names = [shlex.split(line)[2] for line in script.splitlines()
+                                 if line.strip().startswith("run_consumer_test ")]
+                        self.assertEqual(len(names), 2)
+                    for name in names:
+                        args = [name if arg == "$test_name" else arg for arg in command[3:]]
+                        args[args.index("--verify-libtest-log") + 1] = str(log)
+                        good = f"running 1 test\ntest {name} ... ok\n" + summary(1, filtered=2)
+                        log.write_text(good)
+                        with patch.object(sys, "argv", args):
+                            NATIVE.main()
+                        missing = args.copy()
+                        index = missing.index("--exact-test")
+                        del missing[index:index + 2]
+                        extra = f"running 2 tests\ntest {name} ... ok\ntest other ... ok\n" + summary(2, filtered=1)
+                        for argv, text in ((missing, good), (args, good.replace(name, "wrong")), (args, extra)):
+                            log.write_text(text)
+                            with patch.object(sys, "argv", argv), self.assertRaises(ValueError):
+                                NATIVE.main()
 
     def test_filtered_logs_require_named_cli_selectors(self):
         with tempfile.TemporaryDirectory() as directory:
