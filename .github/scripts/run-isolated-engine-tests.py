@@ -9,12 +9,14 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import shutil
 import socket
 import socketserver
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -670,6 +672,116 @@ def validate_unix_socket_tmpdir(env=None):
         )
 
 
+FIXTURE_ROOT = "VERYSYNC_FIXTURE_ROOT"
+
+
+def windows_fixture_acl(path, *, initialize=False):
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$path = $env:FIXTURE_ENTRY
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$system = [Security.Principal.SecurityIdentifier]'S-1-5-18'
+if ($env:FIXTURE_INITIALIZE -eq '1') {
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner($user)
+    foreach ($sid in @($user, $system)) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    }
+    Set-Acl -LiteralPath $path -AclObject $acl
+}
+$acl = Get-Acl -LiteralPath $path
+if ((Test-Path -LiteralPath $path -PathType Container) -and !$acl.AreAccessRulesProtected) { exit 1 }
+$rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+if ($rules.Count -ne 2) { exit 1 }
+foreach ($sid in @($user, $system)) {
+    $matchesSid = @($rules | Where-Object {
+        $_.IdentityReference -eq $sid -and $_.AccessControlType -eq 'Allow' -and
+        $_.FileSystemRights -eq 'FullControl' -and $_.PropagationFlags -eq 'None'
+    })
+    if ($matchesSid.Count -ne 1) { exit 1 }
+}
+"""
+    subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+                   env=dict(os.environ, FIXTURE_ENTRY=str(path), FIXTURE_INITIALIZE=str(int(initialize))),
+                   check=True, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def fixture_identity(path, *, directory=True, initialize=False):
+    info = path.lstat()
+    if not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)):
+        raise ValueError("Unexpected fixture entry type")
+    if not directory and info.st_nlink != 1:
+        raise ValueError("Unexpected fixture hard link")
+    if os.name == "nt":
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("Unexpected fixture reparse point")
+        windows_fixture_acl(path, initialize=initialize)
+    elif info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError("Unexpected fixture permissions")
+    return info.st_dev, info.st_ino
+
+
+def create_fixture_root(env, evidence):
+    # Never nest retained state under the workflow's unconditional TMPDIR
+    # cleanup or under the evidence directory uploaded by the runner.
+    root = Path(tempfile.mkdtemp(prefix="vs-run-", dir=None if os.name == "nt" else "/tmp"))
+    resolved = root.resolve(strict=True)
+    for other in (evidence, env.get("VERYSYNC_SHORT_TMPDIR")):
+        if other and resolved.is_relative_to(Path(other).resolve()):
+            root.rmdir()
+            raise ValueError("Fixture root overlaps a cleanup or upload directory")
+    validate_unix_socket_tmpdir({"TMPDIR": str(root)})
+    original = fixture_identity(root, initialize=True)
+    env[FIXTURE_ROOT] = str(root)
+    return root, original
+
+
+def verify_fixture_processes(env):
+    subprocess.run([sys.executable, "-B", "-S", str(Path(__file__).with_name("verify-owned-processes.py")),
+                    "check-cleanup"], env=env, timeout=30, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def finish_fixtures(root, original, env, returncode):
+    try:
+        verify_fixture_processes(env)
+        if fixture_identity(root) != original:
+            raise ValueError("Fixture parent changed")
+        entries = {entry.name for entry in root.iterdir()}
+        for name in sorted(entries):
+            if not re.fullmatch(r"vs-test-[A-Za-z0-9]{6}", name):
+                continue
+            home = root / name
+            marker = home.with_suffix(".released")
+            if {entry for entry in entries if entry.startswith(name + ".")} != {marker.name}:
+                continue
+            device, inode = fixture_identity(home)
+            expected = f"{root.name} {name} {device} {inode}\n".encode("ascii")
+            marker_id = fixture_identity(marker, directory=False)
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            if os.name != "nt":
+                flags |= os.O_NONBLOCK | os.O_NOFOLLOW
+            with os.fdopen(os.open(marker, flags), "rb") as record:
+                info = os.fstat(record.fileno())
+                if (info.st_dev, info.st_ino) != marker_id or record.read(256) != expected:
+                    continue
+            if fixture_identity(root) != original or fixture_identity(home) != (device, inode):
+                raise ValueError("Fixture changed before removal")
+            shutil.rmtree(home)
+            marker.unlink()
+        # Includes unpaired, malformed, pending and unknown entries.
+        if fixture_identity(root) != original:
+            raise ValueError("Fixture parent changed before removal")
+        root.rmdir()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print("Private fixture cleanup was not confirmed. Inspect retained state locally.", file=sys.stderr)
+        return returncode or 1
+    return returncode
+
+
 def verify_log(args, log_path):
     # Keep runpy users of the socket preflight independent of sibling imports.
     from libtest_verify import cargo_result, check_probe_runs, native_contract, probe_selectors
@@ -812,6 +924,7 @@ def main():
         server = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         server.start()
         env = os.environ.copy()
+        env.pop(FIXTURE_ROOT, None)
         address = f"http://127.0.0.1:{proxy.server_address[1]}"
         proxy_names = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
         bypass_names = ["NO_PROXY"]
@@ -888,6 +1001,9 @@ def main():
             else:
                 command = [sys.executable, str(Path(__file__).with_name(f"run-{args.mechanism}-lifetime-probes.py")),
                            "--toolchain", args.toolchain, "--evidence-dir", str(args.evidence_dir / "mechanism")]
+            fixture = None
+            if args.test_target in {"engine_control", "runtime_engine"} or args.mechanism:
+                fixture = create_fixture_root(env, args.evidence_dir)
             with log_path.open("w", encoding="utf-8") as log:
                 cwd = args.upgrade_consumer or args.sdk_completion_consumer or Path(__file__).resolve().parents[2]
                 with subprocess.Popen(command, cwd=cwd,
@@ -898,6 +1014,8 @@ def main():
                         log.flush()
                         print(line, end="", flush=True)
                     returncode = process.wait()
+                if fixture:
+                    returncode = finish_fixtures(*fixture, env, returncode)
         finally:
             try:
                 if opener is not None:

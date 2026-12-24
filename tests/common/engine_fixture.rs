@@ -14,7 +14,6 @@ use reqwest::{Method, RequestBuilder};
 use rmpv::Value;
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
-use tempfile::TempDir;
 
 #[path = "private_fixture_directory.rs"]
 mod private_fixture_directory;
@@ -139,10 +138,64 @@ impl OwnedChild {
         Ok(owned)
     }
 
-    fn confirm_tree_stopped(&self) -> TestResult {
+    fn confirm_tree_stopped(&self, _pid: u32, deadline: Instant) -> TestResult {
         #[cfg(windows)]
-        self.job.wait_empty(Duration::from_secs(10))?;
+        self.job
+            .wait_empty(deadline.saturating_duration_since(Instant::now()))?;
+        #[cfg(unix)]
+        {
+            let group = i32::try_from(_pid)?;
+            while group_present(group)? {
+                if Instant::now() >= deadline {
+                    return Err("private process group still present".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         Ok(())
+    }
+
+    fn stop(&mut self) -> TestResult {
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        #[cfg(windows)]
+        let terminated = {
+            // Assignment may have failed before the suspended root entered
+            // the Job. Its exact process handle is still ours in that case.
+            let result = self.job.terminate_and_wait();
+            if child.try_wait()?.is_none() {
+                child.kill()?;
+            }
+            result
+        };
+        #[cfg(unix)]
+        let terminated = terminate_unreaped_fixture_group(&mut child);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                return Err("fixture root did not exit".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        terminated?;
+        self.confirm_tree_stopped(child.id(), deadline)
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn group_present(pid: i32) -> io::Result<bool> {
+    // SAFETY: signal zero only queries existence. It delivers no signal,
+    // including when this numeric group ID has already been reused.
+    if unsafe { libc::kill(-pid, 0) } == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(false)
+    } else {
+        Err(error)
     }
 }
 
@@ -169,7 +222,7 @@ fn terminate_unreaped_fixture_group(child: &mut Child) -> io::Result<()> {
     if child.try_wait()?.is_some() {
         // A reaped root no longer reserves its PID. Do not signal a group that
         // might have reused that numeric identity; exact cleanup remains a gate.
-        return Ok(());
+        return Err(io::Error::other("fixture root exited before cleanup"));
     }
     let pid = i32::try_from(child.id()).map_err(io::Error::other)?;
     // SAFETY: this uniquely retained, unreaped child reserves its PID even if it
@@ -192,24 +245,242 @@ fn terminate_unreaped_fixture_group(child: &mut Child) -> io::Result<()> {
 
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        #[cfg(windows)]
-        if let Err(error) = self.job.terminate_and_wait() {
-            eprintln!("private fixture job cleanup failed: {error}");
+        if self.stop().is_err() {
+            let _ = writeln!(
+                io::stderr(),
+                "Private fixture process cleanup was not confirmed."
+            );
         }
-        if let Some(mut child) = self.child.take() {
-            #[cfg(unix)]
-            if let Err(error) = terminate_unreaped_fixture_group(&mut child) {
-                eprintln!("private fixture group cleanup failed: {error}");
+    }
+}
+
+#[derive(PartialEq)]
+struct Identity(u64, u64);
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn identity(file: &File) -> TestResult<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid takes no arguments and only observes the current identity.
+    if meta.uid() != unsafe { libc::geteuid() } || (meta.is_file() && meta.nlink() != 1) {
+        return Err("unexpected fixture owner or hard link".into());
+    }
+    Ok(Identity(meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn identity(file: &File) -> TestResult<Identity> {
+    let (volume, index) = windows_fixture::file_identity(file)?;
+    Ok(Identity(volume, index))
+}
+
+fn open_entry(path: &Path, directory: bool) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true).write(!directory);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(
+            libc::O_NOFOLLOW | libc::O_NONBLOCK | if directory { libc::O_DIRECTORY } else { 0 },
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+        return Err(io::Error::other("unexpected fixture entry type"));
+    }
+    Ok(file)
+}
+
+// Keep handles to both directories until final release so an unlinked inode
+// cannot be recycled into a matching replacement while the fixture is alive.
+struct FixtureState {
+    home: PathBuf,
+    parent: File,
+    directory: File,
+    pending: PathBuf,
+    record: String,
+    external: bool,
+    #[cfg(windows)]
+    sid: String,
+}
+
+impl FixtureState {
+    fn create(root: Option<PathBuf>) -> TestResult<Self> {
+        let external = root.is_some();
+        let root = match root {
+            Some(path) => path,
+            None => {
+                #[cfg(unix)]
+                let base = PathBuf::from("/tmp");
+                #[cfg(windows)]
+                let base = std::env::temp_dir();
+                let private = tempfile::Builder::new()
+                    .prefix("vs-run-")
+                    .tempdir_in(base)?;
+                protect_directory(private.path())?;
+                private.keep()
             }
-            let _ = child.kill();
-            let _ = child.wait();
+        };
+        let run = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("missing fixture run")?;
+        if !root.is_absolute()
+            || !run.strip_prefix("vs-run-").is_some_and(|id| {
+                (6..=32).contains(&id.len())
+                    && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            })
+        {
+            return Err("invalid fixture run".into());
+        }
+        private_fixture_directory::verify_private_directory(&root)?;
+        let parent = open_entry(&root, true)?;
+        identity(&parent)?;
+        let state = tempfile::Builder::new()
+            .prefix("vs-test-")
+            .tempdir_in(&root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            for path in [&root, &fs::canonicalize(&root)?] {
+                if path.as_os_str().as_bytes().len() > 53 {
+                    return Err("private fixture parent exceeds the Unix socket budget".into());
+                }
+            }
+            if state.path().join("gui.sock").as_os_str().as_bytes().len() >= 104
+                || fs::canonicalize(state.path())?
+                    .join("gui.sock")
+                    .as_os_str()
+                    .as_bytes()
+                    .len()
+                    >= 104
+            {
+                return Err("private fixture socket exceeds the Unix limit".into());
+            }
+        }
+        protect_directory(state.path())?;
+        let directory = open_entry(state.path(), true)?;
+        let Identity(device, inode) = identity(&directory)?;
+        let leaf = state
+            .path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("missing fixture leaf")?;
+        let record = format!("{run} {leaf} {device} {inode}\n");
+        let pending = state.path().with_extension("pending");
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&pending)?.write_all(record.as_bytes())?;
+        private_fixture_directory::verify_private_file(&pending)?;
+        Ok(Self {
+            home: state.keep(),
+            parent,
+            directory,
+            pending,
+            record,
+            external,
+            #[cfg(windows)]
+            sid: windows_sid()?,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.home
+    }
+
+    fn verify_entry(&self, path: &Path, file: &File, directory: bool) -> TestResult<Identity> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if (directory || path == self.pending)
+                && file.metadata()?.permissions().mode() & 0o077 != 0
+            {
+                return Err("fixture privacy changed".into());
+            }
+        }
+        #[cfg(windows)]
+        if !windows_fixture::private_acl(path, directory, &self.sid)? {
+            return Err("fixture permissions changed".into());
+        }
+        identity(file)
+    }
+
+    fn release(&self) -> TestResult {
+        let root = self.home.parent().ok_or("missing fixture parent")?;
+        for (path, original) in [(root, &self.parent), (&self.home, &self.directory)] {
+            let current = open_entry(path, true)?;
+            if self.verify_entry(path, &current, true)? != identity(original)? {
+                return Err("fixture directory replaced".into());
+            }
+        }
+        let pending = open_entry(&self.pending, false)?;
+        self.verify_entry(&self.pending, &pending, false)?;
+        let mut bytes = Vec::new();
+        pending.take(256).read_to_end(&mut bytes)?;
+        if bytes != self.record.as_bytes() {
+            return Err("fixture handoff changed".into());
+        }
+        let mut locks = Vec::new();
+        for name in [".verysync-sidecar-lease", "verysync.lock"] {
+            let path = self.home.join(name);
+            let file = match open_entry(&path, false) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            self.verify_entry(&path, &file, false)?;
+            file.try_lock()?;
+            locks.push(file);
+        }
+        if self.external {
+            // Publish a complete record without overwriting an existing verdict.
+            // A crash between link and unlink leaves both, which fails closed.
+            fs::hard_link(&self.pending, self.home.with_extension("released"))?;
+        } else {
+            fs::remove_dir_all(&self.home)?;
+        }
+        fs::remove_file(&self.pending)?;
+        if !self.external {
+            fs::remove_dir(root)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for EngineFixture {
+    fn drop(&mut self) {
+        if self
+            .child
+            .stop()
+            .and_then(|()| self.state.release())
+            .is_err()
+        {
+            let _ = writeln!(
+                io::stderr(),
+                "Private engine fixture retained. Cleanup was not confirmed."
+            );
         }
     }
 }
 
 pub struct EngineFixture {
     child: OwnedChild,
-    state: TempDir,
+    state: FixtureState,
     client: reqwest::Client,
     base: String,
     management_address: String,
@@ -226,20 +497,10 @@ impl EngineFixture {
 
     pub async fn start_from(binary: TestBinary) -> TestResult<Self> {
         binary.verify()?;
-        let state = tempfile::Builder::new().prefix("vs-test-").tempdir()?;
+        let state =
+            FixtureState::create(std::env::var_os("VERYSYNC_FIXTURE_ROOT").map(PathBuf::from))?;
         #[cfg(unix)]
-        let socket = {
-            use std::os::unix::ffi::OsStrExt;
-            let socket = state.path().join("gui.sock");
-            let resolved = fs::canonicalize(state.path())?.join("gui.sock");
-            if socket.as_os_str().as_bytes().len() >= 104
-                || resolved.as_os_str().as_bytes().len() >= 104
-            {
-                return Err("Private test socket path exceeds the Unix limit. Set a shorter private TMPDIR.".into());
-            }
-            socket
-        };
-        protect_directory(state.path())?;
+        let socket = state.path().join("gui.sock");
         fs::write(
             state.path().join("appconf.yaml"),
             "verysync:\n  auto_startup: false\n",
@@ -460,12 +721,12 @@ impl EngineFixture {
         loop {
             let child = self.child.child.as_mut().ok_or("fixture already stopped")?;
             if let Some(status) = child.try_wait()? {
-                self.child.confirm_tree_stopped()?;
+                self.child.confirm_tree_stopped(self.pid, deadline)?;
                 self.reaped = true;
-                self.child.child.take();
                 if !acknowledged {
                     return Err("fixture shutdown was not acknowledged".into());
                 }
+                self.child.child.take();
                 return Ok(status);
             }
             if Instant::now() >= deadline {
@@ -519,7 +780,9 @@ fn engine_command(program: &Path, home: &Path) -> TestResult<Command> {
     };
     #[cfg(not(target_os = "macos"))]
     let mut c = command(program);
-    c.current_dir(home).env("TMPDIR", home.join("tmp"));
+    c.env_remove("VERYSYNC_FIXTURE_ROOT")
+        .current_dir(home)
+        .env("TMPDIR", home.join("tmp"));
     #[cfg(unix)]
     c.env("HOME", home.join("profile"))
         .env("XDG_CONFIG_HOME", home.join("roaming"))
@@ -551,41 +814,105 @@ async fn run_tool(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut owned = OwnedChild::spawn(&mut c)?;
+    run_piped(&mut c, password, Duration::from_secs(15)).await
+}
+
+// A descendant can keep its writer open after the root exits. Bound each
+// reader independently, including when the async owner is cancelled.
+#[cfg(unix)]
+use std::os::fd::AsRawFd as PipeHandle;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle as PipeHandle;
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn pipe_ready(pipe: &impl PipeHandle, remaining: Duration) -> io::Result<bool> {
+    let mut entry = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one writable pollfd with a borrowed, live pipe descriptor.
+    // This thread is the only reader. Hangup also wakes poll to read EOF.
+    let ready = unsafe { libc::poll(&mut entry, 1, remaining.as_millis() as i32) };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ready != 0)
+}
+
+fn drain_pipe(
+    mut pipe: impl Read + PipeHandle + Send + 'static,
+    limit: usize,
+    deadline: Instant,
+) -> io::Result<std::thread::JoinHandle<io::Result<Vec<u8>>>> {
+    std::thread::Builder::new().spawn(move || {
+        let mut output = Vec::new();
+        let mut buffer = [0; 8192];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            #[cfg(unix)]
+            match pipe_ready(&pipe, remaining) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+            #[cfg(windows)]
+            if !windows_fixture::pipe_ready(&pipe)? {
+                std::thread::sleep(remaining.min(Duration::from_millis(2)));
+                continue;
+            }
+            match pipe.read(&mut buffer) {
+                Ok(0) => return Ok(output),
+                Ok(count) => output.extend_from_slice(&buffer[..count.min(limit - output.len())]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    })
+}
+
+async fn run_piped(
+    command: &mut Command,
+    password: Option<&str>,
+    timeout: Duration,
+) -> TestResult<String> {
+    let mut owned = OwnedChild::spawn(command)?;
+    let deadline = Instant::now() + timeout;
+    let child = owned.child.as_mut().ok_or("missing helper")?;
+    let stdout = drain_pipe(
+        child.stdout.take().ok_or("missing stdout")?,
+        64 * 1024,
+        deadline,
+    )?;
+    let stderr = drain_pipe(child.stderr.take().ok_or("missing stderr")?, 0, deadline)?;
     if let Some(password) = password {
-        let mut input = owned
-            .child
-            .as_mut()
-            .and_then(|c| c.stdin.take())
+        let mut input = child
+            .stdin
+            .take()
             .ok_or("missing private credential input")?;
         writeln!(input, "{password}")?;
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if owned
-            .child
-            .as_mut()
-            .ok_or("lost helper ownership")?
-            .try_wait()?
-            .is_some()
-        {
-            let output = owned
-                .child
-                .take()
-                .ok_or("lost helper ownership")?
-                .wait_with_output()?;
-            if !output.status.success() {
-                return Err(
-                    "isolated engine helper failed; private output retained only in memory".into(),
-                );
-            }
-            if output.stdout.len() > 64 * 1024 {
-                return Err("engine helper output limit exceeded".into());
-            }
-            return Ok(String::from_utf8(output.stdout)?);
-        }
         if Instant::now() >= deadline {
-            return Err("engine helper exceeded its deadline".into());
+            return Err("engine helper or pipe exceeded its deadline".into());
+        }
+        if let Some(status) = child.try_wait()? {
+            if stdout.is_finished() && stderr.is_finished() {
+                let output = stdout.join().map_err(|_| "stdout reader failed")??;
+                stderr.join().map_err(|_| "stderr reader failed")??;
+                let pid = child.id();
+                owned.confirm_tree_stopped(pid, deadline)?;
+                owned.child.take();
+                if !status.success() {
+                    return Err("isolated engine helper failed; private output omitted".into());
+                }
+                return Ok(String::from_utf8(output)?);
+            }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

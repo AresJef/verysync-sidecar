@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import shutil
 import socket
 import ssl
 import struct
@@ -293,6 +294,118 @@ class SocketContracts(unittest.TestCase):
                         self.assertFalse(evidence.exists())
 
 
+class FixtureHandoff(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp")
+        self.addCleanup(temporary.cleanup)
+        self.short = Path(temporary.name)
+        self.env = dict(os.environ, TMPDIR=str(self.short), VERYSYNC_SHORT_TMPDIR=str(self.short),
+                        VERYSYNC_TEST_BINARY=str(self.short / "synthetic-image"))
+        self.env.pop("VERYSYNC_TEST_EMULATOR_SHA256", None)
+        self.root, self.original = HELPER.create_fixture_root(self.env, self.short / "evidence")
+        self.addCleanup(self.remove_synthetic_root)
+        self.assertFalse(self.root.resolve().is_relative_to(self.short.resolve()))
+
+    def remove_synthetic_root(self):
+        if self.root.exists():
+            self.assertEqual(HELPER.fixture_identity(self.root), self.original)
+            shutil.rmtree(self.root)
+
+    def instance(self, leaf="vs-test-abc123", verdict="released"):
+        home = self.root / leaf
+        home.mkdir(mode=0o700)
+        device, inode = HELPER.fixture_identity(home, initialize=True)
+        (home / "key.pem").write_bytes(b"synthetic-secret")
+        marker = home.with_suffix("." + verdict)
+        with open(marker, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as record:
+            record.write(f"{self.root.name} {leaf} {device} {inode}\n".encode("ascii"))
+        return home, marker
+
+    def finish(self, status=0):
+        with patch.object(sys, "stderr", io.StringIO()) as log:
+            result = HELPER.finish_fixtures(self.root, self.original, self.env, status)
+        self.assertNotIn(str(self.root), log.getvalue())
+        self.assertNotIn("synthetic-secret", log.getvalue())
+        return result
+
+    def test_only_released_instance_is_removed_when_sibling_is_pending(self):
+        first, marker = self.instance()
+        second, pending = self.instance("vs-test-def456", "pending")
+        self.assertNotEqual(self.finish(), 0)
+        self.assertFalse(first.exists() or marker.exists())
+        self.assertEqual((second / "key.pem").read_bytes(), b"synthetic-secret")
+        self.assertTrue(pending.is_file())
+        self.assertEqual(self.finish(7), 7)
+
+    def test_missing_corrupt_conflicting_and_replaced_records_preserve_state(self):
+        home, marker = self.instance()
+        valid = marker.read_bytes()
+        marker.unlink()
+        self.assertNotEqual(self.finish(), 0)
+        marker.write_bytes(os.fsencode(self.short) + b" synthetic-secret")
+        marker.chmod(0o600)
+        self.assertNotEqual(self.finish(), 0)
+        self.assertTrue(self.short.is_dir())
+        marker.write_bytes(valid)
+        conflict = home.with_suffix(".retained")
+        conflict.touch()
+        self.assertNotEqual(self.finish(), 0)
+        conflict.unlink()
+        original = self.root / "saved"
+        home.rename(original)
+        home.mkdir(mode=0o700)
+        HELPER.fixture_identity(home, initialize=True)
+        self.assertNotEqual(self.finish(), 0)
+        self.assertTrue(home.is_dir() and marker.exists())
+        self.assertEqual((original / "key.pem").read_bytes(), b"synthetic-secret")
+
+    def test_process_or_deletion_failure_preserves_release_and_original_exit(self):
+        home, marker = self.instance()
+        with patch.object(HELPER, "verify_fixture_processes", side_effect=subprocess.CalledProcessError(1, [])):
+            self.assertEqual(self.finish(9), 9)
+            self.assertNotEqual(self.finish(), 0)
+        with patch.object(HELPER.shutil, "rmtree", side_effect=PermissionError):
+            self.assertNotEqual(self.finish(), 0)
+        self.assertTrue(home.is_dir() and marker.is_file())
+        self.assertEqual(self.finish(), 0)
+        self.assertFalse(self.root.exists())
+
+    def test_successful_child_requires_release_even_after_caught_panic(self):
+        # Exercise main, the actual independent image verifier and the log gate.
+        # Replace Cargo alone, so Windows ACL tools still run normally.
+        launch = subprocess.Popen
+        for verdict in ("pending", "released"):
+            evidence = self.short / verdict
+            argv = [str(SOURCE), "--cargo", sys.executable, "--toolchain", "synthetic",
+                    "--test-target", "runtime_engine", "--test-filter", "synthetic::",
+                    "--evidence-dir", str(evidence)]
+            env = dict(self.env, VERYSYNC_FIXTURE_ROOT="inherited", VERYSYNC_TEST_BINARY_SHA256="0" * 64)
+
+            def child(command, **kwargs):
+                if command[1] != "+synthetic":
+                    return launch(command, **kwargs)
+                self.root = Path(kwargs["env"]["VERYSYNC_FIXTURE_ROOT"])
+                self.assertNotEqual(str(self.root), "inherited")
+                self.original = HELPER.fixture_identity(self.root)
+                self.instance(verdict=verdict)
+                process = MagicMock()
+                process.__enter__.return_value = process
+                process.stdout = iter(["running 1 test\n", "test synthetic::caught ... ok\n",
+                                       "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                                       "1 filtered out; finished in 0s\n"])
+                process.wait.return_value = 0
+                return process
+
+            self.remove_synthetic_root()
+            with patch.object(sys, "argv", argv), patch.dict(os.environ, env, clear=True), \
+                    patch.object(subprocess, "Popen", side_effect=child), \
+                    patch.object(sys, "stdout", io.StringIO()), patch.object(sys, "stderr", io.StringIO()):
+                status = HELPER.main()
+            self.assertEqual(status, int(verdict == "pending"))
+            self.assertEqual(self.root.exists(), verdict == "pending")
+            self.assertNotIn("synthetic-secret", (evidence / "proxy-observations.json").read_text())
+
+
 class ProxyContracts(unittest.TestCase):
     def test_drain_waits_for_late_handler_failure_without_disclosing_input(self):
         release = threading.Event()
@@ -416,14 +529,22 @@ class ProxyContracts(unittest.TestCase):
                 (directory / "synthetic-executable").write_bytes(b"synthetic fixture, not executed")
                 (directory / "captured" / "1.argv").write_bytes(b"private-argv-value\0")
                 return {"fixture_only": True, "name": "synthetic-executable", "sha256": "f" * 64, "private_argv": "private-argv-value"}
+            launch = subprocess.Popen
+            cargo = MagicMock(return_value=process)
+
+            def dispatch(command, **kwargs):
+                if command[1] == "+synthetic":
+                    return cargo(command, **kwargs)
+                return launch(command, **kwargs)
+
             with patch.object(HELPER.sys, "argv", argv), \
                     patch.object(HELPER.sys, "stdout", console), \
                     patch.dict(HELPER.os.environ, {"TMPDIR": root, "VERYSYNC_TEST_BINARY": str(binary),
                                                    "VERYSYNC_TEST_BINARY_SHA256": "0" * 64}), \
-                    patch.object(HELPER.subprocess, "Popen", return_value=process), \
+                    patch.object(HELPER.subprocess, "Popen", side_effect=dispatch), \
                     patch.object(HELPER, "prepare_native_opener", side_effect=prepare_opener):
                 self.assertEqual(HELPER.main(), 7)
-                launched = HELPER.subprocess.Popen.call_args.args[0]
+                launched = cargo.call_args.args[0]
                 self.assertIn("--release", launched)
                 self.assertIn("engine_control", launched)
                 console.flush()

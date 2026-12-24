@@ -6,6 +6,289 @@ use private_fixture_directory::sid_from_csv;
 use private_fixture_directory::windows_tool;
 
 mod fixture_unit_tests {
+    #[cfg(unix)]
+    mod handoff {
+        use super::super::*;
+        use std::os::unix::fs::symlink;
+
+        fn parent() -> TestResult<tempfile::TempDir> {
+            let root = tempfile::Builder::new()
+                .prefix("vs-run-")
+                .tempdir_in("/tmp")?;
+            protect_directory(root.path())?;
+            Ok(root)
+        }
+
+        // Finite fallback even if the test fails before releasing the writer.
+        const HOLD_WRITER: &str = r#"
+            echo $$ > group
+            (for n in 1 2 3 4 5 6 7 8 9 10; do
+                test -f stop && exit 0
+                /bin/sleep 1
+            done) &
+            exit 0
+        "#;
+
+        fn synthetic(root: Option<&Path>, script: &str) -> TestResult<EngineFixture> {
+            let state = FixtureState::create(root.map(Path::to_owned))?;
+            fs::write(state.path().join("key.pem"), "synthetic-private-key")?;
+            let mut command = Command::new("/bin/sh");
+            command
+                .current_dir(state.path())
+                .args(["-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let child = OwnedChild::spawn(&mut command)?;
+            let pid = child.child.as_ref().ok_or("missing synthetic root")?.id();
+            Ok(EngineFixture {
+                state,
+                child,
+                pid,
+                reaped: false,
+                client: reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(3))
+                    .build()?,
+                base: String::new(),
+                management_address: String::new(),
+                device_id: "synthetic-id".into(),
+                api_key: "synthetic-secret".into(),
+            })
+        }
+
+        // Run the real external verifier against this synthetic run's own
+        // image selector. Do not inherit a native suite's engine or emulator.
+        fn finish(root: &Path) -> TestResult<i32> {
+            let status = Command::new(crate::test_scripts::python())
+                .args([
+                    "-I",
+                    "-B",
+                    "-S",
+                    "-c",
+                    r#"
+import os, pathlib, runpy, sys
+runner = runpy.run_path(sys.argv[1])
+root = pathlib.Path(sys.argv[2])
+identity = runner["fixture_identity"](root)
+sys.exit(runner["finish_fixtures"](root, identity, os.environ, 0))
+"#,
+                ])
+                .arg(crate::test_scripts::directory().join("run-isolated-engine-tests.py"))
+                .arg(root)
+                .env("VERYSYNC_TEST_BINARY", root.join("synthetic-image"))
+                .env_remove("VERYSYNC_TEST_EMULATOR_SHA256")
+                .status()?;
+            status
+                .code()
+                .ok_or_else(|| "fixture verifier did not exit normally".into())
+        }
+
+        fn assert_pending(home: &Path) -> TestResult {
+            assert!(home.join("key.pem").is_file());
+            assert!(!home.with_extension("released").try_exists()?);
+            let record = fs::read_to_string(home.with_extension("pending"))?;
+            assert!(!record.contains("synthetic") && !record.contains('/'));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn shutdown_keeps_reusable_state_until_drop() -> TestResult {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let root = parent()?;
+            let mut fixture = synthetic(Some(root.path()), "read stop")?;
+            let listener = crate::test_net::bind_loopback_excluding_default_async().await?;
+            fixture.base = format!("http://{}", listener.local_addr()?);
+            let mut stop = fixture
+                .child
+                .child
+                .as_mut()
+                .and_then(|c| c.stdin.take())
+                .ok_or("missing stop pipe")?;
+            let server = async {
+                let (mut stream, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") && request.len() < 4096 {
+                    request.push(stream.read_u8().await?);
+                }
+                assert!(request.starts_with(b"POST /rest/system/shutdown "));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
+                writeln!(stop, "stop")?;
+                Ok::<_, io::Error>(())
+            };
+            let (status, response) = tokio::join!(
+                fixture.shutdown(),
+                tokio::time::timeout(Duration::from_secs(5), server)
+            );
+            response??;
+            assert!(status?.success() && fixture.has_reaped_process());
+            let home = fixture.state_dir().to_owned();
+            assert_pending(&home)?;
+            assert_eq!(fs::read(home.join("key.pem"))?, b"synthetic-private-key");
+            drop(fixture);
+            assert!(!home.with_extension("pending").try_exists()?);
+            assert!(home.with_extension("released").is_file());
+            assert!(!home.join("verysync.lock").try_exists()?);
+            assert_eq!(finish(root.path())?, 0);
+            assert!(!root.path().try_exists()?);
+            Ok(())
+        }
+
+        fn hold_lock(home: &Path, name: &str) -> TestResult<OwnedChild> {
+            let mut command = Command::new(crate::test_scripts::python());
+            command.current_dir(home).stdin(Stdio::piped()).args([
+                "-I",
+                "-B",
+                "-S",
+                "-c",
+                r#"
+import fcntl, pathlib, sys
+with open(sys.argv[1], "xb") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    pathlib.Path("locked").touch()
+    sys.stdin.buffer.read(1)
+"#,
+                name,
+            ]);
+            let mut owner = OwnedChild::spawn(&mut command)?;
+            let child = owner.child.as_mut().ok_or("missing lock holder")?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !home.join("locked").try_exists()? {
+                if child.try_wait()?.is_some() || Instant::now() >= deadline {
+                    return Err("external lock holder did not become ready".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(owner)
+        }
+
+        #[test]
+        fn direct_drop_requires_both_locks_and_releases_only_its_own_home() -> TestResult {
+            let direct = synthetic(None, "read stop")?;
+            let home = direct.state_dir().to_owned();
+            drop(direct);
+            assert!(!home.try_exists()?);
+            for name in ["verysync.lock", ".verysync-sidecar-lease"] {
+                let root = parent()?;
+                let first = synthetic(Some(root.path()), "read stop")?;
+                let second = synthetic(Some(root.path()), "read stop")?;
+                let released = first.state_dir().with_extension("released");
+                let retained = second.state_dir().to_owned();
+                let mut holder = hold_lock(&retained, name)?;
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _fixture = second;
+                    panic!("synthetic panic with a held state lock");
+                }));
+                assert!(caught.is_err());
+                holder.stop()?;
+                drop(first);
+                assert!(released.is_file());
+                assert_eq!(finish(root.path())?, 1);
+                assert!(!released.try_exists()?);
+                assert!(!released.with_extension("").try_exists()?);
+                assert_pending(&retained)?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn anomalous_lock_or_replaced_directory_preserves_pending_state() -> TestResult {
+            for case in ["fifo", "symlink", "replaced"] {
+                let root = parent()?;
+                let fixture = synthetic(Some(root.path()), "read stop")?;
+                let home = fixture.state_dir().to_owned();
+                let lock = home.join("verysync.lock");
+                match case {
+                    "fifo" => assert!(Command::new("mkfifo").arg(lock).status()?.success()),
+                    "symlink" => symlink(home.join("key.pem"), lock)?,
+                    _ => {
+                        fs::rename(&home, home.with_extension("original"))?;
+                        fs::create_dir(&home)?;
+                        protect_directory(&home)?;
+                        fs::write(home.join("key.pem"), "replacement")?;
+                    }
+                }
+                drop(fixture);
+                assert_eq!(finish(root.path())?, 1);
+                assert_pending(&home)?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn reaped_root_never_signals_the_surviving_group() -> TestResult {
+            let root = parent()?;
+            let mut fixture = synthetic(Some(root.path()), HOLD_WRITER)?;
+            let group = fixture.pid();
+            let home = fixture.state_dir().to_owned();
+            let child = fixture.child.child.as_mut().ok_or("missing root")?;
+            assert!(child.wait()?.success());
+            drop(fixture);
+            let survived = !super::group_live_members(group)?.is_empty();
+            fs::write(home.join("stop"), [])?;
+            observe_exit(group)?;
+            assert!(survived);
+            assert_eq!(finish(root.path())?, 1);
+            assert_pending(&home)
+        }
+
+        fn observe_exit(group: u32) -> TestResult {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while !super::group_live_members(group)?.is_empty() {
+                if Instant::now() >= deadline {
+                    return Err("synthetic descendant survived".into());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn helper_drains_both_pipes_and_limits_retained_stdout() -> TestResult {
+            let root = parent()?;
+            let output = run_tool(
+                Path::new("/bin/sh"),
+                root.path(),
+                &[
+                    "-c",
+                    r#"head -c 262144 /dev/zero >&2 & err=$!
+                       head -c 262144 /dev/zero || exit 1
+                       wait "$err" || exit 1
+                       echo private-stderr-sentinel >&2"#,
+                ],
+                None,
+            )
+            .await?;
+            assert_eq!(output.len(), 65536);
+            assert!(output.bytes().all(|byte| byte == 0));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn inherited_writer_cannot_extend_reader_deadline() -> TestResult {
+            let root = parent()?;
+            let group = root.path().join("group");
+            let mut command = Command::new("/bin/sh");
+            command
+                .current_dir(root.path())
+                .args(["-c", HOLD_WRITER])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let started = Instant::now();
+            let result = run_piped(&mut command, None, Duration::from_secs(1)).await;
+            let elapsed = started.elapsed();
+            let group = fs::read_to_string(group)?.trim().parse()?;
+            let writer_alive = !super::group_live_members(group)?.is_empty();
+            fs::write(root.path().join("stop"), [])?;
+            observe_exit(group)?;
+            assert!(result.is_err() && writer_alive);
+            assert!(elapsed >= Duration::from_secs(1));
+            Ok(())
+        }
+    }
+
     #[test]
     fn readiness_summary_keeps_io_classification_without_private_messages() {
         let secret = "synthetic-secret /private/state?token=private-value";
@@ -36,30 +319,6 @@ mod fixture_unit_tests {
     }
 
     #[cfg(unix)]
-    fn exact_program_inventory() -> super::TestResult<Vec<u32>> {
-        let python = crate::test_scripts::python();
-        let output = std::process::Command::new(python)
-            .arg(crate::test_scripts::directory().join("verify-owned-processes.py"))
-            .arg("list-owned-processes")
-            .output()?;
-        if !output.status.success() {
-            return Err("exact fixture-program inventory failed".into());
-        }
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-        value["pids"]
-            .as_array()
-            .ok_or("exact program inventory has no PID list")?
-            .iter()
-            .map(|pid| {
-                pid.as_u64()
-                    .and_then(|pid| u32::try_from(pid).ok())
-                    .filter(|pid| *pid > 0)
-                    .ok_or_else(|| "exact program inventory has an invalid PID".into())
-            })
-            .collect()
-    }
-
-    #[cfg(unix)]
     #[allow(unsafe_code)]
     #[test]
     fn unix_owned_child_starts_in_its_own_process_group() -> super::TestResult {
@@ -78,7 +337,7 @@ mod fixture_unit_tests {
     }
 
     #[cfg(unix)]
-    fn group_live_members(group: u32) -> super::TestResult<Vec<u32>> {
+    pub(super) fn group_live_members(group: u32) -> super::TestResult<Vec<u32>> {
         let output = std::process::Command::new("/bin/ps")
             .args(["-axo", "pid=,pgid=,stat="])
             .output()?;
@@ -160,6 +419,107 @@ mod fixture_unit_tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_acl_check_rejects_an_extra_reader() -> super::TestResult {
+        let state = tempfile::tempdir()?;
+        super::protect_directory(state.path())?;
+        assert!(super::protected_windows_acl(state.path(), true)?);
+        let status = super::command(&super::windows_tool("icacls.exe")?)
+            .arg(state.path())
+            .args(["/grant", "*S-1-1-0:R"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        assert!(status.success());
+        assert!(!super::protected_windows_acl(state.path(), true)?);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_child_can_write_its_state_but_not_an_outside_canary() -> super::TestResult {
+        let state = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let allowed = state.path().join("allowed-canary");
+        let denied = outside.path().join("outside-canary");
+        let mut command =
+            super::engine_command(std::path::Path::new("/usr/bin/touch"), state.path())?;
+        assert!(command.arg(&allowed).output()?.status.success());
+        assert!(allowed.exists());
+        let mut command =
+            super::engine_command(std::path::Path::new("/usr/bin/touch"), state.path())?;
+        assert!(!command.arg(&denied).output()?.status.success());
+        assert!(!denied.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn device_id_probe_accepts_preamble_and_requires_a_unique_canonical_line() {
+        let id = "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA";
+        assert_eq!(
+            super::device_id_output(&format!("INF console initialization\n{id}\n")),
+            Some(id)
+        );
+        assert_eq!(super::device_id_output(&format!("{id}\n{id}\n")), None);
+        assert_eq!(
+            super::device_id_output("console output is not an identity"),
+            None
+        );
+    }
+
+    #[test]
+    fn version_probe_accepts_preamble_but_rejects_other_or_ambiguous_versions() {
+        let text = "2026-11-12 INF Failed allocConsole\n2026-11-12 WRN fixConsole\nverysync v2.33.2 \"Pigeon\" (go1.23.10 windows-amd64)\n";
+        assert!(super::baseline_version_output(text));
+        assert!(!super::baseline_version_output(
+            "verysync v2.33.20 \"Other\"\n"
+        ));
+        assert!(!super::baseline_version_output(
+            "verysync v2.33.2 x\nverysync v2.34.0 y\n"
+        ));
+    }
+
+    #[test]
+    fn windows_sid_csv_accepts_quoted_and_unquoted_fields() {
+        for text in [
+            "\"machine\\synthetic\",\"S-1-5-21-100-200-300-1001\"\r\n",
+            "machine\\synthetic,S-1-5-21-100-200-300-1001\r\n",
+        ] {
+            assert_eq!(super::sid_from_csv(text), Some("S-1-5-21-100-200-300-1001"));
+        }
+        assert_eq!(super::sid_from_csv("command failed"), None);
+        assert_eq!(super::sid_from_csv("name,S-1-5-invalid"), None);
+    }
+}
+
+mod native_fixture_tests {
+    #[cfg(unix)]
+    use super::fixture_unit_tests::group_live_members;
+    #[cfg(unix)]
+    fn exact_program_inventory() -> super::TestResult<Vec<u32>> {
+        let python = crate::test_scripts::python();
+        let output = std::process::Command::new(python)
+            .arg(crate::test_scripts::directory().join("verify-owned-processes.py"))
+            .arg("list-owned-processes")
+            .output()?;
+        if !output.status.success() {
+            return Err("exact fixture-program inventory failed".into());
+        }
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        value["pids"]
+            .as_array()
+            .ok_or("exact program inventory has no PID list")?
+            .iter()
+            .map(|pid| {
+                pid.as_u64()
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .filter(|pid| *pid > 0)
+                    .ok_or_else(|| "exact program inventory has an invalid PID".into())
+            })
+            .collect()
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_native_fixture_panic_releases_its_owned_core() -> super::TestResult {
@@ -218,23 +578,6 @@ mod fixture_unit_tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn windows_acl_check_rejects_an_extra_reader() -> super::TestResult {
-        let state = tempfile::tempdir()?;
-        super::protect_directory(state.path())?;
-        assert!(super::protected_windows_acl(state.path(), true)?);
-        let status = super::command(&super::windows_tool("icacls.exe")?)
-            .arg(state.path())
-            .args(["/grant", "*S-1-1-0:R"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()?;
-        assert!(status.success());
-        assert!(!super::protected_windows_acl(state.path(), true)?);
-        Ok(())
-    }
-
-    #[cfg(windows)]
     #[tokio::test]
     async fn windows_panic_cleanup_terminates_the_entire_owned_job() -> super::TestResult {
         let fixture = super::EngineFixture::start().await?;
@@ -246,61 +589,5 @@ mod fixture_unit_tests {
         assert!(result.is_err());
         probe.wait_empty(std::time::Duration::from_secs(5))?;
         Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_child_can_write_its_state_but_not_an_outside_canary() -> super::TestResult {
-        let state = tempfile::tempdir()?;
-        let outside = tempfile::tempdir()?;
-        let allowed = state.path().join("allowed-canary");
-        let denied = outside.path().join("outside-canary");
-        let mut command =
-            super::engine_command(std::path::Path::new("/usr/bin/touch"), state.path())?;
-        assert!(command.arg(&allowed).output()?.status.success());
-        assert!(allowed.exists());
-        let mut command =
-            super::engine_command(std::path::Path::new("/usr/bin/touch"), state.path())?;
-        assert!(!command.arg(&denied).output()?.status.success());
-        assert!(!denied.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn device_id_probe_accepts_preamble_and_requires_a_unique_canonical_line() {
-        let id = "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA";
-        assert_eq!(
-            super::device_id_output(&format!("INF console initialization\n{id}\n")),
-            Some(id)
-        );
-        assert_eq!(super::device_id_output(&format!("{id}\n{id}\n")), None);
-        assert_eq!(
-            super::device_id_output("console output is not an identity"),
-            None
-        );
-    }
-
-    #[test]
-    fn version_probe_accepts_preamble_but_rejects_other_or_ambiguous_versions() {
-        let text = "2026-11-12 INF Failed allocConsole\n2026-11-12 WRN fixConsole\nverysync v2.33.2 \"Pigeon\" (go1.23.10 windows-amd64)\n";
-        assert!(super::baseline_version_output(text));
-        assert!(!super::baseline_version_output(
-            "verysync v2.33.20 \"Other\"\n"
-        ));
-        assert!(!super::baseline_version_output(
-            "verysync v2.33.2 x\nverysync v2.34.0 y\n"
-        ));
-    }
-
-    #[test]
-    fn windows_sid_csv_accepts_quoted_and_unquoted_fields() {
-        for text in [
-            "\"machine\\synthetic\",\"S-1-5-21-100-200-300-1001\"\r\n",
-            "machine\\synthetic,S-1-5-21-100-200-300-1001\r\n",
-        ] {
-            assert_eq!(super::sid_from_csv(text), Some("S-1-5-21-100-200-300-1001"));
-        }
-        assert_eq!(super::sid_from_csv("command failed"), None);
-        assert_eq!(super::sid_from_csv("name,S-1-5-invalid"), None);
     }
 }
