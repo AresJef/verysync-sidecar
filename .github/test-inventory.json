@@ -348,6 +348,73 @@
       "match": "prefix",
       "caller": ".github/scripts/run-isolated-engine-tests.py",
       "filter": "stopped_cli_blocked_check"
+    },
+    {
+      "target": "example:receipt_retention",
+      "name": "tests::reopen_fixture_process",
+      "source": "examples/receipt_retention.rs",
+      "cfg": [
+        "test"
+      ],
+      "caller_kind": "subprocess",
+      "match": "exact",
+      "caller": "examples/receipt_retention.rs"
+    },
+    {
+      "target": "lib",
+      "name": "managed::launcher::tests::fixture_process",
+      "source": "src/managed/launcher.rs",
+      "cfg": [
+        "test"
+      ],
+      "caller_kind": "subprocess",
+      "match": "exact",
+      "caller": "src/managed/launcher.rs"
+    },
+    {
+      "target": "cache_engine",
+      "name": "persistent_cache_test_child",
+      "source": "tests/cache_engine.rs",
+      "cfg": [],
+      "caller_kind": "subprocess",
+      "match": "exact",
+      "caller": "tests/cache_engine.rs"
+    },
+    {
+      "target": "transport_contract",
+      "name": "download_staging_contracts::staging_process_fixture",
+      "source": "tests/transport_contract/download_staging_contracts.rs",
+      "cfg": [],
+      "caller_kind": "subprocess",
+      "match": "exact",
+      "caller": "tests/transport_contract/download_staging_contracts.rs"
+    },
+    {
+      "target": "transport_contract",
+      "name": "control_process_contracts::package_consumer_reopens_saved_receipts_read_only",
+      "source": "tests/transport_contract/control_process_contracts.rs",
+      "cfg": [],
+      "caller_kind": "package_consumer",
+      "match": "exact",
+      "caller": ".github/workflows/package-compatibility.yml"
+    },
+    {
+      "target": "control_contract",
+      "name": "control_preview_contract::package_consumer_requires_approval_before_one_scoped_write",
+      "source": "tests/control_contract/control_preview_contract.rs",
+      "cfg": [],
+      "caller_kind": "package_consumer",
+      "match": "exact",
+      "caller": ".github/workflows/package-compatibility.yml"
+    },
+    {
+      "target": "upgrade_receipt_contract",
+      "name": "package_consumer_reopen_receipt_observes_current_program_read_only",
+      "source": "tests/upgrade_receipt_contract.rs",
+      "cfg": [],
+      "caller_kind": "package_consumer",
+      "match": "exact",
+      "caller": ".github/workflows/package-compatibility.yml"
     }
   ],
   "copies": {

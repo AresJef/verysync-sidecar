@@ -130,24 +130,22 @@ impl Actor {
         })
         .await??;
         if !status.success() {
-            let log = fs::read_to_string(&self.1)?.replace(KEY, "[test key]");
-            return Err(format!("reopening process exited {status}\n{log}").into());
+            return Err(format!("reopening process exited {status}").into());
         }
         Ok(())
     }
 }
 
 async fn run_packaged_example(
+    executable: &Path,
     root: &Path,
     mode: &str,
     receipt: &str,
     replies: Vec<Reply>,
     expected: &str,
 ) -> TestResult {
-    let Some(executable) = std::env::var_os("VERYSYNC_TEST_REOPEN_RECEIPT_EXAMPLE") else {
-        return Ok(());
-    };
-    let count = replies.len();
+    let before = fs::read(root.join(receipt))?;
+    let count = if mode == "local-sync" { 10 } else { 6 };
     let (exited, still_watching) = tokio::sync::oneshot::channel();
     let server = ScriptedServer::watch_for_extra_requests(replies, still_watching).await?;
     let log = root.join("packaged-example.log");
@@ -171,12 +169,91 @@ async fn run_packaged_example(
     assert_eq!(seen.len(), count);
     assert!(seen.iter().all(|request| request.starts_with("GET ")));
     let output = fs::read_to_string(&actor.1)?;
+    assert!(!output.contains(KEY), "{mode} disclosed the API key");
     assert!(
-        !output.contains(KEY) && output.contains(expected),
-        "{mode}: {output}"
+        output.contains(expected),
+        "{mode} returned an unexpected observation"
     );
-    println!("section31 packaged example mode={mode} GET={count} writes=0\n{output}");
+    assert!(
+        fs::read(root.join(receipt))? == before,
+        "{mode} modified its receipt"
+    );
+    println!("Packaged observation mode={mode} GET={count} writes=0 redacted=true");
     Ok(())
+}
+
+async fn save_control_receipt(
+    root: &Path,
+    family: &str,
+    boundary: &str,
+) -> TestResult<(u32, Vec<String>, usize)> {
+    let mut replies = vec![core_version(), identity()];
+    if boundary != "before" {
+        if family == "device" {
+            replies.extend([core_version(), identity(), registration(false)]);
+        } else {
+            replies.extend([identity(), listener(ORIGINAL_ADDRESS)]);
+        }
+        replies.extend([core_version(), identity()]);
+    }
+    let mut wire = None;
+    let server = if boundary == "partial-reply" {
+        let (sent, delivered) = tokio::sync::oneshot::channel();
+        wire = Some(delivered);
+        replies.push(Reply {
+            // Keep the body unavailable at the exact process boundary.
+            delay: Duration::from_millis(500),
+            status: 0,
+            ..Reply::json(serde_json::json!({}))
+        });
+        let request = replies.len();
+        ScriptedServer::with_signal(replies, Some((request, sent))).await?
+    } else {
+        if boundary == "after-reply" {
+            replies.push(Reply::json(serde_json::json!({})));
+            if family == "device" {
+                replies.extend([identity(), registration(true), core_version(), identity()]);
+            }
+        }
+        ScriptedServer::start(replies).await?
+    };
+    let mut initiating = Actor::start(root, "A", family, boundary, &server.base)?;
+    let initiating_pid = initiating.0.id();
+    if let Some(witness) = wire {
+        tokio::time::timeout(Duration::from_secs(6), witness).await??;
+    } else {
+        let name = if boundary == "before" {
+            "prepared.json"
+        } else {
+            "reply.txt"
+        };
+        initiating.wait_for_file(&root.join(name)).await?;
+    }
+    initiating.0.kill()?;
+    assert!(!initiating.0.wait()?.success());
+    assert!(!root.join("finished.json").exists());
+    let sent = server.finish().await?;
+    let writes = sent
+        .iter()
+        .filter(|request| !request.starts_with("GET "))
+        .collect::<Vec<_>>();
+    assert_eq!(writes.len(), usize::from(boundary != "before"));
+    if let Some(request) = writes.first() {
+        let method = if family == "device" {
+            "DELETE"
+        } else {
+            "PATCH"
+        };
+        assert!(
+            request.starts_with(&format!("{method} /prefix/rest/config/")),
+            "{family}"
+        );
+    }
+    if boundary == "after-reply" {
+        assert_eq!(fs::read(root.join("reply.txt"))?, b"200");
+    }
+    let count = writes.len();
+    Ok((initiating_pid, sent, count))
 }
 
 #[tokio::test]
@@ -185,76 +262,8 @@ async fn receipt_trace_listener_and_device_receipts_survive_three_real_caller_ex
     for family in ["listener", "device"] {
         for boundary in ["before", "partial-reply", "after-reply"] {
             let root = tempfile::Builder::new().prefix("v31-control-").tempdir()?;
-            let mut replies = vec![core_version(), identity()];
-            if boundary != "before" {
-                if family == "device" {
-                    replies.extend([core_version(), identity(), registration(false)]);
-                } else {
-                    replies.extend([identity(), listener(ORIGINAL_ADDRESS)]);
-                }
-                replies.extend([core_version(), identity()]);
-            }
-            let mut wire = None;
-            let server = if boundary == "partial-reply" {
-                let (sent, delivered) = tokio::sync::oneshot::channel();
-                wire = Some(delivered);
-                replies.push(Reply {
-                    // Keep the body unavailable at the exact process boundary.
-                    delay: Duration::from_millis(500),
-                    status: 0,
-                    ..Reply::json(serde_json::json!({}))
-                });
-                let request = replies.len();
-                ScriptedServer::with_signal(replies, Some((request, sent))).await?
-            } else {
-                if boundary == "after-reply" {
-                    replies.push(Reply::json(serde_json::json!({})));
-                    if family == "device" {
-                        replies.extend([
-                            identity(),
-                            registration(true),
-                            core_version(),
-                            identity(),
-                        ]);
-                    }
-                }
-                ScriptedServer::start(replies).await?
-            };
-            let mut initiating = Actor::start(root.path(), "A", family, boundary, &server.base)?;
-            let initiating_pid = initiating.0.id();
-            if let Some(witness) = wire {
-                tokio::time::timeout(Duration::from_secs(6), witness).await??;
-            } else {
-                let name = if boundary == "before" {
-                    "prepared.json"
-                } else {
-                    "reply.txt"
-                };
-                initiating.wait_for_file(&root.path().join(name)).await?;
-            }
-            initiating.0.kill()?;
-            assert!(!initiating.0.wait()?.success());
-            assert!(!root.path().join("finished.json").exists());
-            let sent = server.finish().await?;
-            let writes = sent
-                .iter()
-                .filter(|request| !request.starts_with("GET "))
-                .collect::<Vec<_>>();
-            assert_eq!(writes.len(), usize::from(boundary != "before"));
-            if let Some(request) = writes.first() {
-                let method = if family == "device" {
-                    "DELETE"
-                } else {
-                    "PATCH"
-                };
-                assert!(
-                    request.starts_with(&format!("{method} /prefix/rest/config/")),
-                    "{family}"
-                );
-            }
-            if boundary == "after-reply" {
-                assert_eq!(fs::read(root.path().join("reply.txt"))?, b"200");
-            }
+            let (initiating_pid, sent, writes) =
+                save_control_receipt(root.path(), family, boundary).await?;
             let state = if family == "device" {
                 registration(boundary != "before")
             } else {
@@ -290,7 +299,7 @@ async fn receipt_trace_listener_and_device_receipts_survive_three_real_caller_ex
             println!("{}", fs::read_to_string(&reopening.1)?);
             println!(
                 "section31 control processes: family={family} boundary={boundary} A={initiating_pid} B={reopening_pid} A_writes={} B_reads={} B_writes=0 original_ack_saved=false scope=current_state",
-                writes.len(), reads.len()
+                writes, reads.len()
             );
             for (role, requests) in [("A", &sent), ("B", &reads)] {
                 for (index, request) in requests.iter().enumerate() {
@@ -303,28 +312,6 @@ async fn receipt_trace_listener_and_device_receipts_survive_three_real_caller_ex
                             .ok_or("missing captured request line")?
                     );
                 }
-            }
-            if boundary == "after-reply" {
-                let (state, expected) = if family == "device" {
-                    (registration(true), "absent from the current registration")
-                } else {
-                    (listener(SELECTED_ADDRESS), "selected listener fields match")
-                };
-                run_packaged_example(
-                    root.path(),
-                    family,
-                    "possible.json",
-                    vec![
-                        core_version(),
-                        identity(),
-                        identity(),
-                        state,
-                        core_version(),
-                        identity(),
-                    ],
-                    expected,
-                )
-                .await?;
             }
             root.close()?;
         }
@@ -363,59 +350,60 @@ fn sync_recovery_replies() -> Vec<Reply> {
     ]
 }
 
+async fn save_sync_receipt(root: &Path, boundary: &str) -> TestResult<(u32, Vec<String>, usize)> {
+    let mut replies = vec![
+        core_version(),
+        sync_generation(),
+        sync_generation(),
+        Reply::json(serde_json::json!({
+            "id":"preview-a","jobId":"job-a","operationId":"analysis-a","count":2,
+            "expiresAt":"2090-01-01T00:00:00Z","scanIssueCount":0
+        })),
+    ];
+    if boundary != "before" {
+        replies.push(sync_generation());
+    }
+    if boundary == "after-reply" {
+        replies.push(sync_run(false));
+    }
+    replies.push(Reply {
+        delay: Duration::from_millis(500),
+        status: 0,
+        ..Reply::json(serde_json::json!({}))
+    });
+    let (reached, barrier) = tokio::sync::oneshot::channel();
+    let limit = replies.len();
+    let first = ScriptedServer::with_signal(replies, Some((limit, reached))).await?;
+    let mut initiating = Actor::start(root, "A", "local-sync", boundary, &first.base)?;
+    let initial_pid = initiating.0.id();
+    tokio::time::timeout(Duration::from_secs(6), barrier).await??;
+    if boundary == "after-reply" {
+        initiating.wait_for_file(&root.join("run.json")).await?;
+    }
+    initiating.0.kill()?;
+    assert!(!initiating.0.wait()?.success());
+
+    let first = first.finish().await?;
+    let writes = first
+        .iter()
+        .filter(|request| !request.starts_with("GET "))
+        .collect::<Vec<_>>();
+    assert_eq!(writes.len(), usize::from(boundary != "before"));
+    assert!(writes
+        .iter()
+        .all(|request| request.starts_with("POST /prefix/rest/localsync/jobs/job-a/run ")));
+    assert_eq!(root.join("run.json").is_file(), boundary == "after-reply");
+    assert!(!root.join("finished.json").exists());
+
+    let count = writes.len();
+    Ok((initial_pid, first, count))
+}
+
 #[tokio::test]
 async fn receipt_trace_local_sync_reopens_only_the_run_received_before_caller_exit() -> TestResult {
     for boundary in ["before", "partial-reply", "after-reply"] {
         let root = tempfile::Builder::new().prefix("v31-run-").tempdir()?;
-        let mut replies = vec![
-            core_version(),
-            sync_generation(),
-            sync_generation(),
-            Reply::json(serde_json::json!({
-                "id":"preview-a","jobId":"job-a","operationId":"analysis-a","count":2,
-                "expiresAt":"2090-01-01T00:00:00Z","scanIssueCount":0
-            })),
-        ];
-        if boundary != "before" {
-            replies.push(sync_generation());
-        }
-        if boundary == "after-reply" {
-            replies.push(sync_run(false));
-        }
-        replies.push(Reply {
-            delay: Duration::from_millis(500),
-            status: 0,
-            ..Reply::json(serde_json::json!({}))
-        });
-        let (reached, barrier) = tokio::sync::oneshot::channel();
-        let limit = replies.len();
-        let first = ScriptedServer::with_signal(replies, Some((limit, reached))).await?;
-        let mut initiating = Actor::start(root.path(), "A", "local-sync", boundary, &first.base)?;
-        let initial_pid = initiating.0.id();
-        tokio::time::timeout(Duration::from_secs(6), barrier).await??;
-        if boundary == "after-reply" {
-            initiating
-                .wait_for_file(&root.path().join("run.json"))
-                .await?;
-        }
-        initiating.0.kill()?;
-        assert!(!initiating.0.wait()?.success());
-
-        let first = first.finish().await?;
-        let writes = first
-            .iter()
-            .filter(|request| !request.starts_with("GET "))
-            .collect::<Vec<_>>();
-        assert_eq!(writes.len(), usize::from(boundary != "before"));
-        assert!(writes
-            .iter()
-            .all(|request| request.starts_with("POST /prefix/rest/localsync/jobs/job-a/run ")));
-        assert_eq!(
-            root.path().join("run.json").is_file(),
-            boundary == "after-reply"
-        );
-        assert!(!root.path().join("finished.json").exists());
-
+        let (initial_pid, first, writes) = save_sync_receipt(root.path(), boundary).await?;
         let replies = if boundary == "after-reply" {
             sync_recovery_replies()
         } else {
@@ -442,7 +430,7 @@ async fn receipt_trace_local_sync_reopens_only_the_run_received_before_caller_ex
         println!("{}", fs::read_to_string(&reopening.1)?);
         println!(
             "section31 control processes: family=local-sync boundary={boundary} A={initial_pid} B={reopening_pid} A_writes={} B_reads={} B_writes=0 scope={scope}",
-            writes.len(), reads.len(),
+            writes, reads.len(),
         );
         for (role, requests) in [("A", &first), ("B", &reads)] {
             for (index, request) in requests.iter().enumerate() {
@@ -456,19 +444,55 @@ async fn receipt_trace_local_sync_reopens_only_the_run_received_before_caller_ex
                 );
             }
         }
-        if boundary == "after-reply" {
-            run_packaged_example(
-                root.path(),
-                "local-sync",
-                "run.json",
-                sync_recovery_replies(),
-                "Verified 1 successful selected actions from the original run",
-            )
-            .await?;
-        }
         root.close()?;
     }
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires reopen_receipt built from the frozen package"]
+async fn package_consumer_reopens_saved_receipts_read_only() -> TestResult {
+    let executable = PathBuf::from(
+        std::env::var_os("VERYSYNC_TEST_REOPEN_RECEIPT_EXAMPLE")
+            .ok_or("missing VERYSYNC_TEST_REOPEN_RECEIPT_EXAMPLE")?,
+    );
+    assert!(executable.is_absolute() && executable.is_file());
+    for family in ["listener", "device"] {
+        let root = tempfile::tempdir()?;
+        save_control_receipt(root.path(), family, "after-reply").await?;
+        let (state, expected) = if family == "device" {
+            (registration(true), "absent from the current registration")
+        } else {
+            (listener(SELECTED_ADDRESS), "selected listener fields match")
+        };
+        run_packaged_example(
+            &executable,
+            root.path(),
+            family,
+            "possible.json",
+            vec![
+                core_version(),
+                identity(),
+                identity(),
+                state,
+                core_version(),
+                identity(),
+            ],
+            expected,
+        )
+        .await?;
+    }
+    let root = tempfile::tempdir()?;
+    save_sync_receipt(root.path(), "after-reply").await?;
+    run_packaged_example(
+        &executable,
+        root.path(),
+        "local-sync",
+        "run.json",
+        sync_recovery_replies(),
+        "Verified 1 successful selected actions from the original run",
+    )
+    .await
 }
 
 async fn local_sync_actor(

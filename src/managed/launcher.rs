@@ -75,7 +75,7 @@ mod tests {
     fn command(root: &Path, mode: &str) -> TestResult<Command> {
         let mut command = Command::new(std::env::current_exe()?);
         command
-            .args(["--exact", FIXTURE, "--test-threads=1"])
+            .args(["--ignored", "--exact", FIXTURE, "--test-threads=1"])
             .env(MODE, mode)
             .env(ROOT, root)
             .stdin(std::process::Stdio::null())
@@ -99,10 +99,9 @@ mod tests {
         Ok(())
     }
     #[test]
+    #[ignore = "requires the owned launcher test directory and process role"]
     fn fixture_process() -> TestResult {
-        let Some(mode) = std::env::var_os(MODE) else {
-            return Ok(());
-        };
+        let mode = std::env::var_os(MODE).ok_or("missing launcher fixture mode")?;
         let root = PathBuf::from(std::env::var_os(ROOT).ok_or("owned fixture root required")?);
         if mode == "root" {
             let child = command(&root, "descendant")?.spawn()?;

@@ -33,7 +33,7 @@ jobs:
         shell: bash
         run: |
           set -eo pipefail
-          helpers=()
+          helpers=(--allow-ignored managed::launcher::tests::fixture_process)
           if [[ "$RUNNER_OS" == Windows ]]; then
             helpers+=(--allow-ignored managed::native::windows::tests::windows_rejects_the_foreign_owner_before_mutating_directory_or_file)
             helpers+=(--allow-ignored managed::cache::windows_system_creates_and_reopens_the_real_cache_lease)
@@ -42,11 +42,13 @@ jobs:
           python -B -S .github/scripts/run-fast-checks.py cargo -- cargo +1.99.1 test --test download --test cache --features download --locked --offline -- --test-threads=1
           ignored=(--allow-ignored control_process_contracts::control_receipt_child
                    --allow-ignored download_receipt_controls::download_receipt_witness_ordinary_baseline
-                   --allow-ignored private_receipt_observer_child)
+                   --allow-ignored private_receipt_observer_child
+                   --allow-ignored download_staging_contracts::staging_process_fixture
+                   --allow-ignored control_process_contracts::package_consumer_reopens_saved_receipts_read_only)
           if [[ "$RUNNER_OS" == Windows ]]; then
             ignored+=(--allow-ignored download_receipt_controls::download_receipt_windows_same_call_recovery_after_rollback)
           fi
           python -B -S .github/scripts/run-fast-checks.py cargo "${ignored[@]}" -- cargo +1.99.1 test --test client_contract --test transport_contract --test managed_contract --test local_api_contract --locked --offline -- --test-threads=1
           unset VERYSYNC_RECEIPT_TEST_STORE VERYSYNC_RECEIPT_TEST_ID
           python -B -S .github/scripts/run-fast-checks.py cargo --expect-passed 2 --expect-test tests::event_buffer_coalesces_progress_and_counts_overflow --expect-test tests::a_new_operation_cannot_overwrite_an_existing_receipt -- cargo +1.99.1 test --example gui_listener_recovery --locked --offline -- --test-threads=1
-          python -B -S .github/scripts/run-fast-checks.py cargo --expect-passed 2 --expect-test tests::only_expired_terminal_unreferenced_receipt_is_selected --expect-test tests::reopen_fixture_process -- cargo +1.99.1 test --example receipt_retention --locked --offline -- --test-threads=1
+          python -B -S .github/scripts/run-fast-checks.py cargo --expect-passed 1 --expect-test tests::only_expired_terminal_unreferenced_receipt_is_selected --allow-ignored tests::reopen_fixture_process -- cargo +1.99.1 test --example receipt_retention --locked --offline -- --test-threads=1

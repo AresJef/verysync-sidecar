@@ -702,3 +702,104 @@ async fn distinct_clients_for_the_same_authenticated_device_share_four_extra_rea
 
 #[path = "common/http_wire.rs"]
 pub mod http_wire;
+
+#[tokio::test]
+#[ignore = "requires reopen_receipt built from the frozen package"]
+async fn package_consumer_reopen_receipt_observes_current_program_read_only(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        io::Write,
+        path::PathBuf,
+        process::{Command, Stdio},
+    };
+    use verysync_sidecar::managed::UpgradeReceipt;
+
+    let executable = PathBuf::from(
+        std::env::var_os("VERYSYNC_TEST_REOPEN_RECEIPT_EXAMPLE")
+            .ok_or("missing VERYSYNC_TEST_REOPEN_RECEIPT_EXAMPLE")?,
+    );
+    assert!(executable.is_absolute() && executable.is_file());
+    let root = tempfile::tempdir()?;
+    let state = root.path().join("state");
+    let mut directory = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(&state)?;
+    for (name, bytes) in [
+        (
+            ".verysync-sidecar-state",
+            b"verysync-sidecar private state v1\n".as_slice(),
+        ),
+        (".verysync-sidecar-lease", b""),
+        (".verysync-sidecar-identity", DEVICE.as_bytes()),
+    ] {
+        let mut file = tempfile::NamedTempFile::new_in(&state)?;
+        file.write_all(bytes)?;
+        file.persist(state.join(name))?;
+    }
+    let program = root.path().join("synthetic-program");
+    let image = b"#!/bin/sh\n: > \"$START_MARKER\"\n";
+    fs::write(&program, image)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+    }
+    let marker = root.path().join("started");
+    let receipt = UpgradeReceipt::decode(&serde_json::to_vec(&serde_json::json!({
+        "schema_version":1, "operation_id":vec![1u8; 16], "device_id":DEVICE,
+        "action":"management_archive", "started_at_unix_millis":1000,
+        "timeout_millis":10000, "elapsed_millis":0, "dispatch":{"stage":"preparing"},
+        "outcome":"not_submitted", "previous_program_sha256":vec![1u8;32],
+        "target_program_sha256":Sha256::digest(image).to_vec()
+    }))?)?
+    .encode()?;
+    let saved = root.path().join("before.json");
+    fs::write(&saved, &receipt)?;
+    let trap = http_wire::net::bind_loopback_excluding_default()?;
+    trap.set_nonblocking(true)?;
+    let log = root.path().join("observation.log");
+    let output = fs::File::create_new(&log)?;
+    let mut child = Command::new(executable)
+        .args(["current-program", "before-upload"])
+        .arg(&saved)
+        .arg(&program)
+        .arg(&state)
+        .arg(format!("http://{}/", trap.local_addr()?))
+        .env("START_MARKER", &marker)
+        .env("VERYSYNC_EXAMPLE_API_KEY", "synthetic-upgrade-key")
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output)
+        .spawn()?;
+    let status = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok::<_, std::io::Error>(status);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if status.is_err() {
+        child.kill()?;
+        child.wait()?;
+    }
+    assert!(matches!(trap.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+    assert!(status??.success());
+    assert!(!marker.try_exists()?);
+    assert!(fs::read(saved)? == receipt);
+    assert!(fs::read(program)? == image);
+    let output = fs::read_to_string(log)?;
+    assert!(!output.contains("synthetic-upgrade-key") && !output.contains(DEVICE));
+    assert!(output.contains("original request and reply unconfirmed"));
+    assert!(output.contains("matches the recorded target program"));
+    assert!(output.contains("did not start a program or check readiness"));
+    println!("Packaged observation mode=current-program requests=0 starts=0 redacted=true");
+    Ok(())
+}

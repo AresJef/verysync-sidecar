@@ -47,7 +47,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(len(targets), 41)
         self.assertEqual(sum(t["packaged"] for t in targets.values()), 12)
         self.assertFalse(targets["admission_fixture"]["packaged"])
-        self.assertEqual(len(self.policy["ignored"]), 16)
+        self.assertEqual(len(self.policy["ignored"]), 23)
         self.assertEqual(guard.MANUAL, APPROVED_MANUAL)
 
     def test_catalog_is_a_fixed_artifact(self):
@@ -81,8 +81,8 @@ class Inventory(unittest.TestCase):
         ):
             for replacement in ("", "--exact-test wrong", "--filter " + selector):
                 self.reject_workflow(workflow, "--exact-test " + selector, replacement)
-        self.reject_workflow("package-compatibility.yml", '--exact --nocapture 2>&1 | tee "$log"',
-                             '--exact --nocapture 2>&1 | tee "$other"')
+        self.reject_workflow("package-compatibility.yml", '"${selection[@]}" --nocapture 2>&1 | tee "$log"',
+                             '"${selection[@]}" --nocapture 2>&1 | tee "$other"')
         self.reject_workflow("packet-qos-validation.yml", "vs-owned-ipv6-packet-class/host-control-engine.log",
                              "vs-owned-packet-class/host-control-engine.log")
 
@@ -172,6 +172,73 @@ class Inventory(unittest.TestCase):
         row = next(e for e in self.policy["ignored"] if e["match"] == "prefix")
         row["filter"] = "deep_repair_"
         with self.assertRaisesRegex(ValueError, "missing driver"):
+            self.check()
+
+    def test_owned_launch_paths_require_both_process_levels(self):
+        cache = "tests/cache_engine.rs"
+        launcher = "src/managed/launcher.rs"
+        for path, old, new in (
+            (cache, "verify_cache_after_owner_exit(&root", "unused(&root"),
+            (cache, '"persistent_cache_test_child"', '"wrong_child"'),
+            (cache, '"--ignored"', '"--list"'),
+            (cache, "std::env::current_exe()", "another_binary()"),
+            (cache, ".spawn()?", ".output()?"),
+            (launcher, "LauncherProcess::spawn(command(", "unused(command("),
+            (launcher, '"managed::launcher::tests::fixture_process"', '"wrong"'),
+            (launcher, '"--ignored"', '"--list"'),
+            (launcher, 'command(&root, "descendant")?.spawn()', 'other(&root, "descendant")?.spawn()'),
+            (launcher, 'command(root.path(), "root")', 'other(root.path(), "root")'),
+        ):
+            with self.subTest(path=path, old=old):
+                text = (guard.ROOT / path).read_text("utf-8")
+                self.assertIn(old, text)
+                self.files[path] = guard.parse(path, text.replace(old, new))
+                with self.assertRaisesRegex(ValueError, "parent launch"):
+                    self.check()
+                self.files[path] = self.original[0][path]
+
+    def test_parent_and_child_need_a_shared_configuration(self):
+        for path, child, parent in (
+            ("tests/cache_engine.rs", "async fn persistent_cache_test_child",
+             "async fn shared_preparation_offline_hit_and_corrupt_index_repair"),
+            ("src/managed/launcher.rs", "fn fixture_process", "#[test]"),
+        ):
+            row = next(e for e in self.policy["ignored"] if e["source"] == path)
+            text = (guard.ROOT / path).read_text("utf-8")
+            if path.endswith("launcher.rs"):
+                start = text.index("fn descendant(")
+                text = text[:start] + text[start:].replace(parent, "#[cfg(unix)] " + parent)
+            else:
+                text = text.replace(parent, "#[cfg(unix)] " + parent)
+            self.files[path] = guard.parse(path, text.replace(child, "#[cfg(windows)] " + child))
+            row["cfg"].append("windows")
+            with self.assertRaisesRegex(ValueError, "parent launch"):
+                self.check()
+            row["cfg"].pop()
+            self.files[path] = self.original[0][path]
+
+    def test_package_profiles_and_independent_suite(self):
+        workflow = "package-compatibility.yml"
+        for profile in ("minimal", "default", "all"):
+            loop = "for profile in minimal default all; do"
+            self.reject_workflow(workflow, loop, loop.replace(" " + profile, ""))
+        for row in self.policy["ignored"]:
+            if row["caller_kind"] == "package_consumer":
+                self.reject_workflow(workflow, row["name"], "missing")
+        self.reject_workflow(workflow, "selection=(--ignored --exact)", "selection=(--exact)")
+        self.reject_workflow(workflow, "--allow-ignored " + guard.UPGRADE, "")
+        self.reject_workflow(workflow, '--test upgrade_receipt_contract | tee', '--test upgrade_receipt_contract --no-run | tee')
+
+    def test_helper_lists_match_the_selected_targets(self):
+        for workflow in ("quality.yml", "cross-os-contracts.yml", "platform-matrix.yml"):
+            for name in (guard.LAUNCHER, guard.REOPEN, "download_staging_contracts::staging_process_fixture"):
+                self.reject_workflow(workflow, "--allow-ignored " + name, "")
+        for workflow in ("quality.yml", "cross-os-contracts.yml"):
+            self.reject_workflow(workflow, "--allow-ignored tests::reopen_fixture_process", "")
+        case = next(case for shard in self.shards["shards"] for case in shard["cases"]
+                    if case["target"] == "cache_engine")
+        del case["allowed_ignored_helpers"]
+        with self.assertRaisesRegex(ValueError, "cache helper"):
             self.check()
 
     def test_managed_repair_driver_cfg(self):

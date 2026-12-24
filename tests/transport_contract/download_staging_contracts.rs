@@ -156,10 +156,9 @@ async fn staging_distinguishes_live_handed_off_abandoned_and_repeated_cleanup() 
 const CHILD_ROOT: &str = "VERYSYNC_STAGE_PROCESS_TEST_ROOT";
 
 #[tokio::test]
+#[ignore = "the staging test terminates this writer after observing its prefix"]
 async fn staging_process_fixture() -> TestResult {
-    let Some(root) = std::env::var_os(CHILD_ROOT) else {
-        return Ok(());
-    };
+    let root = std::env::var_os(CHILD_ROOT).ok_or("missing staging fixture root")?;
     let root = std::path::PathBuf::from(root);
     let (fixture, entered, release) = start_download().await?;
     let client = Client::connect(fixture.options()?).await?;
@@ -212,11 +211,14 @@ fn staging_reopens_after_the_actual_writer_process_exits() -> TestResult {
     let mut child = OwnedChild(
         Command::new(std::env::current_exe()?)
             .args([
+                "--ignored",
                 "--exact",
                 "download_staging_contracts::staging_process_fixture",
                 "--nocapture",
             ])
             .env(CHILD_ROOT, root.path())
+            .stdout(tempfile::tempfile()?)
+            .stderr(tempfile::tempfile()?)
             .spawn()?,
     );
     let ready = root.path().join("writer-ready");

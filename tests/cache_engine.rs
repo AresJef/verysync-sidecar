@@ -636,11 +636,10 @@ const PERSISTENT_EXE: &str = "VERYSYNC_CACHE_PERSISTENT_TEST_EXE";
 const PERSISTENT_DIGEST: &str = "VERYSYNC_CACHE_PERSISTENT_TEST_SHA256";
 
 #[tokio::test]
+#[ignore = "requires the private engine and cache supplied by the owner exit test"]
 async fn persistent_cache_test_child() -> TestResult {
     use verysync_sidecar::{managed::ManagedLifetime, LocalProgram};
-    let Some(root) = std::env::var_os(PERSISTENT_ROOT) else {
-        return Ok(());
-    };
+    let root = std::env::var_os(PERSISTENT_ROOT).ok_or("missing persistent cache root")?;
     let root = PathBuf::from(root);
     let program =
         PathBuf::from(std::env::var_os(PERSISTENT_EXE).ok_or("private engine image missing")?);
@@ -699,7 +698,12 @@ async fn verify_cache_after_owner_exit(
     let log = std::fs::File::create_new(&transcript)?;
     let mut child = Owner(
         std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "persistent_cache_test_child", "--nocapture"])
+            .args([
+                "--ignored",
+                "--exact",
+                "persistent_cache_test_child",
+                "--nocapture",
+            ])
             .stdout(log.try_clone()?)
             .stderr(log)
             .env(PERSISTENT_ROOT, root)

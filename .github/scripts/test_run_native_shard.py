@@ -326,7 +326,7 @@ class NativeShards(unittest.TestCase):
                         script = "\n".join(lines).replace("\\\n", " ")
                         names = [shlex.split(line)[2] for line in script.splitlines()
                                  if line.strip().startswith("run_consumer_test ")]
-                        self.assertEqual(len(names), 2)
+                        self.assertEqual(len(names), 4)
                     for name in names:
                         args = [name if arg == "$test_name" else arg for arg in command[3:]]
                         args[args.index("--verify-libtest-log") + 1] = str(log)
@@ -528,7 +528,8 @@ class NativeShards(unittest.TestCase):
     def test_terminated_staging_child_has_no_summary(self):
         text = ("running 1 test\ntest download_staging_contracts::"
                 "staging_reopens_after_the_actual_writer_process_exits ... \nrunning 1 test\nok\n")
-        NATIVE.cargo_result(text + summary(1), {})
+        with self.assertRaises(ValueError):
+            NATIVE.cargo_result(text + summary(1), {})
         with self.assertRaises(ValueError):
             NATIVE.cargo_result(text, {})
 

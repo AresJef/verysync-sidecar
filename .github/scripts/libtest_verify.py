@@ -8,7 +8,6 @@ TEST = re.compile(r"^test (.+?) \.\.\. (.*)$")
 SUMMARY = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; "
                      r"(\d+) ignored; (\d+) measured; (\d+) filtered out;.*")
 MANIFEST = Path(__file__).resolve().parents[1] / "native-shards.json"
-STAGING = "download_staging_contracts::staging_reopens_after_the_actual_writer_process_exits"
 REPAIR = "instance_regressions::deep_repair_"
 
 
@@ -71,7 +70,6 @@ class Run:
         self.pending = None
         self.results = {}
         self.children = []
-        self.staging_header = False
 
     def record(self, line):
         self.lines.append(line)
@@ -94,8 +92,6 @@ class Run:
         require(not self.pending and len(self.results) == self.count == passed + ignored
                 and len(self.successes) == passed and len(self.ignored) == ignored,
                 "test lines disagree with summary")
-        if self.staging_header:
-            require(STAGING in self.successes, "orphan staging header")
         self.filtered = filtered
 
     def verify(self, case):
@@ -148,12 +144,6 @@ def runs(text):
         if start:
             if stack:
                 parent = stack[-1]
-                # The staging contract kills the writer after its header.
-                if (len(stack) == 1 and line == "running 1 test" and not parent.staging_header
-                        and parent.pending in (None, STAGING) and STAGING not in parent.results):
-                    # Parallel libtest prints the parent name only on completion.
-                    parent.staging_header = True
-                    continue
                 require(len(stack) == 1 and parent.pending and start[1] == "1", "unexpected nested run")
             stack.append(Run(int(start[1])))
         elif summary:

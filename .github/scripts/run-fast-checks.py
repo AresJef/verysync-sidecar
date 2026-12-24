@@ -64,7 +64,13 @@ def guards():
 def local(toolchains):
     guards()
     env = dict(os.environ, RUSTDOCFLAGS="-D warnings", CARGO_NET_OFFLINE="true")
-    for key in ("VERYSYNC_RECEIPT_TEST_STORE", "VERYSYNC_RECEIPT_TEST_ID"):
+    for key in (
+        "VERYSYNC_RECEIPT_TEST_STORE", "VERYSYNC_RECEIPT_TEST_ID",
+        "VERYSYNC_LAUNCHER_FIXTURE_MODE", "VERYSYNC_LAUNCHER_FIXTURE_ROOT",
+        "VERYSYNC_CACHE_PERSISTENT_TEST_ROOT", "VERYSYNC_CACHE_PERSISTENT_TEST_EXE",
+        "VERYSYNC_CACHE_PERSISTENT_TEST_SHA256", "VERYSYNC_STAGE_PROCESS_TEST_ROOT",
+        "VERYSYNC_TEST_PREVIEW_EXAMPLE", "VERYSYNC_TEST_REOPEN_RECEIPT_EXAMPLE",
+    ):
         env.pop(key, None)
     lines = (ROOT / ".github/workflows/quality.yml").read_text(encoding="utf-8").splitlines()
     prefix = "python3 -B -S .github/scripts/run-fast-checks.py cargo "

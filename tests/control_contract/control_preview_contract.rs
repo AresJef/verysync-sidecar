@@ -615,11 +615,10 @@ async fn a_canceled_clone_waits_outside_the_shared_write_lock() -> TestResult {
 }
 
 #[tokio::test]
+#[ignore = "requires the preview example built from the frozen package"]
 async fn package_consumer_requires_approval_before_one_scoped_write() -> TestResult {
-    let Some(executable) = std::env::var_os("VERYSYNC_TEST_PREVIEW_EXAMPLE") else {
-        println!("Package consumer not requested. Set VERYSYNC_TEST_PREVIEW_EXAMPLE to its absolute path.");
-        return Ok(());
-    };
+    let executable = std::env::var_os("VERYSYNC_TEST_PREVIEW_EXAMPLE")
+        .ok_or("missing VERYSYNC_TEST_PREVIEW_EXAMPLE")?;
     let executable = std::path::PathBuf::from(executable);
     assert!(executable.is_absolute() && executable.is_file());
     for (approval, expected_writes) in [(false, 0), (true, 1)] {

@@ -36,3 +36,18 @@ class FastChecks(unittest.TestCase):
                 fast.main()
             result.returncode = 7
             self.assertEqual(fast.main(), 7)
+
+    def test_local_runs_clear_fixture_and_package_inputs(self):
+        keys = {
+            "VERYSYNC_RECEIPT_TEST_STORE", "VERYSYNC_RECEIPT_TEST_ID",
+            "VERYSYNC_LAUNCHER_FIXTURE_MODE", "VERYSYNC_LAUNCHER_FIXTURE_ROOT",
+            "VERYSYNC_CACHE_PERSISTENT_TEST_ROOT", "VERYSYNC_CACHE_PERSISTENT_TEST_EXE",
+            "VERYSYNC_CACHE_PERSISTENT_TEST_SHA256", "VERYSYNC_STAGE_PROCESS_TEST_ROOT",
+            "VERYSYNC_TEST_PREVIEW_EXAMPLE", "VERYSYNC_TEST_REOPEN_RECEIPT_EXAMPLE",
+        }
+        with patch.dict(fast.os.environ, dict.fromkeys(keys, "unexpected")), patch.object(fast, "guards"), \
+                patch.object(fast.subprocess, "run") as run:
+            fast.local(["1.99.1"])
+            self.assertTrue(run.called)
+            for call in run.call_args_list:
+                self.assertFalse(keys.intersection(call.kwargs["env"]))

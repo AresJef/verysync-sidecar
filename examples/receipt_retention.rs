@@ -310,7 +310,12 @@ mod tests {
         ]);
         assert!(reopened.is_ok());
         let child = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "tests::reopen_fixture_process", "--nocapture"])
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::reopen_fixture_process",
+                "--nocapture",
+            ])
             .env("VERYSYNC_RECEIPT_TEST_STORE", &root)
             .env("VERYSYNC_RECEIPT_TEST_ID", original_id)
             .output()?;
@@ -324,10 +329,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the receipt store and ID supplied by the retention test"]
     fn reopen_fixture_process() -> ExampleResult<()> {
-        let Some(root) = std::env::var_os("VERYSYNC_RECEIPT_TEST_STORE") else {
-            return Ok(());
-        };
+        let root = std::env::var_os("VERYSYNC_RECEIPT_TEST_STORE")
+            .ok_or("missing fixture receipt store")?;
         let id =
             std::env::var_os("VERYSYNC_RECEIPT_TEST_ID").ok_or("missing fixture receipt ID")?;
         run(vec!["reopen".into(), root, id])

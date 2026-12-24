@@ -52,11 +52,10 @@ class LibtestEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_runs(text, case, 2)
 
-    def test_parallel_staging_header_requires_its_own_completed_parent(self):
+    def test_parallel_staging_header_is_rejected(self):
         name = "download_staging_contracts::staging_reopens_after_the_actual_writer_process_exits"
         text = log([name]).replace("test download", "running 1 test\ntest download")
-        cargo_result(text, {})
-        for invalid in (text.replace(name, "other"), text.replace("running 1 test\n", "running 1 test\n" * 2)):
+        for invalid in (text, text.replace(name, "other"), text.replace("running 1 test\n", "running 1 test\n" * 2)):
             with self.assertRaises(ValueError):
                 cargo_result(invalid, {})
 

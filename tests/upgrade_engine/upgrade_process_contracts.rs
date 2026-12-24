@@ -340,34 +340,6 @@ async fn native_upgrade_reopen_after_three_real_initiator_exits() -> TestResult 
             println!("section31 upgrade {phase} A request {} {route}", i+1);
         }
         println!("{}", std::fs::read_to_string(&b.log)?);
-        if phase == "after-reply" {
-            if let Some(example) = std::env::var_os("VERYSYNC_TEST_REOPEN_RECEIPT_EXAMPLE") {
-                let log = root.path().join("receipt-example.log");
-                let output = std::fs::File::create(&log)?;
-                let child = Command::new(example)
-                    .args(["current-program", "before-upload"])
-                    .arg(root.path().join("before.json"))
-                    .arg(&program)
-                    .arg(settings.state_directory())
-                    .arg(format!("http://{}/", trap.local_addr()?))
-                    .stdin(Stdio::null())
-                    .stderr(output.try_clone()?)
-                    .stdout(output)
-                    .spawn()?;
-                let mut example = UpgradeActor { child, log };
-                tokio::select! {
-                    biased;
-                    _ = trap.accept() => return Err("the packaged recovery example attempted a management request".into()),
-                    result = example.stopped() => result?,
-                }
-                let output = std::fs::read_to_string(&example.log)?;
-                assert!(output.contains("leaves the original request and reply unconfirmed"));
-                assert!(output.contains("matches the recorded target program"));
-                assert!(output.contains("did not start a program or check readiness"));
-                assert_eq!(std::fs::read(root.path().join("before.json"))?, before);
-                println!("workflow packaged example: {output}");
-            }
-        }
         Ok(())
         }.await;
         let peer_result = peer.finish().await;

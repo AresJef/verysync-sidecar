@@ -215,7 +215,8 @@
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "cache_engine"
+          "target": "cache_engine",
+          "allowed_ignored_helpers": ["persistent_cache_test_child"]
         },
         {
           "kind": "isolated_cargo_test",

@@ -166,13 +166,15 @@ jobs:
       - name: Compile all public targets and execute synthetic contracts in 32-bit Rust
         run: |
           cargo +"$TEST_TOOLCHAIN" check --all-targets --all-features --locked
-          helpers=()
+          helpers=(--allow-ignored managed::launcher::tests::fixture_process)
           if [[ "$RUNNER_OS" == Windows ]]; then
             helpers+=(--allow-ignored managed::native::windows::tests::windows_rejects_the_foreign_owner_before_mutating_directory_or_file)
           fi
           ignored=(--allow-ignored control_process_contracts::control_receipt_child
                    --allow-ignored download_receipt_controls::download_receipt_witness_ordinary_baseline
-                   --allow-ignored private_receipt_observer_child)
+                   --allow-ignored private_receipt_observer_child
+                   --allow-ignored download_staging_contracts::staging_process_fixture
+                   --allow-ignored control_process_contracts::package_consumer_reopens_saved_receipts_read_only)
           if [[ "$RUNNER_OS" == Windows ]]; then
             ignored+=(--allow-ignored download_receipt_controls::download_receipt_windows_same_call_recovery_after_rollback)
           fi

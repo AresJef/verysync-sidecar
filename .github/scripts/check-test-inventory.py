@@ -397,18 +397,24 @@ def validate_selectors(args, key, valid, copies, bound, step, selected):
     cargo = start is not None and not isolated
     if start is not None:
         if key == ("package-compatibility.yml", "package") and "$@" in args:
-            executable(args, key)
-            require(args == ["cargo", "+1.89.0", "test", "--locked", "--offline", "$@", "--test",
-                             "$target", "$test_name", "--", "--exact", "--nocapture"]
-                    and 'local target="$1" test_name="$2" log="$proof/$1.log"' in step.lines
-                    and "run_consumer_test() {" in step.lines and "shift 2" in step.lines,
+            require("run_consumer_test() {" in step.lines and args[:3] == ["cargo", "+1.89.0", "test"],
                     "invalid consumer dispatch")
             start = step.lines.index("run_consumer_test() {")
             body = step.lines[start + 1:step.lines.index("}", start)]
-            verify = ('python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$log" '
-                      '--exact-test "$test_name" --expect-test "$test_name" --expect-passed 1')
-            require(any(line.endswith('-- --exact --nocapture 2>&1 | tee "$log"') for line in body)
-                    and body[-1:] == [verify], "missing exact consumer verification")
+            expected = [
+                'local target="$1" test_name="$2" log="$proof/$1.log"',
+                "shift 2",
+                "local selection=(--ignored --exact)",
+                'if [[ "$target" == control_reliability_engine ]]; then',
+                "selection=(--exact)",
+                "fi",
+                'cargo +1.89.0 test --locked --offline "$@" --test "$target" "$test_name" '
+                '-- "${selection[@]}" --nocapture 2>&1 | tee "$log"',
+                'python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$log" '
+                '--exact-test "$test_name" --expect-test "$test_name" --expect-passed 1',
+            ]
+            require([shlex.split(line) for line in body] == [shlex.split(line) for line in expected],
+                    "missing exact consumer verification")
             return True
         check_variables(args, key, start, isolated)
         require(not any("[@" in a or "[*" in a or a in ("$*", "$@") for a in args),
@@ -449,9 +455,17 @@ def validate_selectors(args, key, valid, copies, bound, step, selected):
 
 FAST = "-B -S .github/scripts/run-fast-checks.py cargo"
 PYTHON_TESTS = ".github/scripts/run-python-tests.py"
+REOPEN = "control_process_contracts::package_consumer_reopens_saved_receipts_read_only"
 HELPERS = ["control_process_contracts::control_receipt_child",
            "download_receipt_controls::download_receipt_witness_ordinary_baseline",
-           "private_receipt_observer_child"]
+           "private_receipt_observer_child",
+           "download_staging_contracts::staging_process_fixture",
+           REOPEN]
+LAUNCHER = "managed::launcher::tests::fixture_process"
+PREVIEW = "control_preview_contract::package_consumer_requires_approval_before_one_scoped_write"
+UPGRADE = "package_consumer_reopen_receipt_observes_current_program_read_only"
+PACKAGE_TESTS = {("control_contract", PREVIEW), ("transport_contract", REOPEN),
+                 ("upgrade_receipt_contract", UPGRADE)}
 
 
 def fast_command(line, key):
@@ -466,7 +480,7 @@ def fast_command(line, key):
             f"{key}: invalid fast test command")
     options = ""
     if "--example" in args:
-        # The exact two test names and counts are checked against the Rust graph below.
+        # Check names and counts against the Rust graph below.
         require(prefix.startswith(f"{python} {FAST} --expect-passed "), f"{key}: missing example verifier")
         return "cargo " + command
     if "--doc" in args:
@@ -479,8 +493,8 @@ def fast_command(line, key):
             options = ' "${ignored[@]}"'
     else:
         require("--lib" in args, f"{key}: missing --lib")
-        if "transport_contract" in args:
-            options = "".join(" --allow-ignored " + name for name in HELPERS)
+        helpers = [*HELPERS, LAUNCHER, PREVIEW, UPGRADE] if "transport_contract" in args else [LAUNCHER]
+        options = "".join(" --allow-ignored " + name for name in helpers)
     require(prefix == f"{python} {FAST}{options}", f"{key}: missing fast verifier or wrong ignored helpers")
     return "cargo " + command
 
@@ -559,7 +573,8 @@ def selectors(workflows, manifest, policy, crates):
     expected = {(w, j): copies for w, spec in policy["copies"].items() for j, copies in spec.items()}
     require(bindings == expected, "missing diagnostic copies")
     same(set(selected["package-compatibility.yml", "package"]),
-         {"control_contract", "control_reliability_engine", "upgrade_receipt_contract"}, "package consumers")
+         {"control_reliability_engine", *(target for target, _ in PACKAGE_TESTS)}, "package consumers")
+    package_consumers(jobs, policy["ignored"])
     return jobs, selected
 
 
@@ -594,28 +609,77 @@ def mandatory(jobs, key, name, options):
     return matches[0].lines
 
 
-def cross_prelude(lines):
+def package_consumers(jobs, entries):
+    key = "package-compatibility.yml", "package"
+    registered = {(e["target"], e["name"]) for e in entries if e["caller_kind"] == "package_consumer"}
+    same(registered, PACKAGE_TESTS, "ignored package consumers")
+    lines = mandatory(jobs, key, "Build clean MSRV consumers and exercise packaged examples", [])
+    require(lines[:2] == ["set -euo pipefail", "for profile in minimal default all; do"]
+            and lines[-2:] == [")", "done"],
+            "invalid package profile loop")
+    calls = [shlex.split(line) for line in lines if line.startswith("run_consumer_test ")]
+    required = registered | {("control_reliability_engine",
+                              "package_consumer_distinguishes_acknowledgement_loss_and_later_changes")}
+    same({(args[1], args[2]) for args in calls}, required, "consumer calls")
+    start = lines.index("run_consumer_test() {")
+    end = lines.index("}", start) + 1
+    setup = lines[2:start]
+    require(len(calls) == len(required) and lines.count("run_consumer_test() {") == 1
+            and [shlex.split(line) for line in lines[end:end + len(calls)]] == calls
+            and setup.count("done") == 1 and setup[-1:] == ["done"]
+            and not any(line.startswith(("if ", "continue", "break")) for line in setup)
+            and any("--reopen-receipt" in line and '--profile "$profile"' in line for line in setup),
+            "invalid package consumers")
+    lines = mandatory(jobs, key, "Verify packaged upgrade receipt contracts", ["shell: bash"])
+    require(len(lines) == 3 and lines[0].startswith(
+        "python3 -B -S .github/scripts/prepare-upgrade-receipt-consumer.py --toolchain 1.89.0 --sdk-completion ")
+        and lines[1:] == [
+        'cargo +1.89.0 test --manifest-path "$RUNNER_TEMP/upgrade/consumer/Cargo.toml" '
+        '--locked --offline --test upgrade_receipt_contract | tee "$RUNNER_TEMP/upgrade.log"',
+        'python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/upgrade.log" '
+        '--allow-ignored ' + UPGRADE,
+    ], "missing independent upgrade verification")
+
+
+def cross_prelude(lines, *, x86=False):
     # These arrays apply only to the suites that contain the registered helpers.
     windows = 'if [[ "$RUNNER_OS" == Windows ]]; then'
     prefix = f"python {FAST}"
     cargo = " -- cargo +1.99.1 test "
     flags = " --locked --offline -- --test-threads=1"
     expected = [
-        "helpers=()", windows,
+        f"helpers=(--allow-ignored {LAUNCHER})", windows,
         "helpers+=(--allow-ignored managed::native::windows::tests::windows_rejects_the_foreign_owner_before_mutating_directory_or_file)",
-        "helpers+=(--allow-ignored managed::cache::windows_system_creates_and_reopens_the_real_cache_lease)",
-        "fi",
-        prefix + ' "${helpers[@]}"' + cargo + "--lib --features download" + flags,
-        prefix + cargo + "--test download --test cache --features download" + flags,
+    ]
+    if x86:
+        expected.append("fi")
+    else:
+        expected.extend([
+            "helpers+=(--allow-ignored managed::cache::windows_system_creates_and_reopens_the_real_cache_lease)",
+            "fi",
+            prefix + ' "${helpers[@]}"' + cargo + "--lib --features download" + flags,
+            prefix + cargo + "--test download --test cache --features download" + flags,
+        ])
+    expected.extend([
         "ignored=(--allow-ignored " + HELPERS[0],
-        "--allow-ignored " + HELPERS[1],
-        "--allow-ignored " + HELPERS[2] + ")",
+        *("--allow-ignored " + name for name in HELPERS[1:-1]),
+        "--allow-ignored " + HELPERS[-1] + ")",
         windows,
         "ignored+=(--allow-ignored download_receipt_controls::download_receipt_windows_same_call_recovery_after_rollback)",
         "fi",
-        prefix + ' "${ignored[@]}"' + cargo + "--test client_contract --test transport_contract "
-        "--test managed_contract --test local_api_contract" + flags,
-    ]
+    ])
+    if x86:
+        expected.extend([
+            "set -eo pipefail",
+            'cargo +"$TEST_TOOLCHAIN" test --lib --test client_contract --test transport_contract '
+            '--test managed_contract --test admin_contract --test sync_contract --test peer_contract'
+            + flags + ' | tee "$RUNNER_TEMP/platform.log"',
+            'python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/platform.log" '
+            '--expect-runs 7 "${helpers[@]}" "${ignored[@]}"',
+        ])
+    else:
+        expected.append(prefix + ' "${ignored[@]}"' + cargo + "--test client_contract --test transport_contract "
+                        "--test managed_contract --test local_api_contract" + flags)
     require(lines == expected, "invalid cross-OS test execution or verification")
 
 
@@ -632,8 +696,10 @@ def examples(jobs, files):
         for target, crate in targets.items():
             tests = crate.tests
             require(len(tests) == 2, f"{target}: expected two unit tests")
-            names = "".join(f" --expect-test {test}" for test in tests)
-            expected.append(f"{python} {FAST} --expect-passed 2{names} -- cargo +{version} test "
+            passed = sum(not attrs for _, _, attrs, _ in tests.values())
+            names = "".join((" --allow-ignored " if attrs else " --expect-test ") + test
+                            for test, (_, _, attrs, _) in tests.items())
+            expected.append(f"{python} {FAST} --expect-passed {passed}{names} -- cargo +{version} test "
                             f"--example {target} --locked --offline -- --test-threads=1")
         require(lines[-len(expected):] == expected, f"{job}: invalid example execution or verification")
         if cross:
@@ -654,6 +720,10 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
         lines = mandatory(jobs, ("repo-hygiene.yml", "hygiene"), f"Check test {kind}", [])
         require(lines == [f"python3 -B -S .github/scripts/check-test-{kind}.py"], f"invalid {kind} step")
     example_sites = test_sites(examples(jobs, files))
+    platform = mandatory(jobs, ("platform-matrix.yml", "x86-compatibility"),
+                         "Compile all public targets and execute synthetic contracts in 32-bit Rust", [])
+    end = next((i for i, line in enumerate(platform) if "--expect-runs 7" in line), 0)
+    cross_prelude(platform[1:end + 1], x86=True)
 
     def commands(workflow, job):
         return [line for step in jobs[workflow, job] for line in step.lines]
@@ -1039,13 +1109,17 @@ def coverage(crates, files, manifest, cases, jobs, selected, workflows, runners,
         features = host if target == "host_control_engine" else engine_features
         record(target, selector, workflow_platforms(workflows, key, runners), features, exact=exact)
 
+    example = "example:receipt_retention"
+    record(example, "", workflow_platforms(workflows, ("cross-os-contracts.yml", "cross-os-offline"), runners),
+           cargo_features(manifest, []))
+
     # Only the dedicated invocations run these ignored library tests.
     lib_drivers = {
         ".github/scripts/run-isolated-engine-tests.py": ("managed_repair", "engine-tests"),
         ".github/scripts/run-windows-managed-permissions.ps1": ("windows_managed_permissions", "download"),
     }
     for entry in entries:
-        if entry["target"] == "lib":
+        if entry["target"] == "lib" and entry["caller_kind"] == "driver":
             name = entry["name"]
             caller = entry["caller"]
             require(caller in lib_drivers, f"{name}: unsupported library driver")
@@ -1128,6 +1202,36 @@ def subprocess_caller(source, name, caller, crate, configs):
         if path == caller and not ignores and parent != name and configs[parent] & configs[name]:
             start = items.index("{", index)
             parents.append("".join(items[start:closing(items, start)]))
+    cache_child = name == "persistent_cache_test_child"
+    if name == LAUNCHER or cache_child:
+        helper = "command" if name == LAUNCHER else "verify_cache_after_owner_exit"
+        definitions = [i for i in range(len(items)) if items[i:i + 3] == ["fn", helper, "("]]
+        if len(definitions) != 1:
+            return False
+        index = definitions[0]
+        # A conditional or nested definition cannot establish this fixed launch path.
+        depth = items[:index].count("{") - items[:index].count("}")
+        if name == LAUNCHER:
+            if depth != 1 or items[index - 1] == "]":
+                return False
+        elif depth != 0 or items[index - 1] != "async" or items[index - 2] == "]":
+            return False
+        helper_start = items.index("{", index)
+        helper_end = closing(items, helper_start)
+        body = "".join(items[helper_start:helper_end])
+        if name == LAUNCHER:
+            child = items.index("{", crate.tests[name][3])
+            fixture = "".join(items[child:closing(items, child)])
+            return (caller == "src/managed/launcher.rs"
+                    and f"constFIXTURE:&str={quoted};" in "".join(items[:index])
+                    and "letmutcommand=Command::new(std::env::current_exe()?);" in body
+                    and 'command.args(["--ignored","--exact",FIXTURE,"--test-threads=1"])' in body
+                    and body.count(".args(") == 1 and ".arg(" not in body and body.endswith("Ok(command)")
+                    and any('LauncherProcess::spawn(command(root.path(),"root")?,' in p for p in parents)
+                    and 'command(&root,"descendant")?.spawn()?' in fixture)
+        direct = r"(?:^|[;{}])verify_cache_after_owner_exit\([^;]+\)\.await\?;"
+        if caller != "tests/cache_engine.rs" or not any(re.search(direct, parent) for parent in parents):
+            return False
     for i, item in enumerate(items):
         if item != "Command" or items[i + 1:i + 5] != [":", ":", "new", "("]:
             continue
@@ -1143,6 +1247,11 @@ def subprocess_caller(source, name, caller, crate, configs):
                 f"constCHILD:&str={quoted};" in "".join(items[:i])):
             continue
         chain = "".join(items[i:items.index(";", stop)])
+        if cache_child:
+            return (helper_start < i < helper_end
+                    and arguments == ['"--ignored"', '"--exact"', quoted, '"--nocapture"']
+                    and chain.startswith("Command::new(std::env::current_exe()?).args(")
+                    and ".arg(" not in chain and chain.count(".args(") == 1 and ".spawn()?" in chain)
         if "--list" in chain or not re.search(r"\.(?:spawn|output)\(\)", chain):
             continue
         if "current_exe()" not in chain and "lettest_binary=std::env::current_exe()?;" not in "".join(items[:i]):
@@ -1213,6 +1322,9 @@ def check_ignored(files, crates, entries, cases, covered):
                     entry["match"] == "exact" and (cfg, attr) == (MANUAL[short][0], f'ignore="{MANUAL[short][1]}"'),
                     f"{name}: unauthorized manual witness")
             manual.add(short)
+        elif entry["caller_kind"] == "package_consumer":
+            require(caller == ".github/workflows/package-compatibility.yml" and entry["match"] == "exact"
+                    and not cfg, f"{name}: invalid package consumer")
         elif entry["caller_kind"] == "subprocess":
             require(caller in crates[target].files and entry["match"] == "exact"
                     and subprocess_caller(files[caller], name, caller, crates[target], covered[target]),
@@ -1220,6 +1332,7 @@ def check_ignored(files, crates, entries, cases, covered):
         else:
             require(entry["caller_kind"] == "driver" and driver(entry, cases), f"{name}: missing driver")
     same(manual, set(MANUAL), "manual witnesses")
+    require(len(entries) == 23, "unexpected ignored test count")
 
 
 def inventory(data):
@@ -1263,9 +1376,14 @@ def check(files, policy, manifest, shards, workflows):
             cmd.startswith("subprocess.run([") and "'test', '--locked', '--features', 'engine-tests'" in cmd
             and f"'--test', '{target}', '{selector}', '--', '--test-threads=1']" in cmd
             for cmd in python_commands(script.read_text("utf-8"))), f"{system}: inactive lifetime driver")
+    for case, _ in cases:
+        if case["target"] == "cache_engine":
+            require(case.get("allowed_ignored_helpers") == ["persistent_cache_test_child"],
+                    "invalid cache helper list")
     jobs, selected = selectors(workflows, manifest, policy, crates)
     check_targets(crates, files, policy["targets"], manifest, cases, selected)
     crates["lib"] = graph(files, "src/lib.rs")
+    crates["example:receipt_retention"] = graph(files, "examples/receipt_retention.rs")
     covered = coverage(crates, files, manifest, cases, jobs, selected, workflows, runners, policy["ignored"])
     quality_groups(selected, policy["targets"])
     projections(crates, policy["targets"], manifest["package"]["include"], workflows["resource-collection.yml"])
