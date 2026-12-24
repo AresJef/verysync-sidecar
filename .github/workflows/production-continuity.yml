@@ -91,7 +91,7 @@ jobs:
           fi
           echo "VERYSYNC_RESOURCE_TEST_PYTHON=$VERYSYNC_RESOURCE_TEST_PYTHON" >> "$GITHUB_ENV"
           "$VERYSYNC_RESOURCE_TEST_PYTHON" -m pip install -r .github/scripts/resource-test-requirements.txt
-          "$VERYSYNC_RESOURCE_TEST_PYTHON" -B -m unittest discover -s .github/scripts/venv_tests -p 'test_sample_production_resources.py'
+          "$VERYSYNC_RESOURCE_TEST_PYTHON" -B .github/scripts/run-python-tests.py --start-dir .github/scripts/venv_tests --pattern 'test_sample_production_resources.py' --allow-platform-skips --interpreter "$VERYSYNC_RESOURCE_TEST_PYTHON"
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
           rustc +"$TEST_TOOLCHAIN" -vV | tee "$RUNNER_TEMP/production-evidence/rust-version.txt"
           cargo +"$TEST_TOOLCHAIN" fetch --locked
@@ -120,11 +120,12 @@ jobs:
             cargo +"$TEST_TOOLCHAIN" test --locked --offline --release --features engine-tests,download \
               --manifest-path "$RUNNER_TEMP/pr-build/unpacked/verysync-sidecar-${{ needs.package.outputs.version }}/Cargo.toml" \
               --target-dir "$RUNNER_TEMP/pr-build/target" --lib "$case" -- --test-threads=1 --nocapture \
-              2>&1 | tee "$log"
-            python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$log"
+              2> "$log.stderr" | tee "$log" || { cat "$log.stderr" >&2; exit 1; }
+            cat "$log.stderr" >&2
+            python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$log" --filter "$case"
           done
           grep -F 'staging retry native control: os_code=32 attempts=2 private_cleanup=true' \
-            "$RUNNER_TEMP/production-evidence/download_staging.log"
+            "$RUNNER_TEMP/production-evidence/download_staging.log.stderr"
           "$VERYSYNC_RESOURCE_TEST_PYTHON" .github/scripts/run-production-reliability.py --scope smoke --root "$RUNNER_TEMP/pr-windows-repeat" \
             --build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json"
           "$VERYSYNC_RESOURCE_TEST_PYTHON" .github/scripts/check-production-continuity.py "$RUNNER_TEMP/pr-windows-repeat" \

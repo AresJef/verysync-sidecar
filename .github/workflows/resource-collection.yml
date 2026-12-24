@@ -23,6 +23,8 @@ on:
       - tests/fixtures/prepare_engine.rs
       - .github/scripts/verify-owned-processes.py
       - .github/scripts/run-isolated-engine-tests.py
+      - .github/scripts/libtest_verify.py
+      - .github/scripts/run-python-tests.py
       - .github/scripts/resource-test-requirements.txt
       - .github/resource-intel-bounds/**
       - .github/scripts/release_domains.py
@@ -228,7 +230,7 @@ jobs:
         run: cargo +"$TEST_TOOLCHAIN" test --release --no-run --features engine-tests,download --test resource_usage_engine --locked
       - name: Calibrate the Intel resident peak bounds against owned synthetic processes
         run: |
-          python -B .github/resource-intel-bounds/test_gate.py
+          python -B -S .github/scripts/run-python-tests.py --start-dir .github/resource-intel-bounds --pattern test_gate.py
           bash .github/resource-intel-bounds/run.sh calibrate
       - name: Require complete fresh-process preparation on this actual profile
         run: bash .github/resource-intel-bounds/run.sh prepare

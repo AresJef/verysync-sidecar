@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: python3 -B -S -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - run: python3 -B -S .github/scripts/run-python-tests.py --start-dir .github/scripts --pattern 'test_*.py' -v
 
   publish:
     name: Verify registry and publish GitHub release

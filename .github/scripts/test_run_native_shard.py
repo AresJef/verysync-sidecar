@@ -42,7 +42,7 @@ class NativeShards(unittest.TestCase):
             self.assertNotIn(marker, workflow.replace("test_ldap_tls_fixture.py", "") + source + json.dumps(self.data))
         self.assertEqual(workflow.count("test_ldap_tls_fixture.py"), 1)
         self.assertLess(workflow.index("prepare-storage-test-environment.py"), workflow.index("test_ldap_tls_fixture.py"))
-        self.assertIn('"$VERYSYNC_STORAGE_TEST_PYTHON" -B -m unittest discover -s .github/scripts/venv_tests -p test_ldap_tls_fixture.py', workflow)
+        self.assertIn('"$VERYSYNC_STORAGE_TEST_PYTHON" -B .github/scripts/run-python-tests.py --start-dir .github/scripts/venv_tests --pattern test_ldap_tls_fixture.py', workflow)
         for platform in self.data["platforms"]:
             cases = self.cases(platform["package"], "core-lifecycle")
             ldap, = [c for c in cases if c["target"] == "ldap_trusted_ca_engine"]
@@ -310,6 +310,18 @@ class NativeShards(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         NATIVE.main()
 
+    def test_filtered_logs_require_named_cli_selectors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "filtered.log"
+            path.write_text("running 1 test\ntest devices::real ... ok\n" + summary(1, filtered=5))
+            argv = ["native", "--verify-libtest-log", str(path)]
+            for selection in (["--filter", "devices::"], ["--exact-test", "devices::real"]):
+                with patch.object(sys, "argv", argv + selection):
+                    NATIVE.main()
+            for selection in ([], ["--filter", "sharing::"], ["--exact-test", "real"]):
+                with patch.object(sys, "argv", argv + selection), self.assertRaises(ValueError):
+                    NATIVE.main()
+
     def test_watch_limit_requires_one_real_restored_case(self):
         log = ("running 1 test\ntest privileged_native_watch_limit_is_raised_then_independently_restored ... "
                "native_host_actual_kernel_raised_by_one=true exact_original_kernel_limit_restored=true\nok\n"
@@ -417,6 +429,14 @@ class NativeShards(unittest.TestCase):
         for kind, (count, markers) in probes.items():
             with self.subTest(kind=kind):
                 log = f"running {count} tests\n" + "\n".join(markers) + "\n" + summary(count)
+                self.verify_probe(kind, log, valid=False)
+                names = {
+                    "wallpaper": ["wallpaper"],
+                    "official_tracker": ["tracker_observation_cases::native_tracker_registers_and_exposes_controlled_disconnect"],
+                    "ldap_public_ca": ["live_public_ca_ldaps", "live_public_ca_starttls"],
+                }
+                results = "".join(f"test {name} ... ok\n" for name in names[kind])
+                log = log.replace(summary(count), results + summary(count))
                 self.verify_probe(kind, log, valid=True)
                 for marker in markers:
                     self.verify_probe(kind, log.replace(marker, ""), valid=False)
@@ -463,11 +483,14 @@ class NativeShards(unittest.TestCase):
 
     def test_probe_driver_requires_each_independent_result(self):
         run = "running 1 test\ntest fixture ... ok\n" + summary(1) + "\n"
-        NATIVE.check_probe_runs(run * 2, 2)
+        selectors = ["fixture", "fixture"]
+        NATIVE.check_probe_runs(run * 2, selectors)
         with self.assertRaises(ValueError):
-            NATIVE.check_probe_runs(run, 2)
+            NATIVE.check_probe_runs(run * 2, ["fixture", "other"])
         with self.assertRaises(ValueError):
-            NATIVE.check_probe_runs(run + run.replace(summary(1), summary(0)), 2)
+            NATIVE.check_probe_runs(run, selectors)
+        with self.assertRaises(ValueError):
+            NATIVE.check_probe_runs(run + run.replace(summary(1), summary(0)), selectors)
 
     def test_terminated_staging_child_has_no_summary(self):
         text = ("running 1 test\ntest download_staging_contracts::"
@@ -511,7 +534,8 @@ class NativeShards(unittest.TestCase):
         for package in [LINUX, WINDOWS]:
             key = "VERYSYNC_TEST_GUI_RESTORE_LOST_REPLY" if package == WINDOWS else "VERYSYNC_TEST_REQUIRE_DIRECT_REQUEST_CAPTURE"
             case = next(c for c in self.cases(package, "core-lifecycle") if key in c["env"] and c["witnesses"])
-            text = "running 1 test\ntest native ... " + " ".join(case["witnesses"]) + "\nok\n" + summary(1)
+            name = case.get("test_filter", "native")
+            text = f"running 1 test\ntest {name} ... " + " ".join(case["witnesses"]) + "\nok\n" + summary(1)
             NATIVE.cargo_result(text, case)
             with self.assertRaises(ValueError):
                 NATIVE.cargo_result(text.replace(case["witnesses"][0], ""), case)
@@ -577,7 +601,10 @@ class NativeShards(unittest.TestCase):
                 evidence = Path(root) / str(i)
                 evidence.mkdir()
                 n = case["expected_passed"]
-                (evidence / "upgrade-engine.log").write_text(f"running {n} tests\n" + summary(n))
+                with self.assertRaises(ValueError):
+                    NATIVE.cargo_result(f"running {n} tests\n" + summary(n), case)
+                results = "".join(f"test {case['test_filter']}_{index} ... ok\n" for index in range(n))
+                (evidence / "upgrade-engine.log").write_text(f"running {n} tests\n" + results + summary(n))
                 NATIVE.run_case(case, platform, "1.89.0", Path(root), evidence)
             recovery, verify, blocked = [call.args[0] for call in run.call_args_list]
             self.assertIn("--upgrade-process-trace", recovery)

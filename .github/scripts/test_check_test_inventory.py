@@ -50,6 +50,36 @@ class Inventory(unittest.TestCase):
         self.assertEqual(len(self.policy["ignored"]), 16)
         self.assertEqual(guard.MANUAL, APPROVED_MANUAL)
 
+    def test_catalog_is_a_fixed_artifact(self):
+        catalog = self.policy["targets"]["download_catalog"]
+        self.assertEqual(catalog, {"layer": "fixed-artifact", "packaged": False,
+                                   "driver": "engine-tests.yml:artifact-catalog"})
+        catalog["layer"] = "pure-logic"
+        with self.assertRaisesRegex(ValueError, "catalog"):
+            self.check()
+
+    def test_fast_verifiers_are_mandatory(self):
+        self.reject_workflow("quality.yml", "test --lib --test", "test --test")
+        for suffix in (" | true", " || true", " ; true", " | tee log"):
+            self.reject_workflow("quality.yml", "--test admission_fixture --locked --offline",
+                                 "--test admission_fixture --locked --offline" + suffix)
+        self.reject_workflow("cross-os-contracts.yml", "python -B -S .github/scripts/run-fast-checks.py cargo -- cargo",
+                             "cargo")
+        condition = "if: inputs.storage_peer == 'true' && inputs.test_examples == 'true'"
+        for replacement in ("if: false", condition + "\n      continue-on-error: true"):
+            self.reject_workflow("action.yml", condition, replacement)
+
+    def test_library_leaf_tests_require_a_reachable_configuration(self):
+        lib = guard.graph(self.files, "src/lib.rs")
+        self.assertGreater(len(lib.tests), 100)
+        self.files["src/orphan.rs"] = guard.parse("src/orphan.rs", "#[test] fn orphan() {}")
+        with self.assertRaisesRegex(ValueError, "uncovered test file"):
+            self.check()
+        del self.files["src/orphan.rs"]
+        self.change_source("src/lib.rs", "", '#[cfg(feature="unselected")] #[test] fn hidden() {}\n')
+        with self.assertRaisesRegex(ValueError, "lib: uncovered hidden"):
+            self.check()
+
     def test_encoding(self):
         for data in (b'{}\r\n', b'{}\0', b'"\xff"', b'"\xc3\xa9"'):
             with self.assertRaises(ValueError):
@@ -216,8 +246,8 @@ class Inventory(unittest.TestCase):
 
     def test_fixtures_and_diagnostics(self):
         self.reject_workflow("engine-tests.yml", "test --example prepare_engine", "build --example prepare_engine")
-        self.reject_workflow("resource-collection.yml", "python -B .github/resource-intel-bounds/test_gate.py", "echo ok")
-        self.reject_workflow("windows-sdk-wire.yml", "unittest discover", "unittest disabled")
+        self.reject_workflow("resource-collection.yml", "--pattern test_gate.py", "echo ok")
+        self.reject_workflow("windows-sdk-wire.yml", "run-python-tests.py", "disabled.py")
         self.reject_workflow("windows-arm64-sdk-wire.yml", "tests::allows_only_main_release_branches", "tests::wrong")
         self.reject_workflow("windows-arm64-sdk-wire.yml", "wire_ref_tests::allows_only", "wire_ref_tests::wrong")
 
@@ -233,7 +263,7 @@ class Inventory(unittest.TestCase):
     def test_example_evidence(self):
         for workflow in ("quality.yml", "cross-os-contracts.yml"):
             for old, new in (("set -eo pipefail", "set -e"), ("--expect-passed 2", "--expect-passed 1"),
-                             ('tee "$receipt"', 'tee "$gui"'), ("unset VERYSYNC", "echo VERYSYNC"),
+                             ("--example receipt_retention", "--example gui_listener_recovery"), ("unset VERYSYNC", "echo VERYSYNC"),
                              ("tests::reopen_fixture_process", "tests::wrong")):
                 self.reject_workflow(workflow, old, new)
 
@@ -327,7 +357,7 @@ class Inventory(unittest.TestCase):
 
     def test_disabled_workflow_steps(self):
         for workflow, marker in (
-            ("quality.yml", "- run: cargo +1.99.1 test --lib"),
+            ("quality.yml", "- run: python3 -B -S .github/scripts/run-fast-checks.py cargo"),
             ("engine-tests.yml", "- name: Exercise offline preparation"),
             ("resource-collection.yml", "- name: Calibrate the Intel resident"),
             ("windows-arm64-sdk-wire.yml", "- name: Build the exact native Rust receiver"),

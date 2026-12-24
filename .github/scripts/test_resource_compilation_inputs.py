@@ -67,6 +67,8 @@ class CompilationInputIdentity(unittest.TestCase):
                 "releases/verysync-v2.33.2-standard-binaries.json": "{}",
                 ".github/workflows/resource-collection.yml": "workflow",
                 ".github/scripts/release_domains.py": "domain",
+                ".github/scripts/libtest_verify.py": "original verifier",
+                ".github/scripts/run-python-tests.py": "original runner",
             })
             for name in ["README.md", "CHANGELOG.md", "docs/public/getting-started.md"]:
                 self.assertEqual(base, commit({name: "changed docs"}))
@@ -81,6 +83,7 @@ class CompilationInputIdentity(unittest.TestCase):
                          "releases/verysync-v2.33.2.json", ".github/scripts/measure-native-resources.py",
                          ".github/resource-intel-bounds/measure_cycles.py", ".github/scripts/darwin-owned-sample.c",
                          ".github/scripts/darwin_owned_reader.py", ".github/scripts/macos-observer-activity.py",
+                         ".github/scripts/libtest_verify.py", ".github/scripts/run-python-tests.py",
                          "tests/fixtures/prepare_engine.rs", ".github/scripts/verify-owned-processes.py"]:
                 with self.subTest(name=name):
                     value = lock.replace("1.0.0", "1.0.1") if name == "Cargo.lock" else "changed"

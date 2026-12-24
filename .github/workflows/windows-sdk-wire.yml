@@ -27,7 +27,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify the receiver drains queued traffic and rejects kernel drops
-        run: python3 -B -m unittest discover -s .github/diagnostics/hyperv-wire -p test_receive_headers.py
+        run: python3 -B -S .github/scripts/run-python-tests.py --start-dir .github/diagnostics/hyperv-wire --pattern test_receive_headers.py
       - name: Prepare the EFI and static Rust build prerequisites
         run: |
           sudo apt-get update -qq

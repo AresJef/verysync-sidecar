@@ -20,6 +20,7 @@ STDLIB_TESTS = (
     "test_control_candidate_compatibility.py",
     "test_host_test_cargo.py",
     "test_inspect_incoming_admission.py",
+    "test_libtest_verify.py",
     "test_macos_observer_activity.py",
     "test_management_test_service.py",
     "test_official_tracker_fixture.py",
@@ -33,8 +34,10 @@ STDLIB_TESTS = (
     "test_resource_measurement_quality.py",
     "test_resource_preflight.py",
     "test_resource_report.py",
+    "test_run_fast_checks.py",
     "test_run_isolated_engine_tests.py",
     "test_run_native_shard.py",
+    "test_run_python_tests.py",
     "test_script_test_inventory.py",
     "test_storage_peer_observations.py",
     "test_upgrade_receipt_witness.py",
@@ -59,8 +62,11 @@ def cases(suite):
 
 class ScriptInventory(unittest.TestCase):
     def test_exact_coverage(self):
-        files = [p.relative_to(ROOT).as_posix() for p in ROOT.rglob("test_*.py")]
-        self.assertCountEqual(files, [*STDLIB_TESTS, *(name for name, _ in VENV_TESTS)])
+        files = [p.relative_to(ROOT.parent).as_posix() for p in ROOT.parent.rglob("test_*.py")]
+        scripts = [*STDLIB_TESTS, *(name for name, _ in VENV_TESTS)]
+        self.assertCountEqual(files, [*("scripts/" + name for name in scripts),
+                                      "diagnostics/hyperv-wire/test_receive_headers.py",
+                                      "resource-intel-bounds/test_gate.py"])
         self.assertFalse((ROOT / "venv_tests/__init__.py").exists())
 
     def test_stdlib_discovery(self):
@@ -75,9 +81,11 @@ class ScriptInventory(unittest.TestCase):
 
     def check_private_command(self, source, name, interpreter):
         expected = [
-            interpreter, "-B", "-m", "unittest", "discover",
-            "-s", ".github/scripts/venv_tests", "-p", Path(name).name,
+            interpreter, "-B", ".github/scripts/run-python-tests.py",
+            "--start-dir", ".github/scripts/venv_tests", "--pattern", Path(name).name,
         ]
+        if interpreter == "$VERYSYNC_RESOURCE_TEST_PYTHON":
+            expected.extend(["--allow-platform-skips", "--interpreter", interpreter])
         # Both jobs use literal bash blocks. Require a standalone discovery line.
         run_indent = None
         for line in source.splitlines():

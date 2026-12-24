@@ -32,24 +32,18 @@ jobs:
       - run: cargo +1.99.1 check --lib --locked
       - run: cargo +1.99.1 check --all-targets --locked
       - run: cargo +1.99.1 check --all-targets --all-features --locked
-      - run: cargo +1.99.1 test --lib --test client_contract --test transport_contract --test admin_contract --test sync_contract --test peer_contract --test local_api_contract --test managed_contract --test control_contract --test upgrade_receipt_contract --test delivery_constructor_allocations --test admission_fixture --locked
-      - run: cargo +1.99.1 test --features download --lib --test download --test cache --locked
+      - run: python3 -B -S .github/scripts/run-fast-checks.py cargo --allow-ignored control_process_contracts::control_receipt_child --allow-ignored download_receipt_controls::download_receipt_witness_ordinary_baseline --allow-ignored private_receipt_observer_child -- cargo +1.99.1 test --lib --test client_contract --test transport_contract --test admin_contract --test sync_contract --test peer_contract --test local_api_contract --test managed_contract --test control_contract --test upgrade_receipt_contract --test delivery_constructor_allocations --test admission_fixture --locked --offline
+      - run: python3 -B -S .github/scripts/run-fast-checks.py cargo -- cargo +1.99.1 test --features download --lib --test download --test cache --locked --offline
       - name: Verify example unit tests
         shell: bash
         run: |
           set -eo pipefail
           unset VERYSYNC_RECEIPT_TEST_STORE VERYSYNC_RECEIPT_TEST_ID
-          gui=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/vs-examples.XXXXXX")
-          trap 'rm -f "$gui"' EXIT
-          receipt=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/vs-examples.XXXXXX")
-          trap 'rm -f "$gui" "$receipt"' EXIT
-          cargo +1.99.1 test --example gui_listener_recovery --locked -- --test-threads=1 | tee "$gui"
-          python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$gui" --expect-passed 2 --expect-test tests::event_buffer_coalesces_progress_and_counts_overflow --expect-test tests::a_new_operation_cannot_overwrite_an_existing_receipt
-          cargo +1.99.1 test --example receipt_retention --locked -- --test-threads=1 | tee "$receipt"
-          python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$receipt" --expect-passed 2 --expect-test tests::only_expired_terminal_unreferenced_receipt_is_selected --expect-test tests::reopen_fixture_process
+          python3 -B -S .github/scripts/run-fast-checks.py cargo --expect-passed 2 --expect-test tests::event_buffer_coalesces_progress_and_counts_overflow --expect-test tests::a_new_operation_cannot_overwrite_an_existing_receipt -- cargo +1.99.1 test --example gui_listener_recovery --locked --offline -- --test-threads=1
+          python3 -B -S .github/scripts/run-fast-checks.py cargo --expect-passed 2 --expect-test tests::only_expired_terminal_unreferenced_receipt_is_selected --expect-test tests::reopen_fixture_process -- cargo +1.99.1 test --example receipt_retention --locked --offline -- --test-threads=1
       - run: cargo +1.99.1 clippy --all-targets --all-features --locked -- -D warnings
       - run: cargo +1.99.1 doc --no-deps --all-features --locked
-      - run: cargo +1.99.1 test --doc --features download --locked
+      - run: python3 -B -S .github/scripts/run-fast-checks.py cargo -- cargo +1.99.1 test --doc --features download --locked --offline
       - run: python3 -B -S .github/scripts/check-doc-snippets.py --toolchain 1.99.1
       - name: Audit locked dependencies against current RustSec advisories
         run: python3 .github/scripts/run-dependency-audit.py --toolchain 1.99.1
@@ -67,21 +61,15 @@ jobs:
       - run: cargo +1.89.0 check --lib --no-default-features --locked
       - run: cargo +1.89.0 check --all-targets --locked
       - run: cargo +1.89.0 check --all-targets --all-features --locked
-      - run: cargo +1.89.0 test --lib --test client_contract --test transport_contract --test admin_contract --test sync_contract --test peer_contract --test local_api_contract --test managed_contract --test control_contract --test upgrade_receipt_contract --test delivery_constructor_allocations --test admission_fixture --locked
-      - run: cargo +1.89.0 test --no-default-features --lib --test client_contract --test transport_contract --test admin_contract --test sync_contract --test peer_contract --test local_api_contract --test managed_contract --test control_contract --test upgrade_receipt_contract --test delivery_constructor_allocations --test admission_fixture --locked
-      - run: cargo +1.89.0 test --features download --lib --test download --test cache --locked
+      - run: python3 -B -S .github/scripts/run-fast-checks.py cargo --allow-ignored control_process_contracts::control_receipt_child --allow-ignored download_receipt_controls::download_receipt_witness_ordinary_baseline --allow-ignored private_receipt_observer_child -- cargo +1.89.0 test --lib --test client_contract --test transport_contract --test admin_contract --test sync_contract --test peer_contract --test local_api_contract --test managed_contract --test control_contract --test upgrade_receipt_contract --test delivery_constructor_allocations --test admission_fixture --locked --offline
+      - run: python3 -B -S .github/scripts/run-fast-checks.py cargo --allow-ignored control_process_contracts::control_receipt_child --allow-ignored download_receipt_controls::download_receipt_witness_ordinary_baseline --allow-ignored private_receipt_observer_child -- cargo +1.89.0 test --no-default-features --lib --test client_contract --test transport_contract --test admin_contract --test sync_contract --test peer_contract --test local_api_contract --test managed_contract --test control_contract --test upgrade_receipt_contract --test delivery_constructor_allocations --test admission_fixture --locked --offline
+      - run: python3 -B -S .github/scripts/run-fast-checks.py cargo -- cargo +1.89.0 test --features download --lib --test download --test cache --locked --offline
       - name: Verify example unit tests
         shell: bash
         run: |
           set -eo pipefail
           unset VERYSYNC_RECEIPT_TEST_STORE VERYSYNC_RECEIPT_TEST_ID
-          gui=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/vs-examples.XXXXXX")
-          trap 'rm -f "$gui"' EXIT
-          receipt=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/vs-examples.XXXXXX")
-          trap 'rm -f "$gui" "$receipt"' EXIT
-          cargo +1.89.0 test --example gui_listener_recovery --locked -- --test-threads=1 | tee "$gui"
-          python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$gui" --expect-passed 2 --expect-test tests::event_buffer_coalesces_progress_and_counts_overflow --expect-test tests::a_new_operation_cannot_overwrite_an_existing_receipt
-          cargo +1.89.0 test --example receipt_retention --locked -- --test-threads=1 | tee "$receipt"
-          python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$receipt" --expect-passed 2 --expect-test tests::only_expired_terminal_unreferenced_receipt_is_selected --expect-test tests::reopen_fixture_process
-      - run: cargo +1.89.0 test --doc --features download --locked
+          python3 -B -S .github/scripts/run-fast-checks.py cargo --expect-passed 2 --expect-test tests::event_buffer_coalesces_progress_and_counts_overflow --expect-test tests::a_new_operation_cannot_overwrite_an_existing_receipt -- cargo +1.89.0 test --example gui_listener_recovery --locked --offline -- --test-threads=1
+          python3 -B -S .github/scripts/run-fast-checks.py cargo --expect-passed 2 --expect-test tests::only_expired_terminal_unreferenced_receipt_is_selected --expect-test tests::reopen_fixture_process -- cargo +1.89.0 test --example receipt_retention --locked --offline -- --test-threads=1
+      - run: python3 -B -S .github/scripts/run-fast-checks.py cargo -- cargo +1.89.0 test --doc --features download --locked --offline
       - run: python3 -B -S .github/scripts/check-doc-snippets.py --toolchain 1.89.0

@@ -29,6 +29,7 @@ RESOURCE = REQUIRED | {
     ".github/scripts/check-native-resource-profile.py", ".github/scripts/darwin-owned-sample.c",
     ".github/scripts/darwin_owned_reader.py", ".github/scripts/macos-observer-activity.py",
     ".github/scripts/verify-owned-processes.py", ".github/scripts/run-isolated-engine-tests.py",
+    ".github/scripts/libtest_verify.py", ".github/scripts/run-python-tests.py",
     ".github/scripts/resource-test-requirements.txt",
     "tests/fixtures/prepare_engine.rs", "releases/verysync-upgrade-test-source-v2.33.1.json",
 }

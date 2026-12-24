@@ -181,7 +181,7 @@ jobs:
           python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/platform.log" --expect-runs 7 "${helpers[@]}" "${ignored[@]}"
           if [[ "$RUNNER_OS" == Windows ]]; then
             cargo +"$TEST_TOOLCHAIN" test --locked --offline --features download --lib managed::native::windows::preparation -- --test-threads=1 | tee "$RUNNER_TEMP/wow64-preparation.log"
-            python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/wow64-preparation.log" --expect-passed 7
+            python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/wow64-preparation.log" --filter managed::native::windows::preparation --expect-passed 7
           fi
       - name: Explicitly build every required controller example
         run: >-
@@ -211,13 +211,13 @@ jobs:
         continue-on-error: true
         run: |
           python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --test-target peers_engine --test-filter devices:: --evidence-dir "${{ runner.temp }}/vs-x86-devices"
-          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-x86-devices/peers-engine.log"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-x86-devices/peers-engine.log" --filter devices::
       - name: Verify actual synthetic key-based sharing
         id: native_sharing
         continue-on-error: true
         run: |
           python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --test-target peers_engine --test-filter sharing:: --evidence-dir "${{ runner.temp }}/vs-x86-sharing"
-          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-x86-sharing/peers-engine.log"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-x86-sharing/peers-engine.log" --filter sharing::
       - name: Require exact owned-executable cleanup
         id: native_cleanup
         if: always()
@@ -925,7 +925,7 @@ jobs:
         if: matrix.custom_std == true
         run: |
           python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN" --cargo "$VERYSYNC_CARGO" --test-target engine_control --test-filter connect_auth_version_and_identity_through_the_public_api --evidence-dir "${{ runner.temp }}/vs-mips-management-prerequisite"
-          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-mips-management-prerequisite/engine-control.log"
+          python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${{ runner.temp }}/vs-mips-management-prerequisite/engine-control.log" --filter connect_auth_version_and_identity_through_the_public_api
       - name: Verify actual management and synthetic file effects
         id: emulated_engine_control
         continue-on-error: true

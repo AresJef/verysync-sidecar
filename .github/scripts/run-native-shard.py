@@ -8,8 +8,10 @@ import re
 import subprocess
 import sys
 
+from libtest_verify import (MANIFEST, cargo_result, check_probe_runs, native_contract, probe_selectors,
+                            require, verify_runs)
+
 ROOT = Path(__file__).resolve().parents[2]
-MANIFEST = ROOT / ".github/native-shards.json"
 PREPARATION = {"baseline_engine", "storage_peer", "test_examples",
                "control_consumer", "upgrade_source", "upgrade_consumer"}
 DRIVERS = {
@@ -20,14 +22,7 @@ DRIVERS = {
     "upgrade_recovery_consumer": "upgrade_engine",
     "upgrade_blocked_cli": "upgrade_engine",
 }
-SUMMARY = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; "
-                     r"(\d+) ignored; (\d+) measured; (\d+) filtered out;.*")
 SLEEP = "sleep_prevention_cases::native_sleep_prevention_tracks_actual_owned_assertions_during_transfer"
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def expected_jobs(data):
@@ -167,109 +162,10 @@ def select(data, package, shard_id):
         resolved = dict(case)
         resolved["env"] = {**case.get("env", {}), **case.get(prefix + "env", {})}
         resolved["witnesses"] = case.get("witnesses", []) + case.get(prefix + "witnesses", [])
-        resolved["allowed_ignored_helpers"] = (case.get("allowed_ignored_helpers", [])
-                                               + case.get(prefix + "ignored_helpers", []))
+        resolved.update(native_contract(case["target"], platform["os"], case.get("test_filter"), data=data))
         cases.append(resolved)
     require(cases, "empty platform shard")
     return platform, cases
-
-
-def cargo_result(text, case):
-    # One serial libtest invocation per log. A child may replay a complete
-    # nested run. Neither its summary nor its witnesses belong to the parent.
-    depth = 0
-    summary = None
-    outer = []
-    children = []
-    parent = None
-    for line in text.splitlines():
-        start = re.fullmatch(r"running (\d+) tests?", line)
-        if start:
-            # The staging contract deliberately kills its writer after the
-            # child prints its header, before it can emit a result.
-            if (depth == 1 and line == "running 1 test" and outer
-                    and outer[-1].startswith("test download_staging_contracts::"
-                                             "staging_reopens_after_the_actual_writer_process_exits ...")):
-                continue
-            require(summary is None, "multiple top-level runs")
-            if depth == 0:
-                count = int(start[1])
-            else:
-                require(depth == 1 and parent and start[1] == "1", "unexpected nested run")
-                child = status = None
-            depth += 1
-            continue
-        match = SUMMARY.fullmatch(line)
-        if match:
-            require(depth > 0, "summary outside libtest run")
-            depth -= 1
-            if depth == 0:
-                summary = match
-            else:
-                require(match[1] == status == "ok" and child, "failed or missing nested test")
-                children.append(dict(parent=parent, child=child, status=status,
-                                     summary=list(map(int, match.groups()[1:]))))
-        elif depth:
-            test = re.match(r"^test (\S+) \.\.\.(.*)$", line)
-            if depth == 1:
-                if test:
-                    parent = None if test[2].strip() in ("ok", "FAILED") else test[1]
-                elif line in ("ok", "FAILED"):
-                    parent = None
-                outer.append(line)
-            else:
-                if test:
-                    require(child is None, "multiple child cases")
-                    child = test[1]
-                outcome = test[2].strip() if test else line
-                if outcome in ("ok", "FAILED"):
-                    require(child and status is None, "unexpected child status")
-                    status = outcome
-    require(depth == 0 and summary is not None, "missing top-level Cargo summary")
-    passed, failed, ignored, measured, filtered = map(int, summary.groups()[1:])
-    require(summary[1] == "ok" and passed > 0 and failed == measured == 0
-            and passed + ignored == count, "invalid top-level test result")
-    require(passed == case.get("expected_passed", passed), "unexpected passed count")
-    require(passed >= case.get("min_passed", 1), "too few passing tests")
-    expected_children = []
-    for entry in case.get("child_summaries", []):
-        values = entry["summary"]
-        require(len(values) == 5, "invalid child summary")
-        if values[4] == "outer_minus_one":
-            require(filtered == 0, "nested count requires an unfiltered outer run")
-            entry = {**entry, "summary": [*values[:4], count - 1]}
-        require(all(type(value) is int for value in entry["summary"]), "invalid child counts")
-        expected_children.append(entry)
-    require(children == expected_children, "nested cases differ from contract")
-    if case.get("check_cleanup"):
-        require(filtered == 0, "partial storage suite")
-    output = "\n".join(outer)
-    names = re.findall(r"^test (\S+) \.\.\. ignored(?:, .*|)$", output, re.M)
-    require(len(names) == ignored and sorted(names) == sorted(case.get("allowed_ignored_helpers", [])),
-            f"unexpected ignored tests: {names}")
-    if "expect_tests" in case:
-        # Serial --nocapture may place diagnostics between the name and status.
-        records = list(re.finditer(r"^test (\S+) \.\.\.(.*?)(?=^test \S+ \.\.\.|\Z)", output, re.M | re.S))
-        successes = []
-        for entry in records:
-            statuses = [line for line in entry[2].strip().splitlines() if line in ("ok", "FAILED")]
-            require(not statuses or statuses == ["ok"], "conflicting or failed test status")
-            if statuses:
-                successes.append(entry[1])
-        require(len(records) == count and len(set(successes)) == passed == len(successes),
-                "test lines disagree with summary")
-        require(set(case["expect_tests"]) <= set(successes), "expected test did not pass")
-    for marker in case.get("witnesses", []):
-        require(marker in output, f"missing witness: {marker}")
-    return output
-
-
-def check_probe_runs(text, count):
-    # Permission and lifetime drivers each run several single-case binaries.
-    runs = re.split(r"(?m)(?=^running [0-9]+ tests?$)", text)[1:]
-    require(len(runs) == count, "missing or unexpected probe invocation")
-    for run in runs:
-        cargo_result(run, {"expected_passed": 1})
 
 
 def windows_sleep(output):
@@ -295,7 +191,7 @@ def windows_sleep(output):
 def check_watch_limit(text):
     cargo_result(text, {
         "expected_passed": 1,
-        "expect_tests": ["privileged_native_watch_limit_is_raised_then_independently_restored"],
+        "exact_tests": ["privileged_native_watch_limit_is_raised_then_independently_restored"],
         "witnesses": [
             "native_host_actual_kernel_raised_by_one=true",
             "exact_original_kernel_limit_restored=true",
@@ -363,7 +259,7 @@ def run_case(case, platform, toolchain, temp, evidence):
                                 text=True, encoding="utf-8", errors="replace")
         print(result.stdout, flush=True)
         result.check_returncode()
-        check_probe_runs(result.stdout, case["runs"]["windows"])
+        check_probe_runs(result.stdout, probe_selectors(target, "windows", case["runs"]["windows"]))
         return
     script = "run-isolated-engine-tests.py"
     args = list(case.get("args", []))
@@ -378,7 +274,7 @@ def run_case(case, platform, toolchain, temp, evidence):
         args += ["--mechanism", platform["os"]]
     else:
         args += ["--test-target", target]
-        if "test_filter" in case:
+        if case.get("test_filter"):
             args += ["--test-filter", case["test_filter"]]
         if kind in {"upgrade_recovery_consumer", "upgrade_blocked_cli"}:
             args += ["--upgrade-consumer", str(consumer)]
@@ -390,7 +286,8 @@ def run_case(case, platform, toolchain, temp, evidence):
         check_controlled_metadata(json.loads((evidence / "proxy-observations.json").read_text(encoding="utf-8")))
     if kind == "lifetime_probe":
         log = evidence / f"mechanism-{platform['os']}.log"
-        check_probe_runs(log.read_text(encoding="utf-8"), case["runs"][platform["os"]])
+        selectors = probe_selectors(target, platform["os"], case["runs"][platform["os"]])
+        check_probe_runs(log.read_text(encoding="utf-8"), selectors)
         return
     if kind == "bounded_disk_full":
         receipt = json.loads((evidence / "bounded-filesystem-result.json").read_text())
@@ -418,6 +315,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--verify-libtest-log", type=Path)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--filter")
+    selection.add_argument("--exact-test", action="append")
+    parser.add_argument("--doc", action="store_true")
     parser.add_argument("--expect-runs", type=int, default=1)
     parser.add_argument("--expect-test", action="append", default=[])
     parser.add_argument("--expect-passed", type=int)
@@ -431,31 +332,12 @@ def main():
     args = parser.parse_args()
     if args.verify_libtest_log:
         case = dict(expect_tests=args.expect_test, min_passed=args.min_passed,
-                    allowed_ignored_helpers=args.allow_ignored)
+                    allowed_ignored_helpers=args.allow_ignored, test_filter=args.filter,
+                    exact_tests=args.exact_test, doc=args.doc)
         if args.expect_passed is not None:
             case["expected_passed"] = args.expect_passed
         text = args.verify_libtest_log.read_text(encoding="utf-8")
-        if args.expect_runs == 1:
-            cargo_result(text, case)
-            return
-        # Only a summary can end a target. A killed staging subprocess
-        # prints its own header, which cargo_result checks in parent context.
-        runs = []
-        lines = []
-        for line in text.splitlines():
-            lines.append(line)
-            if SUMMARY.fullmatch(line):
-                runs.append("\n".join(lines))
-                lines = []
-        require(args.expect_runs > 1 and len(runs) == args.expect_runs
-                and not args.expect_test and not "".join(lines).strip(), "unexpected run count")
-        remaining = args.allow_ignored.copy()
-        for run in runs:
-            allowed = [name for name in remaining if f"test {name} ... ignored" in run]
-            cargo_result(run, dict(case, allowed_ignored_helpers=allowed))
-            for name in allowed:
-                remaining.remove(name)
-        require(not remaining, "missing ignored helpers")
+        verify_runs(text, case, args.expect_runs)
         return
     if args.watch_limit_log:
         check_watch_limit(args.watch_limit_log.read_text(encoding="utf-8"))
@@ -463,15 +345,15 @@ def main():
     data = json.loads(MANIFEST.read_text())
     if args.verify_probe_log:
         kind, path = args.verify_probe_log
-        upgrade = next(c for s in data["shards"] for c in s["cases"]
-                       if c["target"] == "upgrade_engine" and c["kind"] == "isolated_cargo_test")
+        system = {"darwin": "macos", "win32": "windows"}.get(sys.platform, sys.platform)
+        upgrade = native_contract("upgrade_engine", system, data=data)
         probes = {
-            "upgrade_metadata": dict(allowed_ignored_helpers=upgrade["allowed_ignored_helpers"],
-                                     child_summaries=upgrade["child_summaries"],
-                                     witnesses=["public native kernel upgrade evidence: "]),
+            "upgrade_metadata": dict(upgrade, witnesses=["public native kernel upgrade evidence: "]),
             "wallpaper": dict(expected_passed=1, witnesses=["native_wallpaper_image_resource=true native_conditional_304=true"]),
-            "official_tracker": dict(expected_passed=1, witnesses=["native tracker registration and controlled disconnect: "]),
-            "ldap_public_ca": dict(expected_passed=2, witnesses=["native_ldap_trusted_ca_effects=12",
+            "official_tracker": dict(expected_passed=1,
+                test_filter="tracker_observation_cases::native_tracker_registers_and_exposes_controlled_disconnect",
+                witnesses=["native tracker registration and controlled disconnect: "]),
+            "ldap_public_ca": dict(expected_passed=2, test_filter="live_public_ca_", witnesses=["native_ldap_trusted_ca_effects=12",
                 "strict_chain_and_hostname=true", "system_trust_mutations=0",
                 '"same_certificate_strict_ldaps_control_login":true', '"native_missing_server_name_refusal_preserved":true']),
         }

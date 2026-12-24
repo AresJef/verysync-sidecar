@@ -79,8 +79,8 @@ runs:
       if: inputs.storage_peer == 'true' && inputs.test_examples == 'true'
       shell: bash
       run: |
-        "$VERYSYNC_STORAGE_TEST_PYTHON" -B -m unittest discover -s .github/scripts/venv_tests -p test_ldap_tls_fixture.py
-        "$VERYSYNC_STORAGE_TEST_PYTHON" -B -m unittest discover -s .github/scripts/venv_tests -p test_management_tls.py
+        "$VERYSYNC_STORAGE_TEST_PYTHON" -B .github/scripts/run-python-tests.py --start-dir .github/scripts/venv_tests --pattern test_ldap_tls_fixture.py
+        "$VERYSYNC_STORAGE_TEST_PYTHON" -B .github/scripts/run-python-tests.py --start-dir .github/scripts/venv_tests --pattern test_management_tls.py
     - name: Prepare examples
       if: inputs.test_examples == 'true'
       shell: bash

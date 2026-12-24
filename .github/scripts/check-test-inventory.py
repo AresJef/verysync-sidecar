@@ -93,9 +93,6 @@ class Source:
 
 @cache
 def parse(path, text):
-    # Skip leaf library files with no module, inclusion or ignore candidate.
-    if path.startswith("src/") and not re.search(r'\b(?:mod|include|ignore)\b', text):
-        return Source([])
     items = list(tokens(text))
     source = Source(items)
     attrs = defaultdict(list)
@@ -345,6 +342,8 @@ def executable(args, label):
 
 def active_step(workflow, step):
     conditions = [opt for opt in step.options if opt.startswith(("if:", "continue-on-error:"))]
+    if workflow == "action.yml" and any("run-python-tests.py" in line for line in step.lines):
+        return conditions == ["if: inputs.storage_peer == 'true' && inputs.test_examples == 'true'"]
     if not conditions:
         return True
     if workflow == "upstream-live-probes.yml":
@@ -442,6 +441,44 @@ def validate_selectors(args, key, valid, copies, bound, step, selected):
     return False
 
 
+FAST = "-B -S .github/scripts/run-fast-checks.py cargo"
+PYTHON_TESTS = ".github/scripts/run-python-tests.py"
+HELPERS = ["control_process_contracts::control_receipt_child",
+           "download_receipt_controls::download_receipt_witness_ordinary_baseline",
+           "private_receipt_observer_child"]
+
+
+def fast_command(line, key):
+    workflow, job = key
+    cross = workflow == "cross-os-contracts.yml"
+    python = "python" if cross else "python3"
+    version = "1.89.0" if job == "msrv" else "1.99.1"
+    prefix, separator, command = line.partition(" -- cargo ")
+    require(separator and not re.search(r"[|;&<>#`]", line), f"{key}: unsupported test control flow")
+    args = shlex.split("cargo " + command)
+    require(args[:3] == ["cargo", "+" + version, "test"] and "--offline" in args and "--locked" in args,
+            f"{key}: invalid fast test command")
+    options = ""
+    if "--example" in args:
+        # The exact two test names and counts are checked against the Rust graph below.
+        require(prefix.startswith(f"{python} {FAST} --expect-passed "), f"{key}: missing example verifier")
+        return "cargo " + command
+    if "--doc" in args:
+        require(not cross and args[3:] == ["--doc", "--features", "download", "--locked", "--offline"],
+                f"{key}: invalid doctest command")
+    elif cross:
+        if "--lib" in args:
+            options = ' "${helpers[@]}"'
+        elif "transport_contract" in args:
+            options = ' "${ignored[@]}"'
+    else:
+        require("--lib" in args, f"{key}: missing --lib")
+        if "transport_contract" in args:
+            options = "".join(" --allow-ignored " + name for name in HELPERS)
+    require(prefix == f"{python} {FAST}{options}", f"{key}: missing fast verifier or wrong ignored helpers")
+    return "cargo " + command
+
+
 def selectors(workflows, manifest, policy, crates):
     valid = {}
     for kind in ("test", "example"):
@@ -482,6 +519,12 @@ def selectors(workflows, manifest, policy, crates):
             copies = policy["copies"].get(workflow, {}).get(job, {})
             consumer = False
             for line in step.lines:
+                if workflow in ("quality.yml", "cross-os-contracts.yml") and (
+                        "run-fast-checks.py" in line or re.search(r"\bcargo \+\S+ test\b", line)):
+                    line = fast_command(line, key)
+                    args = shlex.split(line)
+                    if "--lib" in args:
+                        selected[key]["lib"].append(args)
                 if line.startswith(("cp ", "Copy-Item ")) and "examples/" in line:
                     _, src, dst = shlex.split(line)
                     require(active and copies.get(dst) == src and (ROOT / src).is_file(), f"{key}: invalid copy {dst}")
@@ -518,29 +561,28 @@ def mandatory(jobs, key, name, options):
 
 
 def cross_prelude(lines):
-    # This step only initializes ignored-helper arrays, runs three serial
-    # suites and verifies their logs. No other shell control flow is needed.
-    windows = False
-    logs = []
-    for line in lines:
-        if line == 'if [[ "$RUNNER_OS" == Windows ]]; then':
-            require(not windows, "nested platform condition")
-            windows = True
-        elif line == "fi":
-            require(windows, "unexpected platform terminator")
-            windows = False
-        elif re.fullmatch(r"(?:helpers|ignored)\+?=\((?:--allow-ignored [\w:]+)?\)?|--allow-ignored [\w:]+\)?", line):
-            continue
-        elif line.startswith("cargo +1.99.1 test "):
-            match = re.fullmatch(r'cargo \+1\.99\.1 test [\w -]+ -- --test-threads=1 \| tee "\$RUNNER_TEMP/(\w+).log"', line)
-            require(match and not windows, "unsupported offline pipeline")
-            logs.append(match[1])
-        else:
-            require(logs and not windows and re.fullmatch(
-                r'python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "\$RUNNER_TEMP/'
-                + logs[-1] + r'\.log"(?: --expect-runs [24])?(?: "\$\{(?:helpers|ignored)\[@\]\}")?', line),
-                f"unsupported offline control flow: {line}")
-    require(not windows and logs == ["lib", "download", "contracts"], "offline suite order")
+    # These arrays apply only to the suites that contain the registered helpers.
+    windows = 'if [[ "$RUNNER_OS" == Windows ]]; then'
+    prefix = f"python {FAST}"
+    cargo = " -- cargo +1.99.1 test "
+    flags = " --locked --offline -- --test-threads=1"
+    expected = [
+        "helpers=()", windows,
+        "helpers+=(--allow-ignored managed::native::windows::tests::windows_rejects_the_foreign_owner_before_mutating_directory_or_file)",
+        "helpers+=(--allow-ignored managed::cache::windows_system_creates_and_reopens_the_real_cache_lease)",
+        "fi",
+        prefix + ' "${helpers[@]}"' + cargo + "--lib --features download" + flags,
+        prefix + cargo + "--test download --test cache --features download" + flags,
+        "ignored=(--allow-ignored " + HELPERS[0],
+        "--allow-ignored " + HELPERS[1],
+        "--allow-ignored " + HELPERS[2] + ")",
+        windows,
+        "ignored+=(--allow-ignored download_receipt_controls::download_receipt_windows_same_call_recovery_after_rollback)",
+        "fi",
+        prefix + ' "${ignored[@]}"' + cargo + "--test client_contract --test transport_contract "
+        "--test managed_contract --test local_api_contract" + flags,
+    ]
+    require(lines == expected, "invalid cross-OS test execution or verification")
 
 
 def examples(jobs, files):
@@ -552,18 +594,13 @@ def examples(jobs, files):
         lines = mandatory(jobs, (workflow, job), name, ["shell: bash"])
         require(lines[0] == "set -eo pipefail", f"{job}: require pipefail")
         expected = ["unset VERYSYNC_RECEIPT_TEST_STORE VERYSYNC_RECEIPT_TEST_ID"]
-        for var in ("gui", "receipt"):
-            expected.append(var + '=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/vs-examples.XXXXXX")')
-            cleanup = '"$gui"' if var == "gui" else '"$gui" "$receipt"'
-            expected.append(f"trap 'rm -f {cleanup}' EXIT")
-        for target, var in (("gui_listener_recovery", "gui"), ("receipt_retention", "receipt")):
-            tests = targets[target].tests
+        python = "python" if cross else "python3"
+        for target, crate in targets.items():
+            tests = crate.tests
             require(len(tests) == 2, f"{target}: expected two unit tests")
-            flags = " --offline" if cross else ""
-            expected.append(f'cargo +{version} test --example {target} --locked{flags} '
-                            f'-- --test-threads=1 | tee "${var}"')
-            expected.append(f'python3 -B -S .github/scripts/run-native-shard.py --verify-libtest-log "${var}" '
-                            '--expect-passed 2' + ''.join(f' --expect-test {test}' for test in tests))
+            names = "".join(f" --expect-test {test}" for test in tests)
+            expected.append(f"{python} {FAST} --expect-passed 2{names} -- cargo +{version} test "
+                            f"--example {target} --locked --offline -- --test-threads=1")
         require(lines[-len(expected):] == expected, f"{job}: invalid example execution or verification")
         if cross:
             cross_prelude(lines[1:-len(expected)])
@@ -587,6 +624,20 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
     def commands(workflow, job):
         return [line for step in jobs[workflow, job] for line in step.lines]
 
+    stdlib = f"python3 -B -S {PYTHON_TESTS} --start-dir .github/scripts --pattern 'test_*.py' -v"
+    for key in (("repo-hygiene.yml", "hygiene"), ("release.yml", "contracts")):
+        require(commands(*key).count(stdlib) == 1, f"{key}: missing stdlib tests")
+    private = f"-B {PYTHON_TESTS} --start-dir .github/scripts/venv_tests --pattern"
+    storage = mandatory(jobs, ("action.yml", "action"), "Check LDAP certificate contracts with private peer tools",
+                        ["if: inputs.storage_peer == 'true' && inputs.test_examples == 'true'", "shell: bash"])
+    require(storage == [f'"$VERYSYNC_STORAGE_TEST_PYTHON" {private} {name}.py'
+                        for name in ("test_ldap_tls_fixture", "test_management_tls")], "missing storage tests")
+    resource = (f'"$VERYSYNC_RESOURCE_TEST_PYTHON" {private} ' + "'test_sample_production_resources.py' "
+                '--allow-platform-skips --interpreter "$VERYSYNC_RESOURCE_TEST_PYTHON"')
+    require(resource in commands("production-continuity.yml", "calibration"), "missing resource observer tests")
+    for job in ("quality", "msrv"):
+        lines = commands("quality.yml", job)
+        require(sum(" --doc " in line and FAST in line for line in lines) == 1, f"{job}: missing doctests")
     for job in ("native", "native-macos-wave1", "native-macos-wave2"):
         require('python -B .github/scripts/run-native-shard.py --platform "${{ matrix.package }}" --shard "${{ matrix.shard }}"'
                 in commands("engine-tests.yml", job), f"{job}: inactive native driver")
@@ -605,9 +656,9 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
     configs = {(*platform, features) for platform in platforms}
     for test, (_, cfg, _, _) in prepare_engine.tests.items():
         matching_configs("prepare_engine", test, cfg, configs)
-    require("python -B .github/resource-intel-bounds/test_gate.py" in commands("resource-collection.yml", "intel")
+    require(f"python -B -S {PYTHON_TESTS} --start-dir .github/resource-intel-bounds --pattern test_gate.py" in commands("resource-collection.yml", "intel")
             and (GITHUB / "resource-intel-bounds/test_gate.py").is_file(), "missing resource test_gate")
-    discovery = f"python3 -B -m unittest discover -s {WIRE} -p test_receive_headers.py"
+    discovery = f"python3 -B -S {PYTHON_TESTS} --start-dir {WIRE} --pattern test_receive_headers.py"
     tree = ast.parse((ROOT / WIRE / "test_receive_headers.py").read_bytes())
     methods = {fn.name for cls in tree.body if isinstance(cls, ast.ClassDef)
                and any(ast.unparse(base) == "unittest.TestCase" for base in cls.bases)
@@ -625,7 +676,7 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
         sites = {(path, index) for _, _, _, index in source.tests}
         if path.startswith("examples/"):
             require(sites <= example_sites, f"uncovered example tests {path}")
-        elif path.startswith("tests/"):
+        elif path.startswith(("tests/", "src/")):
             require(sites <= integration_sites, f"uncovered test file {path}")
         elif path.startswith(".github/diagnostics/"):
             require(sites <= diagnostic_sites, f"uncovered diagnostic {path}")
@@ -799,7 +850,7 @@ def check_targets(crates, files, policy, manifest, cases, selected):
             continue
         driver = spec.get("driver")
         if name == "download_catalog":
-            require(spec["layer"] == "pure-logic" and driver == "engine-tests.yml:artifact-catalog"
+            require(spec["layer"] == "fixed-artifact" and not spec["packaged"] and driver == "engine-tests.yml:artifact-catalog"
                     and name in selected["engine-tests.yml", "artifact-catalog"], "missing static catalog")
             continue
         require(spec["layer"] == "live-engine", f"{name}: wrong layer")
@@ -891,7 +942,7 @@ def cargo_filter(key, target, args):
     return ""
 
 
-def coverage(crates, files, manifest, cases, jobs, selected, workflows, runners):
+def coverage(crates, files, manifest, cases, jobs, selected, workflows, runners, entries):
     # Keep each filter attached to the configurations that actually execute it.
     runs = defaultdict(lambda: defaultdict(set))
 
@@ -946,6 +997,20 @@ def coverage(crates, files, manifest, cases, jobs, selected, workflows, runners)
         features = host if target == "host_control_engine" else engine_features
         record(target, selector, workflow_platforms(workflows, key, runners), features, exact=exact)
 
+    # Only the dedicated invocations run these ignored library tests.
+    lib_drivers = {
+        ".github/scripts/run-isolated-engine-tests.py": ("managed_repair", "engine-tests"),
+        ".github/scripts/run-windows-managed-permissions.ps1": ("windows_managed_permissions", "download"),
+    }
+    for entry in entries:
+        if entry["target"] == "lib":
+            name = entry["name"]
+            caller = entry["caller"]
+            require(caller in lib_drivers, f"{name}: unsupported library driver")
+            kind, feature = lib_drivers[caller]
+            features = cargo_features(manifest, ["--features", feature])
+            runs["lib"][name] = {(*platform, features) for case, platform in cases if case["kind"] == kind}
+
     # The Windows lifetime case starts this exact test in its own binary.
     target = "windows_lifetime_probes"
     source = "".join(files[f"tests/{target}.rs"].items)
@@ -984,6 +1049,8 @@ def projections(crates, policy, includes, resource_workflow):
         require(not pattern.startswith("!"), "unsupported resource exclusion")
         paths.add(pattern)
     require("tests/resource_usage_engine.rs" in paths, "missing resource pull_request.paths")
+    for script in (".github/scripts/libtest_verify.py", PYTHON_TESTS):
+        require(script in paths and script in RESOURCE, f"missing resource input {script}")
     paths = {p for p in paths if p.startswith("tests/common/") and p.endswith(".rs")}
     same(resource, {p for p in RESOURCE if p.startswith("tests/common/")}, "resource inputs")
     same(resource, paths, "resource workflow")
@@ -1081,12 +1148,7 @@ def driver(entry, cases):
     return any(cmd.startswith(prefix) and repr(selector) in cmd and "'--ignored'" in cmd for cmd in commands)
 
 
-def check_ignored(files, crates, entries, cases, covered, manifest):
-    # Only the dedicated invocations run these ignored library tests.
-    lib_drivers = {
-        ".github/scripts/run-isolated-engine-tests.py": ("managed_repair", "engine-tests"),
-        ".github/scripts/run-windows-managed-permissions.ps1": ("windows_managed_permissions", "download"),
-    }
+def check_ignored(files, crates, entries, cases, covered):
     found = {(target, name): (path, cfg, attrs[0]) for target, crate in crates.items()
              for name, (path, cfg, attrs, _) in crate.tests.items() if attrs}
     all_sites = {(path, index) for path, source in files.items()
@@ -1115,12 +1177,6 @@ def check_ignored(files, crates, entries, cases, covered, manifest):
                     f"{name}: missing parent launch")
         else:
             require(entry["caller_kind"] == "driver" and driver(entry, cases), f"{name}: missing driver")
-            if target == "lib":
-                require(caller in lib_drivers, f"{name}: unsupported library driver")
-                kind, feature = lib_drivers[caller]
-                features = cargo_features(manifest, ["--features", feature])
-                configs = {(*platform, features) for case, platform in cases if case["kind"] == kind}
-                matching_configs(target, name, cfg, configs)
     same(manual, set(MANUAL), "manual witnesses")
 
 
@@ -1167,10 +1223,10 @@ def check(files, policy, manifest, shards, workflows):
             for cmd in python_commands(script.read_text("utf-8"))), f"{system}: inactive lifetime driver")
     jobs, selected = selectors(workflows, manifest, policy, crates)
     check_targets(crates, files, policy["targets"], manifest, cases, selected)
-    covered = coverage(crates, files, manifest, cases, jobs, selected, workflows, runners)
+    crates["lib"] = graph(files, "src/lib.rs")
+    covered = coverage(crates, files, manifest, cases, jobs, selected, workflows, runners, policy["ignored"])
     projections(crates, policy["targets"], manifest["package"]["include"], workflows["resource-collection.yml"])
-    check_ignored(files, dict(crates, lib=graph(files, "src/lib.rs")), policy["ignored"],
-                  cases, covered, manifest)
+    check_ignored(files, crates, policy["ignored"], cases, covered)
     diagnostics(jobs, files, crates, workflows, runners, manifest)
 
 

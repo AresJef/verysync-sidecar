@@ -670,6 +670,20 @@ def validate_unix_socket_tmpdir(env=None):
         )
 
 
+def verify_log(args, log_path):
+    # Keep runpy users of the socket preflight independent of sibling imports.
+    from libtest_verify import cargo_result, check_probe_runs, native_contract, probe_selectors
+
+    system = {"darwin": "macos", "win32": "windows"}.get(sys.platform, sys.platform)
+    target = args.test_target or ("mechanism" if args.mechanism else "managed-repair-regressions")
+    case = native_contract(target, system, args.test_filter, args.exact_case)
+    text = log_path.read_text(encoding="utf-8")
+    if args.mechanism:
+        check_probe_runs(text, probe_selectors(target, system, case["runs"][system]))
+    else:
+        cargo_result(text, case)
+
+
 def main():
     # Cargo/native diagnostics are decoded as UTF-8 below. Windows redirected
     # console defaults can be a legacy code page; preserve Unicode diagnostics
@@ -877,7 +891,7 @@ def main():
             with log_path.open("w", encoding="utf-8") as log:
                 cwd = args.upgrade_consumer or args.sdk_completion_consumer or Path(__file__).resolve().parents[2]
                 with subprocess.Popen(command, cwd=cwd,
-                                      env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      env=env, stdout=subprocess.PIPE,
                                       text=True, encoding="utf-8", errors="replace") as process:
                     for line in process.stdout:
                         log.write(line)
@@ -930,6 +944,13 @@ def main():
               "package_consumer": (args.sdk_completion_consumer is not None
                                    or args.upgrade_consumer is not None),
               "test_exit_code": returncode}
+    if returncode == 0:
+        try:
+            verify_log(args, log_path)
+        except (ValueError, OSError, KeyError):
+            # Never copy native output, test names or filesystem paths into the report.
+            report["log_verification_error"] = "Libtest output did not satisfy the selected test contract"
+            returncode = 1
     (args.evidence_dir / "proxy-observations.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print("Isolated engine HTTP proxy observations: " + json.dumps(report, sort_keys=True))
     return returncode

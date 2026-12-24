@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -438,6 +439,7 @@ class ProxyContracts(unittest.TestCase):
             self.assertEqual((evidence / "engine-control.log").read_text(encoding="utf-8"), output)
             report = json.loads((evidence / "proxy-observations.json").read_text())
             self.assertEqual(report["test_exit_code"], 7)
+            self.assertNotIn("log_verification_error", report)
             self.assertFalse(report["external_forwarding_implemented"])
 
     def test_pinned_archive_failures_are_counted_before_drain(self):
@@ -964,6 +966,59 @@ class NativeOpenerContracts(unittest.TestCase):
             self.assertEqual(env,{"PATH":"kept"})
             self.assertEqual(list(evidence.iterdir()),[])
 
+
+
+class DirectLogContracts(unittest.TestCase):
+    def test_preflight_loads_without_sibling_imports(self):
+        source = ("import runpy, sys; "
+                  "assert callable(runpy.run_path(sys.argv[1])['validate_unix_socket_tmpdir'])")
+        subprocess.run([sys.executable, "-I", "-B", "-S", "-c", source, str(SOURCE)], check=True, timeout=10)
+
+    def test_repair_and_lifetime_drivers_require_their_own_cases(self):
+        from types import SimpleNamespace
+        from test_libtest_verify import log
+
+        args = SimpleNamespace(test_target=None, test_filter=None, exact_case=[], mechanism=None)
+        with tempfile.TemporaryDirectory() as directory, patch.object(sys, "platform", "darwin"):
+            path = Path(directory) / "driver.log"
+            path.write_text(log(["managed::instance::instance_regressions::deep_repair_case"], filtered=10))
+            HELPER.verify_log(args, path)
+            args.mechanism = "macos"
+            with self.assertRaises(ValueError):
+                HELPER.verify_log(args, path)
+            run = log(["unix::macos_lifetime_case"], filtered=1)
+            path.write_text(run * 8)
+            HELPER.verify_log(args, path)
+            for text in (run * 7, run * 9, (run * 8).replace("unix::", "other::", 1)):
+                path.write_text(text)
+                with self.assertRaises(ValueError):
+                    HELPER.verify_log(args, path)
+
+    def test_zero_exit_requires_verified_stdout_and_redacts_failures(self):
+        summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0s\n"
+        for name, valid in (("devices::real", True), ("private-synthetic-name", False)):
+            process = MagicMock()
+            process.__enter__.return_value = process
+            process.stdout = iter(["running 1 test\n", f"test {name} ... ok\n", summary])
+            process.wait.return_value = 0
+            with tempfile.TemporaryDirectory(dir="/tmp" if os.name != "nt" else None) as directory:
+                evidence = Path(directory) / "evidence"
+                binary = Path(directory) / "not-executed"
+                binary.write_bytes(b"synthetic")
+                argv = [str(SOURCE), "--toolchain", "synthetic", "--cargo", sys.executable,
+                        "--test-target", "peers_engine", "--test-filter", "devices::",
+                        "--evidence-dir", str(evidence)]
+                env = {"TMPDIR": directory, "VERYSYNC_TEST_BINARY": str(binary),
+                       "VERYSYNC_TEST_BINARY_SHA256": "0" * 64}
+                with patch.object(sys, "argv", argv), patch.dict(os.environ, env), \
+                        patch.object(HELPER.subprocess, "Popen", return_value=process) as launch, \
+                        patch.object(sys, "stdout", io.StringIO()):
+                    self.assertEqual(HELPER.main(), 0 if valid else 1)
+                    self.assertNotEqual(launch.call_args.kwargs.get("stderr"), subprocess.STDOUT)
+                report = json.loads((evidence / "proxy-observations.json").read_text())
+                self.assertEqual(report["test_exit_code"], 0)
+                self.assertEqual("log_verification_error" in report, not valid)
+                self.assertNotIn("private-synthetic-name", json.dumps(report))
 
 
 class WallpaperSourceContracts(unittest.TestCase):

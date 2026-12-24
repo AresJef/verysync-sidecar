@@ -59,7 +59,7 @@
       "packaged": true
     },
     "download_catalog": {
-      "layer": "pure-logic",
+      "layer": "fixed-artifact",
       "packaged": false,
       "driver": "engine-tests.yml:artifact-catalog"
     },
