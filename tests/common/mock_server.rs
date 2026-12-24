@@ -33,6 +33,18 @@ impl std::fmt::Display for UnexpectedExtraRequest {
 
 impl std::error::Error for UnexpectedExtraRequest {}
 
+fn check_pending_connections(
+    listener: tokio::net::TcpListener,
+) -> TestResult<std::net::TcpListener> {
+    let listener = listener.into_std()?;
+    listener.set_nonblocking(true)?;
+    match listener.accept() {
+        Ok(_) => Err(UnexpectedExtraRequest.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(listener),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Synthetic management credential.
 pub const KEY: &str = "synthetic-transport-key";
 /// Synthetic local device ID.
@@ -404,13 +416,23 @@ impl ScriptedServer {
                     exited = client_exited => exited?,
                 }
                 // Completion can precede Tokio readiness for an already queued connection.
-                let listener = listener.into_std()?;
-                listener.set_nonblocking(true)?;
-                match listener.accept() {
-                    Ok(_) => return Err(UnexpectedExtraRequest.into()),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
-                    Err(error) => return Err(error.into()),
-                }
+                let listener = check_pending_connections(listener)?;
+                // A loopback connect can also complete before the kernel enqueues it.
+                // Cross the same listener with a known peer before ending observation.
+                let listener = tokio::net::TcpListener::from_std(listener)?;
+                let address = listener.local_addr()?;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let (marker, (_, peer)) = tokio::try_join!(
+                        tokio::net::TcpStream::connect(address),
+                        listener.accept()
+                    )?;
+                    if peer != marker.local_addr()? {
+                        return Err(UnexpectedExtraRequest.into());
+                    }
+                    TestResult::Ok(())
+                })
+                .await??;
+                check_pending_connections(listener)?;
             }
             Ok(requests)
         });
