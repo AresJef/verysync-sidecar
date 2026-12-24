@@ -189,13 +189,35 @@ class Inventory(unittest.TestCase):
             (launcher, 'command(&root, "descendant")?.spawn()', 'other(&root, "descendant")?.spawn()'),
             (launcher, 'command(root.path(), "root")', 'other(root.path(), "root")'),
         ):
-            with self.subTest(path=path, old=old):
-                text = (guard.ROOT / path).read_text("utf-8")
-                self.assertIn(old, text)
-                self.files[path] = guard.parse(path, text.replace(old, new))
-                with self.assertRaisesRegex(ValueError, "parent launch"):
-                    self.check()
-                self.files[path] = self.original[0][path]
+            self.reject_launch_change(path, old, new)
+
+    def reject_launch_change(self, path, old, new):
+        with self.subTest(path=path, replacement=new):
+            text = (guard.ROOT / path).read_text("utf-8")
+            self.assertIn(old, text)
+            self.files[path] = guard.parse(path, text.replace(old, new))
+            with self.assertRaisesRegex(ValueError, "parent launch"):
+                self.check()
+            self.files[path] = self.original[0][path]
+    def test_optional_or_nested_launches_do_not_prove_execution(self):
+        cache = "tests/cache_engine.rs"
+        launcher = "src/managed/launcher.rs"
+        call = "verify_cache_after_owner_exit(&root, &cache, first.program().path(), old_digest).await?;"
+        root = 'LauncherProcess::spawn(command(root.path(), "root")?, io())?'
+        child = 'let child = command(&root, "descendant")?.spawn()?;'
+        for path, old, new in (
+            (cache, call, 'if std::env::var_os("RUN_PERSISTENT_CACHE").is_some() { ' + call + ' }'),
+            (cache, call, '#[cfg(target_arch = "wasm32")] { ' + call + ' }'),
+            (cache, call, "let unused = || async { " + call + " };"),
+            (cache, call, "async fn unused() { " + call + " }"),
+            (cache, call, '#[cfg(windows)] ' + call),
+            (cache, "let mut child = Owner(", "#[cfg(windows)] let mut child = Owner("),
+            (launcher, root, "if enabled() { " + root + " } else { return Ok(()) }"),
+            (launcher, child, "if enabled() { " + child + " }"),
+            (launcher, child, "let unused = || { " + child + " };"),
+            (launcher, 'if mode == "root" {', 'if mode == "root" && enabled() {'),
+        ):
+            self.reject_launch_change(path, old, new)
 
     def test_parent_and_child_need_a_shared_configuration(self):
         for path, child, parent in (
@@ -228,6 +250,19 @@ class Inventory(unittest.TestCase):
         self.reject_workflow(workflow, "selection=(--ignored --exact)", "selection=(--exact)")
         self.reject_workflow(workflow, "--allow-ignored " + guard.UPGRADE, "")
         self.reject_workflow(workflow, '--test upgrade_receipt_contract | tee', '--test upgrade_receipt_contract --no-run | tee')
+
+    def test_package_profile_setup_cannot_skip_dispatch(self):
+        loop = "for profile in minimal default all; do"
+        prepare = '--profile "$profile"'
+        for old, new in (
+            (loop, loop + '\n            [[ "$profile" == default ]] || continue'),
+            (prepare, prepare + " || continue"),
+            (prepare, prepare + " || break"),
+            ("              set -a", "              exit 0\n              set -a"),
+            ('source "$settings"', 'source "$settings" || exit 0'),
+            (prepare, "--profile default"),
+        ):
+            self.reject_workflow("package-compatibility.yml", old, new)
 
     def test_helper_lists_match_the_selected_targets(self):
         for workflow in ("quality.yml", "cross-os-contracts.yml", "platform-matrix.yml"):

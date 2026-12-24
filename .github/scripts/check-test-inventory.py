@@ -623,12 +623,26 @@ def package_consumers(jobs, entries):
     same({(args[1], args[2]) for args in calls}, required, "consumer calls")
     start = lines.index("run_consumer_test() {")
     end = lines.index("}", start) + 1
-    setup = lines[2:start]
+    # Only this straight-line setup may precede dispatch. Preserve shell quoting
+    # so literal profile names cannot stand in for variable expansion.
+    setup = [
+        'settings="$RUNNER_TEMP/$profile.env"',
+        'proof="$RUNNER_TEMP/proof-$profile"',
+        'python3 -B .github/scripts/prepare-control-reliability-consumer.py --toolchain 1.89.0 '
+        '--reopen-receipt --candidate "$RUNNER_TEMP/frozen/candidate.crate" '
+        '--candidate-identity "$RUNNER_TEMP/frozen/package.json" --work "$RUNNER_TEMP/work-$profile" '
+        '--evidence "$proof" --github-env "$settings" --profile "$profile"',
+        "(", "set -a", 'source "$settings"', "set +a",
+        'for program in "$VERYSYNC_TEST_RECOVERY_EXAMPLE" "$VERYSYNC_TEST_PREVIEW_EXAMPLE" '
+        '"$VERYSYNC_TEST_MANAGED_EXAMPLE" "$VERYSYNC_TEST_OBSERVATION_EXAMPLE" '
+        '"$VERYSYNC_TEST_PREFLIGHT_EXAMPLE" "$VERYSYNC_TEST_REOPEN_RECEIPT_EXAMPLE"; do',
+        '[[ -n "$program" && -f "$program" && -x "$program" ]]',
+        '"$program" --help',
+        "done",
+    ]
+    require([" ".join(line.split()) for line in lines[2:start]] == setup, "invalid package profile setup")
     require(len(calls) == len(required) and lines.count("run_consumer_test() {") == 1
-            and [shlex.split(line) for line in lines[end:end + len(calls)]] == calls
-            and setup.count("done") == 1 and setup[-1:] == ["done"]
-            and not any(line.startswith(("if ", "continue", "break")) for line in setup)
-            and any("--reopen-receipt" in line and '--profile "$profile"' in line for line in setup),
+            and [shlex.split(line) for line in lines[end:end + len(calls)]] == calls,
             "invalid package consumers")
     lines = mandatory(jobs, key, "Verify packaged upgrade receipt contracts", ["shell: bash"])
     require(len(lines) == 3 and lines[0].startswith(
@@ -1193,6 +1207,48 @@ def projections(crates, policy, includes, resource_workflow):
                 f"missing packaged dependency {path}")
 
 
+def statement_starts(items, block):
+    """Only consider the first statement or a statement after a top-level semicolon."""
+    i = block + 1
+    while items[i] != "}":
+        if i == block + 1 or items[i - 1] == ";":
+            yield i
+        i = closing(items, i) + 1 if items[i] in CLOSE else i + 1
+
+
+def direct_bindings(items, block):
+    """Locate initializers of simple, unconditional let bindings."""
+    for start in statement_starts(items, block):
+        if items[start] == "let":
+            name = start + 2 if items[start + 1] == "mut" else start + 1
+            if items[name + 1] == "=":
+                yield name + 2
+
+
+def direct_await(items, block, helper):
+    for i in statement_starts(items, block):
+        if items[i:i + 2] == [helper, "("]:
+            end = closing(items, i + 1) + 1
+            if items[end:end + 4] == [".", "await", "?", ";"]:
+                return True
+    return False
+
+
+def launcher_calls(items, parents, fixture):
+    root = list(tokens('LauncherProcess::spawn(command(root.path(), "root")?, io())?;'))
+    descendant = list(tokens('command(&root, "descendant")?.spawn()?;'))
+    if not any(items[i:i + len(root)] == root for parent in parents for i in direct_bindings(items, parent)):
+        return False
+    # Only the root role may start the descendant. Do not descend into other
+    # branches, closures, cfg blocks or nested functions looking for evidence.
+    branch = list(tokens('if mode == "root" {'))
+    for i in statement_starts(items, fixture):
+        if items[i:i + len(branch)] == branch:
+            return any(items[j:j + len(descendant)] == descendant
+                       for j in direct_bindings(items, i + len(branch) - 1))
+    return False
+
+
 def subprocess_caller(source, name, caller, crate, configs):
     items = source.items
     short = name.split("::")[-1]
@@ -1201,7 +1257,7 @@ def subprocess_caller(source, name, caller, crate, configs):
     for parent, (path, _, ignores, index) in crate.tests.items():
         if path == caller and not ignores and parent != name and configs[parent] & configs[name]:
             start = items.index("{", index)
-            parents.append("".join(items[start:closing(items, start)]))
+            parents.append(start)
     cache_child = name == "persistent_cache_test_child"
     if name == LAUNCHER or cache_child:
         helper = "command" if name == LAUNCHER else "verify_cache_after_owner_exit"
@@ -1217,21 +1273,21 @@ def subprocess_caller(source, name, caller, crate, configs):
         elif depth != 0 or items[index - 1] != "async" or items[index - 2] == "]":
             return False
         helper_start = items.index("{", index)
-        helper_end = closing(items, helper_start)
-        body = "".join(items[helper_start:helper_end])
         if name == LAUNCHER:
             child = items.index("{", crate.tests[name][3])
-            fixture = "".join(items[child:closing(items, child)])
+            body = "".join(items[helper_start:closing(items, helper_start)])
+            statements = list(statement_starts(items, helper_start))
+            constructor = list(tokens("let mut command = Command::new(std::env::current_exe()?);"))
+            args = list(tokens('command.args(["--ignored", "--exact", FIXTURE, "--test-threads=1"])'))
             return (caller == "src/managed/launcher.rs"
                     and f"constFIXTURE:&str={quoted};" in "".join(items[:index])
-                    and "letmutcommand=Command::new(std::env::current_exe()?);" in body
-                    and 'command.args(["--ignored","--exact",FIXTURE,"--test-threads=1"])' in body
+                    and any(items[i:i + len(constructor)] == constructor for i in statements)
+                    and any(items[i:i + len(args)] == args for i in statements)
                     and body.count(".args(") == 1 and ".arg(" not in body and body.endswith("Ok(command)")
-                    and any('LauncherProcess::spawn(command(root.path(),"root")?,' in p for p in parents)
-                    and 'command(&root,"descendant")?.spawn()?' in fixture)
-        direct = r"(?:^|[;{}])verify_cache_after_owner_exit\([^;]+\)\.await\?;"
-        if caller != "tests/cache_engine.rs" or not any(re.search(direct, parent) for parent in parents):
+                    and launcher_calls(items, parents, child))
+        if caller != "tests/cache_engine.rs" or not any(direct_await(items, p, helper) for p in parents):
             return False
+    parent_bodies = ["".join(items[start:closing(items, start)]) for start in parents]
     for i, item in enumerate(items):
         if item != "Command" or items[i + 1:i + 5] != [":", ":", "new", "("]:
             continue
@@ -1248,7 +1304,9 @@ def subprocess_caller(source, name, caller, crate, configs):
             continue
         chain = "".join(items[i:items.index(";", stop)])
         if cache_child:
-            return (helper_start < i < helper_end
+            owner = list(tokens("Owner(std::process::"))
+            return (any(items[j:i] == owner
+                        for j in direct_bindings(items, helper_start))
                     and arguments == ['"--ignored"', '"--exact"', quoted, '"--nocapture"']
                     and chain.startswith("Command::new(std::env::current_exe()?).args(")
                     and ".arg(" not in chain and chain.count(".args(") == 1 and ".spawn()?" in chain)
@@ -1256,12 +1314,12 @@ def subprocess_caller(source, name, caller, crate, configs):
             continue
         if "current_exe()" not in chain and "lettest_binary=std::env::current_exe()?;" not in "".join(items[:i]):
             continue
-        if any(chain.split(".output()")[0] in body for body in parents):
+        if any(chain.split(".output()")[0] in body for body in parent_bodies):
             return True
         helper = {"control_receipt_child": "Actor::start", "upgrade_receipt_child": "UpgradeActor::new"}.get(short)
         if helper:
             owner, method = helper.split("::")
-            if not any(helper + "(" in body for body in parents):
+            if not any(helper + "(" in body for body in parent_bodies):
                 continue
             for j in range(i):
                 if items[j:j + 6] == ["impl", owner, "{", "fn", method, "("]:
