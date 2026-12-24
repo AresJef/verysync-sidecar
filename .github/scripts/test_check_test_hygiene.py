@@ -80,17 +80,63 @@ class TestHygiene(unittest.TestCase):
         files = {
             "src/lib.rs": '#[cfg(test)] #[path="extra.rs"] mod x; mod ordinary;',
             "src/extra.rs": "mod helper;",
-            "src/extra/helper.rs": "fn helper() { rx.try_recv().is_err(); }",
+            "src/helper.rs": "pub fn helper(rx: std::sync::mpsc::Receiver<()>) { assert!(rx.try_recv().is_err()); }",
+            "src/extra/helper.rs": "pub fn helper() {}",
             "src/ordinary.rs": "fn ordinary() {}",
         }
         graph = {p: guard.inventory.parse(p, text) for p, text in files.items()}
-        self.assertEqual(guard.external_tests(graph), {"src/extra.rs", "src/extra/helper.rs"})
-        path = "src/extra/helper.rs"
+        self.assertEqual(guard.external_tests(graph), {"src/extra.rs", "src/helper.rs"})
+        path = "src/helper.rs"
         self.assertEqual(guard.rust_findings(path, files[path], True), [(path, 1, "channel")])
+
+    def test_port_segments_and_local_values(self):
+        path = "tests/example.rs"
+        for name in ("port", "selected_port", "tcp_port", "port_number", "listener.port()"):
+            for number in ("18886", "18_886u16", "21027", "21_027u16"):
+                source = f"assert_ne!({name}, {number});"
+                self.assertEqual(guard.rust_findings(path, source), [(path, 1, "port")])
+        source = """fn check() {
+    let mut selected: u16 = listener.local_addr()?.port();
+    assert_ne!(selected, 18886);
+    selected = bytes.len();
+    assert_ne!(selected, 18886);
+    assert_ne!(transport, 21027);
+}"""
+        self.assertEqual(guard.rust_findings(path, source), [(path, 3, "port")])
+
+    def test_fixture_returns_and_reassignment(self):
+        path = "tests/example.rs"
+        source = """#[test] fn conditional() {
+    let mut fixture: Option<std::ffi::OsString> = std::env::var_os("MISSING");
+    if fixture.is_none() { return; }
+    if fixture.is_some() { exercise(); } else { return Ok(()); }
+    fixture = provide_fixture();
+    if fixture.is_none() { return; }
+}"""
+        self.assertEqual(guard.rust_findings(path, source), [(path, 3, "environment"), (path, 4, "environment")])
+        path = ".github/test_x.py"
+        source = """def test_fixture():
+    fixture = os.getenv("MISSING")
+    if not fixture: return
+    if fixture: exercise()
+    else: return None
+    fixture = provide_fixture()
+    if not fixture: return
+    if not os.getenv("ROLE"):
+        exercise()
+        return
+"""
+        self.assertEqual(list(guard.python_findings(path, source)),
+                         [(path, 3, "environment"), (path, 5, "environment")])
 
     def test_python_ast(self):
         path = ".github/scripts/venv_tests/test_x.py"
         for line, rule, body in (
+            (1, "skip", '@unittest.skipIf(True, "later")\ndef test_x(): verify()'),
+            (1, "skip", '@unittest.skipUnless(False, "later")\ndef test_x(): verify()'),
+            (2, "skip", 'def test_x():\n raise unittest.SkipTest("later")'),
+            (2, "skip", 'def test_x():\n raise SkipTest("later")'),
+            (3, "environment", 'def test_x():\n if os.getenv("X"): verify()\n else: return'),
             (1, "empty", "def test_x(): pass"),
             (1, "empty", "async def test_x(): ..."),
             (1, "empty", 'def test_x(): "documentation"'),
@@ -113,6 +159,27 @@ class Cases:
         self.assertTrue(run())
 """
         self.assertEqual(list(guard.python_findings(path, good)), [])
+
+    def test_linked_files_and_directories_are_rejected_before_reading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            outside = Path(directory) / "outside"
+            outside.mkdir()
+            (outside / "test_bad.py").write_bytes(b"\xff")
+            (outside / "bad.rs").write_bytes(b"\xff")
+            (root / "src").mkdir(parents=True)
+            (root / "src/lib.rs").write_text("", encoding="utf-8")
+            (root / ".github/scripts").mkdir(parents=True)
+            (root / "tests").mkdir()
+            links = {"examples": outside, ".github/diagnostics": outside,
+                     ".github/scripts/test_external.py": outside / "test_bad.py",
+                     "tests/external.rs": outside / "bad.rs"}
+            for path, target in links.items():
+                (root / path).symlink_to(target, target_is_directory=target.is_dir())
+            with patch.object(guard, "ROOT", root), patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(guard.main(), 1)
+            self.assertEqual(output.getvalue().splitlines(),
+                             [f"{path}:1 [link] {guard.RULES['link']}" for path in sorted(links)])
 
     def test_current_tree_sorted_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(guard, "ROOT", Path(directory)):

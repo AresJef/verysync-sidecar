@@ -431,6 +431,21 @@ class Inventory(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "uncovered"):
                 self.check()
 
+    def test_child_module_directory_depends_on_mount(self):
+        for suffix in ("helper.rs", "helper/mod.rs"):
+            adjacent = "src/" + suffix
+            nested = "src/extra/" + suffix
+            for mount, expected in [('#[path="extra.rs"] mod x;', adjacent), ("mod extra;", nested)]:
+                with self.subTest(mount=mount, suffix=suffix):
+                    sources = {"src/lib.rs": "#[cfg(test)] " + mount, "src/extra.rs": "mod helper;",
+                               adjacent: "pub fn helper() {}", nested: "pub fn helper() {}"}
+                    files = {path: guard.parse(path, text) for path, text in sources.items()}
+                    self.assertEqual(guard.graph(files, "src/lib.rs").files,
+                                     {"src/lib.rs", "src/extra.rs", expected})
+                    del files[expected]
+                    with self.assertRaisesRegex(ValueError, "unresolved module helper"):
+                        guard.graph(files, "src/lib.rs")
+
     def test_conditional_module_paths_exclusions_and_triggers(self):
         for path in ("tests/client_contract.rs", "tests/resource_usage_engine.rs"):
             for attr in ('path="test_scripts.rs"', 'cfg_attr(test, path="test_scripts.rs")'):

@@ -184,7 +184,7 @@ class Crate:
 def graph(files, root):
     crate = Crate()
 
-    def visit(path, prefix, inherited, ancestors):
+    def visit(path, prefix, inherited, ancestors, via_path=False):
         require(path not in ancestors, f"recursive module {path}")
         source = files[path]
         crate.files.add(path)
@@ -203,7 +203,9 @@ def graph(files, root):
             crate.tests[name] = (path, inherited + cfg, ignores, index)
         for names, cfg, module, explicit, rust in source.edges:
             base = Path(path).parent
-            if module and (not explicit or names) and path != root and Path(path).name != "mod.rs":
+            # A #[path] file owns its containing directory, as do mod.rs and crate roots.
+            if (module and (not explicit or names) and not via_path
+                    and path != root and Path(path).name != "mod.rs"):
                 base /= Path(path).stem
             if module:
                 base = base.joinpath(*names)
@@ -218,7 +220,8 @@ def graph(files, root):
             if rust:
                 require(child in files, f"{path}: missing Rust input {child}")
                 suffix = names + ((module,) if module else ())
-                visit(child, prefix + suffix, inherited + cfg, ancestors | {path})
+                visit(child, prefix + suffix, inherited + cfg, ancestors | {path},
+                      via_path=module is not None and explicit is not None)
             else:
                 require((ROOT / child).is_file(), f"{path}: missing input {child}")
                 crate.files.add(child)
