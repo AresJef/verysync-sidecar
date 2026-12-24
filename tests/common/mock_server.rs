@@ -21,6 +21,18 @@ fn wrote(result: std::io::Result<()>) -> std::io::Result<bool> {
 
 /// Result shared by synthetic clients and server tasks.
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+/// The watcher accepted a connection beyond the scripted exchanges.
+#[derive(Debug)]
+pub struct UnexpectedExtraRequest;
+
+impl std::fmt::Display for UnexpectedExtraRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("observer sent an unexpected extra request")
+    }
+}
+
+impl std::error::Error for UnexpectedExtraRequest {}
+
 /// Synthetic management credential.
 pub const KEY: &str = "synthetic-transport-key";
 /// Synthetic local device ID.
@@ -385,8 +397,19 @@ impl ScriptedServer {
             if let Some(client_exited) = client_exited {
                 tokio::select! {
                     biased;
-                    _ = listener.accept() => return Err("observer sent an unexpected extra request".into()),
+                    accepted = listener.accept() => {
+                        accepted?;
+                        return Err(UnexpectedExtraRequest.into());
+                    }
                     exited = client_exited => exited?,
+                }
+                // Completion can precede Tokio readiness for an already queued connection.
+                let listener = listener.into_std()?;
+                listener.set_nonblocking(true)?;
+                match listener.accept() {
+                    Ok(_) => return Err(UnexpectedExtraRequest.into()),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+                    Err(error) => return Err(error.into()),
                 }
             }
             Ok(requests)

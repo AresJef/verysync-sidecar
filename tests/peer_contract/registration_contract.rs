@@ -867,3 +867,29 @@ async fn extra_connection_before_completion_fails_the_watcher() -> TestResult {
     assert!(!error.is::<tokio::task::JoinError>());
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn queued_write_at_completion_fails_the_watcher() -> TestResult {
+    use std::io::Write;
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = ScriptedServer::watch_for_extra_requests(Vec::new(), done_rx).await?;
+    // Queue a complete request without letting the runtime deliver readiness first.
+    let probe = (|| -> TestResult {
+        let address = url::Url::parse(&server.base)?.socket_addrs(|| None)?[0];
+        let limit = Duration::from_secs(5);
+        let mut extra = std::net::TcpStream::connect_timeout(&address, limit)?;
+        extra.set_write_timeout(Some(limit))?;
+        extra.write_all(
+            b"POST /prefix/replay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
+        drop(extra);
+        Ok(())
+    })();
+    let signalled = done_tx.send(());
+    let observed = server.finish().await;
+    probe?;
+    signalled.map_err(|_| "watcher exited before completion")?;
+    assert!(observed.unwrap_err().is::<UnexpectedExtraRequest>());
+    Ok(())
+}
