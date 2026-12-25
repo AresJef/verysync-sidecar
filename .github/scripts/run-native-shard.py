@@ -140,12 +140,10 @@ def matrix(data):
 def split_matrices(data):
     rows = matrix(data)["include"]
     other = [row for row in rows if row["os"] != "macos"]
-    macos = sorted((row for row in rows if row["os"] == "macos"),
-                   key=lambda row: (row["arch"], row["shard"]))
-    wave1 = [row for row in macos if row["shard"] in {"core-lifecycle", "files-storage-p2p"}]
-    wave2 = [row for row in macos if row["shard"] in {"config-sync", "external-egress"}]
-    require(len(other) == 16 and len(wave1) == len(wave2) == 4, "invalid macOS matrix split")
-    return {"include": other}, {"include": wave1}, {"include": wave2}
+    amd64 = [row for row in rows if row["package"] == "macos-amd64-standard"]
+    arm64 = [row for row in rows if row["package"] == "macos-arm64-standard"]
+    require(len(other) == 16 and len(amd64) == len(arm64) == 4, "invalid macOS matrix split")
+    return {"include": other}, {"include": amd64}, {"include": arm64}
 
 
 def select(data, package, shard_id):
@@ -360,10 +358,10 @@ def main():
         cargo_result(Path(path).read_text(encoding="utf-8"), probes[kind])
         return
     if args.matrix:
-        other, wave1, wave2 = split_matrices(data)
+        other, amd64, arm64 = split_matrices(data)
         print("matrix=" + json.dumps(other, separators=(",", ":")))
-        print("macos_wave1_matrix=" + json.dumps(wave1, separators=(",", ":")))
-        print("macos_wave2_matrix=" + json.dumps(wave2, separators=(",", ":")))
+        print("macos_amd64_matrix=" + json.dumps(amd64, separators=(",", ":")))
+        print("macos_arm64_matrix=" + json.dumps(arm64, separators=(",", ":")))
         return
     platform, cases = select(data, args.platform, args.shard)
     if args.shard == "core-lifecycle":

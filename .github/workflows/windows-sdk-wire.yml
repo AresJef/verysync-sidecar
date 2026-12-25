@@ -58,12 +58,11 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
-  sender:
-    name: Build the exact native Windows Rust sender
+  wire:
+    name: Observe the socket control and SDK on one owned Windows link
     runs-on: windows-2025
-    timeout-minutes: 16
-    outputs:
-      exe_sha: ${{ steps.build.outputs.sha }}
+    needs: fixture
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -85,34 +84,13 @@ jobs:
           $sha = (Get-FileHash target/debug/examples/paired_wire_diagnostic.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           Write-Output "WINDOWS_WIRE_EXE sha256=$sha"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        with:
-          name: windows-hyperv-sdk-sender-without-engine
-          path: target/debug/examples/paired_wire_diagnostic.exe
-          if-no-files-found: error
-          retention-days: 1
-  wire:
-    name: Observe the socket control and SDK on one owned Windows link
-    runs-on: windows-2025
-    needs: [fixture, sender]
-    timeout-minutes: 14
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: windows-hyperv-sdk-peer-without-engine
           path: ${{ runner.temp }}/owned-sdk-peer
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          name: windows-hyperv-sdk-sender-without-engine
-          path: ${{ runner.temp }}/owned-sdk-sender
       - name: Explicitly prepare both fixed official images without publishing either
         shell: pwsh
         run: |
-          rustup toolchain install 1.89.0-x86_64-pc-windows-msvc --profile minimal
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot install the host compiler' }
           rustc +1.89.0-x86_64-pc-windows-msvc -vV
           if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the host compiler' }
           cargo +1.89.0-x86_64-pc-windows-msvc run --example prepare_engine --features engine-tests,download --locked -- --package windows-amd64-standard --parent $env:RUNNER_TEMP --github-env $env:GITHUB_ENV
@@ -127,10 +105,10 @@ jobs:
         shell: pwsh
         env:
           EXPECTED_OWNED_ISO_SHA: ${{ needs.fixture.outputs.iso_sha }}
-          EXPECTED_SENDER_SHA: ${{ needs.sender.outputs.exe_sha }}
+          EXPECTED_SENDER_SHA: ${{ steps.build.outputs.sha }}
         run: |
-          $sender = Join-Path $env:RUNNER_TEMP 'owned-sdk-sender/paired_wire_diagnostic.exe'
-          if ((Get-FileHash -LiteralPath $sender -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:EXPECTED_SENDER_SHA) { throw 'Native harness artifact mismatch' }
+          $sender = Join-Path $env:GITHUB_WORKSPACE 'target/debug/examples/paired_wire_diagnostic.exe'
+          if ((Get-FileHash -LiteralPath $sender -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:EXPECTED_SENDER_SHA) { throw 'Native harness SHA256 mismatch' }
           ./.github/diagnostics/hyperv-wire/boot-and-check.ps1 -FixtureDirectory (Join-Path $env:RUNNER_TEMP 'owned-sdk-peer') -WindowsHarness $sender -GuestCore $env:VERYSYNC_GUEST_BINARY -UseApprovedAmd64PacketBoundary
       - name: Confirm actual sender image has no live owned processes
         if: always() && env.VERYSYNC_TEST_BINARY != ''

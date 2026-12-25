@@ -98,7 +98,8 @@ class HostedEvidence(unittest.TestCase):
         with patch.object(release, "engine_jobs", return_value=self.roster["engine"]) as expand:
             counts = release.verify_candidate_actions(self.data)
             expand.assert_called_once_with(".", self.replies[self.paths["engine"]]["head_sha"])
-        self.assertEqual(sum(row["required_jobs"] for row in counts.values()), 61)
+        self.assertEqual(len(counts), 9)
+        self.assertEqual(sum(row["required_jobs"] for row in counts.values()), 60)
         return counts
 
     def test_full_attempts_and_mixed_fresh_heavy(self):
@@ -418,7 +419,10 @@ class HostedEvidence(unittest.TestCase):
                 self.verify()
             placeholder["runner_name"] = ""
             self.assertEqual(self.verify()["engine"]["exempt_attempts"], 1)
-        for matrix in ("native-macos-wave1", "native-macos-wave2", "native-macos-amd64", "native-macos-arm64"):
+        for matrix in ("native-macos-wave1", "native-macos-wave2"):
+            with patch.dict(placeholder, name=matrix), self.assertRaises(ValueError):
+                self.verify()
+        for matrix in ("native-macos-amd64", "native-macos-arm64"):
             with patch.dict(placeholder, name=matrix):
                 self.assertEqual(self.verify()["engine"]["exempt_attempts"], 1)
         with patch.dict(catalog, conclusion="failure"), self.assertRaises(ValueError):
@@ -443,7 +447,11 @@ class HostedEvidence(unittest.TestCase):
     def test_only_wire_depends_on_windows_fixture(self):
         lane = "windows_amd64_packets"
         first, final = self.history(lane, ["failure"])
-        fixture, sender, wire = first
+        fixture, wire = first
+        build = "Build the same SDK source on native Windows AMD64"
+        without_build = [step for step in final[1]["steps"] if step["name"] != build]
+        with patch.dict(final[1], steps=without_build), self.assertRaises(ValueError):
+            self.verify()
         self.capacity(fixture)
         wire.update(conclusion="skipped", steps=[], runner_id=None, runner_name="")
         self.assertEqual(self.verify()[lane]["exempt_attempts"], 1)
@@ -454,7 +462,8 @@ class HostedEvidence(unittest.TestCase):
             self.assertEqual(self.verify()[lane]["non_exempt_failures"], 1)
             wire["runner_name"] = None
             self.assertEqual(self.verify()[lane]["exempt_attempts"], 1)
-        sender.update(conclusion="skipped", steps=[], runner_id=None, runner_name="")
+        self.capacity(wire)
+        fixture.update(conclusion="skipped", steps=[], runner_id=None, runner_name="")
         self.assertEqual(self.verify()[lane]["non_exempt_failures"], 1)
 
     def test_unrelated_skip_is_a_real_failure(self):

@@ -118,8 +118,8 @@ CANDIDATE_ACTION_JOBS = {
             "Build guest counterpart with Rust 1.89 and the locked SDK tree",
             "Produce the private-test-application-only ISO and record its exact bytes",
         ),
-        "Build the exact native Windows Rust sender": ("Build the same SDK source on native Windows AMD64",),
         "Observe the socket control and SDK on one owned Windows link": (
+            "Build the same SDK source on native Windows AMD64",
             "Explicitly prepare both fixed official images without publishing either",
             "Require the independent socket control and all six scoped AMD64 packet cases",
             "Confirm actual sender image has no live owned processes",
@@ -572,16 +572,10 @@ def validate_candidate_run(metadata, lane, workflow, reference, run, source):
 
 MAX_JOB_PAGES = 5
 CATALOG = "Fixed archive catalog (static, no engine execution)"
-MACOS_WAVES = {
-    "native-macos-wave1": {"core-lifecycle", "files-storage-p2p"},
-    "native-macos-wave2": {"config-sync", "external-egress"},
-}
-SHARDS = set.union(*MACOS_WAVES.values())
+SHARDS = {"core-lifecycle", "files-storage-p2p", "config-sync", "external-egress"}
 MACOS_TARGETS = {target for target in NATIVE_TARGETS if target.startswith("macos-")}
 MATRICES = {
     "native": {f"{target} / {shard}" for target in NATIVE_TARGETS - MACOS_TARGETS for shard in SHARDS},
-    **{wave: {f"{target} / {shard}" for target in MACOS_TARGETS for shard in shards}
-       for wave, shards in MACOS_WAVES.items()},
     **{f"native-macos-{arch}": {f"macos-{arch}-standard / {shard}" for shard in SHARDS}
        for arch in ("amd64", "arm64")},
 }

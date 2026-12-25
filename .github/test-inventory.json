@@ -422,7 +422,7 @@
       "fixture": {
         "examples/paired_wire_diagnostic.rs": ".github/diagnostics/hyperv-wire/paired_wire.rs"
       },
-      "sender": {
+      "wire": {
         "examples/paired_wire_diagnostic.rs": ".github/diagnostics/hyperv-wire/paired_wire.rs"
       }
     },

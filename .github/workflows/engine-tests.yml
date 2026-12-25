@@ -23,8 +23,8 @@ jobs:
     timeout-minutes: 20
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
-      macos_wave1_matrix: ${{ steps.plan.outputs.macos_wave1_matrix }}
-      macos_wave2_matrix: ${{ steps.plan.outputs.macos_wave2_matrix }}
+      macos_amd64_matrix: ${{ steps.plan.outputs.macos_amd64_matrix }}
+      macos_arm64_matrix: ${{ steps.plan.outputs.macos_arm64_matrix }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -92,15 +92,15 @@ jobs:
         if: always() && matrix.upgrade_source
         run: python .github/scripts/verify-owned-processes.py check-cleanup --upgrade-source
 
-  native-macos-wave1:
+  native-macos-amd64:
     needs: artifact-catalog
     name: ${{ matrix.package }} / ${{ matrix.shard }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ github.event_name == 'pull_request' && 3 || 4 }}
-      matrix: ${{ fromJSON(needs.artifact-catalog.outputs.macos_wave1_matrix) }}
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.artifact-catalog.outputs.macos_amd64_matrix) }}
     defaults:
       run:
         shell: bash
@@ -134,16 +134,15 @@ jobs:
           [[ "$root" =~ ^(/private)?/tmp/vs-ci\.[a-zA-Z0-9]{6}$ && -d "$root" && ! -L "$root" ]] || exit 1
           rm -rf -- "$root"
 
-  native-macos-wave2:
-    needs: [artifact-catalog, native-macos-wave1]
-    if: ${{ !cancelled() && needs.artifact-catalog.result == 'success' }}
+  native-macos-arm64:
+    needs: artifact-catalog
     name: ${{ matrix.package }} / ${{ matrix.shard }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ github.event_name == 'pull_request' && 3 || 4 }}
-      matrix: ${{ fromJSON(needs.artifact-catalog.outputs.macos_wave2_matrix) }}
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.artifact-catalog.outputs.macos_arm64_matrix) }}
     defaults:
       run:
         shell: bash

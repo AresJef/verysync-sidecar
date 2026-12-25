@@ -582,6 +582,10 @@ class Inventory(unittest.TestCase):
         self.shards = deepcopy(self.original[3])
         self.reject_workflow("production-continuity-platform.yml", "run-production-reliability.py --scope hosted", "echo")
         self.reject_workflow("engine-tests.yml", "run-native-shard.py --platform", "inactive --platform")
+        for job in ("native-macos-amd64", "native-macos-arm64"):
+            header = f"  {job}:\n"
+            self.reject_workflow("engine-tests.yml", header,
+                                 header + "    if: ${{ !cancelled() && needs.artifact-catalog.result == 'success' }}\n")
         self.reject_workflow("engine-tests.yml", "run-native-shard.py --matrix", "inactive --matrix")
         cases = self.shards["shards"][0]["cases"]
         next(c for c in cases if c["kind"] == "lifetime_probe")["os"] = ["linux"]
@@ -666,6 +670,7 @@ class Inventory(unittest.TestCase):
             ("quality.yml", "- run: python3 -B -S .github/scripts/run-fast-checks.py cargo"),
             ("engine-tests.yml", "- name: Exercise offline preparation"),
             ("resource-collection.yml", "- name: Calibrate the Intel resident"),
+            ("windows-sdk-wire.yml", "- name: Build the same SDK source on native Windows AMD64"),
             ("windows-arm64-sdk-wire.yml", "- name: Build the exact native Rust receiver"),
         ):
             self.reject_workflow(workflow, marker, "- if: false\n        " + marker[2:])
@@ -679,6 +684,9 @@ class Inventory(unittest.TestCase):
         for workflow in ("windows-arm64-sdk-wire.yml", "windows-sdk-wire.yml"):
             self.reject_workflow(workflow, '--verify-libtest-log "$', '--verify-libtest-log "stale.log" "$')
             self.reject_workflow(workflow, "TEMP/wire.log", "TEMP/stale.log")
+
+        self.reject_workflow("windows-sdk-wire.yml", '--verify-libtest-log "$env:RUNNER_TEMP/wire.log"',
+                             '--verify-libtest-log "$env:RUNNER_TEMP/stale.log"')
 
     def test_os_matrix_and_cross_platform_control_flow(self):
         workflow = "cross-os-contracts.yml"

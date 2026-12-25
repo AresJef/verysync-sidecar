@@ -645,7 +645,8 @@ def selectors(workflows, manifest, policy, crates):
     jobs = defaultdict(list)
     bindings = {}
     for workflow, text in workflows.items():
-        if workflow in ("quality.yml", "cross-os-contracts.yml", "repo-hygiene.yml"):
+        if workflow in ("quality.yml", "cross-os-contracts.yml", "repo-hygiene.yml",
+                        "engine-tests.yml", "windows-sdk-wire.yml"):
             require(not re.search(r"^    (?:if|continue-on-error):", text, re.M),
                     f"{workflow}: conditional or optional job")
         if workflow == "cross-os-contracts.yml":
@@ -653,13 +654,11 @@ def selectors(workflows, manifest, policy, crates):
             require(matrix.endswith("    strategy:\n      fail-fast: false\n      matrix:\n"
                                     "        runner: [ubuntu-latest, macos-15, windows-2025]\n")
                     and "    runs-on: ${{ matrix.runner }}" in matrix.splitlines(), "offline OS matrix")
-        if workflow in ("resource-collection.yml", "engine-tests.yml",
-                        "windows-sdk-wire.yml", "windows-arm64-sdk-wire.yml", "package-compatibility.yml",
-                        "upstream-live-probes.yml"):
+        if workflow in ("resource-collection.yml", "windows-arm64-sdk-wire.yml",
+                        "package-compatibility.yml", "upstream-live-probes.yml"):
             for condition in re.findall(r"^    (?:if|continue-on-error): (.*)$", text, re.M):
                 require(condition in ("needs.plan.outputs.non_macos_matrix != ''",
-                                      "needs.plan.outputs.macos_matrix != ''",
-                                      "${{ !cancelled() && needs.artifact-catalog.result == 'success' }}"),
+                                      "needs.plan.outputs.macos_matrix != ''"),
                         f"{workflow}: unsupported job condition")
         for job, step in steps(text, workflow == "action.yml"):
             key = workflow, job
@@ -941,7 +940,7 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
         require(len(snippets) == 1 and not snippets[0].options and snippets[0].lines == [command],
                 f"{job}: require one standalone documentation snippet check for {version}")
         require(sum(" --doc " in line and FAST in line for line in lines) == 1, f"{job}: missing doctests")
-    for job in ("native", "native-macos-wave1", "native-macos-wave2"):
+    for job in ("native", "native-macos-amd64", "native-macos-arm64"):
         require('python -B .github/scripts/run-native-shard.py --platform "${{ matrix.package }}" --shard "${{ matrix.shard }}"'
                 in commands("engine-tests.yml", job), f"{job}: inactive native driver")
     require('python3 -B .github/scripts/run-native-shard.py --matrix >> "$GITHUB_OUTPUT"'
@@ -981,7 +980,7 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
             require(sites <= integration_sites, f"uncovered test file {path}")
         elif path.startswith(".github/diagnostics/"):
             require(sites <= diagnostic_sites, f"uncovered diagnostic {path}")
-    for job in ("native-wire", "fixture", "sender"):
+    for job in ("native-wire", "fixture", "wire"):
         arm = job == "native-wire"
         lines = commands("windows-arm64-sdk-wire.yml" if arm else "windows-sdk-wire.yml", job)
         pending = set()

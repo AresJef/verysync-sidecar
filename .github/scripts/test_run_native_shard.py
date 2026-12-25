@@ -105,12 +105,12 @@ class NativeShards(unittest.TestCase):
                 NATIVE.check_controlled_metadata({**report, field: not value})
 
     def test_matrix_outputs(self):
-        other, wave1, wave2 = NATIVE.split_matrices(self.data)
+        other, amd64, arm64 = NATIVE.split_matrices(self.data)
         self.assertEqual(len(other["include"]), 16)
         self.assertTrue(all(row["os"] != "macos" for row in other["include"]))
-        macos = wave1["include"] + wave2["include"]
-        self.assertEqual(len(wave1["include"]), 4)
-        self.assertEqual(len(wave2["include"]), 4)
+        macos = amd64["include"] + arm64["include"]
+        self.assertEqual(len(amd64["include"]), 4)
+        self.assertEqual(len(arm64["include"]), 4)
         rows = other["include"] + macos
         self.assertCountEqual(rows, NATIVE.matrix(self.data)["include"])
         self.assertEqual(Counter(row["timeout_minutes"] for row in rows), {60: 18, 35: 5, 40: 1})
@@ -120,16 +120,14 @@ class NativeShards(unittest.TestCase):
                                  ("macos-amd64-standard", "external-egress", "macos-15-intel"))
             else:
                 self.assertEqual(row["timeout_minutes"], 35 if row["shard"] == "external-egress" else 60)
-        self.assertEqual([(r["arch"], r["shard"]) for r in macos], [
-            ("amd64", "core-lifecycle"), ("amd64", "files-storage-p2p"),
-            ("arm64", "core-lifecycle"), ("arm64", "files-storage-p2p"),
-            ("amd64", "config-sync"), ("amd64", "external-egress"),
-            ("arm64", "config-sync"), ("arm64", "external-egress"),
-        ])
+        for arch, group in (("amd64", amd64), ("arm64", arm64)):
+            self.assertEqual({row["package"] for row in group["include"]}, {f"macos-{arch}-standard"})
+            self.assertCountEqual([row["shard"] for row in group["include"]],
+                                  ["core-lifecycle", "files-storage-p2p", "config-sync", "external-egress"])
         output = subprocess.check_output([sys.executable, "-B", NATIVE.__file__, "--matrix"], text=True)
         self.assertEqual(output.splitlines(), [
             key + "=" + json.dumps(value, separators=(",", ":"))
-            for key, value in [("matrix", other), ("macos_wave1_matrix", wave1), ("macos_wave2_matrix", wave2)]
+            for key, value in [("matrix", other), ("macos_amd64_matrix", amd64), ("macos_arm64_matrix", arm64)]
         ])
 
     def test_v1_without_timeout_override_preserves_jobs_and_steps(self):
@@ -191,7 +189,7 @@ class NativeShards(unittest.TestCase):
         sections = re.split(r"^  ([a-z0-9-]+):$", workflow.split("\njobs:\n")[1], flags=re.M)
         jobs = dict(zip(sections[1::2], sections[2::2]))
         self.assertEqual(set(jobs), {
-            "artifact-catalog", "native", "native-macos-wave1", "native-macos-wave2",
+            "artifact-catalog", "native", "native-macos-amd64", "native-macos-arm64",
             "linux-host-privileged", "windows-browser-integration",
         })
         self.assertNotIn("continue-on-error:", workflow)
@@ -201,20 +199,17 @@ class NativeShards(unittest.TestCase):
         self.assertIn("  group: engine-fixture-${{ github.event_name }}-"
                       "${{ github.event_name == 'pull_request' && github.ref || github.run_id }}", workflow)
         self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}", workflow)
-        other, wave1, wave2 = NATIVE.split_matrices(self.data)
-        matrices = {"native": other["include"], "native-macos-wave1": wave1["include"],
-                    "native-macos-wave2": wave2["include"]}
-        for key, output in [("native", "matrix"), ("native-macos-wave1", "macos_wave1_matrix"),
-                            ("native-macos-wave2", "macos_wave2_matrix")]:
+        other, amd64, arm64 = NATIVE.split_matrices(self.data)
+        matrices = {"native": other["include"], "native-macos-amd64": amd64["include"],
+                    "native-macos-arm64": arm64["include"]}
+        for key, output in [("native", "matrix"), ("native-macos-amd64", "macos_amd64_matrix"),
+                            ("native-macos-arm64", "macos_arm64_matrix")]:
             native = jobs[key]
             self.assertIn("      " + output + ": ${{ steps.plan.outputs." + output + " }}\n", static)
-            if key == "native-macos-wave2":
-                self.assertIn("    needs: [artifact-catalog, native-macos-wave1]\n", native)
-            else:
-                self.assertIn("    needs: artifact-catalog\n", native)
+            self.assertIn("    needs: artifact-catalog\n", native)
             if key != "native":
                 self.assertEqual(native.count("\n      - "), 6)
-                self.assertIn("      max-parallel: ${{ github.event_name == 'pull_request' && 3 || 4 }}\n", native)
+                self.assertIn("      max-parallel: 2\n", native)
                 self.assertIn("      - name: Remove the short private Unix socket directory\n"
                               "        if: always() && env.VERYSYNC_SHORT_TMPDIR != ''\n"
                               "        shell: bash\n", native)
@@ -230,8 +225,8 @@ class NativeShards(unittest.TestCase):
             for field in ("package", "rust", "storage_peer", "test_examples", "control_consumer",
                           "upgrade_source", "upgrade_consumer"):
                 self.assertIn("          " + field + ": ${{ matrix." + field + " }}\n", native)
-        self.assertEqual(jobs["native-macos-wave1"].split("    steps:\n")[1],
-                         jobs["native-macos-wave2"].split("    steps:\n")[1])
+        self.assertEqual(jobs["native-macos-amd64"].split("    steps:\n")[1],
+                         jobs["native-macos-arm64"].split("    steps:\n")[1])
         self.assertIn('--watch-limit-log "$RUNNER_TEMP/vs-host-watch-limit-positive/host-control-engine.log"',
                       jobs["linux-host-privileged"])
         rows = NATIVE.matrix(self.data)["include"]
@@ -250,8 +245,7 @@ class NativeShards(unittest.TestCase):
         for key, job in jobs.items():
             template, = re.findall(r"^    name: (.+)$", job, re.M)
             conditions = re.findall(r"^    if: *(.*)$", job, re.M)
-            expected_conditions = ["${{ !cancelled() && needs.artifact-catalog.result == 'success' }}"]
-            self.assertEqual(conditions, expected_conditions if key == "native-macos-wave2" else [])
+            self.assertEqual(conditions, [])
             if key == "artifact-catalog":
                 actual[template] = job
                 continue
