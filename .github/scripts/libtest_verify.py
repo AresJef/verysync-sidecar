@@ -16,6 +16,24 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def transport_case(system):
+    """Describe the direct-only target in the same form as native shard cases."""
+    inventory = json.loads((MANIFEST.parent / "test-inventory.json").read_bytes())
+    helpers = [entry["name"] for entry in inventory["ignored"]
+               if entry["target"] == "transport_contract"
+               and (not entry["cfg"] or entry["cfg"] == [system])]
+    module = "control_process_contracts::"
+    children = []
+    for parent, count in (
+        ("receipt_trace_listener_and_device_receipts_survive_three_real_caller_exits", 6),
+        ("receipt_trace_local_sync_reopens_only_the_run_received_before_caller_exit", 3),
+    ):
+        for _ in range(count):
+            children.append(dict(parent=module + parent, child=module + "control_receipt_child",
+                                 status="ok", summary=[1, 0, 0, 0, "outer_minus_one"]))
+    return {"allowed_ignored_helpers": helpers, "child_summaries": children}
+
+
 def native_contract(target, system, test_filter=None, exact=(), data=None):
     """Use the same platform-specific helper and child policy for direct and shard runs."""
     require(not (exact and test_filter is not None), "conflicting native selectors")
@@ -24,10 +42,13 @@ def native_contract(target, system, test_filter=None, exact=(), data=None):
     if target == "resource_usage_engine":
         # The independent resource workflow has no native shard or nested helpers.
         return {"test_filter": test_filter, "exact_tests": exact}
-    if data is None:
-        data = json.loads(MANIFEST.read_bytes())
-    cases = [case for shard in data["shards"] for case in shard["cases"]
-             if case["target"] == target and system in case.get("os", [system])]
+    if target == "transport_contract":
+        cases = [transport_case(system)]
+    else:
+        if data is None:
+            data = json.loads(MANIFEST.read_bytes())
+        cases = [case for shard in data["shards"] for case in shard["cases"]
+                 if case["target"] == target and system in case.get("os", [system])]
     matches = [case for case in cases if not exact and case.get("test_filter") == test_filter]
     require(len(matches) <= 1, "ambiguous native contract")
     case = matches[0] if matches else {}

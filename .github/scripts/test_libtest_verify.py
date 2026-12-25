@@ -1,4 +1,8 @@
 """Exercise evidence boundaries with complete and truncated libtest streams."""
+import importlib.util
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
 
 from libtest_verify import cargo_result, native_contract, probe_selectors, verify_runs
@@ -111,3 +115,78 @@ class LibtestEvidence(unittest.TestCase):
         self.assertEqual(len(probe_selectors("windows_managed_permissions", "windows", 4)), 4)
         with self.assertRaises(ValueError):
             probe_selectors("windows_managed_permissions", "windows", 3)
+
+
+CONTROL = "control_process_contracts::receipt_trace_listener_and_device_receipts_survive_three_real_caller_exits"
+LOCAL_SYNC = "control_process_contracts::receipt_trace_local_sync_reopens_only_the_run_received_before_caller_exit"
+CHILD = "control_process_contracts::control_receipt_child"
+TRACES = [
+    "control_device_receipt_contracts::receipt_trace_device_diagnostic_distinguishes_native_license_code_from_http_denial",
+    CONTROL,
+    LOCAL_SYNC,
+    "local_sync_workflow_contracts::receipt_trace_save_failure_keeps_the_original_run_and_its_verified_terminal",
+    "local_sync_workflow_contracts::receipt_trace_summary_keeps_confirmed_cancel_and_only_the_first_verified_action",
+]
+
+
+def transport_log(names, ignored=(), filtered=0, control=6, local_sync=3):
+    text = log(names, ignored, filtered)
+    child = log([CHILD], filtered=len(names) + len(ignored) + filtered - 1)
+    for parent, count in ((CONTROL, control), (LOCAL_SYNC, local_sync)):
+        text = text.replace(f"test {parent} ... ok", f"test {parent} ... \n{child * count}ok")
+    return text
+
+
+class TransportEvidence(unittest.TestCase):
+    def test_receipt_trace_filter_requires_ordered_children_from_the_same_binary(self):
+        case = native_contract("transport_contract", "linux", "receipt_trace_")
+        text = transport_log(TRACES, filtered=15)
+        cargo_result(text, case)
+        for invalid in (text.replace(CHILD, "wrong", 1),
+                        text.replace("19 filtered", "18 filtered", 1),
+                        transport_log(TRACES, filtered=15, control=5, local_sync=4),
+                        transport_log(list(reversed(TRACES)), filtered=15)):
+            with self.assertRaises(ValueError):
+                cargo_result(invalid, case)
+
+    def test_exact_parent_requires_all_and_only_its_children(self):
+        for parent, key, count in ((CONTROL, "control", 6), (LOCAL_SYNC, "local_sync", 3)):
+            case = native_contract("transport_contract", "macos", exact=[parent])
+            cargo_result(transport_log([parent], filtered=19), case)
+            for wrong in (0, count - 1, count + 1):
+                with self.subTest(parent=parent, count=wrong), self.assertRaises(ValueError):
+                    cargo_result(transport_log([parent], filtered=19, **{key: wrong}), case)
+
+    def test_unfiltered_requires_each_platform_helper(self):
+        for system in ("linux", "macos", "windows"):
+            helpers = [CHILD, "private_receipt_observer_child",
+                       "download_receipt_controls::download_receipt_witness_ordinary_baseline",
+                       "download_staging_contracts::staging_process_fixture",
+                       "control_process_contracts::package_consumer_reopens_saved_receipts_read_only"]
+            if system == "windows":
+                helpers.append("download_receipt_controls::download_receipt_windows_same_call_recovery_after_rollback")
+            case = native_contract("transport_contract", system)
+            cargo_result(transport_log(TRACES, helpers), case)
+            for missing in helpers:
+                with self.subTest(system=system, missing=missing), self.assertRaises(ValueError):
+                    cargo_result(transport_log(TRACES, [name for name in helpers if name != missing]), case)
+
+    def test_selectors_keep_only_matching_helpers(self):
+        for selection in ({"test_filter": "control_receipt_child"}, {"exact": [CHILD]}):
+            case = native_contract("transport_contract", "linux", **selection)
+            self.assertEqual(case["allowed_ignored_helpers"], [CHILD])
+
+    def test_isolated_driver_rejects_missing_receipt_trace_children(self):
+        source = Path(__file__).with_name("run-isolated-engine-tests.py")
+        spec = importlib.util.spec_from_file_location("isolated_engine_tests", source)
+        driver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(driver)
+        args = SimpleNamespace(test_target="transport_contract", mechanism=False,
+                               test_filter="receipt_trace_", exact_case=[])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cargo.log"
+            path.write_text(transport_log(TRACES, filtered=15), encoding="utf-8")
+            driver.verify_log(args, path)
+            path.write_text(log(TRACES, filtered=15), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                driver.verify_log(args, path)
