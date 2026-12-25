@@ -6,6 +6,32 @@ use private_fixture_directory::sid_from_csv;
 use private_fixture_directory::windows_tool;
 
 mod fixture_unit_tests {
+    #[test]
+    fn direct_release_retains_locked_state_then_removes_the_run() -> super::TestResult {
+        use super::{File, FixtureState};
+
+        let mut state = FixtureState::create(None)?;
+        let home = state.path().to_owned();
+        let root = home.parent().ok_or("missing fixture parent")?;
+        File::create_new(home.join(".verysync-sidecar-lease"))?;
+        let lock = File::create_new(home.join("verysync.lock"))?;
+        lock.try_lock()?;
+
+        assert!(state.release().is_err());
+        assert!(state.directory.is_some() && state.parent.is_some());
+        assert!(home.is_dir());
+        assert!(state.pending.is_file());
+        assert!(root.is_dir());
+
+        drop(lock);
+        state.release()?;
+        assert!(state.directory.is_none() && state.parent.is_none());
+        assert!(!home.try_exists()?);
+        assert!(!state.pending.try_exists()?);
+        assert!(!root.try_exists()?);
+        Ok(())
+    }
+
     #[cfg(unix)]
     mod handoff {
         use super::super::*;

@@ -305,8 +305,8 @@ fn open_entry(path: &Path, directory: bool) -> io::Result<File> {
 // cannot be recycled into a matching replacement while the fixture is alive.
 struct FixtureState {
     home: PathBuf,
-    parent: File,
-    directory: File,
+    parent: Option<File>,
+    directory: Option<File>,
     pending: PathBuf,
     record: String,
     external: bool,
@@ -389,8 +389,8 @@ impl FixtureState {
         private_fixture_directory::verify_private_file(&pending)?;
         Ok(Self {
             home: state.keep(),
-            parent,
-            directory,
+            parent: Some(parent),
+            directory: Some(directory),
             pending,
             record,
             external,
@@ -420,9 +420,10 @@ impl FixtureState {
         identity(file)
     }
 
-    fn release(&self) -> TestResult {
+    fn release(&mut self) -> TestResult {
         let root = self.home.parent().ok_or("missing fixture parent")?;
         for (path, original) in [(root, &self.parent), (&self.home, &self.directory)] {
+            let original = original.as_ref().ok_or("fixture directory handle closed")?;
             let current = open_entry(path, true)?;
             if self.verify_entry(path, &current, true)? != identity(original)? {
                 return Err("fixture directory replaced".into());
@@ -431,7 +432,8 @@ impl FixtureState {
         let pending = open_entry(&self.pending, false)?;
         self.verify_entry(&self.pending, &pending, false)?;
         let mut bytes = Vec::new();
-        pending.take(256).read_to_end(&mut bytes)?;
+        let mut pending = pending.take(256);
+        pending.read_to_end(&mut bytes)?;
         if bytes != self.record.as_bytes() {
             return Err("fixture handoff changed".into());
         }
@@ -452,10 +454,15 @@ impl FixtureState {
             // A crash between link and unlink leaves both, which fails closed.
             fs::hard_link(&self.pending, self.home.with_extension("released"))?;
         } else {
+            // Windows can defer deletion until the last handle closes.
+            drop(locks);
+            self.directory.take();
             fs::remove_dir_all(&self.home)?;
+            drop(pending);
         }
         fs::remove_file(&self.pending)?;
         if !self.external {
+            self.parent.take();
             fs::remove_dir(root)?;
         }
         Ok(())
