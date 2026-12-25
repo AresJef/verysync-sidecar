@@ -44,10 +44,18 @@ jobs:
             --cargo "$(command -v cargo)" --evidence "$RUNNER_TEMP/selftest"
       - name: Self-check the candidate and fetch locked migration dependencies
         run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --max-time 40 \
+            https://static.crates.io/crates/verysync-sidecar/verysync-sidecar-0.2.0.crate -o 0.2.0.crate
+          echo '8592db909a7685bf4f02f7db8c6b4d9906d8b6b5c7f4d0e17fa0653cd4c92037  0.2.0.crate' | shasum -a 256 -c -
+          tar -xzf 0.2.0.crate
+          cargo +1.99.1 fetch --manifest-path verysync-sidecar-0.2.0/Cargo.toml --locked
+          cd "$GITHUB_WORKSPACE"
           python3 -B .github/scripts/check-control-candidate-compatibility.py \
             --candidate "$RUNNER_TEMP/frozen/candidate.crate" --identity "$RUNNER_TEMP/frozen/package.json" \
-            --self-check --release-type patch --checker "$VERYSYNC_SEMVER_CHECKER" \
-            --cargo "$(command -v cargo)" --parent "$RUNNER_TEMP" --evidence "$RUNNER_TEMP/api-self"
+            --baseline "$RUNNER_TEMP/0.2.0.crate" --baseline-identity 0.2.0 --release-type patch \
+            --checker "$VERYSYNC_SEMVER_CHECKER" \
+            --cargo "$(command -v cargo)" --parent "$RUNNER_TEMP" --evidence "$RUNNER_TEMP/api-baseline"
           cd "$RUNNER_TEMP"
           curl --fail --silent --show-error --location --max-time 40 \
             https://static.crates.io/crates/verysync-sidecar/verysync-sidecar-0.1.1.crate -o 0.1.1.crate
@@ -61,6 +69,7 @@ jobs:
           cargo +1.99.1 fetch --manifest-path "$dev/Cargo.toml" --locked
           python3 -B .github/scripts/check-migration-reconciliation.py \
             --dev-baseline "$dev" --baseline "$RUNNER_TEMP/0.1.1.crate" --candidate "$RUNNER_TEMP/frozen/candidate.crate" \
+            --identity "$RUNNER_TEMP/frozen/package.json" \
             --guide docs/public/migration-0.1-to-0.2.md --checker "$VERYSYNC_SEMVER_CHECKER" \
             --evidence "$RUNNER_TEMP/migration"
       - name: Build clean MSRV consumers and exercise packaged examples

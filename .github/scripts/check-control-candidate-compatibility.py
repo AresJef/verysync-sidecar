@@ -1,18 +1,34 @@
 #!/usr/bin/env python3
 """Compare a candidate with one exact pinned prior crate in three API profiles."""
 import argparse
-from hashlib import file_digest
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
-import tarfile
 import tempfile
 import tomllib
 
-BASELINE_SHA = "3b72ddcd6f28dbdfee7fd3153c318321a645efdb5aa76cd4957c5765834638bb"
-BASELINE_COMMIT = "1918028860f710f67e5e1ae5266eefe408ff6519"
-BASELINE_VERSION = "0.1.1"
+from consumer_harness import checkout, sha256, unpack
+
+# Published Git commit, crate SHA-256 and packaged Cargo.lock SHA-256.
+BASELINES = {
+    "0.1.0": (
+        "99ee1036b70b9b115df26ca76c57559e7dc038a3",
+        "1d1e7d0d3ef4ac4dcf063b8e4d3ac336bd823fd056e5aae84c5dbaaf24d6cbfe",
+        "83050bba49e434ee4b24fbaa5a64ca367c52d2b29f4a8ae984d1d18113dbc692",
+    ),
+    "0.1.1": (
+        "1918028860f710f67e5e1ae5266eefe408ff6519",
+        "3b72ddcd6f28dbdfee7fd3153c318321a645efdb5aa76cd4957c5765834638bb",
+        "c481d8d515916a28e34e00cf2fa1c2564043fc589fd3edf01a5596557e7269d0",
+    ),
+    "0.2.0": (
+        "3a1fd4839493f288dc3879f29f74cc367b59bb92",
+        "8592db909a7685bf4f02f7db8c6b4d9906d8b6b5c7f4d0e17fa0653cd4c92037",
+        "f286535b73ea308bf92ddd2f4efc54c6415f176572e7dece9fb317c7e087b67f",
+    ),
+}
 RUSTUP_TOOLCHAIN = "1.99.1"
 CHECKER_VERSION = "cargo-semver-checks 0.51.0"
 CHECKER_PROFILES = {
@@ -22,77 +38,83 @@ CHECKER_PROFILES = {
 }
 
 
-def sha256(path):
-    with path.open("rb") as contents:
-        return file_digest(contents, "sha256").hexdigest()
+def candidate_identity(args):
+    identity = json.loads(args.identity.read_text(encoding="utf8"))
+    version = identity.get("version")
+    if not isinstance(version, str) or not re.fullmatch(r"0\.2\.(?:0|[1-9][0-9]*)", version):
+        raise ValueError("expected a stable 0.2.x candidate")
+    if args.candidate.stat().st_size >= 2**21 or sha256(args.candidate) != identity["candidate_crate_sha256"]:
+        raise ValueError("candidate package size or checksum differs")
+    root = Path.cwd()
+    if checkout(root) != (identity["source"], identity["tree"]):
+        raise ValueError("candidate identity differs from checkout")
+    package = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf8"))["package"]
+    if package["name"] != "verysync-sidecar" or package["version"] != version:
+        raise ValueError("candidate manifest differs from checkout")
+    return identity
 
 
-def unpack(archive, dest, version, commit):
-    dest.mkdir()
-    with tarfile.open(archive, "r:gz") as package:
-        package.extractall(dest, filter="data")
-    source = dest / f"verysync-sidecar-{version}"
-    stamp = json.loads((source / ".cargo_vcs_info.json").read_text(encoding="utf8"))["git"]
-    manifest = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf8"))["package"]
-    if stamp["sha1"] != commit or stamp.get("dirty", False) or manifest["version"] != version:
-        raise ValueError("unpacked crate identity does not match the checked package")
+def unpack_clean(archive, destination, identity):
+    source = unpack(archive, destination, identity)
+    stamp = json.loads((source / ".cargo_vcs_info.json").read_bytes())["git"]
+    if stamp.get("dirty", False) is not False:
+        raise ValueError("expected a clean Cargo VCS stamp")
     return source
 
 
-def pinned_baseline(identity):
-    return {
-        "0.1.0": (
-            "0.1.0",
-            "99ee1036b70b9b115df26ca76c57559e7dc038a3",
-            "1d1e7d0d3ef4ac4dcf063b8e4d3ac336bd823fd056e5aae84c5dbaaf24d6cbfe",
-        ),
-        "0.1.1": (BASELINE_VERSION, BASELINE_COMMIT, BASELINE_SHA),
-        "0.1.2-development": (
-            "0.1.2",
-            "1c1f4956aa850b9ff662e07de910c49e0c9320a1",
-            "bad8ef3207c34ba0d3078d5a8866df3440aecff9fb25f7d26159077dc9e2e71e",
-        ),
-        "sdk-completion-rc10": (
-            "0.1.2-rc.10",
-            "5d2e04f8ed8ce0e0ed5978613ffab10cb26c02ab",
-            "c58684b657e51db3052ac309740e7b84f32f7dce7dfc4ae058cde61590b9759d",
-        ),
-        "sdk-completion-rc20": (
-            "0.1.2-rc.20",
-            "53949e7d84957c40304d717bb3cc2d28c4e1ec46",
-            "48c26401b49507dc04569774486d0759f78c4f0936aa41c6f87a075251ff7835",
-        ),
-    }[identity]
+def pinned_baseline(version):
+    commit, digest, _ = BASELINES[version]
+    return version, commit, digest
+
+
+def unpack_baseline(archive, destination, version):
+    commit, digest, lock = BASELINES[version]
+    return unpack_clean(archive, destination, {
+        "version": version, "source": commit, "candidate_crate_sha256": digest,
+        "candidate_crate_bytes": archive.stat().st_size, "locked_source_dependencies_sha256": lock,
+    })
+
+
+def check_counts(output):
+    summaries = re.findall(
+        r"(?m)^ *Checked +\[ *[0-9]+\.[0-9]+s\] (\d+) checks: (\d+) pass, "
+        r"(?:(\d+) fail, (\d+) warn, )?(\d+) skip$", output,
+    )
+    if len(summaries) != 1:
+        raise ValueError("expected one cargo-semver-checks summary")
+    total, passed, failed, warnings, skipped = (int(value or 0) for value in summaries[0])
+    if not passed or passed + failed + warnings != total:
+        raise ValueError("empty or inconsistent cargo-semver-checks counts")
+    return dict(total=total, passed=passed, failed=failed, warnings=warnings, skipped=skipped)
 
 
 def check(args):
-    candidate = json.loads(args.identity.read_text(encoding="utf8"))
-    candidate_hash = sha256(args.candidate)
-    if args.self_check:
-        baseline_commit = candidate["source"]
-        baseline_hash = candidate_hash
-    else:
-        baseline_version, baseline_commit, baseline_sha = pinned_baseline(args.baseline_identity)
-        baseline_hash = sha256(args.baseline)
-        if baseline_hash != baseline_sha:
-            raise ValueError("pinned baseline package checksum differs")
-    if candidate_hash != candidate["candidate_crate_sha256"]:
-        raise ValueError("candidate package checksum differs")
-    args.evidence.mkdir(mode=0o700, parents=True)
-    version = subprocess.check_output([args.checker, "--version"], text=True, timeout=15).strip()
-    if version != CHECKER_VERSION:
-        raise ValueError("explicit pinned cargo-semver-checks 0.51.0 required")
-    rustc = subprocess.check_output(
-        ["rustup", "run", RUSTUP_TOOLCHAIN, "rustc", "-vV"], text=True, timeout=20,
-    ).strip()
-
-    results = []
+    candidate = candidate_identity(args)
+    candidate_version = candidate["version"]
+    if candidate_version != "0.2.0" and (args.self_check or not args.baseline or args.release_type != "patch"):
+        raise ValueError("0.2.x patch candidates require an external patch comparison")
+    if args.release_type == "patch" and args.baseline_identity != "0.2.0":
+        raise ValueError("patch comparisons require the published 0.2.0 baseline")
+    candidate_hash = candidate["candidate_crate_sha256"]
     with tempfile.TemporaryDirectory(prefix="control-api-comparison-", dir=args.parent) as directory:
         scratch = Path(directory)
-        current = unpack(args.candidate, scratch / "candidate", candidate["version"], candidate["source"])
-        published = current if args.self_check else unpack(
-            args.baseline, scratch / "baseline", baseline_version, baseline_commit,
-        )
+        current = unpack_clean(args.candidate, scratch / "candidate", candidate)
+        if args.self_check:
+            published = current
+            baseline_version, baseline_commit, baseline_hash = candidate_version, candidate["source"], candidate_hash
+        else:
+            baseline_version, baseline_commit, baseline_hash = pinned_baseline(args.baseline_identity)
+            published = unpack_baseline(args.baseline, scratch / "baseline", baseline_version)
+
+        args.evidence.mkdir(mode=0o700, parents=True)
+        version = subprocess.check_output([args.checker, "--version"], text=True, timeout=15).strip()
+        if version != CHECKER_VERSION:
+            raise ValueError("explicit pinned cargo-semver-checks 0.51.0 required")
+        rustc = subprocess.check_output(
+            ["rustup", "run", RUSTUP_TOOLCHAIN, "rustc", "-vV"], text=True, timeout=20,
+        ).strip()
+
+        results = []
         env = dict(os.environ, RUSTUP_TOOLCHAIN=RUSTUP_TOOLCHAIN, CARGO_NET_OFFLINE="true",
                    PATH=str(args.cargo.parent) + os.pathsep + os.environ.get("PATH", ""))
         for profile, flag in CHECKER_PROFILES.items():
@@ -103,10 +125,12 @@ def check(args):
             with log.open("xb") as output:
                 exit_code = subprocess.run(command, cwd=scratch, env=env, stdout=output,
                                            stderr=subprocess.STDOUT, timeout=360, check=False).returncode
-            results.append({"profile": profile, "flags": [flag], "exit": exit_code,
+            counts = check_counts(log.read_text(encoding="utf8"))
+            results.append({"checks": counts, "profile": profile, "flags": [flag], "exit": exit_code,
                             "log": log.name, "log_sha256": sha256(log)})
     report = {
         "mode": "self-check" if args.self_check else "baseline", "release_type": args.release_type,
+        "candidate_version": candidate_version, "baseline_version": baseline_version,
         "candidate_commit": candidate["source"], "candidate_tree": candidate["tree"],
         "candidate_crate_sha256": candidate_hash, "baseline_commit": baseline_commit,
         "baseline_crate_sha256": baseline_hash, "checker": version,
@@ -117,11 +141,11 @@ def check(args):
         json.dumps(report, indent=2) + "\n", encoding="utf8",
     )
     print(json.dumps(report))
-    if any(result["exit"] != 0 for result in results):
+    if any(result["exit"] != 0 or result["checks"]["failed"] for result in results):
         raise SystemExit(1)
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("identity", "candidate", "checker", "cargo", "parent", "evidence"):
         parser.add_argument("--" + name, required=True, type=Path)
@@ -129,10 +153,12 @@ if __name__ == "__main__":
     mode.add_argument("--baseline", type=Path)
     mode.add_argument("--self-check", action="store_true")
     parser.add_argument("--release-type", choices=("patch", "minor", "major"), default="patch")
-    parser.add_argument("--baseline-identity",
-                        choices=["0.1.0", "0.1.1", "0.1.2-development", "sdk-completion-rc10", "sdk-completion-rc20"],
-                        default="0.1.1")
+    parser.add_argument("--baseline-identity", choices=BASELINES, default="0.2.0")
     args = parser.parse_args()
     if args.self_check and args.release_type != "patch":
         parser.error("--self-check requires --release-type patch")
     check(args)
+
+
+if __name__ == "__main__":
+    main()

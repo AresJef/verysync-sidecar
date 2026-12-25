@@ -1,18 +1,17 @@
 """Reconcile the published 0.1.1 API with the 0.2 migration appendix."""
 import argparse
+from importlib import import_module
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
-import tarfile
 import tempfile
 
 from guide_fences import HISTORY, MIGRATION, discover
 
-PROFILES = {"minimal": "--only-explicit-features", "default": "--default-features",
-            "all": "--all-features"}
+compatibility = import_module("check-control-candidate-compatibility")
 
 
 def surface(document):
@@ -132,12 +131,7 @@ def unpack(source, root, version):
     if source.is_dir():
         shutil.copytree(source, root, ignore=shutil.ignore_patterns("target", ".git", ".env*"))
         return root
-    with tarfile.open(source, "r:gz") as archive:
-        for member in archive:
-            if not member.isfile() or not member.name.startswith(f"verysync-sidecar-{version}/"):
-                raise ValueError("unexpected archive member")
-            archive.extract(member, root, filter="data")
-    return root / f"verysync-sidecar-{version}"
+    return compatibility.unpack_baseline(source, root, version)
 
 
 def rustdoc(root):
@@ -185,30 +179,34 @@ def compile_history(text, baseline, dev_baseline, evidence):
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("baseline", "candidate", "checker", "guide", "evidence"):
+    for name in ("baseline", "candidate", "identity", "checker", "guide", "evidence"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--dev-baseline", type=Path)
     args = parser.parse_args()
+    identity = compatibility.candidate_identity(args)
+    candidate_version = identity["version"]
+    if not args.baseline.is_file():
+        raise ValueError("expected the published 0.1.1 crate")
     checker = args.checker.resolve()
-    if subprocess.check_output([checker, "--version"], text=True).strip() != "cargo-semver-checks 0.51.0":
+    if subprocess.check_output([checker, "--version"], text=True).strip() != compatibility.CHECKER_VERSION:
         raise ValueError("expected cargo-semver-checks 0.51.0")
     guide = args.guide.read_text()
     table = mapping(guide)
     args.evidence.mkdir(parents=True, exist_ok=True)
     compile_history(guide, args.baseline, args.dev_baseline, args.evidence.resolve())
     required, targets = set(), set()
-    for profile, flag in PROFILES.items():
+    for profile, flag in compatibility.CHECKER_PROFILES.items():
         with tempfile.TemporaryDirectory(dir=args.evidence.resolve()) as directory:
             work = Path(directory)
-            old = unpack(args.baseline, work / "old", "0.1.1")
-            new = unpack(args.candidate, work / "new", "0.2.0")
+            old = compatibility.unpack_baseline(args.baseline, work / "old", "0.1.1")
+            new = compatibility.unpack_clean(args.candidate, work / "new", identity)
             command = [checker, "--manifest-path", new / "Cargo.toml", "--baseline-root", old,
                        "--release-type", "patch", "--color", "never", flag]
             result = subprocess.run(command, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, timeout=360, env=dict(os.environ, RUSTUP_TOOLCHAIN="1.99.1",
                                                                    CARGO_NET_OFFLINE="true"))
             (args.evidence / f"{profile}.log").write_text(result.stdout)
-            if result.returncode != 100 or "v0.1.1 -> v0.2.0 (assume patch change)" not in result.stdout:
+            if result.returncode != 100 or f"v0.1.1 -> v{candidate_version} (assume patch change)" not in result.stdout:
                 raise ValueError(f"{profile} unexpected comparison, exit {result.returncode}")
             broken = findings(result.stdout)
             current = rustdoc(new)
