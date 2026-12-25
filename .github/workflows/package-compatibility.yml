@@ -42,7 +42,7 @@ jobs:
         run: |
           python3 -B .github/scripts/check-api-compatibility-tool.py --checker "$VERYSYNC_SEMVER_CHECKER" \
             --cargo "$(command -v cargo)" --evidence "$RUNNER_TEMP/selftest"
-      - name: Self-check the candidate and fetch locked migration dependencies
+      - name: Compare candidate API against pinned 0.2.0 baseline and fetch migration inputs
         run: |
           cd "$RUNNER_TEMP"
           curl --fail --silent --show-error --location --max-time 40 \
