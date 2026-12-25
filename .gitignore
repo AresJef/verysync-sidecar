@@ -30,7 +30,6 @@
 **/.DS_Store
 **/.env
 **/.env.*
-/tools/.env
 **/credentials*
 **/*.pem
 **/*.key
@@ -61,6 +60,7 @@
 # Keep local keys, environment loaders and agent settings private.
 **/id_ecdsa
 **/.envrc
+**/.envrc.*
 **/.orca/
 **/.claude/settings.local.json
 **/CLAUDE.local.md

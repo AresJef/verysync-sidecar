@@ -244,26 +244,19 @@ Keep official trackers disabled by default. A dedicated opt-in requires authoriz
 for registration metadata and bootstrap traffic, fresh empty identities, bounded
 observation and cleanup. Registration alone proves neither traversal nor relay.
 
-## Private launcher
+## Private credentials and manual live checks
 
-Agents, builds, ordinary tests and library consumers must never access real local
-Keychain credentials or read, copy or commit `.env*` files, including `tools/.env`.
-Never retain plaintext `.env*` files on disk. Keep private tools and credentials out of
-the public repository, development worktrees, Orca Project Secrets, ordinary agent
-terminals, CI, logs and artifacts. Check sync and backup exclusions separately from Git ignores.
+Never read, create, write, copy, keep or commit `.env*` files, `.envrc` files or
+private `tools/` paths. Agents, builds, routine tests and library consumers must
+never access the real local macOS Keychain. Keep private tools and credentials
+out of the public repository, development worktrees, Orca Project Secrets, terminals,
+CI, logs and artifacts. Check sync and backup exclusions independently of Git ignores.
 
-Store development credentials by service in the local macOS `login.keychain-db`.
-Encode each record as one line of compact ASCII JSON, pass its hex encoding to
-`/usr/bin/security -i` via stdin and verify each write by reading it back.
-Only a separately authorized, untracked private launcher outside the development
-worktree may read the required service record on demand. Never fall back to `.env`.
-Limit operations to the approved target, scope and time window. Return redacted results.
-
-Reject empty, duplicate, ambiguous, invalid or oversized inputs, including invalid
-ports, before sending requests. Report only redacted field names and reasons. Keep
-passwords, tokens, private keys and keyed state out of `argv`, environment variables,
-logs and exceptions. Offline unit tests must use only synthetic data and block access
-to the real Keychain, SSH and protected paths.
+Limit manual checks to the authorized target, scope and time window. Before sending
+requests, reject empty, duplicate, ambiguous, invalid or oversized inputs, including
+invalid ports. Return redacted results and report only redacted field names and reasons.
+Keep passwords, tokens, private keys and keyed state out of command arguments,
+environment variables, logs and exceptions.
 
 For official account checks, verify the isolated device starts signed out. Restrict
 egress to the authorized official service and verify hostname and chain. Diagnose chain
@@ -274,9 +267,7 @@ their own proof. Refresh or claim trials only with explicit scope. Sign out, rea
 check persistence when required and verify cleanup. On interruption stop new work and
 reconcile sessions, connections and processes. Leave unproved server revocation unknown.
 
-For named SSH checks, strictly verify the host and port against an immutable, trusted
-`known_hosts` file. Stop on missing or changed trust before authentication. Use only a
-private prompt on a fresh connection without reuse, forwarding or fallback. Never put
-passwords on disk, in command arguments or in the environment.
-For connectivity alone verify
-the expected OS and successful exit, then disconnect. Keep network test ports separate.
+For SSH checks, require an exact host and port match in a trusted, immutable
+`known_hosts` file before authenticating through a private prompt on a fresh
+connection without reuse, forwarding or fallback. Isolate test ports and never
+put passwords on disk, in command arguments or in environment variables.

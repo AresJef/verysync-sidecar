@@ -47,11 +47,10 @@ No simplification may weaken any independent L1 safeguard.
   `CARGO_TARGET_DIR` or `CARGO_BUILD_BUILD_DIR` across worktrees. Check inherited overrides.
 - Never contact, stop or change the host's active VerySync instance. Use dedicated test
   binaries, state, identities, credentials, endpoints and synthetic files. Verify ownership.
-- Never create `.worktreeinclude` or share directories through Orca. Never read, copy or
-  commit any `.env` file, including `tools/.env`. Never import `.env` files
-  or local Keychain development credentials into Orca Project Secrets or inject
-  either into terminals. Agents, builds and ordinary tests must never access
-  real local Keychain development credentials.
+- Never create `.worktreeinclude` or share directories through Orca. Never read, write,
+  copy, keep or commit `.env*` files, `.envrc` files or private `tools/` paths.
+  Never import local secrets into Orca Project Secrets or inject them into terminals.
+  Agents, builds and routine tests must never access the real local Keychain.
 - Record a checkpoint with `orca worktree set --worktree active --comment "..."` when useful.
   Preserve in-flight changes and unique evidence before removing an owned worktree.
 
