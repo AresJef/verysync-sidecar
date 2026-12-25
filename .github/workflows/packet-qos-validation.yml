@@ -53,6 +53,17 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
+      - name: Prepare a short private Unix socket directory
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          root=$(mktemp -d /tmp/vs-ci.XXXXXX)
+          trap 'rmdir "$root"' EXIT
+          [[ -d "$root" && ! -L "$root" ]] || exit 1
+          chmod 0700 "$root"
+          TMPDIR="$root" python -B -c 'import runpy; runpy.run_path(".github/scripts/run-isolated-engine-tests.py")["validate_unix_socket_tmpdir"]()'
+          printf 'TMPDIR=%s\nVERYSYNC_SHORT_TMPDIR=%s\n' "$root" "$root" >> "$GITHUB_ENV"
+          trap - EXIT
       - name: Prepare normal runner toolchain and observer interpreter
         run: |
           rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
@@ -89,7 +100,7 @@ jobs:
               assert p["observer_elevated_only"] and p["actual_authenticated_source_port_bound_tcp_data_headers"] > 0
           PY
       - name: Require exact owned-core cleanup after IPv4
-        if: always()
+        if: always() && env.VERYSYNC_TEST_BINARY != ''
         run: python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Compile and pin the unelevated IPv6 case
         run: >-
@@ -133,3 +144,10 @@ jobs:
             ${{ runner.temp }}/vs-owned-packet-class/proxy-observations.json
             ${{ runner.temp }}/vs-owned-ipv6-packet-class/host-control-engine.log
             ${{ runner.temp }}/vs-owned-ipv6-packet-class/proxy-observations.json
+      - name: Remove the short private Unix socket directory
+        if: always() && env.VERYSYNC_SHORT_TMPDIR != ''
+        shell: bash
+        run: |
+          root="$VERYSYNC_SHORT_TMPDIR"
+          [[ "$root" =~ ^(/private)?/tmp/vs-ci\.[a-zA-Z0-9]{6}$ && -d "$root" && ! -L "$root" ]] || exit 1
+          rm -rf -- "$root"

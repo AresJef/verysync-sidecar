@@ -98,7 +98,7 @@ accepted 24 workloads and the five other standard profiles remain linked to
 their frozen inputs. The later 0.1.1-rc.2 v33 run stopped at input fingerprint
 checks before any sample. Candidate resource claims require measured results
 from the corresponding frozen inputs.
-[Intel release result](https://github.com/AresJef/verysync-sidecar/actions/runs/44906299987/job/136852498144) ·
+[Intel release result](https://github.com/AresJef/verysync-sidecar/actions/runs/44906299987/job/136852498144) and
 [RC2 input checks](https://github.com/AresJef/verysync-sidecar/actions/runs/44998190563)
 
 The final [capability index](https://github.com/AresJef/verysync-sidecar/blob/main/docs/capabilities.csv), platform index and release
@@ -221,11 +221,13 @@ or a change in run identity or attempt during verification.
   arguments, source, environment logs, issue bodies or release notes.
 - Restrict the manifest and command to the intended `crates-io` registry. Confirm
   that the exact final candidate has passed required source and reuse checks.
+- Confirm that `CHANGELOG.md` describes the narrow implemented scope and
+  pending work.
 - Upload the real package only after those checks. Record name acquisition only
   after successful registry publication, and check the registry if an upload's
   index-wait result is inconclusive.
 - Create/check the matching immutable version tag and GitHub release against the
-  same accepted source. Notes state the narrow implemented scope and pending work.
+  same accepted source.
 
 ## Verify a stable publication
 
@@ -242,10 +244,11 @@ The command repeats the candidate preflight and compares the downloaded registry
 archive, publisher and ownership record with the local candidate. It also checks
 that Cargo's sparse index lists the exact version and checksum as available.
 
-After registry verification, check that the release notes link all ten lanes.
-Start `release.yml` on `main` by `workflow_dispatch` only, with the accepted
-credential-free JSON in `metadata_json`. Only `publish` receives `contents: write`,
-`actions: read` and `checks: read`. It rechecks the checkout, runs and registry.
+After registry verification, confirm that the accepted release metadata covers
+all ten lanes. Start `release.yml` on `main` by `workflow_dispatch` only, with
+the accepted credential-free JSON in `metadata_json`. Only `publish` receives
+`contents: write`, `actions: read` and `checks: read`. It rechecks the checkout,
+runs and registry.
 
 Before writing, the publisher uses its write-capable token to inspect every
 page of the bounded release listing. A same-tag draft, conflict or truncated
@@ -253,11 +256,13 @@ listing stops publication. A read-only listing can hide drafts. Require a GET
 before creating each missing tag or release. Never retry a POST automatically,
 move a tag or edit an existing release.
 
-For both new and existing releases, read back `GET /releases/tags/{tag}`.
-Require `tag_name` and `name` to equal the tag, `body` to match the notes,
-`draft` to be false and `prerelease` to match the version. Verify the release
-URL, a nonempty `published_at` and the tag target against the accepted commit.
-Run the complete read-only check from the same checkout.
+After `release.yml` succeeds, read back `GET /releases/tags/{tag}` for both new
+and existing releases. Verify that the public GitHub Release Notes link to all
+ten lanes. Require `tag_name` and `name` to equal the tag, `body` to match the
+generated notes verbatim, `draft` to be false and `prerelease` to match the
+version. Verify the release URL, a nonempty `published_at` and the tag target
+against the accepted commit. Run the complete read-only check from the same
+checkout.
 
 ```sh
 python3 .github/scripts/publish-github-release.py --metadata /absolute/private/release.json --verify-stable-release /absolute/package.crate
