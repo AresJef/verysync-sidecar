@@ -4,7 +4,6 @@ from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
 import re
-import stat
 import sys
 
 from release_domains import CLOSE, tokens, tokens_with_lines
@@ -190,8 +189,14 @@ def environment_returns(items, index, bindings):
         branches.append(after + 1)
     for branch in branches:
         # Parent fixtures exercise the contract before returning.
-        if items[branch + 1] == "return" and items[branch + 2] in (";", "}", "Ok", "("):
-            yield branch + 1
+        first = branch + 1
+        while items[first] in ("println", "eprintln") and items[first + 1:first + 3] == ["!", "("]:
+            semi = end(items, first + 2) + 1
+            if items[semi] != ";":
+                break
+            first = semi + 1
+        if items[first] == "return" and items[first + 1] in (";", "}", "Ok", "("):
+            yield first
 
 
 def rust_findings(path, text, external=False):
@@ -266,10 +271,15 @@ def python_environment(body, bindings):
             names = {part.id for part in ast.walk(stmt.test) if isinstance(part, ast.Name)}
             if python_env_read(stmt.test) or names & bindings:
                 for branch in (stmt.body, stmt.orelse):
-                    if branch and isinstance(branch[0], ast.Return):
-                        value = branch[0].value
-                        if value is None or (isinstance(value, ast.Constant) and value.value is None):
-                            yield branch[0].lineno
+                    for first in branch:
+                        if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Call)
+                                and isinstance(first.value.func, ast.Name) and first.value.func.id == "print"):
+                            continue
+                        if isinstance(first, ast.Return):
+                            value = first.value
+                            if value is None or (isinstance(value, ast.Constant) and value.value is None):
+                                yield first.lineno
+                        break
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         for field in ("body", "orelse", "finalbody"):
@@ -315,43 +325,25 @@ def python_findings(path, text):
             yield path, line, "environment"
 
 
-def source_files(file, findings):
-    # Inspect each component before descending, including the scan roots.
-    info = file.lstat()
-    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-        findings.append((file.relative_to(ROOT).as_posix(), 1, "link"))
-    elif stat.S_ISDIR(info.st_mode):
-        for child in file.iterdir():
-            yield from source_files(child, findings)
-    elif stat.S_ISREG(info.st_mode):
-        yield file
-
-
 def main():
     findings = []
     library = {}
     rust = {}
-    for root in ROOT.iterdir():
-        base = root.name
-        if base not in ("src", "tests", "examples", ".github"):
-            continue
-        for file in source_files(root, findings):
-            path = file.relative_to(ROOT).as_posix()
-            if base == ".github" and file.match("test_*.py"):
-                try:
-                    findings.extend(python_findings(path, file.read_text(encoding="utf-8")))
-                except SyntaxError as error:
-                    findings.append((path, error.lineno, "syntax"))
-            if file.suffix != ".rs" or (base == ".github" and not path.startswith(".github/diagnostics/")):
-                continue
-            rust[path] = file.read_text(encoding="utf-8")
-            if base != "src":
-                continue
+    for path, file in inventory.test_sources(ROOT, findings):
+        if file.suffix == ".py":
             try:
-                library[path] = inventory.parse(path, rust[path])
-            except (ValueError, IndexError):
-                findings.append((path, 1, "syntax"))
-                del rust[path]
+                findings.extend(python_findings(path, file.read_text(encoding="utf-8")))
+            except SyntaxError as error:
+                findings.append((path, error.lineno, "syntax"))
+            continue
+        rust[path] = file.read_text(encoding="utf-8")
+        if not path.startswith("src/"):
+            continue
+        try:
+            library[path] = inventory.parse(path, rust[path])
+        except (ValueError, IndexError):
+            findings.append((path, 1, "syntax"))
+            del rust[path]
     try:
         external = external_tests(library)
     except (ValueError, KeyError):

@@ -27,12 +27,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Check test hygiene
+        run: python3 -B -S .github/scripts/check-test-hygiene.py
       - name: Test repository checks
         run: python3 -B -S .github/scripts/run-python-tests.py --start-dir .github/scripts --pattern 'test_*.py' -v
       - name: Check test inventory
         run: python3 -B -S .github/scripts/check-test-inventory.py
-      - name: Check test hygiene
-        run: python3 -B -S .github/scripts/check-test-hygiene.py
       - name: Check repository tree
         run: |
           python3 -B -S .github/scripts/check-repo-hygiene.py

@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import os
 import re
+from importlib import import_module
 import importlib.util
 import io
 import json
@@ -20,6 +21,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 from http.server import BaseHTTPRequestHandler
 
+inventory = import_module("check-test-inventory")
 SOURCE = Path(__file__).resolve().parent / "run-isolated-engine-tests.py"
 SPEC = importlib.util.spec_from_file_location("isolated_engine_tests", SOURCE)
 HELPER = importlib.util.module_from_spec(SPEC)
@@ -201,7 +203,10 @@ class SocketContracts(unittest.TestCase):
 
     def test_tempfile_socket_budget(self):
         suffixes = set()
-        for path in (SOURCE.parents[2] / "tests").rglob("*.rs"):
+        root = SOURCE.parents[2]
+        for path in inventory.source_files(root, root / "tests"):
+            if path.suffix != ".rs":
+                continue
             found = self.checked_suffixes(path.read_text(encoding="utf-8"), path)
             if path.name == "maintenance_engine.rs":
                 expected = "/vpaths-XXXXXX/owned state \u4e8c/gui.sock"
@@ -217,6 +222,17 @@ class SocketContracts(unittest.TestCase):
         fixture = 'tempfile::Builder::new().prefix("' + "x" * 40 + '").tempdir()?'
         with self.assertRaisesRegex(AssertionError, "56 bytes"):
             self.checked_suffixes(fixture)
+
+    def test_socket_budget_rejects_linked_rust_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            (root / "tests").mkdir(parents=True)
+            target = Path(directory) / "outside.rs"
+            target.write_bytes(b"\xff")
+            (root / "tests/linked.rs").symlink_to(target)
+            with patch(__name__ + ".SOURCE", root / ".github/scripts/driver.py"):
+                with self.assertRaisesRegex(ValueError, r"tests/linked.rs:1 \[link\]"):
+                    self.test_tempfile_socket_budget()
 
     def test_bound_state_and_raw_prefix_budget(self):
         fixture = r'''

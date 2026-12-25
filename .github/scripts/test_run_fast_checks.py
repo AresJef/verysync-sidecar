@@ -11,6 +11,13 @@ fast = import_module("run-fast-checks")
 
 
 class FastChecks(unittest.TestCase):
+    def test_hygiene_runs_before_other_guards_and_discovery(self):
+        with patch.object(fast.subprocess, "run") as run:
+            fast.guards()
+        scripts = [call.args[0][3].name for call in run.call_args_list]
+        self.assertEqual(scripts[0], "check-test-hygiene.py")
+        self.assertCountEqual(scripts[1:], ["check-test-inventory.py", "check-repo-hygiene.py", "run-python-tests.py"])
+
     def test_counts_only_explicit_cargo_targets(self):
         for command, count, doc in (
             ("cargo +1.99.1 test --lib --test a --test b -- --test-threads=1", 3, False),

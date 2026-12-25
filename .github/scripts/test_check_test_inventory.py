@@ -1,8 +1,11 @@
 """Mutate the same in-memory inputs used by the current-tree inventory guard."""
 from copy import deepcopy
 from importlib import import_module
+from pathlib import Path
 import posixpath
+import tempfile
 import unittest
+from unittest.mock import patch
 
 guard = import_module("check-test-inventory")
 
@@ -380,6 +383,39 @@ class Inventory(unittest.TestCase):
         self.reject_workflow("windows-sdk-wire.yml", "run-python-tests.py", "disabled.py")
         self.reject_workflow("windows-arm64-sdk-wire.yml", "tests::allows_only_main_release_branches", "tests::wrong")
         self.reject_workflow("windows-arm64-sdk-wire.yml", "wire_ref_tests::allows_only", "wire_ref_tests::wrong")
+
+    def test_sources_reject_links_before_decoding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            outside = Path(directory) / "outside"
+            outside.mkdir()
+            bad = outside / "bad.rs"
+            bad.write_bytes(b"\xff")
+            for relative, target in (("tests/linked.rs", bad), ("src/nested", outside),
+                                     (".github/diagnostics", outside)):
+                link = root / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target, target_is_directory=target.is_dir())
+                with patch.object(guard, "ROOT", root), self.assertRaises(ValueError) as error:
+                    guard.sources()
+                self.assertIn(f"{relative}:1 [link]", str(error.exception))
+                link.unlink()
+
+    def test_hygiene_precedes_inventory_and_discovery(self):
+        workflow = "repo-hygiene.yml"
+        text = self.workflows[workflow]
+        hygiene = "      - name: Check test hygiene\n        run: python3 -B -S .github/scripts/check-test-hygiene.py\n"
+        for name in ("Check test inventory", "Test repository checks"):
+            start = text.index(f"      - name: {name}\n")
+            step = text[start:text.index("      - name:", start + 1)]
+            self.reject_workflow(workflow, text, text.replace(step, "").replace(hygiene, step + hygiene))
+
+    def test_quality_snippets_require_one_standalone_check_per_toolchain(self):
+        for version, other in (("1.99.1", "1.89.0"), ("1.89.0", "1.99.1")):
+            step = f"      - run: python3 -B -S .github/scripts/check-doc-snippets.py --toolchain {version}\n"
+            for bad in ("", step + step, step.replace(version, other), step.rstrip() + " || true\n",
+                        step + "        if: false\n", step + "        continue-on-error: true\n"):
+                self.reject_workflow("quality.yml", step, bad)
 
     def test_guard_steps(self):
         for kind in ("inventory", "hygiene"):

@@ -9,6 +9,7 @@ from pathlib import Path
 import posixpath
 import re
 import shlex
+import stat
 import sys
 import tomllib
 
@@ -168,10 +169,35 @@ def parse(path, text):
     return source
 
 
+def source_files(root, path, findings=None):
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        relative = path.relative_to(root).as_posix()
+        if findings is None:
+            raise ValueError(f"{relative}:1 [link] expected a regular file or directory")
+        findings.append((relative, 1, "link"))
+    elif stat.S_ISDIR(info.st_mode):
+        for child in path.iterdir():
+            yield from source_files(root, child, findings)
+    elif stat.S_ISREG(info.st_mode):
+        yield path
+
+
+def test_sources(root, findings=None):
+    for base in root.iterdir():
+        if base.name not in ("src", "tests", "examples", ".github"):
+            continue
+        for path in source_files(root, base, findings):
+            relative = path.relative_to(root).as_posix()
+            if base.name == ".github" and path.match("test_*.py"):
+                yield relative, path
+            elif path.suffix == ".rs" and (base.name != ".github" or relative.startswith(".github/diagnostics/")):
+                yield relative, path
+
+
 def sources():
-    return {p.relative_to(ROOT).as_posix(): parse(p.relative_to(ROOT).as_posix(), p.read_text("utf-8"))
-            for base in ("src", "tests", "examples", ".github/diagnostics")
-            for p in (ROOT / base).rglob("*.rs")}
+    return {relative: parse(relative, path.read_text("utf-8"))
+            for relative, path in test_sources(ROOT) if path.suffix == ".rs"}
 
 
 @dataclass
@@ -736,6 +762,10 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
     for kind in ("inventory", "hygiene"):
         lines = mandatory(jobs, ("repo-hygiene.yml", "hygiene"), f"Check test {kind}", [])
         require(lines == [f"python3 -B -S .github/scripts/check-test-{kind}.py"], f"invalid {kind} step")
+    hygiene = ("repo-hygiene.yml", "hygiene")
+    names = [step.name for step in jobs[hygiene]]
+    for name in ("Check test inventory", "Test repository checks"):
+        require(names.index("Check test hygiene") < names.index(name), f"run test hygiene before {name}")
     example_sites = test_sites(examples(jobs, files))
     platform = mandatory(jobs, ("platform-matrix.yml", "x86-compatibility"),
                          "Compile all public targets and execute synthetic contracts in 32-bit Rust", [])
@@ -746,7 +776,8 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
         return [line for step in jobs[workflow, job] for line in step.lines]
 
     stdlib = f"python3 -B -S {PYTHON_TESTS} --start-dir .github/scripts --pattern 'test_*.py' -v"
-    for key in (("repo-hygiene.yml", "hygiene"), ("release.yml", "contracts")):
+    require(mandatory(jobs, hygiene, "Test repository checks", []) == [stdlib], "invalid repository test step")
+    for key in (hygiene, ("release.yml", "contracts")):
         require(commands(*key).count(stdlib) == 1, f"{key}: missing stdlib tests")
     private = f"-B {PYTHON_TESTS} --start-dir .github/scripts/venv_tests --pattern"
     storage = mandatory(jobs, ("action.yml", "action"), "Check LDAP certificate contracts with private peer tools",
@@ -756,8 +787,13 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
     resource = (f'"$VERYSYNC_RESOURCE_TEST_PYTHON" {private} ' + "'test_sample_production_resources.py' "
                 '--allow-platform-skips --interpreter "$VERYSYNC_RESOURCE_TEST_PYTHON"')
     require(resource in commands("production-continuity.yml", "calibration"), "missing resource observer tests")
-    for job in ("quality", "msrv"):
+    for job, version in (("quality", "1.99.1"), ("msrv", "1.89.0")):
         lines = commands("quality.yml", job)
+        snippets = [step for step in jobs["quality.yml", job]
+                    if any("check-doc-snippets.py" in line for line in step.lines)]
+        command = f"python3 -B -S .github/scripts/check-doc-snippets.py --toolchain {version}"
+        require(len(snippets) == 1 and not snippets[0].options and snippets[0].lines == [command],
+                f"{job}: require one standalone documentation snippet check for {version}")
         require(sum(" --doc " in line and FAST in line for line in lines) == 1, f"{job}: missing doctests")
     for job in ("native", "native-macos-wave1", "native-macos-wave2"):
         require('python -B .github/scripts/run-native-shard.py --platform "${{ matrix.package }}" --shard "${{ matrix.shard }}"'
@@ -1404,9 +1440,10 @@ def inventory(data):
 
 
 def inputs():
+    files = sources()
     workflows = {p.name: p.read_text("utf-8") for p in (GITHUB / "workflows").glob("*.yml")}
     workflows["action.yml"] = (GITHUB / "actions/prepare-native-shard/action.yml").read_text("utf-8")
-    return (sources(), inventory((GITHUB / "test-inventory.json").read_bytes()),
+    return (files, inventory((GITHUB / "test-inventory.json").read_bytes()),
             tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8")),
             json.loads((GITHUB / "native-shards.json").read_bytes()), workflows)
 

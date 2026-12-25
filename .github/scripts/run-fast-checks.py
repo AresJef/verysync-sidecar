@@ -52,7 +52,7 @@ def cargo(args):
 
 def guards():
     python = [sys.executable, "-B", "-S"]
-    for script in ("check-test-inventory.py", "check-test-hygiene.py", "check-repo-hygiene.py"):
+    for script in ("check-test-hygiene.py", "check-test-inventory.py", "check-repo-hygiene.py"):
         subprocess.run([*python, SCRIPTS / script], cwd=ROOT, check=True)
     command = [*python, SCRIPTS / "run-python-tests.py", "--start-dir", ".github/scripts",
                "--pattern", "test_*.py", "-v"]

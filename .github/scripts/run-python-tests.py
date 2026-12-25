@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 import os
 from pathlib import Path
+import stat
 import sys
 import unittest
 
@@ -50,6 +51,18 @@ class Evidence(unittest.TextTestResult):
                 and all(count == 1 for count in self.started.values()))
 
 
+def check_discovery_tree(start):
+    pending = [start]
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            relative = path.relative_to(start).as_posix() if path != start else start.name
+            sys.exit(f"{relative}:1 [link] expected a regular file or directory")
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(path.iterdir())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--start-dir", required=True, type=Path)
@@ -60,6 +73,7 @@ def main():
     args = parser.parse_args()
     if args.interpreter and os.path.abspath(args.interpreter) != os.path.abspath(sys.executable):
         parser.error("unexpected test interpreter")
+    check_discovery_tree(args.start_dir)
     start = str(args.start_dir.resolve())
     sys.path.insert(0, start)
     suite = unittest.TestLoader().discover(start, pattern=args.pattern)

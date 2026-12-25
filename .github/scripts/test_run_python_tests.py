@@ -19,6 +19,30 @@ class PythonEvidence(unittest.TestCase):
         self.assertEqual(result.returncode == 0, valid, result.stderr)
         return result.stdout
 
+    def test_discovery_rejects_links_before_importing_any_module(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            suite = root / "suite"
+            suite.mkdir()
+            marker = root / "imported"
+            source = f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+            (suite / "test_first.py").write_text(source, encoding="utf-8")
+            outside = root / "outside"
+            outside.mkdir()
+            target = outside / "test_target.py"
+            target.write_text(source, encoding="utf-8")
+            for link, destination, start in ((suite / "test_linked.py", target, suite),
+                                             (suite / "nested" / "linked", outside, suite),
+                                             (root / "linked_suite", outside, root / "linked_suite")):
+                link.parent.mkdir(exist_ok=True)
+                link.symlink_to(destination, target_is_directory=destination.is_dir())
+                result = subprocess.run([sys.executable, "-I", "-B", "-S", RUNNER, "--start-dir", start,
+                                         "--pattern", "test_*.py"], capture_output=True, text=True, timeout=15)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{link.name}:1 [link]", result.stderr)
+                self.assertFalse(marker.exists())
+                link.unlink()
+
     def test_empty_all_skipped_and_all_expected_failure(self):
         for body in ("pass", """
             class Suite(unittest.TestCase):

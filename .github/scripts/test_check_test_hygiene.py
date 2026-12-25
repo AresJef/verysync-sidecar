@@ -129,6 +129,39 @@ class TestHygiene(unittest.TestCase):
         self.assertEqual(list(guard.python_findings(path, source)),
                          [(path, 3, "environment"), (path, 5, "environment")])
 
+    def test_fixture_notices_before_successful_returns(self):
+        path = "tests/example.rs"
+        source = """#[tokio::test]
+async fn package_consumer_requires_approval_before_one_scoped_write() -> TestResult {
+    let Some(executable) = std::env::var_os("VERYSYNC_TEST_PREVIEW_EXAMPLE") else {
+        println!("Package consumer not requested. Set VERYSYNC_TEST_PREVIEW_EXAMPLE to its absolute path.");
+        return Ok(());
+    };
+    exercise(executable)
+}"""
+        self.assertEqual(guard.rust_findings(path, source), [(path, 5, "environment")])
+        plain = source.replace("#[tokio::test]\nasync fn", "#[test]\nfn").replace("println!", "eprintln!")
+        self.assertEqual(guard.rust_findings(path, plain), [(path, 5, "environment")])
+        repeated = plain.replace("return Ok(());", 'println!("{}", (1 + 2));\n        return Ok(());')
+        self.assertEqual(guard.rust_findings(path, repeated), [(path, 6, "environment")])
+        for body in ('exercise(); return;', 'println!("notice"); exercise(); return Ok(());',
+                     'println!("notice"); return Err(missing());', 'assert!(ready()); return;'):
+            case = '#[test] fn fixture() { if std::env::var_os("X").is_none() { ' + body + ' } }'
+            self.assertEqual(guard.rust_findings(path, case), [], body)
+        required = '#[test] fn fixture() { let path = std::env::var_os("X").ok_or("missing")?; exercise(path) }'
+        self.assertEqual(guard.rust_findings(path, required), [])
+        path = ".github/scripts/test_fixture.py"
+        source = """def test_fixture():
+    if not os.getenv("FIXTURE"):
+        print("Skipping")
+        return
+"""
+        self.assertEqual(list(guard.python_findings(path, source)), [(path, 4, "environment")])
+        repeated = source.replace("return", 'print("Missing fixture")\n        return None')
+        self.assertEqual(list(guard.python_findings(path, repeated)), [(path, 5, "environment")])
+        for body in ("exercise(); return", "logger.print('notice'); return", "return result"):
+            self.assertEqual(list(guard.python_findings(path, source.replace("return", body))), [])
+
     def test_python_ast(self):
         path = ".github/scripts/venv_tests/test_x.py"
         for line, rule, body in (
