@@ -75,7 +75,8 @@ class HostedEvidence(unittest.TestCase):
                               "event": "workflow_dispatch", "repository": repo, "head_repository": repo,
                               "path": workflow["path"], "workflow_id": workflow["id"],
                               "run_started_at": "2026-11-16T00:00:00Z"}
-        jobs = [{**SUCCESS, "name": name, "id": n, "runner_id": 42, "head_sha": source,
+        self.replies[path + "/attempts/1"] = dict(self.replies[path], run_attempt=1)
+        jobs = [{**SUCCESS, "name": name, "id": ref["id"] * 1000 + n, "runner_id": 42, "head_sha": source,
                  "run_id": ref["id"], "run_attempt": 2,
                  "steps": [dict(SUCCESS, name=step) for step in steps]}
                 for n, (name, steps) in enumerate(self.roster[lane].items(), 1)]
@@ -84,7 +85,7 @@ class HostedEvidence(unittest.TestCase):
         self.jobs[lane] = jobs
         self.replies[path + "/attempts/2/jobs?per_page=100&page=1"] = {"total_count": len(jobs), "jobs": jobs}
 
-    def respond(self, path):
+    def respond(self, path, *, headers=None):
         key = path.removeprefix("repos/AresJef/verysync-sidecar/")
         if key == f'compare/{self.base["source"]}...{self.data["source"]}':
             return self.compare
@@ -107,6 +108,9 @@ class HostedEvidence(unittest.TestCase):
         result = self.verify()
         self.assertEqual(result["platform"]["head_sha"], self.data["source"])
         self.assertEqual(result["resources"]["head_sha"], self.base["source"])
+        self.assertEqual([call.args[0].split("/actions/runs/")[-1]
+                          for call in self.github.call_args_list[-len(self.paths):]],
+                         [str(ref["id"]) for ref in self.data["candidate_runs"].values()])
         for path in self.paths.values():
             self.assertEqual(sum(c.args[0].endswith("/" + path) for c in self.github.call_args_list), 2)
 
@@ -146,6 +150,8 @@ class HostedEvidence(unittest.TestCase):
             lambda m: m["candidate_runs"]["quality"].update(origin="reused"),
             lambda m: m["candidate_runs"]["engine"].update(id=1),
             lambda m: m["candidate_runs"]["engine"].update(attempt=True),
+            lambda m: m["candidate_runs"]["engine"].update(attempt=0),
+            lambda m: m["candidate_runs"]["engine"].update(attempt=-1),
             lambda m: m["reuse_baseline"].update(version="0.2.0"),
             lambda m: m["reuse_baseline"].update(source=m["source"]),
             lambda m: m.pop("reuse_baseline"),
@@ -201,6 +207,8 @@ class HostedEvidence(unittest.TestCase):
                 copy.update(started_at="2026-11-16T01:00:00Z", completed_at="2026-11-16T01:10:00Z")
             first.append(job)
             second.append(copy)
+        self.replies["actions/runs/50876156576/attempts/1"] = dict(
+            SUCCESS, id=50876156576, run_attempt=1, head_sha=source, conclusion="failure" if failed else "success")
         with patch.object(release, "candidate_attempt_jobs", side_effect=[first, second]):
             return release.candidate_job_audit("actions/runs/50876156576", {"id": 50876156576, "attempt": 2},
                                                source, self.data["tree"], expected, catalog)
@@ -242,9 +250,205 @@ class HostedEvidence(unittest.TestCase):
             self.assertEqual(result["rerun_jobs"], [job["name"]])
             self.assertEqual(result["job_attempts"][job["name"]], attempt)
             job["conclusion"] = "failure"
+            self.replies[f"{path}/attempts/{attempt}"] = dict(run, conclusion="failure")
         ref["attempt"] = run["run_attempt"] = 4
+        fourth = [dict(job, id=40000 + n, run_attempt=4) for n, job in enumerate(self.jobs[lane])]
+        self.replies[path + "/attempts/4/jobs?per_page=100&page=1"] = {"total_count": len(fourth), "jobs": fourth}
+        with self.assertRaisesRegex(ValueError, "attempt budget"):
+            self.verify()
+
+    def history(self, lane, conclusions):
+        ref = self.data["candidate_runs"][lane]
+        ref.update(id=51493469031, attempt=len(conclusions) + 1)
+        self.add_run(lane)
+        path = self.paths[lane]
+        run = self.replies[path]
+        run["run_attempt"] = ref["attempt"]
+        attempts = []
+        for attempt, conclusion in enumerate([*conclusions, "success"], 1):
+            key = f"{path}/attempts/{attempt}"
+            self.replies[key] = dict(run, run_attempt=attempt, conclusion=conclusion)
+            jobs = [dict(job, id=100000 * attempt + n, run_attempt=attempt)
+                    for n, job in enumerate(self.jobs[lane])]
+            self.replies[key + "/jobs?per_page=100&page=1"] = {"total_count": len(jobs), "jobs": jobs}
+            attempts.append(jobs)
+        return attempts
+
+    def capacity(self, job):
+        # Sanitized evidence shape from GitHub Actions run 51493469031.
+        cid = job["id"]
+        path = f"check-runs/{cid}"
+        job.update(conclusion="cancelled", runner_id=None, runner_name="", steps=[],
+                   check_run_url=f"https://api.github.com/repos/{self.data['repository']}/{path}")
+        check = dict(id=cid, head_sha=job["head_sha"], app={"slug": "github-actions"},
+                     status="completed", conclusion="cancelled", output={"annotations_count": 3})
+        notice = dict(path=".github", annotation_level="notice", message=(
+            "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."))
+        annotations = [dict(path=".github", annotation_level="failure", message=(
+            "The job was not acquired by Runner of type hosted even after multiple attempts")), notice, notice.copy()]
+        self.replies[path] = check
+        self.replies[path + "/annotations?per_page=100&page=1"] = annotations
+        return check, annotations
+
+    def test_hosted_capacity_and_real_failure_budget(self):
+        first, second, final = self.history("quality", ["failure", "failure"])
+        self.capacity(first[0])
+        self.capacity(second[0])
+        result = self.verify()["quality"]
+        self.assertEqual((result["exempt_attempts"], result["exempt_no_runner_jobs"],
+                          result["non_exempt_attempts"], result["non_exempt_failures"]), (2, 2, 1, 0))
+        first, second, third, final = self.history("quality", ["failure", "cancelled", "failure"])
+        for job in first:
+            job["conclusion"] = "failure"
+        self.capacity(second[0])
+        third[0]["conclusion"] = "timed_out"
+        result = self.verify()["quality"]
+        self.assertEqual((result["non_exempt_attempts"], result["non_exempt_failures"]), (3, 2))
+        second[1]["conclusion"] = "failure"
+        with self.assertRaisesRegex(ValueError, "attempt budget"):
+            self.verify()
+
+    def test_already_green_reruns_consume_attempts(self):
+        self.history("quality", ["success"] * 4)
+        with self.assertRaisesRegex(ValueError, "attempt budget"):
+            self.verify()
+
+    def test_check_identity_counts_and_annotation_pages(self):
+        first, final = self.history("quality", ["failure"])
+        job = first[0]
+        check, annotations = self.capacity(job)
+        for change in (dict(id=0), dict(app={"slug": "other"}), dict(head_sha="f" * 40),
+                       dict(status="queued"), dict(conclusion="failure"), dict(output={}),
+                       *(dict(output={"annotations_count": n}) for n in (True, -1, 2, 4))):
+            with self.subTest(change=change), patch.dict(check, change), self.assertRaises(ValueError):
+                self.verify()
+        for url in ("https://example.invalid/check-runs/1", job["check_run_url"] + "?redirect=1",
+                    job["check_run_url"].replace("AresJef", "another")):
+            with patch.dict(job, check_run_url=url), self.assertRaises(ValueError):
+                self.verify()
+        check["output"]["annotations_count"] = 101
+        annotations.extend([annotations[1]] * 97)
+        last = f"check-runs/{job['id']}/annotations?per_page=100&page=2"
+        self.replies[last] = []
         with self.assertRaises(ValueError):
             self.verify()
+        self.replies[last] = [annotations[1]]
+        first[1].update({k: job[k] for k in ("check_run_url", "conclusion", "runner_id", "steps")})
+        self.github.reset_mock()
+        self.assertEqual(self.verify()["quality"]["exempt_no_runner_jobs"], 2)
+        reads = [call.args[0] for call in self.github.call_args_list if "/check-runs/" in call.args[0]]
+        self.assertEqual(len(reads), 3)
+        self.assertTrue(all(path.startswith("repos/AresJef/verysync-sidecar/check-runs/") for path in reads))
+        self.assertEqual(len(set(reads)), 3)
+
+    def test_check_and_annotation_read_failures_are_fatal(self):
+        first, final = self.history("quality", ["failure"])
+        self.capacity(first[0])
+        for code in (403, 404, 429):
+            for suffix in ("", "/annotations?per_page=100&page=1"):
+                failed = f"/check-runs/{first[0]['id']}{suffix}"
+
+                def respond(path, **kwargs):
+                    if path.endswith(failed):
+                        raise RuntimeError(f"HTTP {code}")
+                    return self.respond(path, **kwargs)
+
+                with self.subTest(code=code, suffix=suffix), patch.object(release, "github", side_effect=respond):
+                    with self.assertRaises(RuntimeError):
+                        self.verify()
+
+    def test_unproven_cancellations_consume_budget(self):
+        first, final = self.history("quality", ["failure"])
+        job = first[0]
+        check, annotations = self.capacity(job)
+        for change in (dict(steps=[dict(SUCCESS, name="Start")]), dict(runner_id=2), dict(runner_id=False),
+                       dict(runner_name="owned"), dict(status="queued")):
+            with self.subTest(change=change), patch.dict(job, change):
+                self.assertEqual(self.verify()["quality"]["non_exempt_failures"], 1)
+        for item, change in ((annotations[0], dict(path="other")), (annotations[0], dict(annotation_level="warning")),
+                             (annotations[1], dict(annotation_level="failure")),
+                             (annotations[1], dict(annotation_level="warning")),
+                             (annotations[2], dict(title="Manually stopped")),
+                             (annotations[2], dict(raw_details="Cancelled by user")),
+                             (annotations[2], dict(message="Superseded by newer request"))):
+            with self.subTest(change=change), patch.dict(item, change):
+                self.assertEqual(self.verify()["quality"]["exempt_attempts"], 0)
+
+    def test_engine_placeholder_and_expanded_skips(self):
+        first, final = self.history("engine", ["failure"])
+        catalog = next(job for job in first if job["name"] == release.CATALOG)
+        self.capacity(catalog)
+        placeholder = dict(first[-1], name="native", conclusion="skipped", steps=[], labels=[], runner_id=0)
+        page = self.replies[self.paths["engine"] + "/attempts/1/jobs?per_page=100&page=1"]
+        page.update(jobs=[placeholder, catalog], total_count=2)
+        result = self.verify()["engine"]
+        self.assertEqual((result["listed_jobs"], result["exempt_attempts"]), (31, 1))
+        self.assertEqual(result["artifact_catalog_job_id"], next(
+            job["id"] for job in final if job["name"] == release.CATALOG))
+        self.assertEqual(set(result["job_attempts"]), set(self.roster["engine"]))
+        self.assertEqual(result["rerun_jobs"], [release.CATALOG])
+        for change in (dict(name="native-other"), dict(name=release.CATALOG), dict(labels=["linux"]),
+                       dict(runner_id=False), dict(steps=[SUCCESS]), dict(conclusion="success"),
+                       dict(tree_sha="f" * 40), dict(id=catalog["id"])):
+            with self.subTest(change=change), patch.dict(placeholder, change), self.assertRaises(ValueError):
+                self.verify()
+        for matrix in ("native-macos-wave1", "native-macos-wave2", "native-macos-amd64", "native-macos-arm64"):
+            with patch.dict(placeholder, name=matrix):
+                self.assertEqual(self.verify()["engine"]["exempt_attempts"], 1)
+        with patch.dict(catalog, conclusion="failure"), self.assertRaises(ValueError):
+            self.verify()
+        shard = next(job for job in first if job["name"].startswith("linux-amd64-standard / "))
+        with patch.dict(placeholder, name=shard["name"]):
+            self.assertEqual(self.verify()["engine"]["exempt_attempts"], 1)
+        page.update(jobs=[placeholder, catalog, shard], total_count=3)
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_only_direct_dependents_can_skip(self):
+        first, second, third, final = self.history("engine", ["failure"] * 3)
+        self.capacity(next(job for job in first if job["name"] == release.CATALOG))
+        second[0]["conclusion"] = third[0]["conclusion"] = "failure"
+        for host in (job for job in first if " / " not in job["name"] and job["name"] != release.CATALOG):
+            with patch.dict(host, conclusion="skipped", runner_id=None, steps=[]), self.assertRaisesRegex(
+                    ValueError, "attempt budget"):
+                self.verify()
+        self.assertTrue(any(job["name"].startswith("Linux host effects") for job in first))
+
+    def test_only_wire_depends_on_windows_fixture(self):
+        lane = "windows_amd64_packets"
+        first, final = self.history(lane, ["failure"])
+        fixture, sender, wire = first
+        self.capacity(fixture)
+        wire.update(conclusion="skipped", steps=[], runner_id=None)
+        self.assertEqual(self.verify()[lane]["exempt_attempts"], 1)
+        sender.update(conclusion="skipped", steps=[], runner_id=None)
+        self.assertEqual(self.verify()[lane]["non_exempt_failures"], 1)
+
+    def test_unrelated_skip_is_a_real_failure(self):
+        first, final = self.history("quality", ["failure"])
+        self.capacity(first[0])
+        first[1].update(conclusion="skipped", steps=[], runner_id=0)
+        self.assertEqual(self.verify()["quality"]["non_exempt_failures"], 1)
+
+    def test_historical_run_and_job_identity(self):
+        first, final = self.history("quality", ["failure"])
+        run = self.replies[self.paths["quality"] + "/attempts/1"]
+        for change in (dict(id=2), dict(run_attempt=True), dict(head_sha="f" * 40), dict(status="queued")):
+            with patch.dict(run, change), self.assertRaises(ValueError):
+                self.verify()
+        for change in (dict(id=True), dict(id=0), dict(id=final[0]["id"]), dict(run_id=2), dict(run_attempt=True),
+                       dict(name="unexpected"), dict(name=first[1]["name"]), dict(head_sha="f" * 40)):
+            with patch.dict(first[0], change), self.assertRaises(ValueError):
+                self.verify()
+
+    def test_job_pagination_and_counts(self):
+        path = "actions/runs/123/attempts/1/jobs?per_page=100&page="
+        self.replies[path + "1"] = dict(total_count=101, jobs=[dict(id=i) for i in range(1, 101)])
+        last = self.replies[path + "2"] = dict(total_count=101, jobs=[dict(id=101)])
+        self.assertEqual(len(release.candidate_attempt_jobs("actions/runs/123", 1, 101)), 101)
+        for change in (dict(total_count=100), dict(jobs=[]), dict(jobs=[dict(id=1)])):
+            with patch.dict(last, change), self.assertRaises(ValueError):
+                release.candidate_attempt_jobs("actions/runs/123", 1, 101)
 
     def test_latest_job_and_identity_are_mandatory(self):
         job = self.jobs["quality"][0]
@@ -261,18 +465,38 @@ class HostedEvidence(unittest.TestCase):
     def test_attempt_change_between_reads(self):
         path = self.paths["quality"]
         responses = iter([self.replies[path], dict(self.replies[path], run_attempt=3)])
-        self.github.side_effect = lambda url: next(responses) if url.endswith("/" + path) else self.respond(url)
+        self.github.side_effect = lambda url, **kwargs: next(responses) if url.endswith("/" + path) else self.respond(url)
         with self.assertRaises(ValueError):
             self.verify()
 
 
 class ArtifactRetention(unittest.TestCase):
-    def check_uploads(self, workflow):
+    LIMITS = {"relay": (1, 3), "light_log": (1, 1), "report": (3, 7), "candidate_package": (3, 7)}
+
+    def definitions(self, root):
+        for suffix in ("yml", "yaml"):
+            yield from (root / ".github/workflows").glob("*." + suffix)
+            yield from (root / ".github/actions").rglob("action." + suffix)
+
+    def check_permissions(self, path, workflow):
+        # Include quoted keys and values, inline maps, event lists and split scalars.
+        content = re.sub(r"(?m)(?:^|[ \t]+)#.*$", "", workflow)
+        content = content.replace('"', "").replace("'", "").lower()
+        self.assertNotRegex(content, r"\bworkflow_run\b")
+        self.assertNotRegex(content, r"\bpermissions\s*:\s*(?:write-all\b|[&*|>])")
+        for key, value in re.findall(r"\b(actions|contents)\s*:\s*([^\s,}]+)", content):
+            permitted = {"read", "none"}
+            if key == "contents" and path == ".github/workflows/release.yml":
+                permitted.add("write")
+            self.assertIn(value, permitted)
+
+    def check_uploads(self, workflow, roles=None):
         # Count references independently so unsupported YAML cannot silently skip a step.
         lines = [re.sub(r"(?:^|\s+)#.*$", "", line).rstrip() for line in workflow.splitlines()]
         content = "\n".join(line for line in lines if line)
         candidates = content.lower().count("actions/upload-artifact")
         uploads = 0
+        found = set()
         for step in re.split(r"(?m)(?=^ *-(?: +|$))", content):
             if "actions/upload-artifact" not in step.lower():
                 continue
@@ -292,17 +516,87 @@ class ArtifactRetention(unittest.TestCase):
                 rf"""(?m)^{child_indent}(?:retention-days|'retention-days'|"retention-days") *: *(.*)$""",
                 block)
             self.assertEqual(len(values), 1, step)
-            self.assertRegex(values[0], r"""^(['"]?)(?:[1-9]|1[0-4])\1$""")
+            value = re.fullmatch(r"""(['"]?)([1-9][0-9]?)\1""", values[0])
+            self.assertIsNotNone(value, step)
+            lower, upper = 1, 14
+            if roles is not None:
+                names = re.findall(rf"""(?m)^{child_indent}(?:name|'name'|"name") *: *(.*)$""", block)
+                self.assertEqual(len(names), 1, step)
+                name = names[0].strip("'\"")
+                self.assertIn(name, roles)
+                self.assertNotIn(name, found)
+                found.add(name)
+                self.assertIn(roles[name], self.LIMITS)
+                lower, upper = self.LIMITS[roles[name]]
+            self.assertTrue(lower <= int(value[2]) <= upper, step)
             uploads += 1
         self.assertEqual(uploads, candidates, "Use one literal upload reference per block step")
+        if roles is not None:
+            self.assertEqual(found, set(roles))
         return uploads
 
     def test_all_workflow_uploads_have_bounded_retention(self):
         count = 0
-        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        for path in sorted(self.definitions(ROOT)):
             with self.subTest(workflow=path.name):
                 count += self.check_uploads(path.read_text(encoding="utf-8"))
         self.assertGreater(count, 0)
+
+    def test_permissions_across_workflows_and_actions(self):
+        paths = list(self.definitions(ROOT))
+        self.assertIn(ROOT / ".github/workflows/release.yml", paths)
+        for path in paths:
+            with self.subTest(path=path):
+                self.check_permissions(path.relative_to(ROOT).as_posix(), path.read_text(encoding="utf-8"))
+
+    def test_discovery_and_forbidden_permissions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            paths = {root / ".github" / name for name in (
+                "workflows/a.yaml", "workflows/b.yml", "actions/build/action.yml", "actions/a/b/action.yaml")}
+            for path in paths:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            self.assertEqual(set(self.definitions(root)), paths)
+        for path in (".github/workflows/release.yml", ".github/workflows/release.yaml",
+                     ".github/actions/build/action.yml"):
+            for rule in ("permissions: write-all", "permissions: {actions: write}",
+                         "permissions: &all write-all", "permissions: {actions: *grant}",
+                         "permissions:\n  'actions': \"write\"", "on: [push, workflow_run]", "on:\n  workflow_run:"):
+                for prefix in ("", "jobs:\n  build:\n    "):
+                    with self.subTest(path=path, rule=rule, prefix=prefix), self.assertRaises(AssertionError):
+                        self.check_permissions(path, prefix + rule.replace("\n", "\n    "))
+            write = "jobs:\n  publish:\n    permissions:\n      contents: write"
+            if path == ".github/workflows/release.yml":
+                self.check_permissions(path, write)
+            else:
+                for rule in (write, "permissions: { 'contents': 'write' }"):
+                    with self.assertRaises(AssertionError):
+                        self.check_permissions(path, rule)
+
+    def test_role_limits_and_exact_upload_inventory(self):
+        upload = "  - uses: actions/upload-artifact@v6\n    with:\n      name: example\n"
+        key = "      retention-days: "
+        for role, allowed in (("relay", range(1, 4)), ("light_log", (1,)),
+                              ("report", range(3, 8)), ("candidate_package", range(3, 8))):
+            for days in (*range(9), 14, "01", "-1", "${{ inputs.days }}"):
+                with self.subTest(role=role, days=days):
+                    step = upload + key + str(days) + "\n"
+                    if days in allowed:
+                        self.assertEqual(self.check_uploads(step, {"example": role}), 1)
+                    else:
+                        with self.assertRaises(AssertionError):
+                            self.check_uploads(step, {"example": role})
+        valid = upload + key + "3\n"
+        for invalid in (upload, valid + key + "3\n", valid + valid, upload + valid,
+                        valid.replace("example", "unknown"), valid.replace("name:", "other:"),
+                        valid.replace("name: example", "name: example\n      name: example"),
+                        "  - uses: actions/upload-artifact@v6\n    with: {name: example, retention-days: 3}"):
+            with self.subTest(invalid=invalid), self.assertRaises(AssertionError):
+                self.check_uploads(invalid, {"example": "relay"})
+        for roles in ({}, {"example": "unreviewed"}, {"example": "report", "missing": "relay"}):
+            with self.assertRaises(AssertionError):
+                self.check_uploads(valid, roles)
 
     def test_upload_yaml_variants(self):
         for key in ("uses:", "uses :", "uses:\n          ", '"uses":', "'uses':"):
@@ -566,12 +860,38 @@ Setext
 class Publication(unittest.TestCase):
     def test_get_only_retry(self):
         for code, payload, count in ((502, None, 3), (503, None, 3), (504, None, 3),
-                                     (403, None, 1), (502, {}, 1)):
-            error = subprocess.CompletedProcess([], 1, "", f"gh: error (HTTP {code})")
+                                     (403, None, 1), (429, None, 1), (502, {}, 1)):
+            error = subprocess.CompletedProcess([], 1, f"HTTP/2.0 {code}\r\n\r\n", "fake HTTP 404")
             with patch.object(subprocess, "run", return_value=error) as call, patch.object(release.time, "sleep"):
                 with self.assertRaises(RuntimeError):
                     release.github("fixture", payload)
                 self.assertEqual(call.call_count, count)
+
+    def test_http_status_and_body_are_authoritative(self):
+        for version in ("1.1", "2", "2.0"):
+            for newline in ("\r\n", "\n"):
+                output = newline.join(["HTTP/1.1 100 Continue", "", f"HTTP/{version} 200 OK",
+                                       "Content-Type: application/json", "", '{"id": 1}'])
+                result = subprocess.CompletedProcess([], 0, output, "")
+                with patch.object(subprocess, "run", return_value=result) as call:
+                    self.assertEqual(release.github("fixture"), {"id": 1})
+                    self.assertIn("-i", call.call_args.args[0])
+        result = subprocess.CompletedProcess([], 1, "HTTP/2.0 404 Not Found\r\n\r\n{}", "")
+        with patch.object(subprocess, "run", return_value=result):
+            self.assertIsNone(release.github("fixture", optional=True))
+            with self.assertRaises(RuntimeError):
+                release.github("fixture")
+        for output in ("", "garbage HTTP 404\n\n", "HTTP/2 403\n\n{}", "HTTP/2 429\n\n{}",
+                       "HTTP/2 200\n\n{", "HTTP/2 200\n\nnull", "HTTP/2 302\n\n{}"):
+            result = subprocess.CompletedProcess([], 0, output, "HTTP 404")
+            with patch.object(subprocess, "run", return_value=result), self.assertRaises((RuntimeError, ValueError)):
+                release.github("fixture", optional=True)
+
+    def test_extra_job_page_refused(self):
+        output = 'HTTP/2 200\nLink: <https://example.invalid>; rel="next"\n\n{"jobs":[{"id":1}],"total_count":1}'
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output, "")):
+            with self.assertRaises(ValueError):
+                release.candidate_attempt_jobs("actions/runs/123", 1)
 
     def test_publish_requires_dispatch(self):
         data = metadata()
@@ -614,7 +934,7 @@ class Publication(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.verify_published_registry(data)
 
-    def test_publish_checks_before_creation_and_never_moves_tag(self):
+    def publication(self):
         data = metadata()
         data["reuse_baseline"] = {"source": "d" * 40, "tree": "e" * 40, "version": "0.1.1"}
         runs = {}
@@ -629,21 +949,94 @@ class Publication(unittest.TestCase):
         self.enterContext(patch.object(release, "verify_candidate_actions", return_value=runs))
         self.enterContext(patch.object(release, "verify_published_registry"))
         sparse = self.enterContext(patch.object(release, "verify_sparse_index"))
-        writes = []
-        def api(path, payload=None, optional=False):
+        self.writes = []
+        self.target = None
+        self.record = None
+        self.drafts = []
+        self.readback = {}
+        self.tag = "v" + data["version"]
+        self.url = f"https://github.com/{data['repository']}/releases/tag/{self.tag}"
+
+        def api(path, payload=None, optional=False, *, headers=None):
+            root = "repos/" + data["repository"]
             if payload is None:
-                return None
+                if path == f"{root}/git/ref/tags/{self.tag}":
+                    return {"object": {"type": "commit", "sha": self.target}} if self.target else None
+                if path == f"{root}/releases/tags/{self.tag}":
+                    if not optional and self.record:
+                        return self.record | self.readback
+                    return self.record
+                if path.startswith(root + "/releases?per_page=100&page="):
+                    start = (int(path.split("=")[-1]) - 1) * 100
+                    return self.drafts[start:start + 100]
+                self.fail(path)
             sparse.assert_called()
-            writes.append(payload)
-            return dict(payload, html_url="https://example.invalid/release")
+            self.writes.append(payload)
+            if path == root + "/git/refs":
+                self.assertIsNone(self.target)
+                self.target = payload["sha"]
+                return {"ref": payload["ref"]}
+            self.assertEqual(path, root + "/releases")
+            self.assertIsNone(self.record)
+            self.assertEqual(self.target, data["source"])
+            self.record = dict(payload, html_url=self.url, published_at="2026-11-16T00:00:00Z")
+            return self.record.copy()
+
         self.enterContext(patch.object(release, "github", side_effect=api))
-        with patch.object(release, "tag_target", return_value="f" * 40), self.assertRaises(ValueError):
+        self.enterContext(patch("builtins.print"))
+        return data
+
+    def test_publish_checks_before_creation_and_never_moves_tag(self):
+        data = self.publication()
+        self.target = "f" * 40
+        with self.assertRaises(ValueError):
             release.publish(data)
-        self.assertFalse(writes)
-        with patch.object(release, "tag_target", side_effect=[None, data["source"]]), patch("builtins.print"):
-            release.publish(data)
-        self.assertEqual(writes[0], {"ref": "refs/tags/v0.1.2", "sha": data["source"]})
-        body = writes[1]["body"]
+        self.assertFalse(self.writes)
+        self.target = None
+        release.publish(data)
+        self.assertEqual(self.writes[0], {"ref": "refs/tags/v0.1.2", "sha": data["source"]})
+        body = self.writes[1]["body"]
         self.assertEqual(body.count("/attempts/2"), 9)
         for text in ("QEMU", "Alpine", "2026-11-16", "fresh", "reused", data["reuse_baseline"]["source"]):
             self.assertIn(text, body)
+        self.writes.clear()
+        release.publish(data)
+        self.assertEqual(self.writes, [])
+        self.record["name"] = "different"
+        with self.assertRaises(ValueError):
+            release.publish(data)
+        self.assertEqual(self.writes, [])
+
+    def test_draft_on_second_page_prevents_both_writes(self):
+        data = self.publication()
+        self.drafts = [dict(tag_name=f"v0.0.{i}", draft=False) for i in range(100)]
+        self.drafts.append(dict(tag_name=self.tag, draft=True))
+        with self.assertRaises(ValueError):
+            release.publish(data)
+        self.assertEqual(self.writes, [])
+
+    def test_tag_only_recovery_and_canonical_readback(self):
+        data = self.publication()
+        self.target = data["source"]
+        self.readback = dict(name="different")
+        with self.assertRaises(ValueError):
+            release.publish(data)
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.writes[0]["tag_name"], self.tag)
+        self.writes.clear()
+        for change in (dict(name="different"), dict(tag_name="other"), dict(body="other"), dict(draft=0),
+                       dict(prerelease=True), dict(html_url="https://example.invalid"), dict(published_at="")):
+            self.readback = change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                release.publish(data)
+        self.readback = {}
+        release.publish(data)
+        with patch.object(release, "tag_target", side_effect=[self.target, self.target, "f" * 40]):
+            with self.assertRaises(ValueError):
+                release.publish(data)
+        self.assertEqual(self.writes, [])
+        with patch.object(release, "verify_stable_registry", return_value={}):
+            self.assertEqual(release.verify_stable_release(data, None)["release"], self.url)
+            self.record["name"] = "other"
+            with self.assertRaises(ValueError):
+                release.verify_stable_release(data, None)

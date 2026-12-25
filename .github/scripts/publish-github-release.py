@@ -510,8 +510,7 @@ def validate_metadata(metadata, require_fresh="none"):
     require(isinstance(runs, dict) and runs.keys() == ACTION_WORKFLOWS.keys(), "candidate workflow roster differs")
     for lane, ref in runs.items():
         require(isinstance(ref, dict) and ref.keys() - {"origin"} == {"id", "attempt"}
-                and all(type(ref[k]) is int and ref[k] > 0 for k in ("id", "attempt"))
-                and ref["attempt"] <= 3,
+                and all(type(ref[k]) is int and ref[k] > 0 for k in ("id", "attempt")),
                 "invalid run reference")
         origin = ref.get("origin", "fresh")
         require(origin == "fresh" or (origin == "reused" and lane in HEAVY and baseline is not None),
@@ -563,6 +562,7 @@ def validate_candidate_run(metadata, lane, workflow, reference, run, source):
     push = (lane in LIGHT and run["event"] == "push"
             and re.fullmatch("main|ci/release/.+", run.get("head_branch") or ""))
     require((run["event"] == "workflow_dispatch" or push)
+            and type(run["id"]) is int and type(run["run_attempt"]) is int
             and run["id"] == reference["id"] and run["run_attempt"] == reference["attempt"]
             and run["head_sha"] == source and run["repository"]["full_name"] == metadata["repository"]
             and (run.get("head_repository") or {}).get("full_name") == metadata["repository"]
@@ -570,42 +570,191 @@ def validate_candidate_run(metadata, lane, workflow, reference, run, source):
             f"invalid candidate run for {lane}")
 
 
-def candidate_attempt_jobs(run_path, attempt):
-    # The largest release lane has 29 jobs. A second page is never valid.
-    response = github(f"{run_path}/attempts/{attempt}/jobs?per_page=100&page=1")
-    total, jobs = response["total_count"], response["jobs"]
-    require(type(total) is int and isinstance(jobs, list) and 0 < total == len(jobs) <= 29,
-            "incomplete or unexpected job list")
+MAX_JOB_PAGES = 5
+CATALOG = "Fixed archive catalog (static, no engine execution)"
+MACOS_WAVES = {
+    "native-macos-wave1": {"core-lifecycle", "files-storage-p2p"},
+    "native-macos-wave2": {"config-sync", "external-egress"},
+}
+SHARDS = set.union(*MACOS_WAVES.values())
+MACOS_TARGETS = {target for target in NATIVE_TARGETS if target.startswith("macos-")}
+MATRICES = {
+    "native": {f"{target} / {shard}" for target in NATIVE_TARGETS - MACOS_TARGETS for shard in SHARDS},
+    **{wave: {f"{target} / {shard}" for target in MACOS_TARGETS for shard in shards}
+       for wave, shards in MACOS_WAVES.items()},
+    **{f"native-macos-{arch}": {f"macos-{arch}-standard / {shard}" for shard in SHARDS}
+       for arch in ("amd64", "arm64")},
+}
+SKIP_EDGES = {
+    "engine": {name: CATALOG for names in MATRICES.values() for name in names},
+    "windows_amd64_packets": {
+        "Observe the socket control and SDK on one owned Windows link":
+            "Build exact diskless Linux SDK peer and separate capture",
+    },
+}
+CANCEL = re.compile(
+    r"manual|concurren|supersed|newer (?:run|request)|higher priority|"
+    r"cancel(?:l?ed|lation)?\s+by\b|user.{0,30}cancel|cancel.{0,30}user", re.I)
+
+
+def github_page(path, page):
+    headers = {}
+    data = github(f"{path}?per_page=100&page={page}", headers=headers)
+    more = re.search(r'\brel\s*=\s*"?next\b', headers.get("link", ""), re.I)
+    return data, bool(more)
+
+
+def counted_items(path, *, max_jobs=None, total=None):
+    items = []
+    for page in range(1, MAX_JOB_PAGES + 1):
+        data, more = github_page(path, page)
+        if max_jobs is not None:
+            require(isinstance(data, dict), "invalid job response")
+            count = data.get("total_count")
+            require(type(count) is int and 0 < count <= max_jobs and total in (None, count),
+                    "unexpected job count")
+            total = count
+            data = data.get("jobs")
+        require(isinstance(data, list) and len(data) == min(100, total - len(items))
+                and all(isinstance(item, dict) for item in data), f"incomplete page for {path}")
+        items.extend(data)
+        if len(items) == total:
+            require(not more, f"unexpected extra page for {path}")
+            return items
+    raise ValueError(f"pagination limit exceeded for {path}")
+
+
+def candidate_attempt_jobs(run_path, attempt, max_jobs=29):
+    jobs = counted_items(f"{run_path}/attempts/{attempt}/jobs", max_jobs=max_jobs)
+    require(all(type(job.get("id")) is int and job["id"] > 0 for job in jobs)
+            and len({job["id"] for job in jobs}) == len(jobs), "invalid or duplicate job ID")
     return jobs
 
 
-def candidate_job_audit(run_path, reference, source, tree, expected, catalog=None):
-    # The Git commit API binds source to tree before we read any jobs. GitHub
-    # exposes head_sha on each job, but no independent job tree field.
+def unallocated(job):
+    runner = job.get("runner_id", False)
+    name = job.get("runner_name")
+    return ((runner is None or type(runner) is int and runner == 0)
+            and (name is None or isinstance(name, str) and not name.strip())
+            and job.get("steps") == [] and job.get("status") == "completed")
+
+
+def hosted_capacity_failure(repository, job, source, checks):
+    match = re.fullmatch(r"https://api\.github\.com/" + re.escape(repository)
+                         + r"/check-runs/([1-9][0-9]*)", job.get("check_run_url") or "")
+    require(match, "invalid check-run URL")
+    cid = match[1]
+    if cid in checks:
+        checked_source, result = checks[cid]
+        require(checked_source == source, "check run belongs to another source")
+        return result
+    path = f"{repository}/check-runs/{cid}"
+    check = github(path)
+    require(isinstance(check, dict) and str(check.get("id")) == cid and check.get("head_sha") == source
+            and isinstance(check.get("app"), dict) and check["app"].get("slug") == "github-actions"
+            and check.get("status") == "completed" and check.get("conclusion") == "cancelled"
+            and isinstance(check.get("output"), dict), "invalid cancelled check run")
+    count = check["output"].get("annotations_count")
+    require(type(count) is int and count >= 0, "invalid annotation count")
+    annotations = counted_items(path + "/annotations", total=count)
+    matched = False
+    rejected = False
+    for item in annotations:
+        level = item.get("annotation_level")
+        message = item.get("message")
+        require(level in ("notice", "warning", "failure") and isinstance(message, str)
+                and isinstance(item.get("path"), str)
+                and all(item.get(key) is None or isinstance(item[key], str) for key in ("title", "raw_details")),
+                "invalid check-run annotation")
+        text = " ".join((message, item.get("title") or "", item.get("raw_details") or ""))
+        if CANCEL.search(text):
+            rejected = True
+        if level != "notice":
+            if item["path"] != ".github" or "not acquired by runner of type hosted" not in message.lower():
+                rejected = True
+            elif level == "failure":
+                matched = True
+    result = matched and not rejected
+    checks[cid] = source, result
+    return result
+
+
+def historical_exemption(lane, jobs, placeholders, repository, source, checks):
+    unavailable = {name for name, job in jobs.items()
+                   if job.get("conclusion") == "cancelled" and unallocated(job)
+                   and hosted_capacity_failure(repository, job, source, checks)}
+    edges = SKIP_EDGES.get(lane, {})
+    # A placeholder and an expanded shard cannot both describe the same matrix.
+    covered = set()
+    for name, job in placeholders.items():
+        shards = MATRICES[name]
+        require(CATALOG in unavailable and unallocated(job) and job.get("labels") == []
+                and job.get("conclusion") == "skipped"
+                and not shards.intersection(covered) and not shards.intersection(jobs),
+                "unproven or ambiguous skipped matrix")
+        covered.update(shards)
+    for name, job in jobs.items():
+        if name in unavailable or (job.get("status") == "completed" and job.get("conclusion") == "success"):
+            continue
+        if job.get("conclusion") == "skipped" and unallocated(job) and edges.get(name) in unavailable:
+            continue
+        return False, len(unavailable)
+    return bool(unavailable), len(unavailable)
+
+
+def candidate_job_audit(run_path, reference, source, tree, expected, catalog=None, *,
+                        lane=None, job_ids=None, checks=None):
     latest = {}
     winners = {}
-    seen_ids = set()
+    seen_ids = job_ids if job_ids is not None else set()
+    initial_count = len(seen_ids)
     rerun = set()
+    if checks is None:
+        checks = {}
+    exempt_attempts = non_exempt_failures = exempt_no_runner_jobs = 0
     for attempt in range(1, reference["attempt"] + 1):
-        names = set()
-        for job in candidate_attempt_jobs(run_path, attempt):
-            name = job["name"]
-            require(name in expected and name not in names and type(job["id"]) is int
-                    and job["id"] > 0 and job["id"] not in seen_ids,
-                    "unknown or duplicate candidate job")
-            require(type(job["run_id"]) is int and type(job["run_attempt"]) is int
+        historical = attempt < reference["attempt"]
+        if historical:
+            run = github(f"{run_path}/attempts/{attempt}")
+            require(isinstance(run, dict) and type(run.get("id")) is int and run["id"] == reference["id"]
+                    and type(run.get("run_attempt")) is int and run["run_attempt"] == attempt
+                    and run.get("head_sha") == source and run.get("status") == "completed"
+                    and isinstance(run.get("conclusion"), str), "invalid historical run")
+        listed = candidate_attempt_jobs(run_path, attempt)
+        for job in listed:
+            require(job["id"] not in seen_ids and type(job["run_id"]) is int and type(job["run_attempt"]) is int
                     and job["run_id"] == reference["id"] and job["run_attempt"] == attempt
                     and job["head_sha"] == source and job.get("tree_sha", tree) == tree,
-                    f"candidate job identity differs: {name}")
-            names.add(name)
+                    "candidate job identity differs")
             seen_ids.add(job["id"])
+        jobs = {}
+        placeholders = {}
+        for job in listed:
+            name = job["name"]
+            placeholder = historical and lane == "engine" and name in MATRICES
+            require((name in expected) != placeholder and name not in jobs and name not in placeholders,
+                    "unknown, ambiguous or duplicate candidate job")
+            if placeholder:
+                placeholders[name] = job
+            else:
+                jobs[name] = job
+        if historical:
+            eligible, unavailable = historical_exemption(
+                lane, jobs, placeholders, run_path.split("/actions/runs/")[0], source, checks)
+            exempt_no_runner_jobs += unavailable
+            if eligible and run["conclusion"] in ("failure", "cancelled"):
+                exempt_attempts += 1
+            elif run["conclusion"] != "success" or any(
+                    job.get("status") != "completed" or job.get("conclusion") != "success" for job in listed):
+                non_exempt_failures += 1
+        for name, job in jobs.items():
             # GitHub can copy a successful execution into a partial rerun
             # with a new job ID and attempt number. Keep its original attempt.
             previous = latest.get(name)
             carried = (
                 previous is not None
                 and previous["status"] == "completed" and previous["conclusion"] == "success"
-                and previous["runner_id"] == job["runner_id"]
+                and previous.get("runner_id") == job.get("runner_id")
                 and all(isinstance(job.get(key), str) and job[key] and job[key] == previous.get(key)
                         for key in ("started_at", "completed_at"))
             )
@@ -614,6 +763,8 @@ def candidate_job_audit(run_path, reference, source, tree, expected, catalog=Non
                     rerun.add(name)
                 winners[name] = attempt
             latest[name] = job
+    non_exempt_attempts = reference["attempt"] - exempt_attempts
+    require(non_exempt_failures <= 2 and non_exempt_attempts <= 3, "candidate attempt budget exceeded")
     require(latest.keys() == expected.keys(), "job roster differs")
     # A re-created catalog freezes a new archive. No shard from a previous
     # generation can attest to that archive, even on the same commit.
@@ -634,7 +785,9 @@ def candidate_job_audit(run_path, reference, source, tree, expected, catalog=Non
                     f"candidate job did not complete a required step: {name} / {step}")
 
     audit = {"attempts_used": sorted(set(winners.values())), "rerun_jobs": sorted(rerun),
-             "job_attempts": winners, "tree_sha": tree, "listed_jobs": len(seen_ids)}
+             "job_attempts": winners, "tree_sha": tree, "listed_jobs": len(seen_ids) - initial_count,
+             "exempt_attempts": exempt_attempts, "non_exempt_attempts": non_exempt_attempts,
+             "non_exempt_failures": non_exempt_failures, "exempt_no_runner_jobs": exempt_no_runner_jobs}
     if catalog:
         audit["artifact_catalog_job_id"] = latest[catalog]["id"]
     return audit
@@ -662,6 +815,9 @@ def verify_candidate_actions(metadata, repo="."):
             require(commit["sha"] == identity["source"] and commit["tree"]["sha"] == identity["tree"],
                     "repository source or tree differs")
     counts = {}
+    job_ids = set()
+    checks = {}
+    rechecks = []
     for lane, filename in ACTION_WORKFLOWS.items():
         reference = runs[lane]
         origin = reference.get("origin", "fresh")
@@ -672,14 +828,17 @@ def verify_candidate_actions(metadata, repo="."):
         validate_candidate_run(metadata, lane, workflow, reference, run, tested)
         required = engine_jobs(repo, tested) if lane == "engine" else CANDIDATE_ACTION_JOBS[lane]
         tree = (baseline if origin == "reused" else metadata)["tree"]
-        catalog = "Fixed archive catalog (static, no engine execution)" if lane == "engine" else None
-        audit = candidate_job_audit(run_path, reference, tested, tree, required, catalog)
+        catalog = CATALOG if lane == "engine" else None
+        audit = candidate_job_audit(run_path, reference, tested, tree, required, catalog,
+                                    lane=lane, job_ids=job_ids, checks=checks)
         print(f"{lane} run {reference['id']} attempts used {audit['attempts_used']}, "
               f"rerun jobs {audit['rerun_jobs']}, winning attempts {audit['job_attempts']}", file=sys.stderr)
-        validate_candidate_run(metadata, lane, workflow, reference, github(run_path), tested)
+        rechecks.append((lane, workflow, reference, run_path, tested))
         counts[lane] = {**reference, "origin": origin, "head_sha": tested,
                         "required_jobs": len(required), **audit,
                         "tested_at": run.get("run_started_at")}
+    for lane, workflow, reference, run_path, tested in rechecks:
+        validate_candidate_run(metadata, lane, workflow, reference, github(run_path), tested)
     return counts
 
 
@@ -714,8 +873,27 @@ def public_bytes(url):
     return data
 
 
-def github(path, payload=None, optional=False):
-    args = ["gh", "api", "--method", "POST" if payload is not None else "GET", path]
+def github_response(output):
+    response = output.replace("\r\n", "\n")
+    for _ in range(2):
+        head, separator, response = response.partition("\n\n")
+        status, *lines = head.split("\n")
+        match = re.fullmatch(r"HTTP/(?:1\.1|2(?:\.0)?) ([0-9]{3})(?: [^\r\n]*)?", status)
+        require(separator and match, "invalid GitHub HTTP response")
+        headers = {}
+        for line in lines:
+            key, colon, value = line.partition(":")
+            require(colon and key.strip(), "invalid GitHub HTTP header")
+            key = key.lower().strip()
+            headers[key] = ", ".join(filter(None, (headers.get(key), value.strip())))
+        code = int(match[1])
+        if code != 100:
+            return code, headers, response
+    raise ValueError("missing final GitHub HTTP status")
+
+
+def github(path, payload=None, optional=False, *, headers=None):
+    args = ["gh", "api", "-i", "--method", "POST" if payload is not None else "GET", path]
     if payload is not None:
         args.extend(("--input", "-"))
     for delay in (0, 1, 2):
@@ -723,13 +901,22 @@ def github(path, payload=None, optional=False):
             time.sleep(delay)
         result = subprocess.run(args, input=json.dumps(payload) if payload is not None else None,
                                 capture_output=True, text=True, timeout=45, check=False)
-        if not result.returncode:
-            return json.loads(result.stdout)
-        if optional and "HTTP 404" in result.stderr:
+        code, fields, body = github_response(result.stdout)
+        if optional and code == 404:
             return None
-        if payload is not None or not re.search(r"HTTP 50[234]\b", result.stderr):
+        if payload is None and code in (502, 503, 504):
+            continue
+        if result.returncode or not 200 <= code < 300:
             break
-    raise RuntimeError(f"GitHub API request failed for {path}")
+        if headers is not None:
+            headers.update(fields)
+        try:
+            data = json.loads(body)
+        except ValueError as error:
+            raise RuntimeError(f"invalid GitHub JSON for {path}") from error
+        require(isinstance(data, (dict, list)), f"unexpected GitHub JSON for {path}")
+        return data
+    raise RuntimeError(f"GitHub API request failed for {path} (HTTP {code})")
 
 
 def verify_published_registry(metadata):
@@ -783,6 +970,15 @@ def tag_target(repository, tag):
     return target["sha"]
 
 
+def validate_release(release, repository, tag, prerelease):
+    url = f"https://github.com/{repository}/releases/tag/{tag}"
+    require(isinstance(release, dict) and release.get("tag_name") == tag and release.get("name") == tag
+            and release.get("html_url") == url and release.get("draft") is False
+            and release.get("prerelease") is prerelease and isinstance(release.get("published_at"), str)
+            and release["published_at"].strip(), "published GitHub release differs or is unavailable")
+    return url
+
+
 def verify_stable_release(metadata, package):
     """Bind the published GitHub record and the actual tag target to the registry candidate."""
     receipt = verify_stable_registry(metadata, package)
@@ -790,12 +986,20 @@ def verify_stable_release(metadata, package):
     tag = "v" + metadata["version"]
     require(tag_target(repository, tag) == metadata["source"], "GitHub tag source differs")
     release = github(f"repos/{repository}/releases/tags/{tag}", optional=True)
-    url = f"https://github.com/{repository}/releases/tag/{tag}"
-    require(release is not None and release.get("tag_name") == tag and release.get("html_url") == url
-            and release.get("draft") is False and release.get("prerelease") is False
-            and isinstance(release.get("published_at"), str) and bool(release["published_at"]),
-            "published GitHub release differs or is unavailable")
+    url = validate_release(release, repository, tag, False)
     return {**receipt, "release": url, "tag": tag}
+
+
+def check_release_absent(repository, tag):
+    for page in range(1, 21):
+        releases, more = github_page(f"repos/{repository}/releases", page)
+        require(isinstance(releases, list) and len(releases) <= 100, "invalid release list")
+        for entry in releases:
+            require(isinstance(entry, dict) and isinstance(entry.get("tag_name"), str)
+                    and entry["tag_name"] != tag, "conflicting release or draft")
+        if not more and len(releases) < 100:
+            return
+    raise ValueError("release list pagination limit exceeded")
 
 
 def publish(metadata):
@@ -826,17 +1030,25 @@ def publish(metadata):
     release = github(f"repos/{repository}/releases/tags/{tag}", optional=True)
     target = tag_target(repository, tag)
     require(target in (None, source), "existing tag points to another source; never move it")
+    prerelease = "-" in metadata["version"]
+    if release is None:
+        check_release_absent(repository, tag)
+    else:
+        validate_release(release, repository, tag, prerelease)
+        require(release.get("body") == notes, "existing release notes differ")
     if target is None:
         require(release is None, "existing release has no matching tag")
         github(f"repos/{repository}/git/refs", {"ref": "refs/tags/" + tag, "sha": source})
     require(tag_target(repository, tag) == source, "tag source verification failed")
-    desired = {"tag_name": tag, "target_commitish": source, "name": tag, "body": notes,
-               "draft": False, "prerelease": "-" in metadata["version"], "make_latest": "false"}
     if release is None:
-        release = github(f"repos/{repository}/releases", desired)
-    require(all(release[key] == desired[key] for key in ("tag_name", "body", "draft", "prerelease")),
-            "release differs; never overwrite an existing release")
-    print(json.dumps({"release": release["html_url"], "tag": tag, "source": source}))
+        desired = {"tag_name": tag, "target_commitish": source, "name": tag, "body": notes,
+                   "draft": False, "prerelease": prerelease, "make_latest": "false"}
+        github(f"repos/{repository}/releases", desired)
+    canonical = github(f"repos/{repository}/releases/tags/{tag}")
+    url = validate_release(canonical, repository, tag, prerelease)
+    require(canonical.get("body") == notes, "published release notes differ")
+    require(tag_target(repository, tag) == source, "published tag source differs")
+    print(json.dumps({"release": url, "tag": tag, "source": source}))
 
 
 def main():
