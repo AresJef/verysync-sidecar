@@ -332,6 +332,14 @@ class HostedEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "attempt budget"):
             self.verify()
 
+    def test_mixed_failure_excludes_capacity_from_receipt(self):
+        first, final = self.history("quality", ["failure"])
+        self.capacity(first[0])
+        first[1]["conclusion"] = "failure"
+        result = self.verify()["quality"]
+        self.assertEqual((result["exempt_attempts"], result["non_exempt_failures"],
+                          result["exempt_no_runner_jobs"]), (0, 1, 0))
+
     def test_already_green_reruns_consume_attempts(self):
         self.history("quality", ["success"] * 4)
         with self.assertRaisesRegex(ValueError, "attempt budget"):
@@ -414,22 +422,36 @@ class HostedEvidence(unittest.TestCase):
             with self.subTest(change=change), patch.dict(item, change):
                 self.assertEqual(self.verify()["quality"]["exempt_attempts"], 0)
 
+    def unexpanded_engine(self, jobs):
+        catalog = next(job for job in jobs if job["name"] == release.CATALOG)
+        # GitHub returned the literal display name in run 50802049557, job 156796886471.
+        placeholders = [dict(catalog, id=catalog["id"] + offset,
+                             name="${{ matrix.package }} / ${{ matrix.shard }}", conclusion="skipped",
+                             steps=[], labels=[], runner_id=None, runner_name=None)
+                        for offset in (100, 101, 102)]
+        page = self.replies[f'{self.paths["engine"]}/attempts/{catalog["run_attempt"]}/jobs?per_page=100&page=1']
+        page.update(jobs=[catalog, *placeholders], total_count=4)
+        return page, catalog, placeholders
+
     def test_engine_placeholder_and_expanded_skips(self):
         first, final = self.history("engine", ["failure"])
-        catalog = next(job for job in first if job["name"] == release.CATALOG)
+        page, catalog, placeholders = self.unexpanded_engine(first)
         self.capacity(catalog)
-        placeholder = dict(first[-1], name="native", conclusion="skipped", steps=[], labels=[], runner_id=0,
-                           runner_name=None)
-        page = self.replies[self.paths["engine"] + "/attempts/1/jobs?per_page=100&page=1"]
-        page.update(jobs=[placeholder, catalog], total_count=2)
+        placeholder = placeholders[0]
+        placeholder["runner_id"] = 0
         result = self.verify()["engine"]
-        self.assertEqual((result["listed_jobs"], result["exempt_attempts"]), (31, 1))
+        self.assertEqual(result["listed_jobs"], 33)
+        self.assertEqual((result["exempt_attempts"], result["exempt_no_runner_jobs"],
+                          result["non_exempt_attempts"], result["non_exempt_failures"]), (1, 1, 1, 0))
         self.assertEqual(result["artifact_catalog_job_id"], next(
             job["id"] for job in final if job["name"] == release.CATALOG))
         self.assertEqual(set(result["job_attempts"]), set(self.roster["engine"]))
         self.assertEqual(result["rerun_jobs"], [release.CATALOG])
+        with patch.dict(final[-1], name=placeholder["name"]), self.assertRaises(ValueError):
+            self.verify()
         for change in (dict(name="native-other"), dict(name=release.CATALOG), dict(labels=["linux"]),
-                       dict(runner_id=False), dict(steps=[SUCCESS]), dict(conclusion="success"),
+                       dict(runner_id=False), dict(runner_id=42), dict(runner_name="hosted"),
+                       dict(steps=[SUCCESS]), dict(conclusion="success"), dict(id=placeholders[1]["id"]),
                        dict(tree_sha="f" * 40), dict(id=catalog["id"])):
             with self.subTest(change=change), patch.dict(placeholder, change), self.assertRaises(ValueError):
                 self.verify()
@@ -448,12 +470,62 @@ class HostedEvidence(unittest.TestCase):
         for matrix in ("native-macos-amd64", "native-macos-arm64"):
             with patch.dict(placeholder, name=matrix):
                 self.assertEqual(self.verify()["engine"]["exempt_attempts"], 1)
-        with patch.dict(catalog, conclusion="failure"), self.assertRaises(ValueError):
-            self.verify()
         shard = next(job for job in first if job["name"].startswith("linux-amd64-standard / "))
         with patch.dict(placeholder, name=shard["name"]):
             self.assertEqual(self.verify()["engine"]["exempt_attempts"], 1)
+        placeholder["name"] = "native"
         page.update(jobs=[placeholder, catalog, shard], total_count=3)
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_engine_placeholder_capacity(self):
+        first, final = self.history("engine", ["failure"])
+        page, catalog, placeholders = self.unexpanded_engine(first)
+        self.capacity(catalog)
+        shards = [next(job for job in first if job["name"] in names) for names in release.MATRICES.values()]
+        extra = dict(placeholders[0], id=catalog["id"] + 103)
+        for expanded in range(4):
+            jobs = [catalog, *shards[:expanded], *placeholders[:3 - expanded]]
+            with self.subTest(expanded=expanded):
+                page.update(jobs=jobs, total_count=len(jobs))
+                self.assertEqual(self.verify()["engine"]["exempt_attempts"], 1)
+                page.update(jobs=[*jobs, extra], total_count=len(jobs) + 1)
+                with self.assertRaises(ValueError):
+                    self.verify()
+        named = dict(extra, name="native")
+        page.update(jobs=[catalog, named, *placeholders], total_count=5)
+        with self.assertRaises(ValueError):
+            self.verify()
+        page.update(jobs=[catalog, named, dict(placeholders[0], name="native")], total_count=3)
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_unexpanded_engine_failure_budget(self):
+        first, final = self.history("engine", ["failure"])
+        page, catalog, placeholders = self.unexpanded_engine(first)
+        catalog["conclusion"] = "failure"
+        result = self.verify()["engine"]
+        self.assertEqual((result["exempt_attempts"], result["exempt_no_runner_jobs"],
+                          result["non_exempt_attempts"], result["non_exempt_failures"]), (0, 0, 2, 1))
+        with patch.dict(placeholders[0], name="native"):
+            self.assertEqual(self.verify()["engine"]["non_exempt_failures"], 1)
+        with patch.dict(placeholders[0], runner_id=42), self.assertRaises(ValueError):
+            self.verify()
+        for jobs in self.history("engine", ["failure"] * 3)[:-1]:
+            page, catalog, placeholders = self.unexpanded_engine(jobs)
+            catalog["conclusion"] = "failure"
+        with self.assertRaisesRegex(ValueError, "candidate attempt budget exceeded"):
+            self.verify()
+
+    def test_cancelled_engine_placeholder_consumes_attempt(self):
+        first, final = self.history("engine", ["cancelled"])
+        page, catalog, placeholders = self.unexpanded_engine(first)
+        self.capacity(catalog)
+        placeholders[0]["conclusion"] = "cancelled"
+        result = self.verify()["engine"]
+        self.assertEqual((result["exempt_attempts"], result["exempt_no_runner_jobs"],
+                          result["non_exempt_attempts"], result["non_exempt_failures"]), (0, 0, 2, 1))
+        placeholders[-1]["labels"] = ["linux"]
         with self.assertRaises(ValueError):
             self.verify()
 

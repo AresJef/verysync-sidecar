@@ -578,6 +578,7 @@ MAX_JOB_PAGES = 5
 CATALOG = "Fixed archive catalog (static, no engine execution)"
 SHARDS = {"core-lifecycle", "files-storage-p2p", "config-sync", "external-egress"}
 MACOS_TARGETS = {target for target in NATIVE_TARGETS if target.startswith("macos-")}
+UNEXPANDED_NATIVE = "${{ matrix.package }} / ${{ matrix.shard }}"
 MATRICES = {
     "native": {f"{target} / {shard}" for target in NATIVE_TARGETS - MACOS_TARGETS for shard in SHARDS},
     **{f"native-macos-{arch}": {f"macos-{arch}-standard / {shard}" for shard in SHARDS}
@@ -681,15 +682,22 @@ def historical_exemption(lane, jobs, placeholders, repository, source, checks):
                    if job.get("conclusion") == "cancelled" and unallocated(job)
                    and hosted_capacity_failure(repository, job, source, checks)}
     edges = SKIP_EDGES.get(lane, {})
-    # A placeholder and an expanded shard cannot both describe the same matrix.
-    covered = set()
-    for name, job in placeholders.items():
-        shards = MATRICES[name]
-        require(CATALOG in unavailable and unallocated(job) and job.get("labels") == []
-                and job.get("conclusion") == "skipped"
-                and not shards.intersection(covered) and not shards.intersection(jobs),
-                "unproven or ambiguous skipped matrix")
-        covered.update(shards)
+    if placeholders:
+        # All three matrices share a display name. Reserve named matrices first.
+        remaining = {name for name, shards in MATRICES.items() if shards.isdisjoint(jobs)}
+        literal_count = 0
+        for job in placeholders:
+            require(unallocated(job) and job.get("labels") == []
+                    and job.get("conclusion") in ("skipped", "cancelled"), "invalid matrix placeholder")
+            name = job["name"]
+            if name == UNEXPANDED_NATIVE:
+                literal_count += 1
+            else:
+                require(name in remaining, "duplicate or expanded matrix placeholder")
+                remaining.remove(name)
+        require(literal_count <= len(remaining), "too many matrix placeholders")
+        if CATALOG not in unavailable or any(job["conclusion"] != "skipped" for job in placeholders):
+            return False, len(unavailable)
     for name, job in jobs.items():
         if name in unavailable or (job.get("status") == "completed" and job.get("conclusion") == "success"):
             continue
@@ -725,22 +733,22 @@ def candidate_job_audit(run_path, reference, source, tree, expected, catalog=Non
                     "candidate job identity differs")
             seen_ids.add(job["id"])
         jobs = {}
-        placeholders = {}
+        placeholders = []
         for job in listed:
             name = job["name"]
-            placeholder = historical and lane == "engine" and name in MATRICES
-            require((name in expected) != placeholder and name not in jobs and name not in placeholders,
+            placeholder = historical and lane == "engine" and (name in MATRICES or name == UNEXPANDED_NATIVE)
+            require((name in expected) != placeholder and name not in jobs,
                     "unknown, ambiguous or duplicate candidate job")
             if placeholder:
-                placeholders[name] = job
+                placeholders.append(job)
             else:
                 jobs[name] = job
         if historical:
             eligible, unavailable = historical_exemption(
                 lane, jobs, placeholders, run_path.split("/actions/runs/")[0], source, checks)
-            exempt_no_runner_jobs += unavailable
             if eligible and run["conclusion"] in ("failure", "cancelled"):
                 exempt_attempts += 1
+                exempt_no_runner_jobs += unavailable
             elif run["conclusion"] != "success" or any(
                     job.get("status") != "completed" or job.get("conclusion") != "success" for job in listed):
                 non_exempt_failures += 1
