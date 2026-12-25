@@ -276,7 +276,11 @@ def audit(root, args, report):
 
     if os.path.lexists(root / ".worktreeinclude"):
         report("worktreeinclude", ".worktreeinclude")
-    if os.path.lexists(root / "tools"):
+    try:
+        tools = os.lstat(root / "tools")
+    except FileNotFoundError:
+        tools = None
+    else:
         report("private-tools-in-worktree", "tools")
 
     def walk_error(error):
@@ -284,10 +288,10 @@ def audit(root, args, report):
 
     for directory, dirs, files in os.walk(root, followlinks=False, onerror=walk_error):
         relative = Path(directory).relative_to(root)
-        excluded = {".git", "target"}
-        if not relative.parts:
-            excluded.add("tools")
-        dirs[:] = sorted(name for name in dirs if name not in excluded)
+        dirs[:] = sorted(name for name in dirs if name not in {".git", "target"})
+        if not relative.parts and tools is not None:
+            # The filesystem may preserve a different spelling of the rejected entry.
+            dirs[:] = [name for name in dirs if not os.path.samestat(tools, os.lstat(root / name))]
         for name in sorted(dirs + files):
             if any(fnmatch.fnmatchcase(name.lower(), pattern) for pattern in ENV_NAMES):
                 report("plaintext-env", (relative / name).as_posix())

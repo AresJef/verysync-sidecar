@@ -3,10 +3,13 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 CHECK = Path(__file__).with_name("check-repo-hygiene.py").resolve()
 CONFIG = """scripts:
@@ -469,6 +472,29 @@ print(json.dumps(data))
         check_tools()
         self.env["TEST_TARGET"] = str(self.parent)
         self.check("build-isolation", "--check-workspace")
+
+    def test_tools_directory_identity(self):
+        audit = runpy.run_path(str(CHECK))["audit"]
+        self.install_cargo_stub().write_text("#!/bin/sh\nexit 42\n")
+        self.write("Tools/nested/.envrc.local", "private fixture")
+        self.write("src/.env", "public control")
+        tools = self.root / "tools"
+        tools.mkdir(exist_ok=True)
+        expected = [("private-tools-in-worktree", "tools"), ("plaintext-env", "src/.env")]
+        if not os.path.samestat(tools.lstat(), (self.root / "Tools").lstat()):
+            expected.append(("plaintext-env", "Tools/nested/.envrc.local"))
+
+        for primary in (False, True):
+            with self.subTest(primary=primary):
+                args = SimpleNamespace(check_workspace=primary, primary_root=self.root, range=None)
+                errors = []
+                with patch.dict(os.environ, self.env), patch("os.scandir", wraps=os.scandir) as scan:
+                    audit(self.root, args, lambda rule, path: errors.append((rule, path)))
+                scanned = [Path(call.args[0]) for call in scan.call_args_list]
+                self.assertIn(self.root / "src", scanned)
+                self.assertFalse(any(path.samefile(tools) for path in scanned))
+                extra = [("primary-workspace", ".")] if primary else []
+                self.assertCountEqual(errors, expected + extra)
 
     def test_primary_workspace_skips_cargo(self):
         cargo = self.install_cargo_stub()
