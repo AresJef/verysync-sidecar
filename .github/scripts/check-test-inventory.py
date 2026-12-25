@@ -411,7 +411,8 @@ def executable(args, label):
 
 
 def active_step(workflow, step):
-    conditions = [opt for opt in step.options if opt.startswith(("if:", "continue-on-error:"))]
+    conditions = [opt for opt in step.options
+                  if re.match(r"""^(['"]?)(?:if|continue-on-error)\1\s*:""", opt)]
     if workflow == "action.yml" and any("run-python-tests.py" in line for line in step.lines):
         return conditions == ["if: inputs.storage_peer == 'true' && inputs.test_examples == 'true'"]
     if not conditions:
@@ -441,10 +442,15 @@ def production_continuity(workflows, platforms):
 
     def job_bodies(text):
         body = text.partition("\njobs:\n")[2]
-        require(not re.search(r"^    (?:if|continue-on-error):", body, re.M), "conditional production job")
         parts = re.split(r"^  ([\w-]+):\n", body, flags=re.M)
         jobs = dict(zip(parts[1::2], parts[2::2]))
         require(not parts[0] and len(jobs) == len(parts) // 2, "invalid production jobs")
+        allowed = {"name", "outputs", "needs", "runs-on", "timeout-minutes", "defaults", "env", "permissions", "steps"}
+        for job, mapping in jobs.items():
+            if job in ("package", "calibration", "hosted"):
+                for field in re.findall(r"^    ([^ #\n].*)$", mapping, re.M):
+                    key, colon, _ = field.partition(":")
+                    require(colon and key in allowed, f"{job}: unsupported production job field")
         return jobs
 
     calls = job_bodies(caller)
@@ -735,6 +741,34 @@ def mandatory(jobs, key, name, options):
     return matches[0].lines
 
 
+def production_evidence(lines, expected):
+    """Credit only standalone calls outside shell branches in the two production steps."""
+    endings = {"if": "fi", "case": "esac", "for": "done", "while": "done", "until": "done"}
+    stack = []
+    pending = list(expected)
+    for line in lines:
+        word = line.split()[0]
+        if word in endings:
+            stack.append(endings[word])
+        elif word in endings.values():
+            require(stack and stack[-1] == word, "unbalanced production control flow")
+            stack.pop()
+        if not pending:
+            continue
+        if " ".join(line.split()) == pending[0]:
+            require(not stack, "conditional production evidence")
+            pending.pop(0)
+            continue
+        # Only the Windows interpreter selection may branch during setup.
+        if line in ('if [[ "$RUNNER_OS" == "Windows" ]]; then', "else", "fi"):
+            continue
+        require(line.startswith(("set -e -o pipefail", "mkdir ", "python -m venv ", "echo ",
+                                 "VERYSYNC_RESOURCE_TEST_PYTHON=", '"$VERYSYNC_RESOURCE_TEST_PYTHON" -m pip install ')),
+                "unsupported command before production evidence")
+        require(not re.search(r"[;&|()<`]|\b(?:exit|return)\b", line), "conditional production setup")
+    require(not stack and not pending, "missing unconditional production evidence")
+
+
 def package_consumers(jobs, entries):
     key = "package-compatibility.yml", "package"
     registered = {(e["target"], e["name"]) for e in entries if e["caller_kind"] == "package_consumer"}
@@ -886,7 +920,19 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
                         for name in ("test_ldap_tls_fixture", "test_management_tls")], "missing storage tests")
     resource = (f'"$VERYSYNC_RESOURCE_TEST_PYTHON" {private} ' + "'test_sample_production_resources.py' "
                 '--allow-platform-skips --interpreter "$VERYSYNC_RESOURCE_TEST_PYTHON"')
-    require(resource in commands(PRODUCTION_PLATFORM, "calibration"), "missing resource observer tests")
+    calibration = mandatory(jobs, (PRODUCTION_PLATFORM, "calibration"),
+                            "Create the exact private official test program and build the packaged workload", [])
+    production_evidence(calibration, [resource])
+    hosted = mandatory(jobs, (PRODUCTION_PLATFORM, "hosted"),
+                       "Run the same SDK host and main official engine through eight complete rounds", [])
+    production_evidence(hosted, [
+        'python .github/scripts/run-production-reliability.py --scope hosted --root "$RUNNER_TEMP/pr-hosted" '
+        '--build-receipt "$RUNNER_TEMP/pr-build/build-receipt.json" '
+        '--calibration-identity "$RUNNER_TEMP/pr-inputs/baseline/pr-calibration/identity.json"',
+        'python .github/scripts/check-production-continuity.py "$RUNNER_TEMP/pr-hosted" '
+        '--baseline "$RUNNER_TEMP/pr-inputs/baseline/pr-calibration" '
+        '--output "$RUNNER_TEMP/production-evidence/hosted.json"',
+    ])
     for job, version in (("quality", "1.99.1"), ("msrv", "1.89.0")):
         lines = commands("quality.yml", job)
         snippets = [step for step in jobs["quality.yml", job]
@@ -900,8 +946,6 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
                 in commands("engine-tests.yml", job), f"{job}: inactive native driver")
     require('python3 -B .github/scripts/run-native-shard.py --matrix >> "$GITHUB_OUTPUT"'
             in commands("engine-tests.yml", "artifact-catalog"), "missing native matrix expansion")
-    require(any(line.startswith("python .github/scripts/run-production-reliability.py --scope hosted ")
-                for line in commands(PRODUCTION_PLATFORM, "hosted")), "missing production driver")
     catalog = commands("engine-tests.yml", "artifact-catalog")
     prepare = 'cargo +1.89.0 test --example prepare_engine --features engine-tests,download --locked | tee "$RUNNER_TEMP/catalog.log"'
     verify = 'python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/catalog.log"'

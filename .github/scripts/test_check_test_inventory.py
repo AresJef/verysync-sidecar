@@ -629,6 +629,38 @@ class Inventory(unittest.TestCase):
         self.reject_workflow(platform, "runs-on: ${{ inputs.runner }}", "runs-on: ubuntu-24.04")
         self.reject_workflow(platform, "${{ inputs.version }}/Cargo.toml", "stale/Cargo.toml")
 
+    def test_production_job_controls(self):
+        for job in ("package", "calibration", "hosted"):
+            workflow = "production-continuity.yml" if job == "package" else "production-continuity-platform.yml"
+            for control in ('"if": false', "if : inputs.runner != 'windows-11-arm'", '"continue-on-error": true',
+                            "'if': false", "'continue-on-error': true", "continue-on-error : true"):
+                with self.subTest(job=job, control=control):
+                    marker = f"  {job}:\n"
+                    self.reject_workflow(workflow, marker, marker + f"    {control}\n")
+
+    def test_production_evidence_step_controls(self):
+        workflow = "production-continuity-platform.yml"
+        for marker in ("- name: Create the exact private", "- name: Run the same SDK"):
+            for control in ('"if": false', "'if' : false", "if : false", '"continue-on-error": true'):
+                with self.subTest(marker=marker, control=control):
+                    self.reject_workflow(workflow, marker, f"- {control}\n        {marker[2:]}")
+
+    def test_production_evidence_shell_conditions(self):
+        workflow = "production-continuity-platform.yml"
+        source = self.workflows[workflow]
+        observer = next(line for line in source.splitlines() if "test_sample_production_resources.py" in line)
+        start = source.index("          python .github/scripts/run-production-reliability.py --scope hosted")
+        hosted = source[start:source.index("\n      - name:", start)]
+        for block in (observer, hosted):
+            for prefix in ("exit 0", "return 0"):
+                with self.subTest(block=block, prefix=prefix):
+                    self.reject_workflow(workflow, block, f"          {prefix}\n{block}")
+            self.reject_workflow(workflow, block, '          if [[ "$RUNNER_OS" != "Windows" ]]; then\n'
+                                 + block + "\n          fi")
+            self.reject_workflow(workflow, block, block + " || true")
+        moved = source.replace(observer + "\n", "").replace("          fi\n", observer + "\n          fi\n", 1)
+        self.reject_workflow(workflow, source, moved)
+
     def test_disabled_workflow_steps(self):
         for workflow, marker in (
             ("quality.yml", "- run: python3 -B -S .github/scripts/run-fast-checks.py cargo"),
