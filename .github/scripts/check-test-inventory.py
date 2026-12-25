@@ -325,15 +325,28 @@ def steps(text, action=False):
             in_steps = True
         if not in_steps or not re.match(" " * indent + r"-(?:\s|$)", line):
             continue
-        fields = [line[indent + 1:].lstrip()]
+        # Replace the dash with a space so inline and bare items use the same key column.
+        i -= 1
+        lines[i] = " " * (indent + 1) + line[indent + 1:]
+        column = None
+        fields = []
         while i < len(lines):
             sub = lines[i]
-            if sub.startswith(" " * (indent + 2)):
-                fields.append(sub[indent + 2:])
-            elif not sub.strip():
+            content = sub.lstrip(" ")
+            width = len(sub) - len(content)
+            require(not content.startswith("\t"), "tab in step indentation")
+            if not content:
                 fields.append("")
-            elif not sub.lstrip().startswith("#"):
+            elif content.startswith("#"):
+                if column is not None and width >= column:
+                    fields.append(sub[column:])
+            elif width <= indent:
                 break
+            else:
+                if column is None:
+                    column = width
+                require(width >= column, "misaligned step field")
+                fields.append(sub[column:])
             i += 1
         name = ""
         commands = []

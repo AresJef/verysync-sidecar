@@ -416,6 +416,36 @@ class Inventory(unittest.TestCase):
             self.check()
             self.workflows[workflow] = original
 
+    def test_step_mapping_columns(self):
+        for prefix, column in (("-  ", 9), ("-   ", 10), ("-\n         ", 9), ("- # note\n\n         ", 9)):
+            with self.subTest(prefix=prefix):
+                text = f"    steps:\n      {prefix}run: 'echo ready'\n      # note\n" + " " * column + "if: false"
+                (_, step), = guard.steps(text)
+                self.assertEqual(step.lines, ["echo ready"])
+                self.assertEqual(step.options, ["if: false"])
+        for step in ("-\trun: 'echo ready'", "-  run: 'echo ready'\n        if: false",
+                     "-\n         run: 'echo ready'\n        \tif: false"):
+            with self.subTest(step=step), self.assertRaises(ValueError):
+                list(guard.steps("    steps:\n      " + step))
+
+    def test_aligned_optional_steps(self):
+        for workflow, selector, quote, option in (
+            ("quality.yml", "check-doc-snippets.py --toolchain 1.99.1", "'", "continue-on-error: true"),
+            ("quality.yml", "check-doc-snippets.py --toolchain 1.89.0", '"', "if: false"),
+            ("quality.yml", "+1.99.1 test --features download --lib --test download", "'", "if: false"),
+            ("quality.yml", "+1.99.1 test --doc", "'", "if: false"),
+            ("release.yml", "run-python-tests.py --start-dir .github/scripts", '"', "if: false"),
+        ):
+            with self.subTest(selector=selector):
+                line, = [line for line in self.workflows[workflow].splitlines() if selector in line]
+                command = line.removeprefix("      - run: ")
+                self.reject_workflow(workflow, line, f"      -  run: {quote}{command}{quote}\n         {option}")
+        workflow = "repo-hygiene.yml"
+        text = self.workflows[workflow]
+        checkout = text[text.index("      - uses: actions/checkout@"):text.index("      - name: Check test hygiene")]
+        aligned = checkout.replace("- uses:", "-  uses:").replace("\n        ", "\n         ")
+        self.reject_workflow(workflow, checkout, aligned + "         if: false\n")
+
     def test_checkout_immediately_precedes_hygiene(self):
         workflow = "repo-hygiene.yml"
         text = self.workflows[workflow]
@@ -426,6 +456,7 @@ class Inventory(unittest.TestCase):
         for extra in ("run: python3 -B -S .github/scripts/check-test-inventory.py", "uses: actions/cache@v4"):
             self.reject_workflow(workflow, hygiene, f"      - {extra}\n{hygiene}")
         self.reject_workflow(workflow, hygiene, f"      -\n        run: echo early\n{hygiene}")
+        self.reject_workflow(workflow, hygiene, f"      -  run: echo early\n{hygiene}")
         self.reject_workflow(workflow, "uses: actions/checkout@", "uses: actions/cache@")
 
     def test_sources_reject_links_before_decoding(self):
