@@ -580,7 +580,7 @@ class Inventory(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ignored test driver"):
             self.check()
         self.shards = deepcopy(self.original[3])
-        self.reject_workflow("production-continuity.yml", "run-production-reliability.py --scope hosted", "echo")
+        self.reject_workflow("production-continuity-platform.yml", "run-production-reliability.py --scope hosted", "echo")
         self.reject_workflow("engine-tests.yml", "run-native-shard.py --platform", "inactive --platform")
         self.reject_workflow("engine-tests.yml", "run-native-shard.py --matrix", "inactive --matrix")
         cases = self.shards["shards"][0]["cases"]
@@ -610,6 +610,24 @@ class Inventory(unittest.TestCase):
             self.reject_workflow(workflow, 'cargo +"$TEST_TOOLCHAIN" build --example acceptance_node --locked', command)
         self.workflows[workflow] = self.workflows[workflow].replace("--example acceptance_node", '"--example=acceptance_node"')
         self.check()
+
+    def test_production_platform_calls_are_required(self):
+        caller = "production-continuity.yml"
+        self.reject_workflow(caller, "uses: ./.github/workflows/production-continuity-platform.yml",
+                             "uses: ./.github/workflows/other.yml")
+        self.reject_workflow(caller, "runner: ubuntu-24.04-arm", "runner: ubuntu-24.04")
+        self.reject_workflow(caller, "needs: package", "if: false\n    needs: package")
+        self.reject_workflow(caller, "version: ${{ needs.package.outputs.version }}", "version: stale")
+        self.reject_workflow(caller, "version: ${{ steps.version.outputs.value }}", "version: stale")
+
+    def test_production_platform_requires_calibration(self):
+        platform = "production-continuity-platform.yml"
+        self.reject_workflow(platform, "workflow_call:", "workflow_dispatch:")
+        self.reject_workflow(platform, "required: true", "required: false")
+        self.reject_workflow(platform, "needs: calibration", "needs: []")
+        self.reject_workflow(platform, "needs: calibration", "continue-on-error: true\n    needs: calibration")
+        self.reject_workflow(platform, "runs-on: ${{ inputs.runner }}", "runs-on: ubuntu-24.04")
+        self.reject_workflow(platform, "${{ inputs.version }}/Cargo.toml", "stale/Cargo.toml")
 
     def test_disabled_workflow_steps(self):
         for workflow, marker in (

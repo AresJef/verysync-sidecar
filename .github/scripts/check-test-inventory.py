@@ -423,6 +423,63 @@ def active_step(workflow, step):
     return False
 
 
+PRODUCTION_PLATFORM = "production-continuity-platform.yml"
+CALIBRATION_ARGS = (
+    ("--manifest-path", "$RUNNER_TEMP/pr-build/unpacked/verysync-sidecar-${{ inputs.version }}/Cargo.toml"),
+    ("--target-dir", "$RUNNER_TEMP/pr-build/target"),
+    ("--lib", "$case"),
+)
+
+
+def production_continuity(workflows, platforms):
+    caller = workflows.get("production-continuity.yml", "")
+    callee = workflows.get(PRODUCTION_PLATFORM, "")
+    require("\non:\n  workflow_dispatch:\n" in caller, "missing production dispatch")
+    inputs = "".join(f"      {key}:\n        required: true\n        type: string\n"
+                     for key in ("package", "runner", "rust", "version"))
+    require("\non:\n  workflow_call:\n    inputs:\n" + inputs in callee, "invalid production inputs")
+
+    def job_bodies(text):
+        body = text.partition("\njobs:\n")[2]
+        require(not re.search(r"^    (?:if|continue-on-error):", body, re.M), "conditional production job")
+        parts = re.split(r"^  ([\w-]+):\n", body, flags=re.M)
+        jobs = dict(zip(parts[1::2], parts[2::2]))
+        require(not parts[0] and len(jobs) == len(parts) // 2, "invalid production jobs")
+        return jobs
+
+    calls = job_bodies(caller)
+    expected = {p["package"].removesuffix("-standard"): p for p in platforms}
+    require(len(expected) == 6 and set(calls) == {"package", *expected}, "missing production platforms")
+    require("      version: ${{ steps.version.outputs.value }}" in calls["package"].splitlines(),
+            "missing production package version")
+    for job, profile in expected.items():
+        require(calls[job].rstrip().splitlines() == [
+            "    needs: package",
+            f"    uses: ./.github/workflows/{PRODUCTION_PLATFORM}",
+            "    with:",
+            *(f"      {key}: {profile[key]}" for key in ("package", "runner", "rust")),
+            "      version: ${{ needs.package.outputs.version }}",
+        ], f"{job}: invalid production call")
+
+    jobs = job_bodies(callee)
+    require(set(jobs) == {"calibration", "hosted"}, "missing production jobs")
+    for job, body in jobs.items():
+        header = body.partition("    steps:")[0].splitlines()
+        require("    runs-on: ${{ inputs.runner }}" in header and
+                "      TEST_TOOLCHAIN: 1.89.0-${{ inputs.rust }}" in header, f"{job}: invalid production runner")
+        if job == "hosted":
+            require("    needs: calibration" in header, "missing calibration dependency")
+    windows = [line for job, step in steps(callee)
+               if job == "calibration" and step.options == ["if: runner.os == 'Windows'"]
+               for line in step.lines if line.startswith('cargo +"$TEST_TOOLCHAIN" test ')]
+    require(len(windows) == 1, "missing packaged Windows calibration tests")
+    args = shlex.split(windows[0])
+    executable(args, "Windows calibration")
+    for flag, value in CALIBRATION_ARGS:
+        require(args.count(flag) == 1 and (flag, value) in zip(args, args[1:]),
+                f"invalid Windows calibration {flag}")
+
+
 def check_variables(args, key, start, isolated):
     workflow, job = key
     for i in range(start + 1, len(args)):
@@ -441,13 +498,12 @@ def check_variables(args, key, start, isolated):
         elif i == start + 1 and value in ("+$TEST_TOOLCHAIN", "+$toolchain", "+$env:TEST_TOOLCHAIN"):
             continue
         elif flag == "--manifest-path" and value in (
-                "$peer", "$dev/Cargo.toml", "$RUNNER_TEMP/upgrade/consumer/Cargo.toml",
-                "$RUNNER_TEMP/pr-build/unpacked/verysync-sidecar-${{ needs.package.outputs.version }}/Cargo.toml"):
+                "$peer", "$dev/Cargo.toml", "$RUNNER_TEMP/upgrade/consumer/Cargo.toml"):
             continue
-        elif workflow == "production-continuity.yml" and (
-                (flag == "--target-dir" and value in ("$RUNNER_TEMP/pr-package-a", "$RUNNER_TEMP/pr-package-b",
-                                                      "$RUNNER_TEMP/pr-build/target"))
-                or (job == "calibration" and flag == "--lib" and value == "$case")):
+        elif key == ("production-continuity.yml", "package") and flag == "--target-dir" and value in (
+                "$RUNNER_TEMP/pr-package-a", "$RUNNER_TEMP/pr-package-b"):
+            continue
+        elif key == (PRODUCTION_PLATFORM, "calibration") and (flag, value) in CALIBRATION_ARGS:
             continue
         elif workflow == "platform-matrix.yml" and flag == "--target" and value == "$env:LEGACY_RUST_TARGET":
             continue
@@ -591,7 +647,7 @@ def selectors(workflows, manifest, policy, crates):
             require(matrix.endswith("    strategy:\n      fail-fast: false\n      matrix:\n"
                                     "        runner: [ubuntu-latest, macos-15, windows-2025]\n")
                     and "    runs-on: ${{ matrix.runner }}" in matrix.splitlines(), "offline OS matrix")
-        if workflow in ("resource-collection.yml", "engine-tests.yml", "production-continuity.yml",
+        if workflow in ("resource-collection.yml", "engine-tests.yml",
                         "windows-sdk-wire.yml", "windows-arm64-sdk-wire.yml", "package-compatibility.yml",
                         "upstream-live-probes.yml"):
             for condition in re.findall(r"^    (?:if|continue-on-error): (.*)$", text, re.M):
@@ -830,7 +886,7 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
                         for name in ("test_ldap_tls_fixture", "test_management_tls")], "missing storage tests")
     resource = (f'"$VERYSYNC_RESOURCE_TEST_PYTHON" {private} ' + "'test_sample_production_resources.py' "
                 '--allow-platform-skips --interpreter "$VERYSYNC_RESOURCE_TEST_PYTHON"')
-    require(resource in commands("production-continuity.yml", "calibration"), "missing resource observer tests")
+    require(resource in commands(PRODUCTION_PLATFORM, "calibration"), "missing resource observer tests")
     for job, version in (("quality", "1.99.1"), ("msrv", "1.89.0")):
         lines = commands("quality.yml", job)
         snippets = [step for step in jobs["quality.yml", job]
@@ -845,7 +901,7 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
     require('python3 -B .github/scripts/run-native-shard.py --matrix >> "$GITHUB_OUTPUT"'
             in commands("engine-tests.yml", "artifact-catalog"), "missing native matrix expansion")
     require(any(line.startswith("python .github/scripts/run-production-reliability.py --scope hosted ")
-                for line in commands("production-continuity.yml", "hosted")), "missing production driver")
+                for line in commands(PRODUCTION_PLATFORM, "hosted")), "missing production driver")
     catalog = commands("engine-tests.yml", "artifact-catalog")
     prepare = 'cargo +1.89.0 test --example prepare_engine --features engine-tests,download --locked | tee "$RUNNER_TEMP/catalog.log"'
     verify = 'python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/catalog.log"'
@@ -1524,6 +1580,7 @@ def check(files, policy, manifest, shards, workflows):
         if case["target"] == "cache_engine":
             require(case.get("allowed_ignored_helpers") == ["persistent_cache_test_child"],
                     "invalid cache helper list")
+    production_continuity(workflows, shards["platforms"])
     jobs, selected = selectors(workflows, manifest, policy, crates)
     check_targets(crates, files, policy["targets"], manifest, cases, selected)
     crates["lib"] = graph(files, "src/lib.rs")

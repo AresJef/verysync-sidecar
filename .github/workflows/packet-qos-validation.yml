@@ -25,9 +25,9 @@ concurrency:
 
 jobs:
   observe:
-    name: Actual IPv4 TCP packet class (${{ matrix.package }})
+    name: Actual IPv4 and IPv6 TCP packet class (${{ matrix.package }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -62,18 +62,18 @@ jobs:
         run: >-
           cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}"
           --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
-      - name: Compile and pin the unelevated native case
+      - name: Compile and pin the unelevated IPv4 case
         run: >-
           python .github/scripts/host-test-cargo.py prepare
           --case packet_qos_cases::native_packet_class_marks_owned_tcp_data_and_retains_real_files
           --toolchain "$TEST_TOOLCHAIN" --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
-      - name: Observe owned data headers during real authenticated transfers
+      - name: Observe owned IPv4 data headers during real authenticated transfers
         run: >-
           python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --cargo "$VERYSYNC_HOST_TEST_CARGO_SHIM" --test-target host_control_engine
           --test-filter packet_qos_cases::native_packet_class_marks_owned_tcp_data_and_retains_real_files
           --evidence-dir "${{ runner.temp }}/vs-owned-packet-class"
-      - name: Require one actual case and all original selections
+      - name: Require one actual IPv4 case and all original selections
         run: |
           python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/vs-owned-packet-class/host-control-engine.log" --expect-passed 1 --exact-test packet_qos_cases::native_packet_class_marks_owned_tcp_data_and_retains_real_files --expect-test packet_qos_cases::native_packet_class_marks_owned_tcp_data_and_retains_real_files
           python - <<'PY'
@@ -88,69 +88,21 @@ jobs:
               assert p["actual_normal_restart_retained_policy_and_identity"] and p["actual_both_normal_owned_tree_and_state_exit"]
               assert p["observer_elevated_only"] and p["actual_authenticated_source_port_bound_tcp_data_headers"] > 0
           PY
-      - name: Require exact owned-core cleanup
-        if: always() && env.VERYSYNC_TEST_BINARY != ''
-        run: python .github/scripts/verify-owned-processes.py check-cleanup
-      - name: Retain sanitized native evidence without packets or private state
+      - name: Require exact owned-core cleanup after IPv4
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          retention-days: 7
-          name: owned-packet-class-${{ matrix.package }}-${{ github.run_id }}
-          if-no-files-found: warn
-          path: |
-            ${{ runner.temp }}/vs-owned-packet-class/host-control-engine.log
-            ${{ runner.temp }}/vs-owned-packet-class/proxy-observations.json
-  observe-ipv6:
-    name: Actual IPv6 TCP packet class (${{ matrix.package }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            package: linux-amd64-standard
-          - runner: ubuntu-24.04-arm
-            package: linux-arm64-standard
-          - runner: macos-15-intel
-            package: macos-amd64-standard
-          - runner: macos-15
-            package: macos-arm64-standard
-    defaults:
-      run:
-        shell: bash
-    env:
-      TEST_TOOLCHAIN: 1.89.0
-      VERYSYNC_TEST_ALLOW_PACKET_CAPTURE: github-actions-owned-loopback-headers
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.13'
-      - name: Prepare normal runner toolchain and observer interpreter
-        run: |
-          rustup toolchain install "$TEST_TOOLCHAIN" --profile minimal
-          cargo +"$TEST_TOOLCHAIN" fetch --locked
-          python -c 'import os,sys; print("VERYSYNC_TEST_PACKET_PYTHON="+sys.executable, file=open(os.environ["GITHUB_ENV"], "a"))'
-      - name: Explicitly prepare this profile's private fixed core
-        run: >-
-          cargo +"$TEST_TOOLCHAIN" run --example prepare_engine --features engine-tests,download --locked -- --package "${{ matrix.package }}"
-          --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
-      - name: Compile and pin the unelevated native case
+        run: python .github/scripts/verify-owned-processes.py check-cleanup
+      - name: Compile and pin the unelevated IPv6 case
         run: >-
           python .github/scripts/host-test-cargo.py prepare
           --case packet_qos_cases::native_ipv6_packet_class_marks_owned_tcp_data_and_retains_real_files
           --toolchain "$TEST_TOOLCHAIN" --parent "${{ runner.temp }}" --github-env "$GITHUB_ENV"
-      - name: Observe owned data headers during real authenticated transfers
+      - name: Observe owned IPv6 data headers during real authenticated transfers
         run: >-
           python .github/scripts/run-isolated-engine-tests.py --toolchain "$TEST_TOOLCHAIN"
           --cargo "$VERYSYNC_HOST_TEST_CARGO_SHIM" --test-target host_control_engine
           --test-filter packet_qos_cases::native_ipv6_packet_class_marks_owned_tcp_data_and_retains_real_files
           --evidence-dir "${{ runner.temp }}/vs-owned-ipv6-packet-class"
-      - name: Require one actual case and all original selections
+      - name: Require one actual IPv6 case and all original selections
         run: |
           python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/vs-owned-ipv6-packet-class/host-control-engine.log" --expect-passed 1 --exact-test packet_qos_cases::native_ipv6_packet_class_marks_owned_tcp_data_and_retains_real_files --expect-test packet_qos_cases::native_ipv6_packet_class_marks_owned_tcp_data_and_retains_real_files
           python - <<'PY'
@@ -166,16 +118,18 @@ jobs:
               assert p["actual_normal_restart_retained_policy_and_identity"] and p["actual_both_normal_owned_tree_and_state_exit"]
               assert p["observer_elevated_only"] and p["actual_authenticated_source_port_bound_tcp_data_headers"] > 0
           PY
-      - name: Require exact owned-core cleanup
+      - name: Require exact owned-core cleanup after IPv6
         if: always() && env.VERYSYNC_TEST_BINARY != ''
         run: python .github/scripts/verify-owned-processes.py check-cleanup
       - name: Retain sanitized native evidence without packets or private state
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          retention-days: 7
-          name: owned-ipv6-packet-class-${{ matrix.package }}-${{ github.run_id }}
+          retention-days: 3
+          name: owned-packet-class-${{ matrix.package }}-${{ github.run_id }}-a${{ github.run_attempt }}
           if-no-files-found: warn
           path: |
+            ${{ runner.temp }}/vs-owned-packet-class/host-control-engine.log
+            ${{ runner.temp }}/vs-owned-packet-class/proxy-observations.json
             ${{ runner.temp }}/vs-owned-ipv6-packet-class/host-control-engine.log
             ${{ runner.temp }}/vs-owned-ipv6-packet-class/proxy-observations.json

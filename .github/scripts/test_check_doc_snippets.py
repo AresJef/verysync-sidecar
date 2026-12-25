@@ -1,13 +1,16 @@
 """Exercise guide classification and fail-closed Rustdoc accounting."""
 from pathlib import Path
 import json
-import runpy
+import tempfile
+from contextlib import redirect_stdout
+from io import StringIO
+from importlib import import_module
 import unittest
 import subprocess
 from unittest.mock import patch
 
 
-CHECK = runpy.run_path(str(Path(__file__).with_name("check-doc-snippets.py")))
+CHECK = vars(import_module("check-doc-snippets"))
 
 
 class GuideTests(unittest.TestCase):
@@ -56,12 +59,24 @@ class GuideTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             CHECK["verify"](good, 2)
 
+    def test_receipt_uses_verified_manifest_version(self):
+        success = subprocess.CompletedProcess(["rustdoc"], 0, "test result: ok. 1 passed; 0 failed; 0 ignored")
+        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run", return_value=success):
+            root = Path(directory)
+            with patch.dict(CHECK, ROOT=root):
+                for version in ("0.2.0", "0.2.1"):
+                    (root / "Cargo.toml").write_text(
+                        f'[package]\nname = "verysync-sidecar"\nversion = "{version}"\n')
+                    with redirect_stdout(StringIO()) as output:
+                        CHECK["run_tests"](["rustdoc"], directory, 1)
+                    self.assertEqual(output.getvalue().splitlines()[-1], f"{version} expected=1 executed=1")
 
     def test_broken_snippet_propagates_compiler_exit(self):
         failure = subprocess.CompletedProcess(["rustdoc"], 101, "error[E0425]")
-        with patch("subprocess.run", return_value=failure), patch("builtins.print"):
+        with patch("subprocess.run", return_value=failure), redirect_stdout(StringIO()) as output:
             with self.assertRaises(subprocess.CalledProcessError):
                 CHECK["run_tests"](["rustdoc"], ".", 1)
+        self.assertNotIn("executed=", output.getvalue())
 
     def test_discarded_evidence_requires_one_lint_at_each_site(self):
         def result(lines, status=1, code="unused_must_use"):

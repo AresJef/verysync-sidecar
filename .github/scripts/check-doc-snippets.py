@@ -7,6 +7,7 @@ import posixpath
 import re
 import subprocess
 import tempfile
+import tomllib
 
 from guide_fences import FORMER, HISTORY, MIGRATION, RUST, discover
 from release_domains import CLOSE, literal, tokens
@@ -39,6 +40,12 @@ def run_tests(command, work, expected):
     print(result.stdout)
     result.check_returncode()
     verify(result.stdout, expected)
+    with (ROOT / "Cargo.toml").open("rb") as manifest:
+        package = tomllib.load(manifest)["package"]
+    version = package.get("version")
+    if package.get("name") != "verysync-sidecar" or not isinstance(version, str) or not version.strip():
+        raise ValueError("expected a versioned verysync-sidecar package")
+    print(f"{version} expected={expected} executed={expected}")
 
 
 EVIDENCE = (
@@ -133,7 +140,6 @@ def main():
         for name in ("verysync_sidecar", "tokio", "serde_json", "url", "sha2"):
             command.extend(["--extern", f"{name}={libraries[name]}"])
         run_tests(command, work, len(blocks))
-        print(f"0.2.0 expected={len(blocks)} executed={len(blocks)}")
 
 
 if __name__ == "__main__":

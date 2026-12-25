@@ -48,7 +48,7 @@ STDLIB_TESTS = (
 VENV_TESTS = (
     ("venv_tests/test_ldap_tls_fixture.py", "actions/prepare-native-shard/action.yml"),
     ("venv_tests/test_management_tls.py", "actions/prepare-native-shard/action.yml"),
-    ("venv_tests/test_sample_production_resources.py", "workflows/production-continuity.yml"),
+    ("venv_tests/test_sample_production_resources.py", "workflows/production-continuity-platform.yml"),
 )
 
 
