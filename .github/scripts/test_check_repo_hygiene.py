@@ -23,6 +23,10 @@ IGNORE = """tools/
 .worktreeinclude
 docs/internal/
 **/*.log
+**/.env
+**/.env.*
+**/.envrc
+**/.envrc.*
 **/CLAUDE.local.md
 **/.claude/settings.local.json
 """
@@ -237,7 +241,7 @@ PATH="$ORIGINAL_PATH" exec git "$@"
         names = [
             "tasks/draft", "docs/internal/a", "docs/archive/a", ".archify/a",
             "tools/local", ".cargo/config", ".orca/state", ".env", ".env.test",
-            ".envrc", "a.pem", "a.key", "id_rsa", "id_ed25519", "id_ecdsa",
+            ".envrc", "src/.envrc.local", "a.pem", "a.key", "id_rsa", "id_ed25519", "id_ecdsa",
             "a.p12", "a.pfx", "setting.dat.old", "a.sock", "verysync", "verysync.exe",
             "a.crate", "a.bundle", ".DS_Store", "__pycache__/a", "a.pyc", "a.rsls", "a.rslsd",
         ]
@@ -390,40 +394,68 @@ print(json.dumps(data))
         env.symlink_to("missing")
         check_modes()
 
-    def test_private_tools_and_env_entries(self):
-        self.write("tools/keychain.py", "# private fixture")
-        self.write("tools/nested/.env", "nested fixture")
-        self.check()
-        self.write("tools/.env", "synthetic-env-marker")
-        self.write("tools/.env.bak", "synthetic-env-marker")
-
-        def check_entries():
-            output = self.check("plaintext-env")
-            self.assertNotIn("synthetic-env-marker", output)
-            self.assertEqual(json.loads(output)["errors"], [
-                {"rule": "plaintext-env", "path": "tools/.env"},
-                {"rule": "plaintext-env", "path": "tools/.env.bak"},
+    def test_recursive_env_entries(self):
+        self.install_cargo_stub()
+        marker = "synthetic-env-marker"
+        names = (".envrc", ".envrc.local", "src/.env", "src/.env.local", "src/.envrc",
+                 "src/.envrc.local", "src/deep/.EnVrC.Local", "src/deep/.ENV")
+        for name in names:
+            self.write(name, marker)
+        self.write("src/.environment", marker)
+        self.write(".git/.env", marker)
+        self.write("src/target/.envrc", marker)
+        outside = self.parent / "outside"
+        outside.mkdir()
+        (outside / ".env").write_text(marker)
+        (self.root / "src/link").symlink_to(outside)
+        (self.root / "src/.envrc.link").symlink_to(outside)
+        (self.root / "src/.envrc.broken").symlink_to("missing")
+        (self.root / "src/.envrc.dir").mkdir()
+        expected = names + ("src/.envrc.link", "src/.envrc.broken", "src/.envrc.dir")
+        for args in ((), ("--check-workspace",)):
+            output = self.check("plaintext-env", *args)
+            self.assertNotIn(marker, output)
+            self.assertCountEqual(json.loads(output)["errors"], [
+                {"rule": "plaintext-env", "path": name} for name in expected
             ])
 
-        check_entries()
-        env = self.root / "tools/.env"
-        env.unlink()
-        env.symlink_to("missing")
-        check_entries()
+    def test_forbidden_governance_files_are_not_read(self):
+        names = (".github/scripts/.env.py", "docs/agents-md-refs/.envrc.md")
+        for name in names:
+            self.write(name, b"synthetic-env-marker\0")
+            path = self.root / name
+            self.addCleanup(path.chmod, 0o600)
+            path.chmod(0o000)
+        output = self.check("plaintext-env")
+        self.assertNotIn("synthetic-env-marker", output)
+        self.assertCountEqual(json.loads(output)["errors"], [
+            {"rule": "plaintext-env", "path": name} for name in names
+        ])
+
+    def test_env_ignore_rules(self):
+        rule = "git check-ignore failed (exit 1)"
+        for pattern in (".env", ".env.*", ".envrc", ".envrc.*"):
+            with self.subTest(pattern=pattern):
+                self.write(".gitignore", IGNORE.replace(f"**/{pattern}\n", ""))
+                name = pattern.replace("*", "local")
+                self.assertCountEqual(json.loads(self.check(rule))["errors"], [
+                    {"rule": rule, "path": name}, {"rule": rule, "path": f"src/{name}"}
+                ])
 
     def test_workspace_tools(self):
         self.install_cargo_stub()
         tools = self.root / "tools"
         self.write("tools/keychain.py", "# private fixture")
-        output = self.check("primary-workspace", "--check-workspace", "--primary-root", self.root)
-        self.assertEqual(json.loads(output)["errors"], [{"rule": "primary-workspace", "path": "."}])
+        self.write("tools/nested/.envrc", "synthetic-env-marker")
 
         def check_tools():
-            for args in ((), ("--primary-root", self.parent)):
-                output = self.check("private-tools-in-worktree", "--check-workspace", *args)
-                self.assertIn({"rule": "private-tools-in-worktree", "path": "tools"},
-                              json.loads(output)["errors"])
-                self.assertNotIn("plaintext-env", output)
+            for args in ((), ("--check-workspace",),
+                         ("--check-workspace", "--primary-root", self.parent)):
+                output = self.check("private-tools-in-worktree", *args)
+                errors = json.loads(output)["errors"]
+                self.assertIn({"rule": "private-tools-in-worktree", "path": "tools"}, errors)
+                self.assertNotIn("plaintext-env", [error["rule"] for error in errors])
+                self.assertNotIn("synthetic-env-marker", output)
 
         check_tools()
         tools.rename(self.parent / "outside")
@@ -433,11 +465,16 @@ print(json.dumps(data))
         tools.symlink_to("missing")
         check_tools()
         tools.unlink()
-        (self.parent / "outside/.env").touch()
         tools.symlink_to(self.parent / "outside")
         check_tools()
         self.env["TEST_TARGET"] = str(self.parent)
         self.check("build-isolation", "--check-workspace")
+
+    def test_primary_workspace_skips_cargo(self):
+        cargo = self.install_cargo_stub()
+        cargo.write_text("#!/bin/sh\nexit 42\n")
+        output = self.check("primary-workspace", "--check-workspace", "--primary-root", self.root)
+        self.assertEqual(json.loads(output)["errors"], [{"rule": "primary-workspace", "path": "."}])
 
     def test_build_isolation(self):
         cargo = self.install_cargo_stub()
@@ -450,6 +487,7 @@ print(json.dumps(data))
             self.env["CARGO_BUILD_BUILD_DIR"] = str(path)
             self.check("build-isolation", "--check-workspace")
         self.env["CARGO_BUILD_BUILD_DIR"] = str(self.root / "build")
+        self.check(None, "--check-workspace", "--primary-root", self.parent)
         self.env["TEST_TARGET"] = str(self.parent / "target")
         self.check("build-isolation", "--check-workspace")
         cargo.write_text("#!/bin/sh\nexit 42\n")

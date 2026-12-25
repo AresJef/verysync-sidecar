@@ -12,8 +12,9 @@ import sys
 import tomllib
 from urllib.parse import unquote
 
+ENV_NAMES = (".env", ".env.*", ".envrc", ".envrc.*")
 FORBIDDEN = (
-    ".env", ".env.*", ".envrc", "*.pem", "*.key", "id_rsa", "id_ed25519",
+    *ENV_NAMES, "*.pem", "*.key", "id_rsa", "id_ed25519",
     "id_ecdsa", "*.p12", "*.pfx", "setting.dat*", "*.sock", "verysync",
     "verysync.exe", "*.crate", "*.bundle", ".ds_store", "*.pyc", "*.rsls",
     "*.rslsd", ".worktreeinclude", "__pycache__", ".archify", ".cargo", ".orca",
@@ -273,23 +274,31 @@ def audit(root, args, report):
     def records(*args):
         return git(*args).split(b"\0")[:-1]
 
-    def check_env_names(directory):
-        for name in sorted(os.listdir(directory)):
-            lower = name.lower()
-            if lower == ".env" or lower.startswith(".env."):
-                report("plaintext-env", (directory / name).relative_to(root).as_posix())
-
-    check_env_names(root)
-    tools_dir = root / "tools"
-    if not tools_dir.is_symlink() and tools_dir.is_dir():
-        check_env_names(tools_dir)
     if os.path.lexists(root / ".worktreeinclude"):
         report("worktreeinclude", ".worktreeinclude")
+    if os.path.lexists(root / "tools"):
+        report("private-tools-in-worktree", "tools")
+
+    def walk_error(error):
+        report(type(error).__name__, Path(error.filename).relative_to(root).as_posix())
+
+    for directory, dirs, files in os.walk(root, followlinks=False, onerror=walk_error):
+        relative = Path(directory).relative_to(root)
+        excluded = {".git", "target"}
+        if not relative.parts:
+            excluded.add("tools")
+        dirs[:] = sorted(name for name in dirs if name not in excluded)
+        for name in sorted(dirs + files):
+            if any(fnmatch.fnmatchcase(name.lower(), pattern) for pattern in ENV_NAMES):
+                report("plaintext-env", (relative / name).as_posix())
+
     for path in records("ls-files", "-ci", "--exclude-standard", "-z"):
         report("tracked-ignored", os.fsdecode(path))
     # Git's quiet mode requires exactly one pathname per invocation.
     for path in (
-        "tools/.env", "tools/", ".worktreeinclude",
+        "tools/", ".worktreeinclude",
+        ".env", "src/.env", ".env.local", "src/.env.local",
+        ".envrc", "src/.envrc", ".envrc.local", "src/.envrc.local",
         "CLAUDE.local.md", "src/CLAUDE.local.md",
         ".claude/settings.local.json", "src/.claude/settings.local.json",
     ):
@@ -372,6 +381,8 @@ def audit(root, args, report):
         if p.is_symlink():
             report("workspace-symlink", path)
         elif p.is_file():
+            if forbidden(path):
+                continue
             raw = p.read_bytes()
             text = check_content(path, raw, lambda rule: report(rule, path))
             if path.endswith(".md") and text is not None:
@@ -383,8 +394,6 @@ def audit(root, args, report):
         if args.primary_root and root == args.primary_root.resolve():
             report("primary-workspace", ".")
             return
-        if os.path.lexists(tools_dir):
-            report("private-tools-in-worktree", "tools")
         output = command(root, "cargo", "metadata", "--locked", "--offline", "--no-deps",
                          "--format-version", "1")
         try:
