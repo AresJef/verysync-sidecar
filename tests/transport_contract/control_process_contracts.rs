@@ -142,7 +142,7 @@ async fn run_packaged_example(
     mode: &str,
     receipt: &str,
     replies: Vec<Reply>,
-    expected: &str,
+    expected_fields: &str,
 ) -> TestResult {
     let before = fs::read(root.join(receipt))?;
     let count = if mode == "local-sync" { 10 } else { 6 };
@@ -171,8 +171,16 @@ async fn run_packaged_example(
     let output = fs::read_to_string(&actor.1)?;
     assert!(!output.contains(KEY), "{mode} disclosed the API key");
     assert!(
-        output.contains(expected),
-        "{mode} returned an unexpected observation"
+        !output.contains(ID) && !output.contains(PEER),
+        "{mode} disclosed a device ID"
+    );
+    let expected = format!("reopen_receipt mode={mode} {expected_fields}");
+    let summaries = output
+        .lines()
+        .filter(|line| line.starts_with("reopen_receipt "));
+    assert!(
+        summaries.eq([expected.as_str()]),
+        "{mode} returned an unexpected observation, expected {expected_fields}"
     );
     assert!(
         fs::read(root.join(receipt))? == before,
@@ -457,30 +465,52 @@ async fn package_consumer_reopens_saved_receipts_read_only() -> TestResult {
             .ok_or("missing VERYSYNC_TEST_REOPEN_RECEIPT_EXAMPLE")?,
     );
     assert!(executable.is_absolute() && executable.is_file());
-    for family in ["listener", "device"] {
+    let registered = Reply::json(serde_json::json!({
+        "devices":[{"deviceID":PEER,"name":"fixture","addresses":[],"paused":false,"compression":"metadata"}],
+        "folders":[{"id":"shared","devices":[{"deviceID":PEER}]}]
+    }));
+    for (family, cases) in [
+        (
+            "listener",
+            [
+                (listener(SELECTED_ADDRESS), "requested_fields_match=true"),
+                (listener(ORIGINAL_ADDRESS), "requested_fields_match=false"),
+            ],
+        ),
+        (
+            "device",
+            [
+                (
+                    registration(true),
+                    "configuration_absent=true remaining_folder_associations=0",
+                ),
+                (
+                    registered,
+                    "configuration_absent=false remaining_folder_associations=1",
+                ),
+            ],
+        ),
+    ] {
         let root = tempfile::tempdir()?;
         save_control_receipt(root.path(), family, "after-reply").await?;
-        let (state, expected) = if family == "device" {
-            (registration(true), "absent from the current registration")
-        } else {
-            (listener(SELECTED_ADDRESS), "selected listener fields match")
-        };
-        run_packaged_example(
-            &executable,
-            root.path(),
-            family,
-            "possible.json",
-            vec![
-                core_version(),
-                identity(),
-                identity(),
-                state,
-                core_version(),
-                identity(),
-            ],
-            expected,
-        )
-        .await?;
+        for (state, expected) in cases {
+            run_packaged_example(
+                &executable,
+                root.path(),
+                family,
+                "possible.json",
+                vec![
+                    core_version(),
+                    identity(),
+                    identity(),
+                    state,
+                    core_version(),
+                    identity(),
+                ],
+                expected,
+            )
+            .await?;
+        }
     }
     let root = tempfile::tempdir()?;
     save_sync_receipt(root.path(), "after-reply").await?;
@@ -490,7 +520,7 @@ async fn package_consumer_reopens_saved_receipts_read_only() -> TestResult {
         "local-sync",
         "run.json",
         sync_recovery_replies(),
-        "Verified 1 successful selected actions from the original run",
+        "observation=original_operation verified_completed=1",
     )
     .await
 }

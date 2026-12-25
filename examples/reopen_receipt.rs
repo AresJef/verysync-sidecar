@@ -33,9 +33,9 @@ async fn run() -> ExampleResult<()> {
             observe_management(text(mode)?, &read_receipt(Path::new(path))?, url, expected).await
         }
         [mode, stage, receipt, program, state, url] if mode == "current-program" => {
-            let stage = match text(stage)? {
-                "before-upload" => UpgradeCheckpointStage::BeforeUpload,
-                "request-finished" => UpgradeCheckpointStage::RequestFinished,
+            let (stage, stage_name) = match text(stage)? {
+                "before-upload" => (UpgradeCheckpointStage::BeforeUpload, "before_upload"),
+                "request-finished" => (UpgradeCheckpointStage::RequestFinished, "request_finished"),
                 _ => return Err("Select the stage of the saved upgrade checkpoint.".into()),
             };
             let settings = ManagedOptions::new(
@@ -59,16 +59,29 @@ async fn run() -> ExampleResult<()> {
             } else {
                 println!("The before-upload checkpoint leaves the original request and reply unconfirmed.");
             }
-            match current.comparison {
-                UpgradeProgramMatch::Target =>
-                    println!("The selected file now matches the recorded target program."),
-                UpgradeProgramMatch::Previous =>
-                    println!("The selected file still matches the previous program."),
-                UpgradeProgramMatch::Other =>
-                    println!("The selected file matches neither recorded program. Review this file before installing again."),
+            let comparison = match current.comparison {
+                UpgradeProgramMatch::Target => {
+                    println!("The selected file now matches the recorded target program.");
+                    "target"
+                }
+                UpgradeProgramMatch::Previous => {
+                    println!("The selected file still matches the previous program.");
+                    "previous"
+                }
+                UpgradeProgramMatch::Other => {
+                    println!("The selected file matches neither recorded program. Review this file before installing again.");
+                    "other"
+                }
                 other =>
                     return Err(format!("The current program could not be verified ({other:?}). Check the selected private state and file.").into()),
-            }
+            };
+            let outcome = serde_json::to_value(request.final_outcome)?;
+            let final_outcome = match &outcome {
+                serde_json::Value::Null => "none",
+                serde_json::Value::String(name) => name,
+                _ => return Err("The recorded outcome has an unsupported format.".into()),
+            };
+            println!("reopen_receipt mode=current-program stage={stage_name} final_outcome={final_outcome} comparison={comparison}");
             println!("This check reports current disk evidence. It did not start a program or check readiness.");
             Ok(())
         }
@@ -101,6 +114,16 @@ async fn observe_management(
             .await?;
         println!("{report}");
         let summary = report.operation_summary();
+        let observation = match summary.observation {
+            OperationObservation::OriginalOperation => "original_operation",
+            OperationObservation::CurrentState => "current_state",
+            OperationObservation::Unverified => "unverified",
+            _ => return Err("The original run has an unsupported observation.".into()),
+        };
+        println!(
+            "reopen_receipt mode=local-sync observation={observation} verified_completed={}",
+            summary.effect.verified_completed
+        );
         if summary.observation == OperationObservation::OriginalOperation {
             println!(
                 "Verified {} successful selected actions from the original run.",
@@ -120,6 +143,10 @@ async fn observe_management(
     match (mode, receipt.kind()) {
         ("listener", ControlOperationKind::GuiListenerChange) => {
             let current = receipt.observe_gui_listener(options).await?;
+            println!(
+                "reopen_receipt mode=listener requested_fields_match={}",
+                current.requested_fields_match
+            );
             if current.requested_fields_match {
                 println!("The selected listener fields match on the trusted device.");
             } else {
@@ -128,6 +155,11 @@ async fn observe_management(
         }
         ("device", ControlOperationKind::DeviceRemoval) => {
             let current = receipt.observe_device_removal(options).await?;
+            println!(
+                "reopen_receipt mode=device configuration_absent={} remaining_folder_associations={}",
+                current.configuration_absent,
+                current.remaining_folder_associations.len()
+            );
             if current.configuration_absent {
                 println!("The selected peer is absent from the current registration.");
             } else {
