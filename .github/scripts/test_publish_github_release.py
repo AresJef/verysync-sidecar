@@ -525,9 +525,13 @@ class ArtifactRetention(unittest.TestCase):
     QUOTED = re.compile(r"""'(?:''|[^'])*'|"(?:\\.|[^"\\])*["]""")
     # Only open quotes at YAML separators. An apostrophe in a plain
     # word must not consume the opening quote of a later flow-map value.
-    TOKEN = re.compile(r"""(?<![^\s:,\[{])(?:""" + QUOTED.pattern + r"""|['"])|(?<!\S)#.*""")
+    TOKEN = re.compile(
+        r"""(?<![^\s:,\[{])(?:""" + QUOTED.pattern + r"""|['"]"""
+        r"""|(?P<reference>&(?!&(?:\s|$))|\*(?![.*]))(?=[^\s,\[\]{}]))|(?<!\S)#.*"""
+    )
+    RUN = re.compile(r"""^( *(?:- +)?)(?:run|'run'|"run") *:[ \t]*(.*)$""")
 
-    def yaml_content(self, workflow):
+    def yaml_content(self, workflow, *, reject_references=False):
         lines = []
         block_indent = None
         for line in workflow.splitlines():
@@ -539,16 +543,24 @@ class ArtifactRetention(unittest.TestCase):
                 lines.append(line.rstrip())
                 continue
             block_indent = None
+            run = self.RUN.match(line)
             for token in self.TOKEN.finditer(line):
                 if token[0].startswith("#"):
                     line = line[:token.start()]
                     break
-                self.assertGreater(len(token[0]), 1, line)
+                if token.lastgroup == "reference":
+                    # A run value can itself be an alias, but subsequent shell
+                    # arguments are not YAML nodes. Glob prefixes *. and ** are
+                    # harmless because their corresponding anchors are forbidden.
+                    shell_argument = run and token.start() > run.start(2) and not run[2].startswith("!")
+                    if reject_references and not shell_argument:
+                        self.fail("Use explicit YAML nodes for upload inventory: " + line)
+                else:
+                    self.assertGreater(len(token[0]), 1, line)
             if line.strip():
                 lines.append(line.rstrip())
-                block = re.fullmatch(r"( *(?:- +)?)run *: *[|>][-+]? *", line)
-                if block:
-                    block_indent = len(block[1])
+                if run and re.fullmatch(r"[|>](?:[+-]?[1-9]?|[1-9][+-])", line[run.start(2):].strip()):
+                    block_indent = len(run[1])
         return "\n".join(lines)
 
     def artifact_name(self, value):
@@ -587,7 +599,7 @@ class ArtifactRetention(unittest.TestCase):
 
     def check_uploads(self, workflow, roles=None):
         # Count references independently so unsupported YAML cannot silently skip a step.
-        content = self.yaml_content(workflow)
+        content = self.yaml_content(workflow, reject_references=True)
         candidates = content.lower().count("actions/upload-artifact")
         uploads = 0
         found = set()
@@ -724,6 +736,44 @@ class ArtifactRetention(unittest.TestCase):
         for literal in ("'example", 'example"', '"example"extra', "'example\""):
             with self.subTest(literal=literal), self.assertRaises(AssertionError):
                 self.check_uploads(step.format(literal), {"example": "relay"})
+
+    def test_upload_inventory_rejects_yaml_reuse(self):
+        step = ("      - name: Report\n        uses: actions/upload-artifact@v6\n"
+                "        with:\n          name: evidence\n          retention-days: 3\n")
+        workflow = "jobs:\n  observe:\n    steps:\n"
+        probe = "  probe:\n    steps:\n"
+        roles = {"evidence": "report"}
+        self.assertEqual(self.check_uploads(workflow + step, roles), 1)
+        anchored = step.replace("- name:", "- &report\n        name:")
+        for first, second in ((anchored, "      - *report\n"), (step, step)):
+            with self.subTest(second=second), self.assertRaises(AssertionError):
+                self.check_uploads(workflow + first + probe + second, roles)
+        for node in ("- &report", "- *report", "steps: &shared", "steps: *shared",
+                     "probe: *observe", "<<: *upload", "steps: [*a]", "run: *script"):
+            with self.subTest(node=node), self.assertRaises(AssertionError):
+                self.check_uploads(node, {})
+
+    def test_upload_inventory_allows_globs_quotes_and_shell(self):
+        workflow = """on:
+  push:
+    paths: ['**/*.rs']
+  pull_request:
+    paths:
+      - *.md
+      - **/*.rs
+  schedule:
+    - cron: '0 * * * *'
+jobs:
+  check:
+    if: always() && success()
+    name: "a &b *c" # *comment
+    steps:
+      - run: echo foo && ls *
+      - run: echo *pattern &wait
+      - run: |
+          echo &script *argument
+"""
+        self.assertEqual(self.check_uploads(workflow, {}), 0)
 
     def test_role_limits_and_exact_upload_inventory(self):
         upload = "  - uses: actions/upload-artifact@v6\n    with:\n      name: example\n"
