@@ -2,6 +2,9 @@
 from importlib import import_module
 import io
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -9,7 +12,37 @@ from unittest.mock import patch
 guard = import_module("check-test-hygiene")
 
 
+def check_linked_helpers(case, entry, helpers, *args):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory) / "repo"
+        scripts = root / ".github/scripts"
+        scripts.mkdir(parents=True)
+        for name in (entry, *helpers):
+            shutil.copyfile(Path(__file__).with_name(name), scripts / name)
+        for name in helpers:
+            with case.subTest(helper=name):
+                marker = Path(directory) / (name + ".imported")
+                helper = scripts / name
+                target = Path(directory) / name
+                helper.rename(target)
+                original = target.read_text("utf-8")
+                target.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n" + original, "utf-8")
+                helper.symlink_to(target)
+                result = subprocess.run([sys.executable, "-B", "-S", scripts / entry, *args],
+                                        cwd=root, capture_output=True, text=True, timeout=15)
+                helper.unlink()
+                helper.write_text(original, "utf-8")
+                case.assertEqual(result.returncode, 1, result.stderr)
+                case.assertIn(f".github/scripts/{name}:1 [link]", result.stderr + result.stdout)
+                case.assertFalse(marker.exists())
+
+
 class TestHygiene(unittest.TestCase):
+    def test_linked_helpers(self):
+        check_linked_helpers(self, "check-test-hygiene.py",
+                             ("check-test-inventory.py", "release_domains.py", "run-native-shard.py", "libtest_verify.py"))
+
+
     def test_unsafe(self):
         for source in (
             'TcpListener::bind("127.0.0.1:0")',

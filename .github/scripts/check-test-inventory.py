@@ -13,10 +13,18 @@ import stat
 import sys
 import tomllib
 
+# Check the import chain before loading any repository code. Keep parent links visible.
+ROOT = Path(__file__).absolute().parents[2]
+SCRIPTS = ROOT / ".github/scripts"
+for helper in (SCRIPTS.parent, SCRIPTS, SCRIPTS / "release_domains.py",
+               SCRIPTS / "run-native-shard.py", SCRIPTS / "libtest_verify.py"):
+    info = helper.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        sys.exit(f"{helper.relative_to(ROOT).as_posix()}:1 [link] linked guard input")
+
 from release_domains import CLOSE, RESOURCE, literal, tokens
 
 native = import_module("run-native-shard")
-ROOT = Path(__file__).resolve().parents[2]
 GITHUB = ROOT / ".github"
 WIRE = ".github/diagnostics/hyperv-wire"
 PEER = ".github/diagnostics/windows-arm64-tun-peer"
@@ -169,17 +177,25 @@ def parse(path, text):
     return source
 
 
-def source_files(root, path, findings=None):
+def source_mode(root, path, findings=None):
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         relative = path.relative_to(root).as_posix()
         if findings is None:
             raise ValueError(f"{relative}:1 [link] expected a regular file or directory")
         findings.append((relative, 1, "link"))
-    elif stat.S_ISDIR(info.st_mode):
+        return None
+    return info.st_mode
+
+
+def source_files(root, path, findings=None):
+    mode = source_mode(root, path, findings)
+    if mode is None:
+        return
+    if stat.S_ISDIR(mode):
         for child in path.iterdir():
             yield from source_files(root, child, findings)
-    elif stat.S_ISREG(info.st_mode):
+    elif stat.S_ISREG(mode):
         yield path
 
 
@@ -307,11 +323,17 @@ def steps(text, action=False):
             in_steps = False
         if re.fullmatch(" " * (indent - 2) + r"steps:(?: +#.*)? *", line):
             in_steps = True
-        if not in_steps or not line.startswith(" " * indent + "- "):
+        if not in_steps or not re.match(" " * indent + r"-(?:\s|$)", line):
             continue
-        fields = [line[indent + 2:]]
-        while i < len(lines) and (not lines[i].strip() or lines[i].startswith(" " * (indent + 2))):
-            fields.append(lines[i][indent + 2:])
+        fields = [line[indent + 1:].lstrip()]
+        while i < len(lines):
+            sub = lines[i]
+            if sub.startswith(" " * (indent + 2)):
+                fields.append(sub[indent + 2:])
+            elif not sub.strip():
+                fields.append("")
+            elif not sub.lstrip().startswith("#"):
+                break
             i += 1
         name = ""
         commands = []
@@ -340,6 +362,12 @@ def steps(text, action=False):
                         body.append(sub[width:])
                     require(width, "empty run block")
                     run = fold_block(body) if run.startswith(">") else "\n".join(body)
+                else:
+                    for sub in fields[j + 1:]:
+                        if not sub.strip() or sub.lstrip().startswith("#"):
+                            continue
+                        require(not sub.startswith((" ", "\t")), "unsupported multiline plain run scalar")
+                        break
                 run = re.sub(r"[\\`]\n\s*", " ", run)
                 commands.extend(s.strip() for s in run.splitlines()
                                 if s.strip() and not s.lstrip().startswith("#"))
@@ -763,9 +791,12 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
         lines = mandatory(jobs, ("repo-hygiene.yml", "hygiene"), f"Check test {kind}", [])
         require(lines == [f"python3 -B -S .github/scripts/check-test-{kind}.py"], f"invalid {kind} step")
     hygiene = ("repo-hygiene.yml", "hygiene")
-    names = [step.name for step in jobs[hygiene]]
-    for name in ("Check test inventory", "Test repository checks"):
-        require(names.index("Check test hygiene") < names.index(name), f"run test hygiene before {name}")
+    checkout, first_check = jobs[hygiene][:2]
+    actions = [option for option in checkout.options if option.startswith("uses:")]
+    require(not checkout.lines and len(actions) == 1
+            and re.fullmatch(r"uses: actions/checkout@\S+(?: +#.*)?", actions[0]),
+            "repository hygiene must start with checkout")
+    require(first_check.name == "Check test hygiene", "run test hygiene immediately after checkout")
     example_sites = test_sites(examples(jobs, files))
     platform = mandatory(jobs, ("platform-matrix.yml", "x86-compatibility"),
                          "Compile all public targets and execute synthetic contracts in 32-bit Rust", [])
@@ -1440,11 +1471,13 @@ def inventory(data):
 
 
 def inputs():
+    manifest = ROOT / "Cargo.toml"
+    require(stat.S_ISREG(source_mode(ROOT, manifest)), "expected a regular Cargo.toml")
     files = sources()
     workflows = {p.name: p.read_text("utf-8") for p in (GITHUB / "workflows").glob("*.yml")}
     workflows["action.yml"] = (GITHUB / "actions/prepare-native-shard/action.yml").read_text("utf-8")
     return (files, inventory((GITHUB / "test-inventory.json").read_bytes()),
-            tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8")),
+            tomllib.loads(manifest.read_text("utf-8")),
             json.loads((GITHUB / "native-shards.json").read_bytes()), workflows)
 
 

@@ -5,12 +5,16 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
+from test_check_test_hygiene import check_linked_helpers
 from test_libtest_verify import log
 
 fast = import_module("run-fast-checks")
 
 
 class FastChecks(unittest.TestCase):
+    def test_linked_helpers(self):
+        check_linked_helpers(self, "run-fast-checks.py", ("libtest_verify.py",), "guards")
+
     def test_hygiene_runs_before_other_guards_and_discovery(self):
         with patch.object(fast.subprocess, "run") as run:
             fast.guards()

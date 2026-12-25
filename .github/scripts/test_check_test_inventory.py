@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from test_check_test_hygiene import check_linked_helpers
+
 guard = import_module("check-test-inventory")
 
 
@@ -383,6 +385,48 @@ class Inventory(unittest.TestCase):
         self.reject_workflow("windows-sdk-wire.yml", "run-python-tests.py", "disabled.py")
         self.reject_workflow("windows-arm64-sdk-wire.yml", "tests::allows_only_main_release_branches", "tests::wrong")
         self.reject_workflow("windows-arm64-sdk-wire.yml", "wire_ref_tests::allows_only", "wire_ref_tests::wrong")
+
+    def test_linked_helpers(self):
+        check_linked_helpers(self, "check-test-inventory.py",
+                             ("release_domains.py", "run-native-shard.py", "libtest_verify.py"))
+
+    def test_linked_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            target = Path(directory) / "external"
+            (root / "Cargo.toml").symlink_to(target)
+            for content in ((guard.ROOT / "Cargo.toml").read_bytes(), b"\xff"):
+                target.write_bytes(content)
+                with patch.object(guard, "ROOT", root), self.assertRaisesRegex(ValueError, r"Cargo\.toml:1 \[link\]"):
+                    guard.inputs()
+
+    def test_step_continuations_and_comments(self):
+        commands = [("repo-hygiene.yml", "python3 -B -S .github/scripts/check-test-hygiene.py")]
+        for version in ("1.99.1", "1.89.0"):
+            commands.append(("quality.yml", f"python3 -B -S .github/scripts/check-doc-snippets.py --toolchain {version}"))
+        for workflow, command in commands:
+            for suffix in ("\n          || true", "\n\n          --help", "\n# note\n          --help",
+                           "\n      # note\n        continue-on-error: true", "\n# note\n        if: false",
+                           "\n    # note\n        shell: bash"):
+                with self.subTest(workflow=workflow, command=command, suffix=suffix):
+                    self.reject_workflow(workflow, command, command + suffix)
+            original = self.workflows[workflow]
+            self.workflows[workflow] = original.replace(command, command + "\n      # between steps")
+            self.check()
+            self.workflows[workflow] = original
+
+    def test_checkout_immediately_precedes_hygiene(self):
+        workflow = "repo-hygiene.yml"
+        text = self.workflows[workflow]
+        start = text.index("      - name: Check repository tree")
+        tree = text[start:text.index("      - name: Check commit history", start)]
+        hygiene = "      - name: Check test hygiene"
+        self.reject_workflow(workflow, text, text.replace(tree, "").replace(hygiene, tree + hygiene))
+        for extra in ("run: python3 -B -S .github/scripts/check-test-inventory.py", "uses: actions/cache@v4"):
+            self.reject_workflow(workflow, hygiene, f"      - {extra}\n{hygiene}")
+        self.reject_workflow(workflow, hygiene, f"      -\n        run: echo early\n{hygiene}")
+        self.reject_workflow(workflow, "uses: actions/checkout@", "uses: actions/cache@")
 
     def test_sources_reject_links_before_decoding(self):
         with tempfile.TemporaryDirectory() as directory:

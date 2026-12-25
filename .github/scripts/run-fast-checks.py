@@ -4,12 +4,19 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import stat
 import sys
+
+# Check the import chain before loading any repository code. Keep parent links visible.
+ROOT = Path(__file__).absolute().parents[2]
+SCRIPTS = ROOT / ".github/scripts"
+for helper in (SCRIPTS.parent, SCRIPTS, SCRIPTS / "libtest_verify.py"):
+    info = helper.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        sys.exit(f"{helper.relative_to(ROOT).as_posix()}:1 [link] linked guard input")
 
 from libtest_verify import require, verify_runs
 
-ROOT = Path(__file__).resolve().parents[2]
-SCRIPTS = ROOT / ".github/scripts"
 VERSIONS = ("1.99.1", "1.89.0")
 
 
