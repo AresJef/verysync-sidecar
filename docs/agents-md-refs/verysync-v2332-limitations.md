@@ -180,6 +180,18 @@ Use job logs over runner labels or ABI declarations. Keep WOW64 compatibility,
 emulation, older Linux guests and compile-only results separate. Do not infer Intel
 macOS 15.0, ARM macOS 11, Windows 10, older Windows variants or x64 desktop coverage.
 
+## Locate native evidence
+
+- In `engine-tests.yml`, check `native-macos-amd64` and `native-macos-arm64`
+  independently. Each matrix has `max-parallel: 2`.
+- For Windows AMD64, check `fixture` and `wire` in `windows-sdk-wire.yml`.
+  Keep ARM64 evidence separate in `windows-arm64-sdk-wire.yml`. The combined
+  IPv4 and IPv6 `observe` report in `packet-qos-validation.yml` cannot replace
+  either Windows check.
+- Match each platform's `calibration` and `hosted` evidence in
+  `.github/workflows/production-continuity-platform.yml`. Collect the separate
+  `resource-collection.yml` measurements within seven days.
+
 ## Deferred positive cases
 
 Four positive conditions were outside 0.1.0 acceptance. They remain unverified by

@@ -2,8 +2,8 @@
 
 ## Compatibility and delivery
 
-Release 0.2.0 with explicit breaking changes and a complete 0.1 → 0.2 migration
-guide. Maintain SemVer compatibility throughout 0.2.x. Follow the
+Keep the complete 0.1 → 0.2 migration guide for the breaking changes in 0.2.0.
+Maintain SemVer compatibility throughout 0.2.x. Follow the
 [API compatibility policy](../public/api-compatibility.md) and
 [engineering review rubric](engineering-craft.md). Enforce data protection,
 isolation, native protocols and outcome semantics at every stage.
@@ -21,7 +21,7 @@ current.
    [Git ignores](../../.gitignore). Allow only reviewed public material. Exclude
    credentials, private evidence, local configuration, vendor binaries and build
    output. Inspect tracked files separately because ignores cannot remove them.
-2. Limit the 0.2.0 [Cargo include list](../../Cargo.toml) to consumer needs.
+2. Limit the 0.2.x [Cargo include list](../../Cargo.toml) to consumer needs.
    Ship implementation and unit tests in `src/`, contracts and fixtures in `tests/`,
    runnable examples in `examples/`, required catalog metadata in `releases/`,
    guides in `docs/public/` and root manifests, licenses and documentation.
@@ -36,16 +36,17 @@ current.
    Markdown, including nested reference definitions and HTML links and images.
    Decoded paths must stay inside the archive, and same-file and cross-file
    fragments must match a Markdown heading or explicit HTML anchor.
-   The 0.2.0 archive must contain zero entries under `scripts/` or `.github/`,
+   The 0.2.x archive must contain zero entries under `scripts/` or `.github/`,
    zero `docs/*.csv` inventories and no `control_loopback_capture.py`.
 4. Preserve the verifier's exact `QUALITY_JOBS` names, `Format, build, lint and docs`
    and `Minimum Rust 1.89`. Keep [repository hygiene](../../.github/workflows/repo-hygiene.yml)
    separate from [Quality](../../.github/workflows/quality.yml).
 
-Run `.github/scripts/check-control-candidate-compatibility.py` in patch self-check
-mode for minimal, default and all features. Run `.github/scripts/check-migration-reconciliation.py`
-against the published 0.1.1 archive and the development baseline. Supply checkout
-scripts explicitly to the unpacked upgrade receipt consumer.
+Compare minimal, default and all features against the pinned external 0.2.0
+archive with `--release-type patch` throughout 0.2.x. Pass frozen package metadata
+via `--identity` to `check-migration-reconciliation.py` for the separate 0.1.1
+and development baseline review. Supply checkout scripts explicitly to the
+unpacked upgrade receipt consumer.
 
 Inspect the manifest with `RUSTUP_TOOLCHAIN=1.89.0 cargo package --no-verify --locked --offline --list`.
 This Cargo option skips compilation for inventory only. Never bypass Git hooks.
@@ -67,29 +68,31 @@ outgoing commits with `python3 -B .github/scripts/check-repo-hygiene.py --range 
 after replacing the placeholder. A clean tip can conceal removed private content.
 Block the push on missing history, unavailable checks or findings.
 
-Pushes to `ci/release/**` run Quality,
-[cross-OS contracts](../../.github/workflows/cross-os-contracts.yml), repository hygiene and
-[package compatibility](../../.github/workflows/package-compatibility.yml).
-
-Changes to `.github/scripts/**`, `.github/native-shards.json` or the
-[release workflow](../../.github/workflows/release.yml) also trigger its `contracts`
-job. Only a manual dispatch on `main` can run `publish`.
+Keep `.github/workflows/release-contracts.yml` read-only (`contents: read`).
+Before registration on `main`, verify its path-filtered push on the approved
+`ci/release/**` branch at the candidate SHA. Reject pull request evidence.
+Only manual `workflow_dispatch` on `main` may publish through `release.yml`.
+Scope `contents: write`, `actions: read` and `checks: read` to `publish`.
+Check bounded release pages for same-tag drafts before writing. Require
+GET before POST, no POST retries and canonical by-tag readback of release
+fields and tag target even for existing releases.
 
 Require [repository hygiene](../../.github/workflows/repo-hygiene.yml) to pass
 tree and history leak checks, `.github/scripts/check-test-inventory.py` and the
 current-tree guard `.github/scripts/check-test-hygiene.py`. The release verifier
 must require all of them.
 
-For nine-lane candidate verification, keep the manual
+Verify all 61 jobs across 10 lanes. Keep the manual
 [platform matrix](../../.github/workflows/platform-matrix.yml) default at
 `tier=full` and still pass `-f tier=full` explicitly on the CLI. Select `core`
 explicitly for debugging only.
 
-Set `retention-days` explicitly to `1..=14` on every `upload-artifact` step.
-Seven days reduces accumulation against the free 500 MB allowance. Check available
-storage before dispatch regardless of retention. If `native-frozen-package` expires,
-regenerate the [engine test](../../.github/workflows/engine-tests.yml) catalog and
-rerun the entire round. Never combine job results across catalog generations.
+Across nine uploads, set `retention-days` to 2 for three transfers, 3 for
+`native-frozen-package` and three continuity or packet reports, and 7 for
+both resource reports. Preserve retry inputs. Forbid automatic deletion and
+`actions: write`. Check available storage before dispatch. If the frozen
+package expires, regenerate the [engine test](../../.github/workflows/engine-tests.yml)
+catalog and rerun the entire round. Never mix catalog generations.
 
 Use [publish-github-release.py](../../.github/scripts/publish-github-release.py) `plan`
 to determine Tier 0 or Tier 1. It calls [release_domains.py](../../.github/scripts/release_domains.py)
@@ -99,10 +102,15 @@ on each of macOS, Linux and Windows. Supply stable metadata at dispatch.
 
 - **Tier 1** requires fresh runs of every release job.
 - **Tier 0** requires fresh Quality,
-  [cross-OS contracts](../../.github/workflows/cross-os-contracts.yml), repository hygiene
-  and package compatibility runs. Reuse heavy jobs only from a single verified ancestor
-  with the same major and minor version and identical release and resource
-  digests. If no ancestor qualifies, run those jobs afresh.
+  [cross-OS contracts](../../.github/workflows/cross-os-contracts.yml), repository hygiene,
+  package compatibility and `release_contracts` runs. Reuse heavy jobs only from
+  a single verified ancestor with the same major and minor version and identical
+  release and resource digests. If no ancestor qualifies, run those jobs afresh.
+
+Per run, enforce `non_exempt_failures <= 2` and `non_exempt_attempts <= 3`
+including final success. Exempt only proven zero-step hosted runner
+non-acquisition and its exact dependent skips or matrix placeholders.
+Audit mixed attempts against the [attempt rules](../public/release-checklist.md#audit-every-attempt).
 
 ## Release evidence
 

@@ -114,19 +114,29 @@ applicable required outcome remains open.
   with the prior commit substituted for `<B>`. The candidate defaults to HEAD.
   Verify the candidate branch still resolves to that commit before using the
   printed dispatch commands. Use `--require-fresh all` for full revalidation.
-- Tier 1 requires nine fresh lanes. Start `quality`, `contracts` (cross-OS),
-  `hygiene`, `package` and `engine` together (nine macOS jobs). After that wave,
-  run `resources` (two macOS jobs), `platform`, `windows_amd64_packets` and
-  `windows_arm64_packets`. Keep concurrent macOS jobs within ten. Light lanes
-  can also use pushes to main or `ci/release/**`. Dispatch heavy lanes manually.
-- Tier 0 always runs the four light lanes on the candidate. Record one
+- Check all 61 jobs across the ten [release lanes](ci-acceptance.md).
+  Tier 1 requires ten fresh runs. Start the five light lanes (`quality`,
+  `contracts`, `hygiene`, `package` and `release_contracts`) with `engine`.
+  The two native macOS matrices and cross-OS contracts use at most five
+  concurrent macOS runners. Then dispatch `resources`, `platform`,
+  `windows_amd64_packets` (only `fixture` and `wire`) and `windows_arm64_packets`.
+  Dispatch all heavy lanes manually.
+- Accept light lanes only from manual dispatch or qualifying pushes to
+  `main` or `ci/release/**`. Reject pull request runs. Require `plan` to
+  include a fresh `release_contracts` run of
+  `.github/workflows/release-contracts.yml`. Before this workflow exists on
+  the default branch `main`, verify its first run by pushing the workflow
+  change on the approved release branch so the push path filter matches.
+  Confirm the exact candidate SHA. Manual dispatch requires registration on
+  the default branch. Never push to `main` just to register the workflow.
+- Tier 0 always runs the five light lanes on the candidate. Record one
   `reuse_baseline` with its source, tree and stable version. It must be a
   distinct ancestor in Git and GitHub with the same major and minor versions
   and matching release and resource input digests. Each heavy lane must run
   on that exact baseline or freshly on the candidate. Never chain reuse.
 - In private JSON record `repository` (`AresJef/verysync-sidecar`), `crate`
   (`verysync-sidecar`), `version`, `source`, `tree`, `package_sha256`, `publisher`
-  (`AresJef`) and `publisher_id` (448021). Map all nine lane keys under
+  (`AresJef`) and `publisher_id` (448021). Map all ten lane keys under
   `candidate_runs` to distinct run IDs (`id`), final successful `attempt` numbers
   and `origin` (`fresh` by default or `reused`). Omit the baseline in Tier 1.
   Run `python3 .github/scripts/publish-github-release.py --metadata release.json --check-actions`
@@ -141,7 +151,35 @@ applicable required outcome remains open.
   transport, successful HTTP, compilation and previous candidates are not a
   replacement for the candidate's required effects.
 
+### Audit every attempt
+
+Audit each lane by run ID through its final successful attempt. Apply
+`non_exempt_failures <= 2` and `non_exempt_attempts <= 3`, counting the final
+success. The raw attempt number can exceed three. Three real failures followed
+by a fourth green attempt still fail verification.
+
+Exempt an earlier failed or cancelled attempt only when at least one cancelled
+job ran zero steps with no assigned runner and complete GitHub Actions check
+annotations prove hosted runner non-acquisition for every such cancellation.
+The only other permitted non-successes are zero-step, runnerless skips caused
+by that exact dependency in the same attempt. A blocked `artifact-catalog`
+can explain its native shards or uniquely identified unexpanded matrix
+placeholders. A blocked Windows `fixture` can explain `wire`. Neither excuses
+independent jobs. Placeholders supply no execution evidence. Count mixed
+failures, timeouts and unrelated cancellations. Stop on incomplete evidence
+or a change in run identity or attempt during verification.
+
 ## Package and dependencies
+
+- Require the `package` step
+  `Compare candidate API against pinned 0.2.0 baseline and fetch migration inputs`.
+  For 0.2.1 and later 0.2.x patches, compare all three feature profiles against
+  the [published 0.2.0 archive](api-compatibility.md) with `--release-type patch`.
+  Pass the frozen package JSON as `--identity` to
+  `check-migration-reconciliation.py`. Check that `check-doc-snippets.py`
+  reports the current manifest version and equal, positive expected and
+  executed counts.
+
 
 - Inspect `cargo package --list --locked` and the actual `.crate` archive. Include
   owned source, English documentation, licenses and sanitized metadata only.
@@ -204,11 +242,22 @@ The command repeats the candidate preflight and compares the downloaded registry
 archive, publisher and ownership record with the local candidate. It also checks
 that Cargo's sparse index lists the exact version and checksum as available.
 
-After registry verification, dispatch Release on main with the accepted
-credential-free JSON in `metadata_json`. The publisher checks the checkout,
-runs and registry again before creating an absent tag and release. It never
-moves a tag or edits an existing release. After publication, run
-the complete read-only check from the same checkout.
+After registry verification, check that the release notes link all ten lanes.
+Start `release.yml` on `main` by `workflow_dispatch` only, with the accepted
+credential-free JSON in `metadata_json`. Only `publish` receives `contents: write`,
+`actions: read` and `checks: read`. It rechecks the checkout, runs and registry.
+
+Before writing, the publisher uses its write-capable token to inspect every
+page of the bounded release listing. A same-tag draft, conflict or truncated
+listing stops publication. A read-only listing can hide drafts. Require a GET
+before creating each missing tag or release. Never retry a POST automatically,
+move a tag or edit an existing release.
+
+For both new and existing releases, read back `GET /releases/tags/{tag}`.
+Require `tag_name` and `name` to equal the tag, `body` to match the notes,
+`draft` to be false and `prerelease` to match the version. Verify the release
+URL, a nonempty `published_at` and the tag target against the accepted commit.
+Run the complete read-only check from the same checkout.
 
 ```sh
 python3 .github/scripts/publish-github-release.py --metadata /absolute/private/release.json --verify-stable-release /absolute/package.crate

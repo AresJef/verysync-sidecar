@@ -142,7 +142,7 @@ jobs:
         with:
           name: native-resources-${{ matrix.package }}-a${{ github.run_attempt }}
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
           path: |
             ${{ runner.temp }}/vs-resource-verdict/resource-report.json
             ${{ runner.temp }}/vs-resource-verdict/resource-report.md
@@ -250,7 +250,7 @@ jobs:
         with:
           name: native-resources-macos-amd64-standard-a${{ github.run_attempt }}
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
           path: |
             ${{ runner.temp }}/vs-resource-clock-calibration/calibration.json
             ${{ runner.temp }}/vs-resource-clock-calibration/safe-error.json
