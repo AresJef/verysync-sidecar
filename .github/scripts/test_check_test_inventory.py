@@ -449,9 +449,14 @@ class Inventory(unittest.TestCase):
         workflow = "release-contracts.yml"
         name = "      - name: Run release metadata and repository contract tests"
         command = "        run: python3 -B -S .github/scripts/run-python-tests.py"
-        for option in ("if: false", "continue-on-error: true"):
-            self.reject_workflow(workflow, "  contracts:", f"  contracts:\n    {option}")
-            self.reject_workflow(workflow, name, f"{name}\n        {option}")
+        self.check()
+        for key, value in (("if", "false"), ("continue-on-error", "true")):
+            for quote in ("", "'", '"'):
+                for space in ("", " "):
+                    option = f"{quote}{key}{quote}{space}: {value}"
+                    with self.subTest(option=option):
+                        self.reject_workflow(workflow, "  contracts:", f"  contracts:\n    {option}")
+                        self.reject_workflow(workflow, name, f"{name}\n        {option}")
         self.reject_workflow(workflow, name, "      - name: Other checks")
         self.reject_workflow(workflow, command, command.replace("python3", "echo python3"))
         line, = [line for line in self.workflows[workflow].splitlines() if line.startswith(command)]

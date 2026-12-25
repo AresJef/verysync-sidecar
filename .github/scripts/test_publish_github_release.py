@@ -619,14 +619,20 @@ class ArtifactRetention(unittest.TestCase):
         for line in steps.splitlines():
             self.assertTrue(line.startswith("      "), line)
         if publish:
-            # The description is prose, not part of the dispatch contract.
-            header = re.sub(r"(?m)^        description: [A-Za-z0-9 ]+$", "        description:", header)
+            # Normalize only single-line display text in the two unbound fields.
+            def display_field(match):
+                key, value = match.groups()
+                if not self.QUOTED.fullmatch(value):
+                    self.assertNotRegex(value, r"""^[!&*|>{}\[\],%@`'"\s]|^[-?:](?:\s|$)|:(?:\s|$)""")
+                return key + " <display>"
+
+            header = re.sub(r"(?m)^(        description:|    name:) +(.+)$", display_field, header)
             expected = """name: Release
 on:
   workflow_dispatch:
     inputs:
       metadata_json:
-        description:
+        description: <display>
         required: true
         type: string
 permissions: {}
@@ -635,7 +641,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   publish:
-    name: Verify registry and publish GitHub release
+    name: <display>
     if: github.repository == 'AresJef/verysync-sidecar' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.metadata_json != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -778,9 +784,36 @@ jobs:
             with self.subTest(path=path):
                 self.check_permissions(path.relative_to(ROOT).as_posix(), path.read_text(encoding="utf-8"))
 
+    def release_dispatch(self, workflow):
+        match = re.search(r"^on:\n.*?(?=\n+permissions:)", workflow, re.M | re.S)
+        self.assertIsNotNone(match)
+        return match[0]
+
+    def test_release_display_copy_and_dispatch_spacing(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        dispatch = self.release_dispatch(workflow)
+        for spacing in ("\n", "\n\n\n"):
+            variant = re.sub(r"\n+permissions:", spacing + "permissions:", workflow)
+            self.assertEqual(self.release_dispatch(variant), dispatch)
+            self.check_release_policy(variant, publish=True)
+        for field, text in (
+            ("        description:", "Candidate metadata (stable, credential-free)."),
+            ("    name:", "Publish GitHub release"),
+        ):
+            pattern = "^" + field + " .*?$"
+            for value in (text, f'"{text}"', f"'{text}'"):
+                variant, count = re.subn(pattern, field + " " + value, workflow, flags=re.M)
+                self.assertEqual(count, 1)
+                self.check_release_policy(variant, publish=True)
+            for value in ("|", ">-", "{push: true}", "[push]", "!tag text", "&title text", "*title",
+                          "'unfinished", '"unfinished', '"closed" extra', "text: mapping"):
+                variant = re.sub(pattern, field + " " + value, workflow, flags=re.M)
+                with self.subTest(field=field, value=value), self.assertRaises(AssertionError):
+                    self.check_release_policy(variant, publish=True)
+
     def test_release_rejects_extra_triggers_and_permission_changes(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        dispatch = workflow[workflow.index("on:\n"):workflow.index("\n\npermissions:")]
+        dispatch = self.release_dispatch(workflow)
         for event in ("push", "pull_request", "pull_request_target", "schedule", "workflow_call", "workflow_run"):
             for trigger in (
                 f"{dispatch}\n  {event}:", f'{dispatch}\n  "{event}" :',

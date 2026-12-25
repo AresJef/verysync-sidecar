@@ -410,9 +410,11 @@ def executable(args, label):
             and not any(a.startswith("--skip=") for a in args), f"{label}: inactive test command")
 
 
+CONDITION_KEY = r"""(['"]?)(?:if|continue-on-error)\1\s*:"""
+
+
 def active_step(workflow, step):
-    conditions = [opt for opt in step.options
-                  if re.match(r"""^(['"]?)(?:if|continue-on-error)\1\s*:""", opt)]
+    conditions = [opt for opt in step.options if re.match(CONDITION_KEY, opt)]
     if workflow == "action.yml" and any("run-python-tests.py" in line for line in step.lines):
         return conditions == ["if: inputs.storage_peer == 'true' && inputs.test_examples == 'true'"]
     if not conditions:
@@ -647,7 +649,7 @@ def selectors(workflows, manifest, policy, crates):
     for workflow, text in workflows.items():
         if workflow in ("quality.yml", "cross-os-contracts.yml", "repo-hygiene.yml",
                         "engine-tests.yml", "windows-sdk-wire.yml", "release-contracts.yml"):
-            require(not re.search(r"^    (?:if|continue-on-error):", text, re.M),
+            require(not re.search("^    " + CONDITION_KEY, text, re.M),
                     f"{workflow}: conditional or optional job")
         if workflow == "cross-os-contracts.yml":
             matrix = text.partition("  cross-os-offline:\n")[2].partition("    steps:")[0]
