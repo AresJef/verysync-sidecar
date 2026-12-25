@@ -630,11 +630,37 @@ class ArtifactRetention(unittest.TestCase):
         return uploads
 
     def test_all_workflow_uploads_have_bounded_retention(self):
+        workflows = ROOT / ".github/workflows"
+        platform = workflows / "production-continuity-platform.yml"
+        inventory = {
+            workflows / "engine-tests.yml": {"native-frozen-package": "candidate_package"},
+            workflows / "windows-sdk-wire.yml": {"windows-hyperv-sdk-peer-without-engine": "relay"},
+            workflows / "production-continuity.yml": {"production-continuity-package": "relay"},
+            platform: {
+                "${{ steps.transfer.outputs.artifact_name }}": "relay",
+                "production-calibration-evidence-${{ inputs.package }}-a${{ github.run_attempt }}": "report",
+                "production-continuity-${{ inputs.package }}-a${{ github.run_attempt }}": "report",
+            },
+            workflows / "packet-qos-validation.yml": {
+                "owned-packet-class-${{ matrix.package }}-${{ github.run_id }}-a${{ github.run_attempt }}": "report",
+            },
+            workflows / "resource-collection.yml": {
+                "native-resources-${{ matrix.package }}-a${{ github.run_attempt }}": "report",
+                "native-resources-macos-amd64-standard-a${{ github.run_attempt }}": "report",
+            },
+        }
         count = 0
         for path in sorted(self.definitions(ROOT)):
-            with self.subTest(workflow=path.name):
-                count += self.check_uploads(path.read_text(encoding="utf-8"))
-        self.assertGreater(count, 0)
+            with self.subTest(path=path):
+                workflow = path.read_text(encoding="utf-8")
+                if path == platform:
+                    # The relay uses a step output. Check its source name as well.
+                    self.assertIn(
+                        "ARTIFACT_NAME: production-continuity-inputs-${{ inputs.package }}-a${{ github.run_attempt }}",
+                        [line.strip() for line in self.yaml_content(workflow).splitlines()],
+                    )
+                count += self.check_uploads(workflow, inventory.get(path, {}))
+        self.assertEqual(count, 9)
 
     def test_permissions_across_workflows_and_actions(self):
         paths = list(self.definitions(ROOT))

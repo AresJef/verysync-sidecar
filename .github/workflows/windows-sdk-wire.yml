@@ -57,7 +57,7 @@ jobs:
           path: ${{ runner.temp }}/hv-sdk-build/output/
           if-no-files-found: error
           compression-level: 0
-          retention-days: 1
+          retention-days: 2
   wire:
     name: Observe the socket control and SDK on one owned Windows link
     runs-on: windows-2025
