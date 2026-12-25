@@ -1,17 +1,6 @@
 name: Release
 
 on:
-  push:
-    branches: [main, 'ci/release/**']
-    paths:
-      - .github/workflows/release.yml
-      - .github/scripts/**
-      - .github/native-shards.json
-  pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - .github/scripts/**
-      - .github/native-shards.json
   workflow_dispatch:
     inputs:
       metadata_json:
@@ -19,33 +8,22 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  contracts:
-    name: Release metadata contracts
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - run: python3 -B -S .github/scripts/run-python-tests.py --start-dir .github/scripts --pattern 'test_*.py' -v
-
   publish:
     name: Verify registry and publish GitHub release
-    needs: contracts
     if: github.repository == 'AresJef/verysync-sidecar' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.metadata_json != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
       actions: read
+      checks: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

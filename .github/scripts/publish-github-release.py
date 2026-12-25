@@ -29,17 +29,21 @@ ACTION_WORKFLOWS = {
     "contracts": CROSS_OS_WORKFLOW,
     "hygiene": "repo-hygiene.yml",
     "package": "package-compatibility.yml",
+    "release_contracts": "release-contracts.yml",
     "engine": "engine-tests.yml",
     "resources": "resource-collection.yml",
     "platform": "platform-matrix.yml",
     "windows_amd64_packets": "windows-sdk-wire.yml",
     "windows_arm64_packets": "windows-arm64-sdk-wire.yml",
 }
-LIGHT = ("quality", "contracts", "hygiene", "package")
+LIGHT = ("quality", "contracts", "hygiene", "package", "release_contracts")
 HEAVY = tuple(lane for lane in ACTION_WORKFLOWS if lane not in LIGHT)
 STABLE = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
 PLATFORM_CLEANUP_STEP = "Require exact owned-executable cleanup"
 CANDIDATE_ACTION_JOBS = {
+    "release_contracts": {
+        "Release metadata contracts": ("Run release metadata and repository contract tests",),
+    },
     "contracts": {
         f"Offline contracts ({runner})": ("Verify offline platform contracts",)
         for runner in ("ubuntu-latest", "macos-15", "windows-2025")

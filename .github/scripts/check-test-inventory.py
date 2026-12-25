@@ -646,7 +646,7 @@ def selectors(workflows, manifest, policy, crates):
     bindings = {}
     for workflow, text in workflows.items():
         if workflow in ("quality.yml", "cross-os-contracts.yml", "repo-hygiene.yml",
-                        "engine-tests.yml", "windows-sdk-wire.yml"):
+                        "engine-tests.yml", "windows-sdk-wire.yml", "release-contracts.yml"):
             require(not re.search(r"^    (?:if|continue-on-error):", text, re.M),
                     f"{workflow}: conditional or optional job")
         if workflow == "cross-os-contracts.yml":
@@ -665,7 +665,7 @@ def selectors(workflows, manifest, policy, crates):
             active = active_step(workflow, step)
             if active:
                 jobs[key].append(step)
-            elif workflow in ("quality.yml", "cross-os-contracts.yml", "repo-hygiene.yml"):
+            elif workflow in ("quality.yml", "cross-os-contracts.yml", "repo-hygiene.yml", "release-contracts.yml"):
                 raise ValueError(f"{key}: conditional verification step")
             copies = policy["copies"].get(workflow, {}).get(job, {})
             consumer = False
@@ -909,8 +909,11 @@ def diagnostics(jobs, files, crates, workflows, runners, manifest):
         return [line for step in jobs[workflow, job] for line in step.lines]
 
     stdlib = f"python3 -B -S {PYTHON_TESTS} --start-dir .github/scripts --pattern 'test_*.py' -v"
-    require(mandatory(jobs, hygiene, "Test repository checks", []) == [stdlib], "invalid repository test step")
-    for key in (hygiene, ("release.yml", "contracts")):
+    for key, name in (
+        (hygiene, "Test repository checks"),
+        (("release-contracts.yml", "contracts"), "Run release metadata and repository contract tests"),
+    ):
+        require(mandatory(jobs, key, name, []) == [stdlib], f"{key}: invalid repository test step")
         require(commands(*key).count(stdlib) == 1, f"{key}: missing stdlib tests")
     private = f"-B {PYTHON_TESTS} --start-dir .github/scripts/venv_tests --pattern"
     storage = mandatory(jobs, ("action.yml", "action"), "Check LDAP certificate contracts with private peer tools",

@@ -98,8 +98,13 @@ class HostedEvidence(unittest.TestCase):
         with patch.object(release, "engine_jobs", return_value=self.roster["engine"]) as expand:
             counts = release.verify_candidate_actions(self.data)
             expand.assert_called_once_with(".", self.replies[self.paths["engine"]]["head_sha"])
-        self.assertEqual(len(counts), 9)
-        self.assertEqual(sum(row["required_jobs"] for row in counts.values()), 60)
+        self.assertEqual(len(counts), 10)
+        self.assertEqual(sum(row["required_jobs"] for row in counts.values()), 61)
+        self.assertEqual({lane: row["required_jobs"] for lane, row in counts.items()}, {
+            "contracts": 3, "quality": 2, "hygiene": 1, "package": 1, "release_contracts": 1,
+            "platform": 15, "resources": 6, "windows_amd64_packets": 2, "windows_arm64_packets": 1,
+            "engine": 29,
+        })
         return counts
 
     def test_full_attempts_and_mixed_fresh_heavy(self):
@@ -128,6 +133,23 @@ class HostedEvidence(unittest.TestCase):
         self.verify()
         self.proof.assert_not_called()
 
+    def test_release_contracts_require_fresh_candidate_push_or_dispatch(self):
+        lane = "release_contracts"
+        self.assertEqual(self.roster[lane], {
+            "Release metadata contracts": ("Run release metadata and repository contract tests",),
+        })
+        run = self.replies[self.paths[lane]]
+        run.update(event="push", head_branch="ci/release/test")
+        self.assertEqual(self.verify()[lane]["head_sha"], self.data["source"])
+        for item, change in (
+            (run, {"event": "pull_request"}),
+            (run, {"head_sha": self.base["source"]}),
+            (self.jobs[lane][0], {"steps": []}),
+            (self.jobs[lane][0], {"conclusion": "skipped"}),
+        ):
+            with self.subTest(change=change), patch.dict(item, change), self.assertRaises(ValueError):
+                self.verify()
+
     def test_required_hygiene_steps(self):
         job = self.jobs["hygiene"][0]
         for name in ("Check test inventory", "Check test hygiene"):
@@ -149,6 +171,7 @@ class HostedEvidence(unittest.TestCase):
             lambda m: m["candidate_runs"].pop("quality"),
             lambda m: m["candidate_runs"].update(extra={"id": 99, "attempt": 1}),
             lambda m: m["candidate_runs"]["quality"].update(origin="reused"),
+            lambda m: m["candidate_runs"]["release_contracts"].update(origin="reused"),
             lambda m: m["candidate_runs"]["engine"].update(id=1),
             lambda m: m["candidate_runs"]["engine"].update(attempt=True),
             lambda m: m["candidate_runs"]["engine"].update(attempt=0),
@@ -472,6 +495,18 @@ class HostedEvidence(unittest.TestCase):
         first[1].update(conclusion="skipped", steps=[], runner_id=0, runner_name=None)
         self.assertEqual(self.verify()["quality"]["non_exempt_failures"], 1)
 
+    def test_release_contracts_skips_consume_the_attempt_budget(self):
+        lane = "release_contracts"
+        for failures in (2, 3):
+            *prior, _ = self.history(lane, ["failure"] * failures)
+            for job, in prior:
+                job.update(conclusion="skipped", steps=[], runner_id=0, runner_name=None)
+            if failures == 2:
+                self.assertEqual(self.verify()[lane]["non_exempt_failures"], 2)
+            else:
+                with self.assertRaisesRegex(ValueError, "attempt budget"):
+                    self.verify()
+
     def test_historical_run_and_job_identity(self):
         first, final = self.history("quality", ["failure"])
         run = self.replies[self.paths["quality"] + "/attempts/1"]
@@ -575,6 +610,65 @@ class ArtifactRetention(unittest.TestCase):
         self.assertNotRegex(value, r"""['"]$""")
         return value
 
+    def check_release_policy(self, workflow, *, publish):
+        # Accept only the repository's explicit block form. A second event,
+        # permission map or job must never hide in alternate YAML syntax.
+        content = self.yaml_content(workflow, reject_references=True)
+        header, separator, steps = content.partition("\n    steps:\n")
+        self.assertTrue(separator and steps)
+        for line in steps.splitlines():
+            self.assertTrue(line.startswith("      "), line)
+        if publish:
+            # The description is prose, not part of the dispatch contract.
+            header = re.sub(r"(?m)^        description: [A-Za-z0-9 ]+$", "        description:", header)
+            expected = """name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      metadata_json:
+        description:
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    name: Verify registry and publish GitHub release
+    if: github.repository == 'AresJef/verysync-sidecar' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.metadata_json != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+      checks: read"""
+        else:
+            paths = """    paths:
+      - .github/workflows/release-contracts.yml
+      - .github/workflows/release.yml
+      - .github/scripts/**
+      - .github/native-shards.json"""
+            expected = """name: Release contracts
+on:
+  push:
+    branches: [main, 'ci/release/**']
+{paths}
+  pull_request:
+{paths}
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-contracts-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  contracts:
+    name: Release metadata contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5""".replace("{paths}", paths)
+        self.assertEqual(header, expected)
+
     def check_permissions(self, path, workflow):
         # Include quoted keys and values, inline maps, event lists and split scalars.
         content = self.yaml_content(workflow)
@@ -676,10 +770,38 @@ class ArtifactRetention(unittest.TestCase):
 
     def test_permissions_across_workflows_and_actions(self):
         paths = list(self.definitions(ROOT))
-        self.assertIn(ROOT / ".github/workflows/release.yml", paths)
+        for filename in ("release.yml", "release-contracts.yml"):
+            workflow = ROOT / ".github/workflows" / filename
+            self.assertIn(workflow, paths)
+            self.check_release_policy(workflow.read_text(encoding="utf-8"), publish=filename == "release.yml")
         for path in paths:
             with self.subTest(path=path):
                 self.check_permissions(path.relative_to(ROOT).as_posix(), path.read_text(encoding="utf-8"))
+
+    def test_release_rejects_extra_triggers_and_permission_changes(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        dispatch = workflow[workflow.index("on:\n"):workflow.index("\n\npermissions:")]
+        for event in ("push", "pull_request", "pull_request_target", "schedule", "workflow_call", "workflow_run"):
+            for trigger in (
+                f"{dispatch}\n  {event}:", f'{dispatch}\n  "{event}" :',
+                f"'on' : [workflow_dispatch, {event}]",
+                f"on: {{workflow_dispatch: {{}}, {event}: {{}}}}", f"on:\n  - workflow_dispatch\n  - {event}",
+                f"events: &events [workflow_dispatch, {event}]\non: *events",
+            ):
+                with self.subTest(trigger=trigger), self.assertRaises(AssertionError):
+                    self.check_release_policy(workflow.replace(dispatch, trigger, 1), publish=True)
+        for old, new in (
+            ("permissions: {}", "permissions: write-all"),
+            ("permissions: {}", "permissions:\n  contents: write"),
+            ("permissions: {}", "'permissions' : {contents: write}"),
+            ("      checks: read", "      checks: write"),
+            ("      actions: read", ""),
+            ("      contents: write", "      contents: read"),
+            ("  publish:", "  other:\n    permissions: {contents: write}\n  publish:"),
+        ):
+            self.assertIn(old, workflow)
+            with self.subTest(new=new), self.assertRaises(AssertionError):
+                self.check_release_policy(workflow.replace(old, new), publish=True)
 
     def test_discovery_and_forbidden_permissions(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -842,6 +964,10 @@ class Planning(unittest.TestCase):
         self.assertEqual(result["waves"], [list(release.LIGHT)])
         full = release.plan(repo, base, doc, "all")
         self.assertEqual(full["waves"][1][0], "resources")
+        self.assertEqual(len(full["commands"]), 10)
+        for plan in (result, full):
+            self.assertIn("release_contracts", plan["waves"][0])
+            self.assertTrue(plan["commands"]["release_contracts"].startswith("gh workflow run release-contracts.yml "))
         workflow = (ROOT / ".github/workflows/platform-matrix.yml").read_text()
         tier = workflow.split("workflow_dispatch:", 1)[1].split("  pull_request:", 1)[0]
         self.assertIn("      tier:", tier)
@@ -1197,7 +1323,9 @@ class Publication(unittest.TestCase):
         release.publish(data)
         self.assertEqual(self.writes[0], {"ref": "refs/tags/v0.1.2", "sha": data["source"]})
         body = self.writes[1]["body"]
-        self.assertEqual(body.count("/attempts/2"), 9)
+        self.assertEqual(body.count("/attempts/2"), 10)
+        for lane, ref in data["candidate_runs"].items():
+            self.assertIn(f'[{lane}](https://github.com/{data["repository"]}/actions/runs/{ref["id"]}/attempts/2)', body)
         for text in ("QEMU", "Alpine", "2026-11-16", "fresh", "reused", data["reuse_baseline"]["source"]):
             self.assertIn(text, body)
         self.writes.clear()

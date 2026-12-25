@@ -434,7 +434,6 @@ class Inventory(unittest.TestCase):
             ("quality.yml", "check-doc-snippets.py --toolchain 1.89.0", '"', "if: false"),
             ("quality.yml", "+1.99.1 test --features download --lib --test download", "'", "if: false"),
             ("quality.yml", "+1.99.1 test --doc", "'", "if: false"),
-            ("release.yml", "run-python-tests.py --start-dir .github/scripts", '"', "if: false"),
         ):
             with self.subTest(selector=selector):
                 line, = [line for line in self.workflows[workflow].splitlines() if selector in line]
@@ -445,6 +444,20 @@ class Inventory(unittest.TestCase):
         checkout = text[text.index("      - uses: actions/checkout@"):text.index("      - name: Check test hygiene")]
         aligned = checkout.replace("- uses:", "-  uses:").replace("\n        ", "\n         ")
         self.reject_workflow(workflow, checkout, aligned + "         if: false\n")
+
+    def test_release_contracts_require_unconditional_named_suite(self):
+        workflow = "release-contracts.yml"
+        name = "      - name: Run release metadata and repository contract tests"
+        command = "        run: python3 -B -S .github/scripts/run-python-tests.py"
+        for option in ("if: false", "continue-on-error: true"):
+            self.reject_workflow(workflow, "  contracts:", f"  contracts:\n    {option}")
+            self.reject_workflow(workflow, name, f"{name}\n        {option}")
+        self.reject_workflow(workflow, name, "      - name: Other checks")
+        self.reject_workflow(workflow, command, command.replace("python3", "echo python3"))
+        line, = [line for line in self.workflows[workflow].splitlines() if line.startswith(command)]
+        aligned = name.replace("- name:", "-  name:")
+        self.reject_workflow(workflow, name + "\n" + line,
+                             f'{aligned}\n         run: "{line.removeprefix("        run: ")}"\n         if: false')
 
     def test_checkout_immediately_precedes_hygiene(self):
         workflow = "repo-hygiene.yml"
