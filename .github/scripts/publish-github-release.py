@@ -633,9 +633,8 @@ def candidate_attempt_jobs(run_path, attempt, max_jobs=29):
 
 def unallocated(job):
     runner = job.get("runner_id", False)
-    name = job.get("runner_name")
     return ((runner is None or type(runner) is int and runner == 0)
-            and (name is None or isinstance(name, str) and not name.strip())
+            and job.get("runner_name", False) in (None, "")
             and job.get("steps") == [] and job.get("status") == "completed")
 
 

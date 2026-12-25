@@ -333,7 +333,7 @@ class HostedEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify()
         self.replies[last] = [annotations[1]]
-        first[1].update({k: job[k] for k in ("check_run_url", "conclusion", "runner_id", "steps")})
+        first[1].update({k: job[k] for k in ("check_run_url", "conclusion", "runner_id", "runner_name", "steps")})
         self.github.reset_mock()
         self.assertEqual(self.verify()["quality"]["exempt_no_runner_jobs"], 2)
         reads = [call.args[0] for call in self.github.call_args_list if "/check-runs/" in call.args[0]]
@@ -357,6 +357,22 @@ class HostedEvidence(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         self.verify()
 
+    def test_capacity_requires_explicit_empty_runner_name_for_fourth_attempt(self):
+        first, second, third, final = self.history("quality", ["failure", "cancelled", "failure"])
+        first[0]["conclusion"] = "failure"
+        third[0]["conclusion"] = "timed_out"
+        job = second[0]
+        self.capacity(job)
+        del job["runner_name"]
+        for change in ({}, dict(runner_name=" \t"), dict(runner_name=False)):
+            with self.subTest(change=change), patch.dict(job, change), self.assertRaisesRegex(
+                    ValueError, "attempt budget"):
+                self.verify()
+        for name in (None, ""):
+            with patch.dict(job, runner_name=name):
+                audit = self.verify()["quality"]
+                self.assertEqual((audit["exempt_attempts"], audit["non_exempt_failures"]), (1, 2))
+
     def test_unproven_cancellations_consume_budget(self):
         first, final = self.history("quality", ["failure"])
         job = first[0]
@@ -378,7 +394,8 @@ class HostedEvidence(unittest.TestCase):
         first, final = self.history("engine", ["failure"])
         catalog = next(job for job in first if job["name"] == release.CATALOG)
         self.capacity(catalog)
-        placeholder = dict(first[-1], name="native", conclusion="skipped", steps=[], labels=[], runner_id=0)
+        placeholder = dict(first[-1], name="native", conclusion="skipped", steps=[], labels=[], runner_id=0,
+                           runner_name=None)
         page = self.replies[self.paths["engine"] + "/attempts/1/jobs?per_page=100&page=1"]
         page.update(jobs=[placeholder, catalog], total_count=2)
         result = self.verify()["engine"]
@@ -392,6 +409,15 @@ class HostedEvidence(unittest.TestCase):
                        dict(tree_sha="f" * 40), dict(id=catalog["id"])):
             with self.subTest(change=change), patch.dict(placeholder, change), self.assertRaises(ValueError):
                 self.verify()
+        with patch.dict(placeholder):
+            del placeholder["runner_name"]
+            with self.assertRaises(ValueError):
+                self.verify()
+            placeholder["runner_name"] = " "
+            with self.assertRaises(ValueError):
+                self.verify()
+            placeholder["runner_name"] = ""
+            self.assertEqual(self.verify()["engine"]["exempt_attempts"], 1)
         for matrix in ("native-macos-wave1", "native-macos-wave2", "native-macos-amd64", "native-macos-arm64"):
             with patch.dict(placeholder, name=matrix):
                 self.assertEqual(self.verify()["engine"]["exempt_attempts"], 1)
@@ -409,7 +435,7 @@ class HostedEvidence(unittest.TestCase):
         self.capacity(next(job for job in first if job["name"] == release.CATALOG))
         second[0]["conclusion"] = third[0]["conclusion"] = "failure"
         for host in (job for job in first if " / " not in job["name"] and job["name"] != release.CATALOG):
-            with patch.dict(host, conclusion="skipped", runner_id=None, steps=[]), self.assertRaisesRegex(
+            with patch.dict(host, conclusion="skipped", runner_id=None, runner_name="", steps=[]), self.assertRaisesRegex(
                     ValueError, "attempt budget"):
                 self.verify()
         self.assertTrue(any(job["name"].startswith("Linux host effects") for job in first))
@@ -419,15 +445,22 @@ class HostedEvidence(unittest.TestCase):
         first, final = self.history(lane, ["failure"])
         fixture, sender, wire = first
         self.capacity(fixture)
-        wire.update(conclusion="skipped", steps=[], runner_id=None)
+        wire.update(conclusion="skipped", steps=[], runner_id=None, runner_name="")
         self.assertEqual(self.verify()[lane]["exempt_attempts"], 1)
-        sender.update(conclusion="skipped", steps=[], runner_id=None)
+        with patch.dict(wire):
+            del wire["runner_name"]
+            self.assertEqual(self.verify()[lane]["non_exempt_failures"], 1)
+            wire["runner_name"] = " "
+            self.assertEqual(self.verify()[lane]["non_exempt_failures"], 1)
+            wire["runner_name"] = None
+            self.assertEqual(self.verify()[lane]["exempt_attempts"], 1)
+        sender.update(conclusion="skipped", steps=[], runner_id=None, runner_name="")
         self.assertEqual(self.verify()[lane]["non_exempt_failures"], 1)
 
     def test_unrelated_skip_is_a_real_failure(self):
         first, final = self.history("quality", ["failure"])
         self.capacity(first[0])
-        first[1].update(conclusion="skipped", steps=[], runner_id=0)
+        first[1].update(conclusion="skipped", steps=[], runner_id=0, runner_name=None)
         self.assertEqual(self.verify()["quality"]["non_exempt_failures"], 1)
 
     def test_historical_run_and_job_identity(self):
@@ -478,12 +511,65 @@ class ArtifactRetention(unittest.TestCase):
             yield from (root / ".github/workflows").glob("*." + suffix)
             yield from (root / ".github/actions").rglob("action." + suffix)
 
+    # Consume complete quoted scalars before considering a separated hash a
+    # comment. Reject unmatched quotes instead of guessing where a scalar ends.
+    QUOTED = re.compile(r"""'(?:''|[^'])*'|"(?:\\.|[^"\\])*["]""")
+    # Only open quotes at YAML separators. An apostrophe in a plain
+    # word must not consume the opening quote of a later flow-map value.
+    TOKEN = re.compile(r"""(?<![^\s:,\[{])(?:""" + QUOTED.pattern + r"""|['"])|(?<!\S)#.*""")
+
+    def yaml_content(self, workflow):
+        lines = []
+        block_indent = None
+        for line in workflow.splitlines():
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip())
+            if block_indent is not None and indent > block_indent:
+                # Literal script text has its own quoting and comment rules.
+                lines.append(line.rstrip())
+                continue
+            block_indent = None
+            for token in self.TOKEN.finditer(line):
+                if token[0].startswith("#"):
+                    line = line[:token.start()]
+                    break
+                self.assertGreater(len(token[0]), 1, line)
+            if line.strip():
+                lines.append(line.rstrip())
+                block = re.fullmatch(r"( *(?:- +)?)run *: *[|>][-+]? *", line)
+                if block:
+                    block_indent = len(block[1])
+        return "\n".join(lines)
+
+    def artifact_name(self, value):
+        if value.startswith(("'", '"')):
+            self.assertIsNotNone(self.QUOTED.fullmatch(value), value)
+            if value.startswith("'"):
+                return value[1:-1].replace("''", "'")
+            try:
+                return json.loads(value)
+            except ValueError:
+                self.fail(f"Unsupported quoted upload name {value!r}")
+        self.assertNotRegex(value, r"""['"]$""")
+        return value
+
     def check_permissions(self, path, workflow):
         # Include quoted keys and values, inline maps, event lists and split scalars.
-        content = re.sub(r"(?m)(?:^|[ \t]+)#.*$", "", workflow)
+        content = self.yaml_content(workflow)
+        # Removing quotes must not turn fragments such as 're''ad' into a grant.
+        for match in re.finditer(r"""(?i)\b(permissions|actions|contents)['"]?\s*:\s*""", content):
+            value = content[match.end():]
+            if value.startswith(("'", '"')):
+                scalar = self.QUOTED.match(value)
+                self.assertIsNotNone(scalar, value)
+                self.assertRegex(scalar[0], r"""^(['"])[a-zA-Z-]+\1$""")
+                self.assertRegex(value[scalar.end():], r"^[ \t]*(?:[,}\n]|$)")
+            else:
+                self.assertNotRegex(value, r"""^[^\s,{}]+['"]""")
         content = content.replace('"', "").replace("'", "").lower()
         self.assertNotRegex(content, r"\bworkflow_run\b")
-        self.assertNotRegex(content, r"\bpermissions\s*:\s*(?:write-all\b|[&*|>])")
+        self.assertNotRegex(content, r"\bpermissions\s*:\s*(?:write-all\b|[!&*|>])")
         for key, value in re.findall(r"\b(actions|contents)\s*:\s*([^\s,}]+)", content):
             permitted = {"read", "none"}
             if key == "contents" and path == ".github/workflows/release.yml":
@@ -492,8 +578,7 @@ class ArtifactRetention(unittest.TestCase):
 
     def check_uploads(self, workflow, roles=None):
         # Count references independently so unsupported YAML cannot silently skip a step.
-        lines = [re.sub(r"(?:^|\s+)#.*$", "", line).rstrip() for line in workflow.splitlines()]
-        content = "\n".join(line for line in lines if line)
+        content = self.yaml_content(workflow)
         candidates = content.lower().count("actions/upload-artifact")
         uploads = 0
         found = set()
@@ -522,7 +607,7 @@ class ArtifactRetention(unittest.TestCase):
             if roles is not None:
                 names = re.findall(rf"""(?m)^{child_indent}(?:name|'name'|"name") *: *(.*)$""", block)
                 self.assertEqual(len(names), 1, step)
-                name = names[0].strip("'\"")
+                name = self.artifact_name(names[0])
                 self.assertIn(name, roles)
                 self.assertNotIn(name, found)
                 found.add(name)
@@ -573,6 +658,37 @@ class ArtifactRetention(unittest.TestCase):
                 for rule in (write, "permissions: { 'contents': 'write' }"):
                     with self.assertRaises(AssertionError):
                         self.check_permissions(path, rule)
+
+    def test_quoted_hash_cannot_hide_events_or_writes(self):
+        path = ".github/workflows/demo.yml"
+        for quote in ("'", '"'):
+            event = f'"on": {{push: {{paths: [{quote}docs/Issue #123.md{quote}]}}, workflow_run: {{workflows: [CI]}}}}'
+            job = f"jobs:\n  build: {{name: {quote}Build #1{quote}, permissions: {{actions: write, contents: write}}}}"
+            for text in (event + "\n" + job, event, job.replace(", contents: write", ""),
+                         job.replace("actions: write, ", ""), job.replace("{actions: write, contents: write}", "write-all")):
+                with self.subTest(text=text), self.assertRaises(AssertionError):
+                    self.check_permissions(path, text + " # trailing")
+            self.check_permissions(path, f"name: {quote}Build #1{quote} # workflow_run, actions: write")
+        with self.assertRaises(AssertionError):
+            self.check_permissions(path, "build: {name: team's job, label: 'Job #1', actions: write}")
+        for rule in ("permissions: !!str write-all", "actions: !custom read", "contents: !!str read",
+                     "permissions: 'read-all", 'actions: "read', "contents: read'",
+                     "actions: 're''ad'", "permissions: 'read-all'junk", 'contents: "re"ad'):
+            with self.subTest(rule=rule), self.assertRaises(AssertionError):
+                self.check_permissions(path, rule)
+
+    def test_exact_quoted_upload_names_and_comments(self):
+        step = ("jobs:\n  archive:\n    steps:\n      - uses: actions/upload-artifact@v6\n"
+                "        with:\n          name: {} # trailing\n          path: logs\n          retention-days: 3\n")
+        for literal, name in (('"example #2"', "example #2"), ("'example #2'", "example #2"),
+                              ("'team''s #2'", "team's #2"), (r'"build \\ \" #2"', 'build \\ " #2')):
+            with self.subTest(literal=literal):
+                with self.assertRaises(AssertionError):
+                    self.check_uploads(step.format(literal), {"example": "relay"})
+                self.assertEqual(self.check_uploads(step.format(literal), {name: "relay"}), 1)
+        for literal in ("'example", 'example"', '"example"extra', "'example\""):
+            with self.subTest(literal=literal), self.assertRaises(AssertionError):
+                self.check_uploads(step.format(literal), {"example": "relay"})
 
     def test_role_limits_and_exact_upload_inventory(self):
         upload = "  - uses: actions/upload-artifact@v6\n    with:\n      name: example\n"
