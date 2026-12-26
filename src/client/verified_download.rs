@@ -1007,7 +1007,9 @@ async fn receive_suffix(
             let count = bytes.len().min(BATCH_SIZE - batch.len());
             batch.extend_from_slice(&bytes[..count]);
             bytes = &bytes[count..];
-            if batch.len() == BATCH_SIZE && session.offset() + (batch.len() as u64) < total {
+            // Persist full batches immediately, even at the expected length.
+            // Only a subsequent clean EOF can complete this response.
+            if batch.len() == BATCH_SIZE {
                 session = commit_batch(session, batch, context, guard, false).await?;
                 batch = Vec::with_capacity(BATCH_SIZE);
             }
@@ -1024,6 +1026,131 @@ mod publication_tests {
         OperationOptions,
     };
     use tokio::time::Instant;
+
+    #[tokio::test]
+    async fn full_final_batch_is_durable_before_http_termination() -> Result<()> {
+        use tokio::{io::AsyncWriteExt, time::timeout};
+
+        enum Ending {
+            DropBeforeEof,
+            ExtraByte,
+            Disconnect,
+            Complete,
+        }
+
+        let client = crate::client::management_builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let data = vec![0x5a; BATCH_SIZE];
+        let digest = Sha256::digest(&data).into();
+        let source = [7; 32];
+        for ending in [
+            Ending::DropBeforeEof,
+            Ending::ExtraByte,
+            Ending::Disconnect,
+            Ending::Complete,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let output = root.path().join("output");
+            let receipt = checkpoint::prepare(
+                &output,
+                BATCH_SIZE as u64,
+                digest,
+                BATCH_SIZE as u64,
+                source,
+            )
+            .map_err(|failure| failure.error)?;
+            let mut session = Session::reopen(&output, &receipt, source).unwrap();
+            session.confirm_source(BATCH_SIZE as u64, digest).unwrap();
+            let context = OperationOptions::new(Duration::from_secs(30)).start()?;
+            let guard = PublicationGuard::default();
+            let listener = crate::internal::test_net::bind_loopback_excluding_default_async()
+                .await
+                .unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let serve = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert!(request.len() < 8192);
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let header = format!("HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{BATCH_SIZE:x}\r\n");
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(&data).await.unwrap();
+                socket.write_all(b"\r\n").await.unwrap();
+                socket
+            };
+            let receive = async {
+                let mut response = client.get(url).send().await.unwrap();
+                receive_suffix(&mut response, session, &context, &guard).await
+            };
+            let mut receive = Box::pin(receive);
+            // Hold the terminal chunk until the full payload has reached disk.
+            // This deadline precedes the receiver's partial-batch flush window.
+            let payload = root
+                .path()
+                .join(format!(".verysync-download-{}", receipt.staging_id()))
+                .join("download.part");
+            let mut socket = timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    _ = &mut receive => panic!("receiver returned before the response ended"),
+                    socket = async {
+                        let socket = serve.await;
+                        while tokio::fs::metadata(&payload).await.unwrap().len() != BATCH_SIZE as u64 {
+                            tokio::task::yield_now().await;
+                        }
+                        socket
+                    } => socket,
+                }
+            }).await.expect("full batch must reach disk without a terminal chunk");
+            match ending {
+                Ending::DropBeforeEof => drop(receive),
+                Ending::ExtraByte => {
+                    socket.write_all(b"1\r\nx\r\n0\r\n\r\n").await.unwrap();
+                    assert!(matches!(
+                        receive.await,
+                        Err(Error::ResourceTransferRejected {
+                            reason: "the source sent more bytes than the verified file interval"
+                        })
+                    ));
+                }
+                Ending::Disconnect => {
+                    socket.shutdown().await.unwrap();
+                    assert!(matches!(receive.await, Err(Error::Transport { .. })));
+                }
+                Ending::Complete => {
+                    socket.write_all(b"0\r\n\r\n").await.unwrap();
+                    assert_eq!(receive.await?.offset(), BATCH_SIZE as u64);
+                }
+            }
+            drop(socket);
+            // A dropped waiter can leave the final sync holding the lease.
+            let reopened = timeout(Duration::from_secs(5), async {
+                loop {
+                    match Session::reopen(&output, &receipt, source).map_err(checkpoint_error) {
+                        Err(Error::DownloadCheckpointRejected {
+                            reason: DownloadCheckpointRejection::Active,
+                        }) => tokio::task::yield_now().await,
+                        result => break result,
+                    }
+                }
+            })
+            .await
+            .expect("last writer must release the checkpoint")?;
+            assert_eq!(reopened.phase(), Phase::Transferring);
+            assert_eq!(reopened.offset(), BATCH_SIZE as u64);
+            assert_eq!(reopened.digest(), digest);
+            assert!(!output.exists());
+            drop(reopened);
+            assert_eq!(
+                crate::discard_download_checkpoint(&output, &receipt)?,
+                crate::DownloadStagingReclaim::Reclaimed
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn publication_gate_has_one_winner_even_after_drop() {
