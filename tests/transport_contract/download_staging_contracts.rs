@@ -162,6 +162,9 @@ async fn staging_distinguishes_live_handed_off_abandoned_and_repeated_cleanup() 
 #[path = "checkpoint_disk.rs"]
 mod checkpoint_disk;
 
+#[path = "checkpoint_transport.rs"]
+mod checkpoint_transport;
+
 #[test]
 fn checkpoint_receipt_requires_exact_framing_and_redacts_both_fields() -> TestResult {
     use verysync_sidecar::managed::{DownloadCheckpoint, DownloadCheckpointRejection};
@@ -199,6 +202,9 @@ const CHILD_ROOT: &str = "VERYSYNC_STAGE_PROCESS_TEST_ROOT";
 async fn staging_process_fixture() -> TestResult {
     let root = std::env::var_os(CHILD_ROOT).ok_or("missing staging fixture root")?;
     let root = std::path::PathBuf::from(root);
+    if root.join("resume-transfer").try_exists()? {
+        return checkpoint_transport::save_prefix(&root).await;
+    }
     #[cfg(unix)]
     if root.join("checkpoint-phase").try_exists()? {
         return checkpoint_disk::hold_writer(&root);

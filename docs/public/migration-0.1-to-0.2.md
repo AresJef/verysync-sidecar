@@ -7,6 +7,14 @@ compatible ranges. The exact `libc = "=0.2.186"` pin protects the Linux MIPS
 socket ABI. Building the crate still leaves program installation and startup
 under host control. The validated engine remains v2.33.2.
 
+## Optional verified downloads in 0.2.x
+
+Existing single-call downloads and v1 staging continue to work unchanged.
+For [cross-process recovery](file-transfers.md#resume-a-verified-download-across-processes),
+call `prepare_resumable_download`, save the 49-byte receipt privately before
+receiving data and pass it to `download_from_checkpoint`. Start a new v2
+checkpoint for this workflow. Existing v1 partial files cannot be imported.
+
 ## Identify the starting API
 
 * A covers the published 0.1.0 tag.

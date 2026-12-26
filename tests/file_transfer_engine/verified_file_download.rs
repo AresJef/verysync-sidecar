@@ -32,6 +32,7 @@ enum FirstFault {
     Replace,
     AlterPrefix,
     WrongSuffix,
+    Checkpoint,
 }
 
 #[derive(Debug, Serialize)]
@@ -73,7 +74,9 @@ impl TransferWitness {
         let key = verysync_sidecar::ApiKey::new(key_text)?;
         let mut authorized = reqwest::header::HeaderValue::from_str(key_text)?;
         authorized.set_sensitive(true);
-        let builder = crate::http_proxy::upstream(Duration::from_secs(30));
+        let checkpoint = matches!(fault, FirstFault::Checkpoint);
+        let upstream_response_timeout = Duration::from_secs(if checkpoint { 300 } else { 30 });
+        let builder = crate::http_proxy::upstream(upstream_response_timeout);
         #[cfg(unix)]
         let (builder, origin) = (
             builder.unix_socket(
@@ -97,7 +100,7 @@ impl TransferWitness {
         let phase = Arc::new(tokio::sync::Mutex::new(0));
         let task = Server::with_timeout(
             listener,
-            Duration::from_secs(30),
+            upstream_response_timeout,
             move |mut socket, frame| {
                 let (phase, observed) = (phase.clone(), observed.clone());
                 let (source, output_root) = (source.clone(), output_root.clone());
@@ -177,15 +180,20 @@ impl TransferWitness {
                     headers.push_str("\r\n");
                     socket.write_all(headers.as_bytes()).await?;
                     let truncate = is_data && *phase == 0;
-                    let limit = if truncate { CUT } else { length };
+                    let cut = if checkpoint { LARGE_CUT } else { CUT };
+                    let limit = if truncate { cut } else { length };
                     let offered =
                         if is_data && matches!(fault, FirstFault::WrongSuffix) && range.is_some() {
                             0
+                        } else if checkpoint && is_data {
+                            let offset = if truncate { 0 } else { LARGE_CUT };
+                            forward_checkpoint(&mut socket, &mut head, &output_root, offset, limit)
+                                .await?
                         } else {
                             forward(&mut socket, &mut head, limit, is_data).await?
                         };
                     if truncate {
-                        assert_eq!(offered, CUT);
+                        assert_eq!(offered, cut);
                         *phase = 1;
                         if matches!(fault, FirstFault::Replace) {
                             let original_time = fs::metadata(&source)?.modified()?;
@@ -200,7 +208,9 @@ impl TransferWitness {
                             assert_eq!(replacement.metadata()?.len(), TOTAL);
                             assert_eq!(replacement.metadata()?.modified()?, original_time);
                         }
-                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        if !checkpoint {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                        }
                     }
                     if is_data {
                         observed.lock().unwrap().push(DataRequest {
@@ -404,7 +414,7 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
                     FirstFault::Replace => "source file changed",
                     FirstFault::AlterPrefix => "staged file SHA-256 changed",
                     FirstFault::WrongSuffix => "exact verified suffix",
-                    FirstFault::Close | FirstFault::HoldUntilDeadline => unreachable!(),
+                    FirstFault::Close | FirstFault::HoldUntilDeadline | FirstFault::Checkpoint => unreachable!(),
                 };
                 assert!(text.contains(expected_reason), "{label}: {text}");
                 let summary = first.operation_summary();
@@ -730,4 +740,197 @@ pub(super) async fn continuous_download_faults(
         "modifying_requests": 0,
     }));
     Ok(evidence.into())
+}
+
+const GIB: u64 = 1 << 30;
+const LARGE_CUT: u64 = 768 << 20;
+const BATCH: u64 = 4 << 20;
+
+// Replay the same wire data through two write controls. The 512 KiB control
+// models continuously ready v1 data, without counting any network stalls.
+async fn control_write(mut file: fs::File, block: Vec<u8>) -> TestResult<fs::File> {
+    Ok(tokio::task::spawn_blocking(move || {
+        file.write_all(&block)?;
+        Ok::<_, io::Error>(file)
+    })
+    .await??)
+}
+
+async fn forward_checkpoint(
+    socket: &mut TcpStream,
+    source: &mut reqwest::Response,
+    root: &std::path::Path,
+    offset: u64,
+    length: u64,
+) -> TestResult<u64> {
+    let entries = verysync_sidecar::managed::inspect_download_staging(root)?;
+    let [entry] = entries.as_slice() else {
+        return Err("expected one active checkpoint".into());
+    };
+    let staging = root.join(format!(".verysync-download-{}", entry.id));
+    let payload = staging.join("download.part");
+    let pending = staging.join("pending.batch");
+    let mut per_chunk = tempfile::tempfile_in(root)?;
+    let mut ready = tempfile::tempfile_in(root)?;
+    let mut sent = 0;
+    let mut chunks = 0;
+    let mut ready_writes = 0;
+    let mut commits = 0;
+    let mut journal_bytes = 0;
+    let mut batch = Vec::with_capacity(BATCH as usize);
+    while sent < length {
+        let chunk = source
+            .chunk()
+            .await?
+            .ok_or("short native checkpoint response")?;
+        let count = chunk.len().min((length - sent) as usize);
+        let mut bytes = &chunk[..count];
+        per_chunk = control_write(per_chunk, bytes.to_vec()).await?;
+        chunks += 1;
+        while !bytes.is_empty() {
+            let n = bytes.len().min(BATCH as usize - batch.len());
+            batch.extend_from_slice(&bytes[..n]);
+            socket.write_all(&bytes[..n]).await?;
+            sent += n as u64;
+            bytes = &bytes[n..];
+            if batch.len() == BATCH as usize {
+                // Backpressure prevents the next commit from reusing this WAL
+                // before we observe both the payload growth and journal bytes.
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while fs::metadata(&payload)?.len() < offset + sent {
+                        tokio::task::yield_now().await;
+                    }
+                    Ok::<_, io::Error>(())
+                })
+                .await??;
+                assert_eq!(fs::metadata(&payload)?.len(), offset + sent);
+                assert_eq!(fs::metadata(&pending)?.len(), BATCH);
+                let wal = fs::read(&pending)?;
+                assert!(wal == batch);
+                journal_bytes += wal.len() as u64;
+                commits += 1;
+                for block in batch.chunks(512 * 1024) {
+                    ready = control_write(ready, block.to_vec()).await?;
+                    ready_writes += 1;
+                }
+                batch.clear();
+            }
+        }
+    }
+    assert!(batch.is_empty());
+    assert_eq!(per_chunk.metadata()?.len(), sent);
+    assert_eq!(ready.metadata()?.len(), sent);
+    assert_eq!(commits * BATCH, sent);
+    assert_eq!(journal_bytes, sent);
+    assert_eq!(ready_writes * (512 << 10), sent);
+    println!("Checkpoint write controls offset={offset} bytes={sent} native_chunk_tasks={chunks} ready_512k_tasks={ready_writes} observed_4m_batches={commits} wal_bytes={journal_bytes} logical_data_amplification={}",(sent+journal_bytes) as f64/sent as f64);
+    Ok(sent)
+}
+
+#[tokio::test]
+async fn verified_download_native_checkpoint_resumes_one_gibibyte() -> TestResult {
+    use verysync_sidecar::managed::{inspect_download_staging, DownloadCheckpoint};
+    let root = tempfile::Builder::new().prefix("vslarge-").tempdir()?;
+    let mut core = ManagedInstance::start(options(&root.path().join("c"))?).await?;
+    let result: TestResult = async {
+        let (profile, volume, _) = mount(&core).await?;
+        let source = profile.join(SOURCE);
+        let resource = volume.child(SOURCE)?;
+        let (pattern, expected) = resource_faults::write_pattern(&source, GIB)?;
+        let output_root = root.path().join("downloads");
+        fs::create_dir(&output_root)?;
+        let destination = output_root.join("new.bin");
+        let witness = TransferWitness::start(
+            &core,
+            source.clone(),
+            output_root.clone(),
+            FirstFault::Checkpoint,
+        )
+        .await?;
+        let budget = || OperationOptions::new(Duration::from_secs(300));
+        let files = witness.client.files();
+        let receipt = files
+            .prepare_resumable_download(
+                &resource,
+                &destination,
+                VerifiedDownloadOptions::new(GIB, budget()),
+            )
+            .await?;
+        let ticket = root.path().join("receipt");
+        let mut saved = fs::File::create_new(&ticket)?;
+        saved.write_all(receipt.as_bytes())?;
+        saved.sync_all()?;
+        drop(saved);
+        let error = witness
+            .client
+            .files()
+            .download_from_checkpoint(&resource, &destination, &receipt, budget())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, verysync_sidecar::Error::Transport { .. }),
+            "{error:?}"
+        );
+        assert!(!destination.try_exists()?);
+        let part = output_root
+            .join(format!(".verysync-download-{}", receipt.staging_id()))
+            .join("download.part");
+        assert_eq!(
+            resource_faults::verify_pattern(&part, &pattern, LARGE_CUT)?.0,
+            LARGE_CUT
+        );
+        let raw = fs::read(ticket)?;
+        assert_eq!(raw.len(), 49);
+        let reopened = DownloadCheckpoint::from_bytes(&raw)?;
+        let report = witness
+            .client
+            .files()
+            .download_from_checkpoint(&resource, &destination, &reopened, budget())
+            .await?;
+        assert!(report.cleanup_error.is_none());
+        assert_eq!(
+            report.completed.map(|file| (file.bytes, file.sha256)),
+            Some((GIB, expected))
+        );
+        let requests = witness.finish().await?;
+        assert_eq!(requests.len(), 2);
+        for (row, start, count) in [
+            (&requests[0], 0, LARGE_CUT),
+            (&requests[1], LARGE_CUT, GIB - LARGE_CUT),
+        ] {
+            assert_eq!(
+                row.requested_range,
+                Some(format!("bytes={start}-{}", GIB - 1))
+            );
+            assert_eq!(row.native_status, 206);
+            assert_eq!(
+                row.native_range,
+                Some(format!("bytes {start}-{}/{GIB}", GIB - 1))
+            );
+            assert_eq!(row.forwarded_bytes, count);
+        }
+        assert_eq!(
+            resource_faults::verify_pattern(&destination, &pattern, GIB)?,
+            (GIB, expected)
+        );
+        assert_eq!(
+            resource_faults::verify_pattern(&source, &pattern, GIB)?,
+            (GIB, expected)
+        );
+        assert!(inspect_download_staging(&output_root)?.is_empty());
+        assert_eq!(fs::read_dir(&output_root)?.count(), 1);
+        println!(
+            "Verified checkpoint bytes={GIB} sha256={expected:02x?} requests={}",
+            serde_json::to_string(&requests)?
+        );
+        Ok(())
+    }
+    .await;
+    let exit = core
+        .shutdown(OperationOptions::new(Duration::from_secs(15)))
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
+    assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
+    root.close()?;
+    result
 }

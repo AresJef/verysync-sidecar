@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Resume verified single-file downloads across processes with a private
+  49-byte checkpoint receipt. Request only the missing range, detect source
+  changes and reconcile pending publication without replacing a destination.
+  Existing single-call downloads retain their behavior.
+
 ## [0.2.0] - 2026-12-23
 
 Version 0.2.0 is the first public release to combine the capabilities developed

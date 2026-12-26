@@ -399,3 +399,15 @@ fn discard_rejects_unbound_or_shared_entries_before_removing_any_leaf() -> TestR
     }
     Ok(())
 }
+
+// Model a crash just after persisting the publication intent for an empty file.
+pub(super) fn mark_publication_pending(part: &Path) -> TestResult {
+    use std::io::{Seek, SeekFrom};
+    let mut marker = File::options()
+        .write(true)
+        .open(part.with_file_name("registration"))?;
+    marker.seek(SeekFrom::Start(HEADER as u64))?;
+    marker.write_all(&slot(1, "PublicationPending", 0, 0)?)?;
+    marker.sync_all()?;
+    Ok(())
+}

@@ -130,6 +130,76 @@ contains the payload and its registration, so removing only the partial file
 can leave disk space in use. The SDK will not reclaim staging it has handed
 to your application.
 
+## Resume a verified download across processes
+
+For a large regular file, prepare a v2 checkpoint in a trusted directory that
+supports hard links. Preparation checks the authenticated metadata and byte
+limit without fetching the body. Save the **49 original receipt bytes once**
+in durable private application storage before the first body request. Keep
+them out of logs. Retain the original device, resource path and absolute
+destination alongside the receipt. A later process can reconnect and use the
+same receipt after any number of interrupted attempts.
+
+```rust,no_run
+# async fn transfer(client: &verysync_sidecar::Client,
+#     remote: &verysync_sidecar::files::ResourcePath, output: &std::path::Path,
+#     save_privately: impl FnOnce(&[u8; 49]) -> std::io::Result<()>,
+#     load_privately: impl FnOnce() -> std::io::Result<Vec<u8>>)
+#     -> Result<(), Box<dyn std::error::Error>> {
+use std::time::Duration;
+use verysync_sidecar::{DownloadCheckpoint, OperationOptions, files::VerifiedDownloadOptions};
+
+let budget = || OperationOptions::new(Duration::from_secs(900));
+let receipt = client.files().prepare_resumable_download(
+    remote, output, VerifiedDownloadOptions::new(8_u64 << 30, budget()),
+).await?;
+save_privately(receipt.as_bytes())?;
+
+// A later process can start here with the same resource and destination.
+let saved = DownloadCheckpoint::from_bytes(&load_privately()?)?;
+let report = client.files()
+    .download_from_checkpoint(remote, output, &saved, budget()).await?;
+if let Some(error) = report.cleanup_error {
+    eprintln!("Check private staging after publication. {error}");
+}
+# Ok(())
+# }
+```
+
+Each attempt checks the local prefix and compares the source's total length
+and full SHA-256 with the sealed version. A change to `modified` alone is
+irrelevant. A changed version returns `Error::DownloadSourceChanged` and
+preserves staging. Review the new source before preparing a fresh download.
+A rejected receipt or local binding returns `Error::DownloadCheckpointRejected`.
+Check the original paths, receipt and any active writer.
+
+The client requests only the missing inclusive interval and requires HTTP 206
+with one exact Content-Range. An empty file needs no body request. There is
+no automatic suffix retry. Budget each `OperationOptions` for engine checksum
+reads, local rehashing, transfer, disk sync and publication. A single reusable
+write-ahead log holds up to 4 MiB. Writing each batch to the log and then the
+payload costs roughly twice the logical data writes, plus metadata. A short
+batch can survive an interruption if time remains to commit it. Resume from
+the recorded progress even if the network delivered more bytes.
+
+Publication starts open. If cancellation or timeout wins first, the attempt
+returns the ordinary cancellation or timeout error and cannot publish. Once
+publication wins, an interrupted wait returns `Error::MutationOutcomeUnknown`.
+Check the destination and digest before taking further action. Reopening a
+pending publication can confirm an existing link to the verified file. It
+never repeats that link or replaces a different file. A missing or occupied
+target leaves the outcome uncertain.
+
+Success normally removes private staging. After confirming publication or
+choosing to abandon the transfer, call
+`verysync_sidecar::discard_download_checkpoint(output, &saved)` for remaining
+staging. Keep the receipt if cleanup fails or preserves an active writer.
+Discard leaves the destination intact. The v1 `download_file_and_verify`
+and `resume_once` behavior is unchanged. A v1 partial file cannot serve as a
+v2 checkpoint.
+
+## Uploads and archives
+
 `files().upload_file_and_verify` hashes the complete local file before making one
 upload request, then reads the destination's size and SHA-256. Choose
 the overwrite policy explicitly. A matching destination with `Replace`
