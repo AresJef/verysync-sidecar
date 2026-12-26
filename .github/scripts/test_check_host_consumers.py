@@ -1,8 +1,12 @@
 """Offline contract checks for the synthetic host driver."""
+from contextlib import chdir, redirect_stderr
 import importlib
+import io
 import json
 from pathlib import Path
+import socket
 import tempfile
+import threading
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -16,21 +20,34 @@ class HostConsumers(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
 
+    def baseline_layout(self):
+        repository = self.root / "checkout"
+        external = self.root / "published"
+        repository.mkdir()
+        external.mkdir()
+        self.enterContext(patch.object(driver, "REPOSITORY", repository))
+        return repository, external
+
     def test_external_baseline_only(self):
-        inside = driver.REPOSITORY / "Cargo.toml"
-        alias = self.root / "alias.crate"
+        repository, external = self.baseline_layout()
+        inside = repository / "inside.crate"
+        inside.touch()
+        alias = external / "alias.crate"
         alias.symlink_to(inside)
-        for path in (inside, alias, self.root / "missing"):
+        for path in (inside, alias, external / "missing"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 driver.select_packages(None, path)
-        archive = self.root / "baseline.crate"
+        archive = external / "baseline.crate"
         archive.write_bytes(b"incorrect checksum")
         self.assertEqual(driver.select_packages(None, archive), ["B"])
+        with chdir(repository):
+            self.assertEqual(driver.select_packages(None, Path("../published/baseline.crate")), ["B"])
         with self.assertRaises(ValueError):
             driver.compat.unpack_baseline(archive, self.root / "unpacked", "0.2.0")
 
     def test_matrix_version_policy(self):
-        archive = self.root / "baseline.crate"
+        _, external = self.baseline_layout()
+        archive = external / "baseline.crate"
         archive.touch()
         self.assertEqual(driver.select_packages("0.2.0", archive), ["B", "C"])
         self.assertEqual(driver.select_packages("0.2.1", None), ["C"])
@@ -38,6 +55,46 @@ class HostConsumers(unittest.TestCase):
         for version, baseline in ((None, None), ("0.2.0", None), ("0.2.1", archive)):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 driver.select_packages(version, baseline)
+
+    def test_unfinished_headers_expire_without_client_close(self):
+        fixture = driver.Borrowed(self.root, [], [])
+        errors = io.StringIO()
+
+        def incomplete():
+            with socket.create_connection(("127.0.0.1", int(fixture.address.split(":")[1])),
+                                          timeout=5) as client:
+                client.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+                self.assertEqual(client.recv(1), b"")
+
+        with patch.object(fixture, "matrix", incomplete), redirect_stderr(errors):
+            with self.assertRaises(driver.ContractError):
+                fixture.execute()
+        self.assertEqual(errors.getvalue(), "")
+
+    def test_interrupted_response_fails_without_traceback(self):
+        fixture = driver.Borrowed(self.root, [], [])
+        errors = io.StringIO()
+        entered = threading.Event()
+        disconnected = threading.Event()
+
+        def interrupted(target):
+            entered.set()
+            if disconnected.wait(5):
+                raise BrokenPipeError(str(self.root))
+            return 500, {}
+
+        def disconnect():
+            fixture.ledger = []
+            with socket.create_connection(("127.0.0.1", int(fixture.address.split(":")[1])),
+                                          timeout=5) as client:
+                client.sendall(f"GET / HTTP/1.1\r\nX-API-Key: {fixture.key}\r\n\r\n".encode())
+                self.assertTrue(entered.wait(5))
+            disconnected.set()
+
+        with patch.object(fixture, "matrix", disconnect), patch.object(fixture, "reply", interrupted):
+            with redirect_stderr(errors), self.assertRaises(driver.ContractError):
+                fixture.execute()
+        self.assertEqual(errors.getvalue(), "")
 
     def test_consumer_uses_only_its_own_lock_and_minimal_features(self):
         examples = self.root / "examples"
@@ -110,7 +167,7 @@ class HostConsumers(unittest.TestCase):
 
     def test_missing_duplicate_skipped_or_empty_matrix_fails(self):
         rows = [dict(id=case, result="passed") for case in sorted(driver.EXPECTED)]
-        self.assertEqual(len(rows), 33)
+        self.assertEqual(len(rows), 34)
         driver.verify_cases(rows)
         for invalid in ([], rows[1:], rows + rows[:1], rows[1:] + rows[1:2],
                         [dict(rows[0], result="skipped"), *rows[1:]]):

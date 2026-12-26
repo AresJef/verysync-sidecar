@@ -34,7 +34,7 @@ HEAD = EVENTS + "?since=0&limit=1&timeout=0"
 BATCH = EVENTS + "?since=7&limit=256&timeout=0"
 EXPECTED = {
     "H1", "H1-folder", "H2", "H2-gap", "H3", "preview", "preview-invalid",
-    "F1", "F2", "F3", "F4", "F5", "F6",
+    "F1", "F2", "F3", "F4-cursor", "F4", "F5", "F6",
     "F1-recovered", "F2-recovered", "F3-recovered", "F4-recovered",
     "F5-recovered", "F6-recovered", "H2-folder",
     "H3-arity", "H3-extra", "H3-short", "H3-hex", "H3-mismatch",
@@ -59,7 +59,7 @@ def verify_cases(records):
 
 def select_packages(version, baseline, candidate_only=False):
     if baseline is not None:
-        require(not baseline.absolute().is_relative_to(REPOSITORY)
+        require(not Path(os.path.abspath(baseline)).is_relative_to(REPOSITORY)
                 and not baseline.resolve().is_relative_to(REPOSITORY)
                 and baseline.is_file(), "expected an external baseline archive")
     if candidate_only:
@@ -81,6 +81,38 @@ def package_pins(root):
             for p in packages}
 
 
+# The desktop process cannot expose its final cursor after exiting on a denial.
+CURSOR_PROBE = r'''#[path = "common/host_connection.rs"]
+mod host_connection;
+
+use host_connection::{diagnostic, run, status};
+use std::process::ExitCode;
+use verysync_sidecar::{sync::EventOptions, Client, Error};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    run("Cursor check", false, |options, _| async move {
+        let client = Client::connect(options).await.map_err(diagnostic)?;
+        let options = EventOptions::default().reconnect_attempts(1).map_err(diagnostic)?;
+        let mut stream = client.subscribe_events(options).await.map_err(diagnostic)?;
+        let initial = stream.cursor().clone();
+        status("Subscribed.")?;
+        let denied = matches!(stream.next().await, Some(Err(Error::AccessDenied { .. })));
+        let unchanged = initial.last_id == 7 && stream.cursor() == &initial;
+        let terminated = stream.next().await.is_none();
+        let final_position = stream.cursor() == &initial;
+        stream.close().await.map_err(diagnostic)?;
+        if denied && unchanged && terminated && final_position {
+            status("Cursor unchanged.")
+        } else {
+            Err("Cursor check failed.")
+        }
+    })
+    .await
+}
+'''
+
+
 def build(project, source, probe=False):
     versions = locked_versions(source)
     version = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf8"))["package"]["version"]
@@ -98,6 +130,7 @@ serde_json = "={versions["serde_json"]}"
 tokio = {{ version = "={versions["tokio"]}", features = ["macros", "rt-multi-thread", "time", "sync"] }}'''
         examples = project / "examples"
         (examples / "common").mkdir(parents=True)
+        (examples / "denied_cursor.rs").write_text(CURSOR_PROBE, encoding="utf8")
         for path in ("diagnose_instance.rs", "desktop_events.rs", "owned_service.rs",
                      "common/host_connection.rs", "preview_control.rs"):
             shutil.copyfile(REPOSITORY / "examples" / path, examples / path)
@@ -245,7 +278,26 @@ def host(command, markers, env=None):
         child.close()
 
 
+class BorrowedServer(http.server.HTTPServer):
+    def __init__(self, address, handler):
+        self.failed = threading.Event()
+        super().__init__(address, handler)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(2)
+        return connection, address
+
+    def handle_error(self, request, client_address):
+        # The default implementation prints the client address and a traceback.
+        self.failed.set()
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
+    def log_error(self, *args):
+        # BaseHTTPRequestHandler catches socket timeouts before handle_error.
+        self.server.failed.set()
+
     def log_message(self, *args):
         pass
 
@@ -298,7 +350,7 @@ class Borrowed:
             self.polls += 1
             if self.polls == 2 and not self.subscribed.wait(10):
                 return 500, self.body
-            if self.case == "F4" and self.polls == 2:
+            if self.case in ("F4", "F4-cursor") and self.polls == 2:
                 return 403, self.body
             if self.case == "F3" and self.polls in (2, 4):
                 return None, None
@@ -338,7 +390,7 @@ class Borrowed:
             require(len(polls) == 4, "wrong reconnect poll count")
             for index in polls[1::2]:
                 expected[index] = ("GET", HEAD, True, None)
-        if case == "F4":
+        if case in ("F4", "F4-cursor"):
             expected[-1] = ("GET", HEAD, True, 403)
         require(self.ledger == expected, "unexpected borrowed request sequence")
         self.records.append(dict(id=case, result="passed", exit=code, reads=len(routes), writes=0))
@@ -372,13 +424,15 @@ class Borrowed:
         self.run("F3", desktop, line, initial + poll + [VERSION, STATUS, HEAD, STATUS, STATUS] + poll,
                  ["Subscribed.", "Gap.", "Reconnected.", "Gap."], 1, "Reconnect budget exhausted.")
         self.run("F3-recovered", desktop, line, success, received)
+        self.run("F4-cursor", "denied_cursor", line, initial + poll,
+                 ["Subscribed.", "Cursor unchanged."])
         self.run("F4", desktop, line, initial + poll, ["Subscribed."], 1, "Event access denied.")
         self.run("F4-recovered", desktop, line, success, received)
 
         for prefix, binary in (("H1", diagnosis), ("H2", desktop)):
             for suffix, invalid, args in (
                 ("missing", json.dumps({k: v for k, v in connection.items() if k != "api_key"}), ()),
-                ("unknown", line.replace('"api_key"', '"key"'), ()),
+                ("unknown", json.dumps(dict(connection, unexpected="extra")), ()),
                 ("duplicate", line[:-1] + ', "api_key": "' + self.key + '"}', ()),
                 ("extra", line, ("extra",)),
             ):
@@ -396,6 +450,9 @@ class Borrowed:
         require(preview["connection"] == connection
                 and preview["readback"] == dict(connection, endpoint="http://" + bind)
                 and preview["listener"]["bind"] == bind, "unexpected preview endpoint")
+        for item in [preview["folder"], *preview["folders"]]:
+            if "label" in item:
+                self.markers.append(item["label"])
         folders = ["/rest/config/folders/" + item for item in (self.folder, self.second)]
         self.run("preview", "preview_control", good, connect * 2 + folders + [STATUS, GUI] + connect, None)
         self.run("preview-invalid", "preview_control", bad, [], [], 1,
@@ -403,7 +460,7 @@ class Borrowed:
 
     def execute(self):
         for _ in range(32):
-            server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+            server = BorrowedServer(("127.0.0.1", 0), Handler)
             if allowed_port(server.server_port):
                 break
             server.server_close()
@@ -421,6 +478,7 @@ class Borrowed:
                 self.subscribed.set()
                 server.shutdown()
                 thread.join()
+        require(not server.failed.is_set(), "borrowed HTTP handler failed")
 
 
 class Managed:
