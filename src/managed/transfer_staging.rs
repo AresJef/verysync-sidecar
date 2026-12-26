@@ -1415,6 +1415,7 @@ pub(crate) mod checkpoint {
             Writing,
             Preflighted,
             Linking,
+            ReconcilePublication,
             ReopenRequired,
         }
 
@@ -1594,6 +1595,15 @@ pub(crate) mod checkpoint {
                 self.current.hash_d
             }
 
+            fn expected_links(&self) -> u64 {
+                if self.phase() == Phase::PublicationPending && self.step != AdmissionStep::Linking
+                {
+                    3
+                } else {
+                    2
+                }
+            }
+
             fn payload(&self, write: bool) -> io::Result<File> {
                 let path = self.owned.path.join(PART);
                 let file = if write {
@@ -1601,13 +1611,17 @@ pub(crate) mod checkpoint {
                 } else {
                     native::open_private(&path, true)?
                 };
-                if native::observed_file_stamp(&file)? != self.stamp || self.stamp.links != 2 {
+                if native::observed_file_stamp(&file)? != self.stamp
+                    || self.stamp.links != self.expected_links()
+                {
                     return Err(invalid());
                 }
                 Ok(file)
             }
 
             fn sync_payload(&mut self, file: File) -> io::Result<()> {
+                #[cfg(test)]
+                probe::observe(probe::Point::PayloadSync)?;
                 file.sync_all()?;
                 // Windows can finalize the write timestamp when the last
                 // writer closes. Compare subsequent reads to that stable stamp.
@@ -1615,7 +1629,7 @@ pub(crate) mod checkpoint {
                 let file = native::open_private(&self.owned.path.join(PART), true)?;
                 let stamp = native::observed_file_stamp(&file)?;
                 if stamp.identity != self.owned.header.payload
-                    || stamp.links != 2
+                    || stamp.links != self.expected_links()
                     || stamp.bytes != self.current.d
                 {
                     return Err(invalid());
@@ -1624,23 +1638,46 @@ pub(crate) mod checkpoint {
                 Ok(())
             }
 
+            /// After remote verification, admit either transfer or reconciliation
+            /// of an already linked output. A failed barrier requires reopening.
             pub(crate) fn confirm_source(&mut self, total: u64, sha256: Hash) -> io::Result<()> {
                 if self.expected() != (total, sha256) {
                     return Err(mismatch());
                 }
-                if self.phase() != Phase::Transferring || self.step != AdmissionStep::VerifySource {
+                if self.step != AdmissionStep::VerifySource {
                     return Err(invalid());
                 }
+                let admitted = match self.phase() {
+                    Phase::Transferring => AdmissionStep::Writing,
+                    Phase::PublicationPending if self.owned.published()? => {
+                        AdmissionStep::ReconcilePublication
+                    }
+                    _ => return Err(invalid()),
+                };
+                // A predecessor may have exited after either write but before
+                // sync_all. Even a complete, verified prefix can be cache-only.
+                // Reestablish both barriers before WAL reuse or publication.
                 self.step = AdmissionStep::ReopenRequired;
-                if !self.missing.is_empty() {
+                if self.current.generation > 0 {
+                    self.sync_registration()?;
+                }
+                if self.current.d > 0 || admitted == AdmissionStep::ReconcilePublication {
                     let mut file = self.payload(true)?;
-                    file.seek(SeekFrom::Start(self.stamp.bytes))?;
-                    file.write_all(&self.missing)?;
+                    if !self.missing.is_empty() {
+                        file.seek(SeekFrom::Start(self.stamp.bytes))?;
+                        file.write_all(&self.missing)?;
+                    }
                     self.sync_payload(file)?;
                     self.missing.clear();
                 }
-                self.step = AdmissionStep::Writing;
+                self.step = admitted;
                 Ok(())
+            }
+
+            fn sync_registration(&self) -> io::Result<()> {
+                #[cfg(test)]
+                probe::observe(probe::Point::RegistrationSync)?;
+                self.owned.lease.sync_all()
             }
 
             fn record(&mut self, next: Progress) -> io::Result<()> {
@@ -1653,7 +1690,7 @@ pub(crate) mod checkpoint {
                 let mut lease = &*self.owned.lease;
                 lease.seek(SeekFrom::Start((HEADER + index * SLOT) as u64))?;
                 lease.write_all(&raw)?;
-                lease.sync_all()?;
+                self.sync_registration()?;
                 self.current = next;
                 Ok(())
             }
@@ -1698,6 +1735,8 @@ pub(crate) mod checkpoint {
                 if cancelled() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
+                #[cfg(test)]
+                probe::observe(probe::Point::WalReuse)?;
                 pending.set_len(0)?;
                 pending.write_all(batch)?;
                 pending.sync_all()?;
@@ -1791,10 +1830,17 @@ pub(crate) mod checkpoint {
             /// Reconcile a successful link under the lease before releasing it.
             /// Use discard_download_checkpoint after this consumes the writer.
             pub(crate) fn finish_publication(mut self) -> io::Result<()> {
-                if self.phase() != Phase::PublicationPending || !self.owned.published()? {
+                if !matches!(
+                    self.step,
+                    AdmissionStep::Linking | AdmissionStep::ReconcilePublication
+                ) || !self.owned.published()?
+                {
                     return Err(invalid());
                 }
                 let parent = self.checked_parent()?;
+                if self.step == AdmissionStep::ReconcilePublication {
+                    self.payload(false)?;
+                }
                 #[cfg(unix)]
                 parent.sync_all()?;
                 #[cfg(windows)]
@@ -1809,8 +1855,61 @@ pub(crate) mod checkpoint {
     )]
     pub(crate) use writer::{prepare, Session};
     #[cfg(test)]
+    mod probe {
+        use super::*;
+        use std::cell::RefCell;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum Point {
+            RegistrationSync,
+            PayloadSync,
+            WalReuse,
+        }
+
+        #[derive(Default)]
+        struct Trace {
+            events: Vec<Point>,
+            fail: Option<Point>,
+            exit: Option<Point>,
+        }
+
+        thread_local! {
+            static TRACE: RefCell<Trace> = RefCell::default();
+        }
+
+        pub(super) fn arm(fail: Option<Point>, exit: Option<Point>) {
+            TRACE.with(|trace| {
+                *trace.borrow_mut() = Trace {
+                    events: Vec::new(),
+                    fail,
+                    exit,
+                }
+            });
+        }
+
+        pub(super) fn events() -> Vec<Point> {
+            TRACE.with(|trace| std::mem::take(&mut trace.borrow_mut().events))
+        }
+
+        pub(super) fn observe(point: Point) -> io::Result<()> {
+            TRACE.with(|trace| {
+                let mut trace = trace.borrow_mut();
+                trace.events.push(point);
+                if trace.exit == Some(point) {
+                    std::process::exit(51);
+                }
+                if trace.fail == Some(point) {
+                    return Err(io::Error::other("injected checkpoint sync failure"));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[cfg(test)]
     mod tests {
         use super::*;
+        use probe::Point::{PayloadSync, RegistrationSync, WalReuse};
         const SOURCE: Hash = [7; 32];
 
         fn setup(root: &Path, data: &[u8]) -> (PathBuf, DownloadCheckpoint, Session) {
@@ -1822,6 +1921,161 @@ pub(crate) mod checkpoint {
             assert_eq!(session.limit(), 100);
             session.confirm_source(data.len() as u64, hash).unwrap();
             (destination, receipt, session)
+        }
+
+        #[test]
+        fn crash_recovery_syncs_before_wal_reuse_or_publication() -> io::Result<()> {
+            const ROLE: &str = "VERYSYNC_CHECKPOINT_EXIT_BEFORE_SYNC";
+            if let Some(role) = std::env::var_os(ROLE) {
+                let root = std::env::current_dir()?;
+                let receipt = DownloadCheckpoint::from_bytes(&fs::read(root.join("receipt"))?)
+                    .map_err(io::Error::other)?;
+                let mut writer = Session::reopen(&root.join("output"), &receipt, SOURCE)?;
+                let (total, hash) = writer.expected();
+                writer.confirm_source(total, hash)?;
+                let point = match role.to_str() {
+                    Some("slot") => RegistrationSync,
+                    Some("payload") => PayloadSync,
+                    _ => return Err(invalid()),
+                };
+                probe::arm(None, Some(point));
+                writer.commit(b"abc", || false)?;
+                panic!("the child missed the requested crash point");
+            }
+
+            for (data, role) in [
+                (b"abc".as_slice(), "payload"),
+                (b"abcdef", "payload"),
+                (b"abc", "slot"),
+            ] {
+                let root = tempfile::tempdir()?;
+                let (output, receipt, writer) = setup(root.path(), data);
+                drop(writer);
+                fs::write(root.path().join("receipt"), receipt.as_bytes())?;
+                let child = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", "managed::transfer_staging::checkpoint::tests::crash_recovery_syncs_before_wal_reuse_or_publication"])
+                    .current_dir(root.path())
+                    .env(ROLE, role)
+                    .output()?;
+                assert_eq!(child.status.code(), Some(51), "{child:?}");
+                let path = receipt.staging_id().directory(root.path()).join(PART);
+                let before = if role == "slot" {
+                    b"".as_slice()
+                } else {
+                    b"abc"
+                };
+                probe::arm(None, None);
+                let mut writer = Session::reopen(&output, &receipt, SOURCE)?;
+                assert_eq!(writer.offset(), 3);
+                assert!(writer.confirm_source(data.len() as u64, [0; 32]).is_err());
+                assert!(probe::events().is_empty());
+                assert_eq!(fs::read(&path)?, before);
+                writer.confirm_source(data.len() as u64, Sha256::digest(data).into())?;
+                assert_eq!(fs::read(&path)?, b"abc");
+                if data.len() == 6 {
+                    writer.commit(b"def", || false)?;
+                    assert_eq!(
+                        probe::events(),
+                        [
+                            RegistrationSync,
+                            PayloadSync,
+                            WalReuse,
+                            RegistrationSync,
+                            PayloadSync
+                        ]
+                    );
+                } else {
+                    assert_eq!(probe::events(), [RegistrationSync, PayloadSync]);
+                }
+                writer.preflight()?;
+                writer.begin_publication()?;
+                assert_eq!(probe::events(), [RegistrationSync]);
+                writer.link()?;
+                writer.finish_publication()?;
+                discard_download_checkpoint(&output, &receipt).unwrap();
+                assert_eq!(fs::read(output)?, data);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn failed_recovery_barriers_require_a_new_lease() -> io::Result<()> {
+            for failure in [RegistrationSync, PayloadSync] {
+                for length in [1, 3] {
+                    let root = tempfile::tempdir()?;
+                    let (output, receipt, mut writer) = setup(root.path(), b"abcdef");
+                    writer.commit(b"abc", || false)?;
+                    drop(writer);
+                    let directory = receipt.staging_id().directory(root.path());
+                    let part = directory.join(PART);
+                    native::open_existing_private_writable(&part)?.set_len(length)?;
+                    let mut writer = Session::reopen(&output, &receipt, SOURCE)?;
+                    let (total, hash) = writer.expected();
+                    probe::arm(Some(failure), None);
+                    assert_eq!(
+                        writer.confirm_source(total, hash).unwrap_err().kind(),
+                        io::ErrorKind::Other
+                    );
+                    if failure == RegistrationSync {
+                        assert_eq!(probe::events(), [RegistrationSync]);
+                        assert_eq!(fs::metadata(&part)?.len(), length);
+                    } else {
+                        assert_eq!(probe::events(), [RegistrationSync, PayloadSync]);
+                        assert_eq!(fs::read(&part)?, b"abc");
+                    }
+                    probe::arm(None, None);
+                    assert!(writer.confirm_source(total, hash).is_err());
+                    assert!(writer.commit(b"def", || false).is_err());
+                    assert!(writer.preflight().is_err());
+                    assert!(writer.begin_publication().is_err());
+                    assert!(writer.link().is_err());
+                    assert!(probe::events().is_empty());
+                    assert_eq!(fs::read(directory.join(PENDING))?, b"abc");
+                    drop(writer);
+                    discard_download_checkpoint(&output, &receipt).unwrap();
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn recovered_publication_requires_confirmed_durable_data() -> io::Result<()> {
+            let root = tempfile::tempdir()?;
+            let (output, receipt, mut writer) = setup(root.path(), b"abc");
+            writer.commit(b"abc", || false)?;
+            writer.preflight()?;
+            writer.begin_publication()?;
+            writer.link()?;
+            drop(writer);
+            probe::arm(None, None);
+            assert!(Session::reopen(&output, &receipt, SOURCE)?
+                .finish_publication()
+                .is_err());
+            assert!(probe::events().is_empty());
+            for failure in [Some(RegistrationSync), Some(PayloadSync), None] {
+                let mut writer = Session::reopen(&output, &receipt, SOURCE)?;
+                assert_eq!(writer.phase(), Phase::PublicationPending);
+                let (total, hash) = writer.expected();
+                probe::arm(failure, None);
+                assert!(writer.confirm_source(total, [0; 32]).is_err());
+                assert!(probe::events().is_empty());
+                let result = writer.confirm_source(total, hash);
+                assert!(writer.link().is_err());
+                if failure.is_some() {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+                    assert!(writer.finish_publication().is_err());
+                } else {
+                    result?;
+                    writer.finish_publication()?;
+                    assert_eq!(
+                        probe::events(),
+                        [RegistrationSync, PayloadSync, RegistrationSync]
+                    );
+                }
+            }
+            discard_download_checkpoint(&output, &receipt).unwrap();
+            assert_eq!(fs::read(output)?, b"abc");
+            Ok(())
         }
 
         #[test]
