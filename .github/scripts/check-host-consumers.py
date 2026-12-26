@@ -57,11 +57,23 @@ def verify_cases(records):
             and all(row["result"] == "passed" for row in records), "incomplete host matrix")
 
 
+def require_external_baseline(baseline):
+    reason = "expected an external baseline archive"
+    try:
+        repository = REPOSITORY.stat()
+        require(baseline.is_file(), reason)
+        # A checkout alias can retain its spelling even after symlink resolution.
+        for path in (Path(os.path.abspath(baseline)), baseline.resolve(strict=True)):
+            require(not path.is_relative_to(REPOSITORY), reason)
+            for ancestor in path.parents:
+                require(not os.path.samestat(ancestor.stat(), repository), reason)
+    except OSError as error:
+        raise ContractError(reason) from error
+
+
 def select_packages(version, baseline, candidate_only=False):
     if baseline is not None:
-        require(not Path(os.path.abspath(baseline)).is_relative_to(REPOSITORY)
-                and not baseline.resolve().is_relative_to(REPOSITORY)
-                and baseline.is_file(), "expected an external baseline archive")
+        require_external_baseline(baseline)
     if candidate_only:
         require(version and baseline is None, "editing mode requires only a candidate")
         return ["C"]

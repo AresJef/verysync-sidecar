@@ -45,6 +45,45 @@ class HostConsumers(unittest.TestCase):
         with self.assertRaises(ValueError):
             driver.compat.unpack_baseline(archive, self.root / "unpacked", "0.2.0")
 
+    def test_repository_alias_rejected_before_unpack_or_build(self):
+        repository, external = self.baseline_layout()
+        alias = self.root / "CHECKOUT"
+        if not alias.exists():
+            # Exercise the same ancestor identity on case-sensitive filesystems.
+            alias.symlink_to(repository, target_is_directory=True)
+        self.assertTrue(alias.samefile(repository))
+        inside = alias / "internal.crate"
+        inside.touch()
+        incoming = external / "incoming.crate"
+        incoming.symlink_to(inside)
+        for source in (inside, incoming):
+            with self.subTest(source=source), self.assertRaises(driver.ContractError):
+                driver.select_packages(None, source)
+        archive = external / "published.crate"
+        archive.touch()
+        # The resolved file is external. Only the lexical ancestor identifies the checkout.
+        (repository / "out").symlink_to(external, target_is_directory=True)
+        path = alias / "out" / archive.name
+        self.assertTrue(path.samefile(archive))
+        with chdir(repository), patch.object(driver.compat, "candidate_identity", return_value={"version": "0.2.0"}), \
+                patch.object(driver, "checkout", return_value=("commit", "tree")), \
+                patch.object(driver.compat, "unpack_baseline") as unpack, patch.object(driver, "build") as build:
+            for flags in (["--baseline", str(path)],
+                          ["--ci-baseline", str(path), "--candidate", "candidate", "--identity", "id"]):
+                with self.subTest(flags=flags), patch.object(driver.sys, "argv", ["hosts", *flags]), \
+                        redirect_stderr(io.StringIO()):
+                    self.assertEqual(driver.main(), 1)
+                    unpack.assert_not_called()
+                    build.assert_not_called()
+
+    def test_unverifiable_checkout_identity_is_rejected(self):
+        repository, external = self.baseline_layout()
+        archive = external / "published.crate"
+        archive.touch()
+        repository.rmdir()
+        with self.assertRaises(driver.ContractError):
+            driver.select_packages(None, archive)
+
     def test_matrix_version_policy(self):
         _, external = self.baseline_layout()
         archive = external / "baseline.crate"
