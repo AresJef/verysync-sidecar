@@ -166,11 +166,15 @@ pub(super) async fn save_prefix(root: &Path) -> TestResult {
 async fn another_process_resumes_only_the_missing_suffix() -> TestResult {
     let root = tempfile::tempdir()?;
     fs::write(root.path().join("resume-transfer"), [])?;
-    let status = std::process::Command::new(std::env::current_exe()?)
+    let child = std::process::Command::new(std::env::current_exe()?)
         .args(["--ignored", "--exact", super::CHILD])
         .env(super::CHILD_ROOT, root.path())
-        .status()?;
-    assert!(status.success());
+        .output()?;
+    assert!(child.status.success(), "{child:?}");
+    let passed = format!("test {} ... ok", super::CHILD);
+    assert!(std::str::from_utf8(&child.stdout)?
+        .lines()
+        .any(|line| line == passed));
     let raw = fs::read(root.path().join("ticket"))?;
     assert_eq!(raw.len(), 49);
     complete_suffix(root.path(), &DownloadCheckpoint::from_bytes(&raw)?).await
