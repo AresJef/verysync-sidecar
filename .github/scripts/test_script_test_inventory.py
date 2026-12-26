@@ -12,6 +12,7 @@ STDLIB_TESTS = (
     "test_cargo_mips_std.py",
     "test_check_consumer_storage_order.py",
     "test_check_doc_snippets.py",
+    "test_check_host_consumers.py",
     "test_check_migration_reconciliation.py",
     "test_check_repo_hygiene.py",
     "test_check_test_hygiene.py",
