@@ -17,13 +17,28 @@ cargo new --bin --edition 2021 first-verysync-task
 cd first-verysync-task
 ```
 
-Add `rust-version = "1.89"` and `resolver = "3"` under `[package]` in `Cargo.toml`. Under `[dependencies]`, use the absolute path to the development checkout or the unpacked 0.2.0 crate. Set `VSS_SOURCE` to the same directory in your shell so the copy commands use the matching examples. For the released crate, use the [0.1.1 getting-started guide](https://github.com/AresJef/verysync-sidecar/blob/v0.1.1/docs/public/getting-started.md).
+Add `rust-version = "1.89"` and `resolver = "3"` under `[package]` in `Cargo.toml`.
+Replace the empty dependencies section with the following published dependencies.
 
 ```toml
 [dependencies]
-verysync-sidecar = { path = "/absolute/path/to/verysync-sidecar", version = "=0.2.0" }
+verysync-sidecar = "0.2.0"
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 ```
+
+Cargo may select a compatible 0.2.x release. For exact reproduction, run
+`cargo update -p verysync-sidecar --precise 0.2.0` after resolving dependencies,
+verify 0.2.0 in the application's `Cargo.lock` and use `cargo run --locked`.
+
+Set `VSS_SOURCE` to the root of the unpacked [0.2.0 archive](https://crates.io/api/v1/crates/verysync-sidecar/0.2.0/download)
+for the three examples below. It only selects files to copy. The newer
+[host examples](host-integration.md) require the source revision of that guide.
+
+### Local development
+
+To test a local checkout, replace the crate line with
+`verysync-sidecar = { path = "/absolute/path/to/verysync-sidecar" }`
+and copy examples from the same checkout.
 
 ### Read a running instance
 

@@ -1,5 +1,7 @@
 # Managed instances
 
+See [the owned service example](host-integration.md#h3-owned-service) for startup, recovery and shutdown.
+
 Use `ManagedInstance` when your application should start and stop a dedicated
 VerySync program. Choose a private state directory and matching official binary.
 A normal shutdown confirms the owned program has exited. Inspect the state and
@@ -73,7 +75,7 @@ checked before execution. The default version policy requires exactly v2.33.2;
 `ManagedOptions::version_policy(VersionPolicy::AllowUnverified)` explicitly permits
 other versions while retaining identity, schema and authentication checks.
 The authenticated management version must equal the actual CLI version. See
-[program upgrades](https://github.com/AresJef/verysync-sidecar/blob/v0.1.0/docs/public/program-upgrades.md) for separate snapshot/transition gates.
+[program upgrades](program-upgrades.md) for separate snapshot/transition gates.
 Keep a caller-provided executable stable while starting it: an external writer
 can replace its bytes after inspection. CLI credentials travel through private
 stdin/configuration, never command-line arguments or ordinary Debug output.

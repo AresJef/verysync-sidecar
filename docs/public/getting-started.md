@@ -11,23 +11,26 @@ Read the device identity and status before making any changes. When you later
 submit a change, an accepted reply confirms that VerySync received it. Read back
 the settings to check what changed. A file or scan result needs its own observation.
 
-Select the 0.2 series once published, or use the local path instructions below.
+Add the published crate to your application's `Cargo.toml`. Cargo can resolve
+a compatible 0.2.x release. To reproduce 0.2.0, check your application's
+`Cargo.lock` for that exact version and build with `--locked`.
 
 ```toml
 [dependencies]
 verysync-sidecar = "0.2.0"
 ```
 
-During local development a path dependency or reviewed pinned Git revision can
-be used. Rust 1.89
-or later and a caller-owned Tokio runtime with I/O and timers
+Rust 1.89 or later and a caller-owned Tokio runtime with I/O and timers
 are required. The validated engine baseline is exactly **v2.33.2**; changing it
 requires an explicit `VersionPolicy::AllowUnverified` choice.
 
 ## Choose a dedicated instance
 
-If you are using the unreleased 0.2.0 package, follow [the first-use tasks](first-success.md)
-to connect, manage a process, or deliver one file from an empty Rust project.
+Follow [the first-use tasks](first-success.md) to connect, manage a process,
+or deliver one file from an empty project. For those tasks, `VSS_SOURCE`
+selects examples from the 0.2.0 archive. For [host integration](host-integration.md),
+use examples from the same revision as that guide. See the
+[local development instructions](first-success.md#local-development) for a path dependency.
 
 For learning and integration tests, prepare an independent official v2.33.2
 instance with its own state directory, device identity, management credentials,
@@ -45,7 +48,7 @@ certificate, restart and reconnection. A separate fixture covers caller-provided
 reverse proxies. Use the trust configuration for your selected endpoint.
 [Native test run](https://github.com/AresJef/verysync-sidecar/actions/runs/44998190581)
 
-Keep API keys out of command arguments, logs and source. The examples read
+Keep API keys out of command arguments, logs and source. The three command-line examples below read
 `VERYSYNC_EXAMPLE_API_KEY` from their environment. Set it locally through a hidden
 terminal input or your own secret manager; do not send the key in a chat.
 
@@ -115,7 +118,8 @@ writers; the precheck is not an external atomic transaction.
 reply alongside a check of the specified registration. They keep an existing
 ID out of the creation path. Check actual folder activity and peer delivery
 with the corresponding observation APIs.
-`folders().set_paused` and `folders().set_paused` change only folder-level pause configuration.
+Use `folders().set_paused(&id, true)` to pause a folder and
+`folders().set_paused(&id, false)` to resume it. Both change only that folder's pause setting.
 Use `folders().set_paused_and_verify` to check the same folder and skip a write if
 its pause setting already matches. You can also select a runtime state to wait
 for. Read `completion()` to see whether the configured flag and the requested
@@ -163,8 +167,8 @@ does not make an unimplemented typed feature supported.
 
 ## Run the examples
 
-Build them explicitly with `cargo build --examples --locked`. For a chosen
-dedicated instance, run the compiled `connect_existing`, `folders().create` or
+From the unpacked crate or matching source checkout, build the examples with
+`cargo build --examples --locked`. For a dedicated instance, run the compiled `connect_existing`, `create_folder` or
 `manage_existing` executable. Pass arguments as separate native arguments;
 replace the placeholders below with your chosen values.
 
@@ -179,17 +183,16 @@ resume/pause configuration and unregisters while retaining files. It reports
 configuration readbacks and does not claim peer-transfer completion. It leaves
 the explicitly chosen engine running.
 
-For an SDK-owned process, see [Managed instances](https://github.com/AresJef/verysync-sidecar/blob/v0.1.1/docs/public/managed-instances.md). For
-changes and progress, see [Event subscriptions](https://github.com/AresJef/verysync-sidecar/blob/v0.1.1/docs/public/events.md) and
-[Long-running operations](https://github.com/AresJef/verysync-sidecar/blob/v0.1.1/docs/public/long-running-operations.md). The crate also provides
-explicit [peer and sharing controls](https://github.com/AresJef/verysync-sidecar/blob/v0.1.1/docs/public/sharing.md),
-[file downloads](https://github.com/AresJef/verysync-sidecar/blob/v0.1.1/docs/public/file-transfers.md) and [program upgrades](https://github.com/AresJef/verysync-sidecar/blob/v0.1.1/docs/public/program-upgrades.md).
-The linked guides explain each action for the published 0.1.1 release.
+For an SDK-owned process, see [Managed instances](managed-instances.md). For
+changes and progress, see [Event subscriptions](events.md) and
+[Long-running operations](long-running-operations.md). The crate also provides
+explicit [peer and sharing controls](sharing.md),
+[file downloads](file-transfers.md) and [program upgrades](program-upgrades.md).
 
 The six standard native profiles for VerySync v2.33.2 include macOS, Linux
 and Windows on AMD64 and ARM64. The tests exercised Unix sockets on macOS
 and Linux, selected loopback HTTP setups, and the fixed engine's native HTTPS
-listener described above. Check [Platform validation](https://github.com/AresJef/verysync-sidecar/blob/v0.1.1/docs/public/platform-validation.md)
+listener described above. Check [Platform validation](platform-validation.md)
 for the tested system builds, controller/engine pairings and additional
 environments. Authorized Local-API writes, Pro features and official enterprise
-control have their own [scope and prerequisites](https://github.com/AresJef/verysync-sidecar/blob/v0.1.1/docs/public/licenses.md).
+control have their own [scope and prerequisites](licenses.md).

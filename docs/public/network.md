@@ -102,7 +102,7 @@ support. Enabling discovery in an application can emit network traffic.
 
 
 Official tracker registration and controlled disconnect use an explicitly opted-in
-specialist fixture; see [official tracker validation](https://github.com/AresJef/verysync-sidecar/blob/v0.1.0/docs/public/official-tracker-validation.md).
+specialist fixture; see [official tracker validation](official-tracker-validation.md).
 They remain separate from private-peer networking and cross-WAN acceptance.
 
 

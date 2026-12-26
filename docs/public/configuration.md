@@ -41,7 +41,8 @@ if ping.is_pong() {
 ```
 
 `admin().folder_defaults()` and `devices().defaults()` read the engine's current creation
-templates. `admin().change_preferences()` and `admin().change_preferences()` PATCH only
+templates. Call `admin().change_preferences()` with `PreferenceChange::FolderDefaults`
+or `PreferenceChange::DeviceDefaults` to patch only
 explicit fields. A change affects subsequent registrations through
 `folders().create()` or `devices().create()`; existing objects keep their settings.
 Templates retain additional upstream fields, which can contain sharing secrets.
@@ -49,24 +50,41 @@ Their Debug implementations omit those values. A template's empty identity/path
 is not a registered folder or device identity.
 
 ```no_run
-use verysync_sidecar::{Client, devices::DeviceCompression, devices::DevicePatch, admin::FolderDefaultsPatch};
+use std::time::Duration;
+use verysync_sidecar::{
+    admin::{FolderDefaultsPatch, PreferenceChange, PreferenceReport},
+    devices::{DeviceCompression, DevicePatch},
+    Client, OperationCompletion, OperationOptions,
+};
 
-async fn configure_future_registrations(client: &Client) -> verysync_sidecar::Result<()> {
-    let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::FolderDefaults(&FolderDefaultsPatch::default()
-            .paused(true)
-            .rescan_interval_seconds(300)
-            .watcher_enabled(false)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
-    if !update.completion().eq(&verysync_sidecar::OperationCompletion::Completed) {
-        // Readback differed: reconcile with the actual template before continuing.
-        return Ok(());
+async fn configure_future_registrations(
+    client: &Client,
+    reports: &mut Vec<PreferenceReport>,
+) -> verysync_sidecar::Result<OperationCompletion> {
+    let folders = FolderDefaultsPatch::default()
+        .paused(true)
+        .rescan_interval_seconds(300)
+        .watcher_enabled(false);
+    let devices = DevicePatch::default().compression(DeviceCompression::Never);
+    for change in [
+        PreferenceChange::FolderDefaults(&folders),
+        PreferenceChange::DeviceDefaults(&devices),
+    ] {
+        let options = OperationOptions::new(Duration::from_secs(30));
+        let report = client.admin().change_preferences(change, options).await?;
+        let completion = report.completion();
+        reports.push(report);
+        if completion != OperationCompletion::Completed {
+            return Ok(completion);
+        }
     }
-    let devices = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::DeviceDefaults(&DevicePatch::default().compression(DeviceCompression::Never)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
-    println!("Device defaults: {:?}", devices.completion());
-    let application = client.admin().configuration_sync_state().await?;
-    // Inspect application.config_in_sync; choose an explicit restart if required.
-    Ok(())
+    Ok(OperationCompletion::Completed)
 }
 ```
+
+Inspect each report's `original` result and `application` separately.
+Completion describes matching template fields. A false `config_in_sync`
+can still require an explicit restart.
 
 An empty patch is rejected before any request. Client clones serialize writes
 and recheck authenticated identity; independent writers must coordinate. A
@@ -1009,7 +1027,7 @@ ARM64 direct TCP paths. On Windows ARM64 v2.33.2 the IPv6 settings 16 and 32
 persisted while transmitted packets carried class 0. The IPv4 settings and
 IPv6 zero control matched their configured classes. The final candidate
 must reproduce the applicable wire results and controls.
-[Controlled network acceptance](https://github.com/AresJef/verysync-sidecar/blob/v0.1.0/docs/public/controlled-network-acceptance.md).
+[Controlled network acceptance](controlled-network-acceptance.md).
 
 
 ## Linux sleep-inhibitor validation

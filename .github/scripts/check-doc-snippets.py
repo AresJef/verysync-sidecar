@@ -1,4 +1,4 @@
-"""Compile every public guide example offline with the selected Rust toolchain."""
+"""Check consumer instructions as data and compile public Rust examples offline."""
 import argparse
 from collections import Counter
 import json
@@ -9,11 +9,124 @@ import subprocess
 import tempfile
 import tomllib
 
-from guide_fences import FORMER, HISTORY, MIGRATION, RUST, discover
+from guide_fences import FORMER, HISTORY, MIGRATION, RUST, discover, discover_all
 from release_domains import CLOSE, literal, tokens
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+CRATE = {"verysync-sidecar": "0.2.0"}
+TOKIO = ["macros", "rt-multi-thread"]
+MANIFESTS = {
+    "README": CRATE,
+    "getting-started": CRATE,
+    "first-success": {**CRATE, "tokio": {"version": "1.54", "features": TOKIO}},
+    "host-integration": {
+        **CRATE,
+        "serde": {"version": "1", "features": ["derive"]},
+        "serde_json": "1",
+        "tokio": {"version": "1.54", "features": TOKIO + ["time", "sync"]},
+    },
+}
+
+
+COPY_SOURCES = {
+    "first-success": {
+        "examples/connect_existing.rs", "examples/first_owned.rs", "examples/first_delivery.rs",
+    },
+    "host-integration": {
+        "examples/common/host_connection.rs", "examples/diagnose_instance.rs",
+        "examples/desktop_events.rs", "examples/owned_service.rs",
+    },
+}
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key == "folders().get":
+            raise ValueError("expected the folder field")
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def check_preview(body):
+    if "\n" in body:
+        raise ValueError("expected one JSON line")
+    preview = json.loads(body, object_pairs_hook=unique_object)
+    if not isinstance(preview, dict) or set(preview) != {
+        "connection", "folder", "folders", "listener", "readback"
+    }:
+        raise ValueError("invalid preview fields")
+    for name in ("connection", "readback"):
+        connection = preview[name]
+        if not isinstance(connection, dict) or set(connection) != {"endpoint", "api_key", "expected_device_id"}:
+            raise ValueError(f"invalid {name} fields")
+        if connection["api_key"] != "<api-key>" or not all(
+            isinstance(value, str) and value for value in connection.values()
+        ):
+            raise ValueError(f"invalid {name} placeholders")
+    listener = preview["listener"]
+    if not isinstance(listener, dict) or set(listener) != {"bind"}:
+        raise ValueError("expected listener bind")
+    if not isinstance(listener["bind"], str) or not listener["bind"]:
+        raise ValueError("invalid listener bind")
+    folders = preview["folders"]
+    if not isinstance(folders, list) or not folders:
+        raise ValueError("expected additional folders")
+    for folder in [preview["folder"], *folders]:
+        if not isinstance(folder, dict) or not isinstance(folder.get("id"), str) or not folder["id"]:
+            raise ValueError("expected folder ID")
+        fields = set(folder) - {"id"}
+        if not fields or not fields <= {"label", "paused"}:
+            raise ValueError("expected label or paused")
+        if not isinstance(folder.get("paused", False), bool) or not isinstance(folder.get("label", ""), str):
+            raise ValueError("invalid folder patch")
+
+
+STALE = re.compile(
+    r"/v?0\.1\.[01](?:/|[)#])|(?:unreleased|unpublished)\s+(?:version\s+)?`?0\.2\b|"
+    r"0\.2(?:\.0)?\b[^.\n]*(?:once published|not (?:yet )?(?:been )?published|unreleased|unpublished)|"
+    r"(?<![\w./])(?:\./)?scripts/[\w.-]+\.py|(?:--example\s+|examples/)folders\(\)\.",
+    re.IGNORECASE,
+)
+
+
+def check_guide(path, text):
+    blocks = list(discover_all(path, text))
+    historical_lines = set()
+    for _, tag, start, body in blocks:
+        if tag in HISTORY:
+            historical_lines.update(range(start + 1, start + 1 + len(body.splitlines())))
+    for number, line in enumerate(text.splitlines(), 1):
+        if number in historical_lines:
+            continue
+        if STALE.search(line) or (path.stem == "getting-started" and "`folders().create`" in line):
+            raise ValueError(f"{path}:{number} outdated consumer guidance")
+        if path.stem in {"control-preview", "events"} and "`folders().get`" in line:
+            raise ValueError(f"{path}:{number} expected the folder field")
+    if path.stem in COPY_SOURCES:
+        commands = "\n".join(body for _, tag, _, body in blocks if tag == "sh")
+        sources = re.findall(r'\$VSS_SOURCE/([^"\s]+)', commands)
+        if set(sources) != COPY_SOURCES[path.stem]:
+            raise ValueError(f"{path} incorrect example source paths")
+    if path.stem in MANIFESTS or path.stem == "control-preview":
+        required = "toml" if path.stem in MANIFESTS else "json"
+        matches = [(line, body) for _, tag, line, body in blocks if tag == required]
+        if len(matches) != 1:
+            raise ValueError(f"{path} expected exactly one {required} block")
+        line, body = matches[0]
+        try:
+            if required == "json":
+                check_preview(body)
+            elif tomllib.loads(body) != {"dependencies": MANIFESTS[path.stem]}:
+                raise ValueError("incorrect consumer dependencies")
+        except ValueError as error:
+            raise ValueError(f"{path}:{line} {error}") from error
+    return blocks
 
 
 def check_embeds(source):
@@ -99,13 +212,17 @@ def main():
     parser.add_argument("--toolchain", required=True)
     tool = "+" + parser.parse_args().toolchain
     check_embeds((ROOT / "src/lib.rs").read_text())
-    counts = {group: Counter() for group in ("former", "other", "migration")}
+    counts = {group: Counter() for group in ("former", "other", "migration", "readme")}
     blocks = []
-    guides = sorted((ROOT / "docs/public").glob("*.md"))
-    if FORMER - {path.stem for path in guides}:
-        raise ValueError("missing former guide")
+    guides = [ROOT / "README.md", *sorted((ROOT / "docs/public").glob("*.md"))]
+    if (FORMER | MANIFESTS.keys()) - {path.stem for path in guides}:
+        raise ValueError("missing required guide")
     for path in guides:
-        for group, tag, line, body in discover(path, path.read_text()):
+        for group, tag, line, body in check_guide(path, path.read_text()):
+            if tag not in RUST and tag not in HISTORY:
+                continue
+            if path == ROOT / "README.md":
+                group = "readme"
             counts[group][tag] += 1
             if tag in HISTORY:
                 continue
@@ -119,7 +236,7 @@ def main():
     print(json.dumps(counts, sort_keys=True), flush=True)
     if not all(counts["migration"][tag] for tag in HISTORY):
         raise ValueError("missing historical examples")
-    for group, minimum in (("former", 77), ("other", 4), ("migration", 2)):
+    for group, minimum in (("former", 77), ("other", 4), ("migration", 2), ("readme", 3)):
         if counts[group]["rust_total"] < minimum:
             raise ValueError(f"missing examples in {group}")
     build = subprocess.check_output(
