@@ -244,6 +244,27 @@ class Inventory(unittest.TestCase):
             row["cfg"].pop()
             self.files[path] = self.original[0][path]
 
+    def test_host_consumers_must_follow_the_complete_profile_loop(self):
+        workflow = "package-compatibility.yml"
+        command, = [line for line in self.workflows[workflow].splitlines() if "check-host-consumers.py" in line]
+        end = "          done"
+        for replacement in ("", "#" + command, "          if false; then\n" + command + "\n          fi",
+                            command + " || true", "          exit 0\n" + command,
+                            command.replace("--ci-baseline", "--baseline"), command.replace("1.89.0", "1.99.1")):
+            self.reject_workflow(workflow, command, replacement)
+        self.reject_workflow(workflow, end + "\n" + command, command + "\n" + end)
+
+    def test_host_probe_has_one_fixed_location_and_no_tests(self):
+        path = ".github/scripts/host_consumer_probe/managed_host.rs"
+        for attribute in ("#[test]", "#[tokio::test]"):
+            self.files[path] = guard.parse(path, attribute + " async fn orphan() {}")
+            with self.assertRaises(ValueError):
+                self.check()
+        self.files[".github/scripts/probes/managed_host.rs"] = self.original[0][path]
+        del self.files[path]
+        with self.assertRaises(ValueError):
+            self.check()
+
     def test_package_profiles_and_independent_suite(self):
         workflow = "package-compatibility.yml"
         for profile in ("minimal", "default", "all"):

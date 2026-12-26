@@ -103,7 +103,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     modes.add_parser("guards")
-    modes.add_parser("local").add_argument("--toolchain", choices=VERSIONS)
+    for mode in ("local", "hosts"):
+        command = modes.add_parser(mode)
+        command.add_argument("--toolchain", choices=VERSIONS)
+        command.add_argument("--baseline", type=Path, required=mode == "hosts")
     test = modes.add_parser("cargo")
     test.add_argument("--allow-ignored", action="append", default=[])
     test.add_argument("--expect-test", action="append", default=[])
@@ -114,8 +117,13 @@ def main():
         return cargo(args)
     if args.mode == "guards":
         guards()
-    else:
+        return
+    if args.mode == "local":
         local([args.toolchain] if args.toolchain else VERSIONS)
+    if args.baseline is not None:
+        subprocess.run([sys.executable, "-B", "-S", SCRIPTS / "check-host-consumers.py",
+                        "--toolchain", args.toolchain or "1.89.0", "--baseline", args.baseline.absolute()],
+                       cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":

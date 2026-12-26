@@ -56,6 +56,36 @@ class HostConsumers(unittest.TestCase):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 driver.select_packages(version, baseline)
 
+    def test_ci_baseline_follows_verified_candidate_version(self):
+        baseline = self.root / "published.crate"
+        baseline.touch()
+        argv = ["hosts", "--ci-baseline", str(baseline), "--candidate", "candidate", "--identity", "id"]
+        for version, expected in (("0.2.0", ["B", "C"]), ("0.2.1", ["C"])):
+            with self.subTest(version=version), patch.object(driver.sys, "argv", argv), \
+                    patch.object(driver.compat, "candidate_identity", return_value={"version": version}), \
+                    patch.object(driver, "checkout", return_value=("commit", "tree")), \
+                    patch.object(driver.compat, "unpack_baseline") as published, \
+                    patch.object(driver.compat, "unpack_clean") as candidate, \
+                    patch.object(driver, "build", side_effect=ValueError) as build, redirect_stderr(io.StringIO()):
+                self.assertEqual(driver.main(), 1)
+                self.assertEqual(published.call_count, int("B" in expected))
+                if published.called:
+                    self.assertEqual(published.call_args.args[0], baseline)
+                candidate.assert_called_once()
+                build.assert_called_once()
+                self.assertEqual(build.call_args.args[2], "1.89.0")
+
+    def test_ci_baseline_requires_exclusive_candidate_pair(self):
+        candidate = ["--candidate", "candidate"]
+        identity = ["--identity", "id"]
+        for extra in ([], candidate, identity, candidate + identity + ["--smoke"],
+                      candidate + identity + ["--candidate-only"], candidate + identity + ["--baseline", "b"]):
+            argv = ["hosts", "--ci-baseline", "published", *extra]
+            with self.subTest(extra=extra), patch.object(driver.sys, "argv", argv), \
+                    patch.object(driver.compat, "candidate_identity") as verify, redirect_stderr(io.StringIO()):
+                self.assertEqual(driver.main(), 1)
+                verify.assert_not_called()
+
     def test_unfinished_headers_expire_without_client_close(self):
         fixture = driver.Borrowed(self.root, [], [])
         errors = io.StringIO()
@@ -120,7 +150,8 @@ class HostConsumers(unittest.TestCase):
                 self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
                 self.assertEqual(Path(env["CARGO_TARGET_DIR"]), project / "target")
                 lock = cwd / "Cargo.lock"
-                if command[1] == "metadata":
+                self.assertEqual(command[:2], ["cargo", "+1.99.1"])
+                if command[2] == "metadata":
                     self.assertEqual(lock.read_text(encoding="utf8"), original)
                     with lock.open("a", encoding="utf8") as stream:
                         stream.write('[[package]]\nname="host_consumer"\nversion="0.0.0"\n')
@@ -130,7 +161,7 @@ class HostConsumers(unittest.TestCase):
 
             with patch.object(driver, "REPOSITORY", self.root), patch.object(
                     driver.subprocess, "run", side_effect=cargo):
-                driver.build(project, source)
+                driver.build(project, source, "1.99.1")
             manifest = tomllib.loads((project / "Cargo.toml").read_text(encoding="utf8"))
             deps = manifest["dependencies"]
             self.assertEqual(set(deps), {"verysync-sidecar", *dependencies})

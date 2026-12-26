@@ -113,7 +113,7 @@ async fn main() -> ExitCode {
 '''
 
 
-def build(project, source, probe=False):
+def build(project, source, toolchain, probe=False):
     versions = locked_versions(source)
     version = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf8"))["package"]["version"]
     project.mkdir(mode=0o700)
@@ -146,12 +146,13 @@ resolver = "3"
 {dependencies}
 ''', encoding="utf8")
     shutil.copyfile(source / "Cargo.lock", project / "Cargo.lock")
-    env = dict(os.environ, CARGO_TARGET_DIR=str(project / "target"), CARGO_NET_OFFLINE="true")
+    env = dict(os.environ, CARGO_TARGET_DIR=str(project / "target"), CARGO_NET_OFFLINE="true",
+               RUSTUP_AUTO_INSTALL="0")
     env.pop("CARGO_BUILD_BUILD_DIR", None)
     # Cargo prunes unused packages and adds the new root. Reject any other resolution change.
     for command in (["metadata", "--format-version", "1", "--offline"],
                     ["build", "--frozen", *([] if probe else ["--examples"])]):
-        result = subprocess.run(["cargo", *command], cwd=project, env=env, timeout=600,
+        result = subprocess.run(["cargo", f"+{toolchain}", *command], cwd=project, env=env, timeout=600,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         require(result.returncode == 0, f"offline cargo {command[0]} failed")
         extra = package_pins(project) - package_pins(source)
@@ -642,12 +643,17 @@ def matrix(root, bins, probe, markers):
 def check(args):
     require(Path.cwd().resolve() == REPOSITORY, "run from the repository root")
     require(bool(args.candidate) == bool(args.identity), "candidate and identity must be paired")
+    if args.ci_baseline is not None:
+        require(args.candidate and not (args.baseline or args.smoke or args.candidate_only),
+                "CI baseline requires a candidate pair and no other mode")
     if args.smoke:
         require(not (args.baseline or args.candidate or args.candidate_only), "smoke runs alone")
         labels = []
     else:
         identity = compat.candidate_identity(args) if args.candidate else None
         version = identity["version"] if identity else None
+        if args.ci_baseline is not None and version == "0.2.0":
+            args.baseline = args.ci_baseline
         labels = select_packages(version, args.baseline, args.candidate_only)
     commit, tree = checkout()
     target = REPOSITORY / "target"
@@ -669,7 +675,7 @@ def check(args):
                 sources[label] = compat.unpack_baseline(args.baseline, package / "archive", version or "0.2.0")
             else:
                 sources[label] = compat.unpack_clean(args.candidate, package / "archive", identity)
-        probe = build(scratch / "probe", REPOSITORY, probe=True)
+        probe = build(scratch / "probe", REPOSITORY, args.toolchain, probe=True)
         report["probe_sha256"] = sha256(probe)
         Managed(scratch / "smoke", probe, markers).smoke()
         report["smoke"] = dict(commands=["version", "generate", "device-id", "serve"],
@@ -677,7 +683,7 @@ def check(args):
         for label, source in sources.items():
             package = scratch / label
             project = package / "consumer"
-            bins = build(project, source)
+            bins = build(project, source, args.toolchain)
             records = matrix(package, bins, probe, markers)
             report["packages"][label] = dict(
                 version=version or "0.2.0",
@@ -700,6 +706,8 @@ def check(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--toolchain", choices=("1.89.0", "1.99.1"), default="1.89.0")
+    parser.add_argument("--ci-baseline", type=Path, help="published archive for 0.2.0 candidates only")
     parser.add_argument("--baseline", type=Path, help="external pinned published .crate")
     parser.add_argument("--candidate", type=Path, help="frozen candidate .crate")
     parser.add_argument("--identity", type=Path, help="candidate identity JSON")

@@ -96,6 +96,14 @@ verifiers used by [repository hygiene](../../.github/workflows/repo-hygiene.yml)
   `python3 -B -S .github/scripts/run-fast-checks.py local` for guards and both
   toolchains' offline Quality tests. Use `--toolchain 1.89.0` for an MSRV-only
   iteration. Complete Quality separately, including the networked audit.
+- Run `python3 -B -S .github/scripts/run-fast-checks.py hosts --baseline /private/path/0.2.0.crate`
+  with the published archive outside the checkout and its locked dependencies cached.
+  This uses Rust 1.89.0 by default. Add the same `--baseline` to `local` to run it
+  once after the selected toolchains. Plain `local` needs no archive.
+  `check-host-consumers.py` verifies the pin and builds offline. CI also checks
+  the frozen candidate and uses only that candidate after 0.2.0.
+  `host_consumer_probe/managed_host.rs` simulates the managed process on loopback.
+  These checks provide no evidence of official engine effects.
 - Optional fixture tests under `.github/scripts/venv_tests/` use a dedicated
   virtual environment per driver. Follow the [native setup](../../.github/actions/prepare-native-shard/action.yml)
   for LDAP and management TLS or [production continuity](../../.github/workflows/production-continuity.yml)
