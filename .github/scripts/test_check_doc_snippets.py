@@ -145,6 +145,7 @@ class GuideTests(unittest.TestCase):
                    fence(line.replace('"paused"', '"unknown"')), fence(line.replace('false', '"false"')),
                    fence(line.replace('"<bind>"', 'null')), fence(line.replace('"New"', 'NaN')),
                    fence(line.replace('"<id>"', '42')), fence(line.replace('"one"', 'null'))]
+        invalid.append(fence(line.replace('"two"', '"one"')))
         for key in preview:
             invalid.append(fence(json.dumps({k: v for k, v in preview.items() if k != key})))
         for index, guide in enumerate(invalid):
@@ -166,3 +167,60 @@ class GuideTests(unittest.TestCase):
                       "cargo run --example folders().create", "Read `folders().get` / `folderID`."):
             with self.subTest(stale=stale), self.assertRaises(ValueError):
                 CHECK["check_guide"](path, stale)
+
+    def test_command_arguments_and_example_pairing(self):
+        cases = {
+            "first-success": [
+                ('http "$TEST_URL" "$TEST_DEVICE"', 'http "$TEST_DEVICE" "$TEST_URL"'),
+                ('cp "$VSS_SOURCE/examples/first_owned.rs" src/main.rs',
+                 'cp src/main.rs "$VSS_SOURCE/examples/first_owned.rs"'),
+                ('copy "$TEST_URL" "$TEST_DEVICE"', '"$TEST_URL" "$TEST_DEVICE" copy'),
+                ('cp "$VSS_SOURCE', 'mv "$VSS_SOURCE'),
+                ('"$TEST_STATE"', '$TEST_STATE'),
+            ],
+            "host-integration": [
+                ('host_connection.rs" examples/common/', 'host_connection.rs" examples/'),
+                ("--example desktop_events", "--example diagnose_instance"),
+                ('"$PRIVATE_STATE" "$LOOPBACK_URL"', '"$LOOPBACK_URL" "$PRIVATE_STATE"'),
+                (' "$PROGRAM_SHA256"', ''),
+                ("--precise 0.2.0", "--precise 0.1.1"),
+            ],
+            "reopen-receipts": [
+                ('before-upload "$RECEIPT"', '"$RECEIPT" before-upload'),
+                ("--example reopen_receipt", "--example preview_control"),
+            ],
+        }
+        for name, changes in cases.items():
+            path = CHECK["ROOT"] / "docs/public" / (name + ".md")
+            guide = path.read_text()
+            blocks = CHECK["check_guide"](path, guide)
+            commands = [line for _, tag, _, body in blocks if tag == "sh" for line in body.splitlines()]
+            first, second = commands[:2]
+            changes.extend([(first, ""), (first, first + "\n" + first),
+                            (first + "\n" + second, second + "\n" + first)])
+            for old, new in changes:
+                with self.subTest(guide=name, change=new):
+                    self.assertIn(old, guide)
+                    with self.assertRaises(ValueError):
+                        CHECK["check_guide"](path, guide.replace(old, new, 1))
+
+    def test_host_requires_one_shared_connection_line(self):
+        path = CHECK["ROOT"] / "docs/public/host-integration.md"
+        guide = path.read_text()
+        blocks = CHECK["check_guide"](path, guide)
+        line, = [body for _, tag, _, body in blocks if tag == "json"]
+        connection = json.loads(line)
+        fence = f"```json\n{line}\n```"
+        self.assertIn(fence, guide)
+        invalid = [line[:-1], json.dumps(connection, indent=2),
+                   line.replace("expected_device_id", "expected_device"),
+                   json.dumps({**connection, "extra": "unknown"})]
+        for key in ("api_key", "endpoint", "expected_device_id"):
+            invalid.append(json.dumps({k: v for k, v in connection.items() if k != key}))
+            invalid.append(json.dumps({**connection, key: 1}))
+            invalid.append('{"' + key + '":"<duplicate>",' + line[1:])
+        variants = [guide.replace(fence, ""), guide + "\n" + fence]
+        variants.extend(guide.replace(line, body) for body in invalid)
+        for index, variant in enumerate(variants):
+            with self.subTest(case=index), self.assertRaises(ValueError):
+                CHECK["check_guide"](path, variant)

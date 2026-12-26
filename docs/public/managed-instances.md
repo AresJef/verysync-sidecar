@@ -39,8 +39,8 @@ async fn open_dedicated(
 The caller supplies a Tokio runtime with I/O/timers, an absolute executable path,
 an absolute state path whose parent already exists, and an explicit endpoint.
 On Unix use `state.join("gui.sock")`; the portable socket path limit is checked.
-HTTP(S) uses a literal loopback IP and an explicit nondefault port, with no proxy
-prefix or TLS. Startup does not discover a running instance or choose a default
+HTTP(S) uses a literal loopback IP and an explicit nondefault port, without a path
+prefix. HTTPS requires the `tls` feature and trusted server certificates. Startup does not discover a running instance or choose a default
 management address. State must be representable losslessly by the program's
 UTF-8 configuration protocol; local filesystem operations retain native paths.
 
@@ -424,10 +424,9 @@ failed startup requests its own exact cleanup; an immediate retry can find its
 lease still busy while that cleanup completes. There is no automatic retry,
 credential replacement, data reset or rollback. Zero total deadlines do nothing.
 
-This owned operation uses normal shutdown followed by explicit startup. It does
-not claim a typed implementation of the official `POST /rest/system/restart`
-route for borrowed instances; that direct system action remains separately
-tracked in the complete capability inventory.
+The owned restart manages the replacement process. On a borrowed instance,
+`client.admin().request_restart()` sends `POST /rest/system/restart` and
+leaves process supervision and readiness checks to the owner.
 
 Native tests record startup/restart UI observations separately from authenticated
 readiness: macOS queries the owned process group's CGWindow/AppKit registration;

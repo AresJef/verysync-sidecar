@@ -31,15 +31,62 @@ MANIFESTS = {
 }
 
 
-COPY_SOURCES = {
-    "first-success": {
-        "examples/connect_existing.rs", "examples/first_owned.rs", "examples/first_delivery.rs",
-    },
-    "host-integration": {
-        "examples/common/host_connection.rs", "examples/diagnose_instance.rs",
-        "examples/desktop_events.rs", "examples/owned_service.rs",
-    },
+# These examples use one command per line and no arguments with embedded spaces.
+# Keep quotes on variable references. Never expand or execute guide input.
+COMMANDS = {
+    "first-success": [
+        "cargo new --bin --edition 2021 first-verysync-task",
+        "cd first-verysync-task",
+        "cargo update -p verysync-sidecar --precise 0.2.0",
+        'cp "$VSS_SOURCE/examples/connect_existing.rs" src/main.rs',
+        "cargo run -- --help",
+        'cargo run -- http "$TEST_URL" "$TEST_DEVICE"',
+        'cp "$VSS_SOURCE/examples/first_owned.rs" src/main.rs',
+        'cargo run -- "$TEST_PROGRAM" "$TEST_STATE" http://127.0.0.1:28384/',
+        'cp "$VSS_SOURCE/examples/first_delivery.rs" src/main.rs',
+        'cargo run -- copy "$TEST_URL" "$TEST_DEVICE" "$DELIVERY_WORKSPACE"',
+        'cargo run -- observe "$TEST_URL" "$TEST_DEVICE" "$DELIVERY_WORKSPACE"',
+    ],
+    "host-integration": [
+        "mkdir -p examples/common",
+        'cp "$VSS_SOURCE/examples/common/host_connection.rs" examples/common/',
+        'cp "$VSS_SOURCE/examples/diagnose_instance.rs" examples/',
+        'cp "$VSS_SOURCE/examples/desktop_events.rs" examples/',
+        'cp "$VSS_SOURCE/examples/owned_service.rs" examples/',
+        "cargo generate-lockfile",
+        "cargo update -p verysync-sidecar --precise 0.2.0",
+        "cargo build --locked --examples",
+        "cargo run --locked --example diagnose_instance -- --help",
+        "cargo run --locked --example desktop_events -- --help",
+        "cargo run --locked --example owned_service -- --help",
+        "cargo run --locked --example diagnose_instance",
+        "cargo run --locked --example desktop_events",
+        'cargo run --locked --example owned_service -- "$PROGRAM" "$PROGRAM_SHA256" "$PRIVATE_STATE" "$LOOPBACK_URL"',
+    ],
+    "reopen-receipts": [
+        'cargo run --example reopen_receipt -- listener "$RECEIPT" "$TRUSTED_URL" "$EXPECTED_DEVICE"',
+        'cargo run --example reopen_receipt -- device "$RECEIPT" "$TRUSTED_URL" "$EXPECTED_DEVICE"',
+        'cargo run --example reopen_receipt -- local-sync "$RECEIPT" "$TRUSTED_URL" "$EXPECTED_DEVICE"',
+        'cargo run --example reopen_receipt -- current-program before-upload '
+        '"$RECEIPT" "$PROGRAM" "$PRIVATE_STATE" "$ORIGINAL_LOOPBACK_URL"',
+    ],
 }
+
+
+def check_commands(path, blocks):
+    expected = COMMANDS[path.stem]
+    count = 0
+    for _, tag, start, body in blocks:
+        if tag != "sh":
+            continue
+        for line, command in enumerate(body.splitlines(), start + 1):
+            if not command.strip():
+                continue
+            if count >= len(expected) or command.split() != expected[count].split():
+                raise ValueError(f"{path}:{line} unexpected command or arguments at position {count + 1}")
+            count += 1
+    if count != len(expected):
+        raise ValueError(f"{path} expected {len(expected)} commands, found {count}")
 
 
 def unique_object(pairs):
@@ -53,22 +100,22 @@ def unique_object(pairs):
     return result
 
 
-def check_preview(body):
-    if "\n" in body:
-        raise ValueError("expected one JSON line")
-    preview = json.loads(body, object_pairs_hook=unique_object)
+def check_connection(connection):
+    if not isinstance(connection, dict) or set(connection) != {"endpoint", "api_key", "expected_device_id"}:
+        raise ValueError("invalid connection fields")
+    if connection["api_key"] != "<api-key>" or not all(
+        isinstance(value, str) and value.strip() for value in connection.values()
+    ):
+        raise ValueError("invalid connection placeholders")
+
+
+def check_preview(preview):
     if not isinstance(preview, dict) or set(preview) != {
         "connection", "folder", "folders", "listener", "readback"
     }:
         raise ValueError("invalid preview fields")
     for name in ("connection", "readback"):
-        connection = preview[name]
-        if not isinstance(connection, dict) or set(connection) != {"endpoint", "api_key", "expected_device_id"}:
-            raise ValueError(f"invalid {name} fields")
-        if connection["api_key"] != "<api-key>" or not all(
-            isinstance(value, str) and value for value in connection.values()
-        ):
-            raise ValueError(f"invalid {name} placeholders")
+        check_connection(preview[name])
     listener = preview["listener"]
     if not isinstance(listener, dict) or set(listener) != {"bind"}:
         raise ValueError("expected listener bind")
@@ -77,9 +124,13 @@ def check_preview(body):
     folders = preview["folders"]
     if not isinstance(folders, list) or not folders:
         raise ValueError("expected additional folders")
+    seen = set()
     for folder in [preview["folder"], *folders]:
         if not isinstance(folder, dict) or not isinstance(folder.get("id"), str) or not folder["id"]:
             raise ValueError("expected folder ID")
+        if folder["id"] in seen:
+            raise ValueError("duplicate preview folder ID")
+        seen.add(folder["id"])
         fields = set(folder) - {"id"}
         if not fields or not fields <= {"label", "paused"}:
             raise ValueError("expected label or paused")
@@ -108,25 +159,36 @@ def check_guide(path, text):
             raise ValueError(f"{path}:{number} outdated consumer guidance")
         if path.stem in {"control-preview", "events"} and "`folders().get`" in line:
             raise ValueError(f"{path}:{number} expected the folder field")
-    if path.stem in COPY_SOURCES:
-        commands = "\n".join(body for _, tag, _, body in blocks if tag == "sh")
-        sources = re.findall(r'\$VSS_SOURCE/([^"\s]+)', commands)
-        if set(sources) != COPY_SOURCES[path.stem]:
-            raise ValueError(f"{path} incorrect example source paths")
-    if path.stem in MANIFESTS or path.stem == "control-preview":
-        required = "toml" if path.stem in MANIFESTS else "json"
-        matches = [(line, body) for _, tag, line, body in blocks if tag == required]
-        if len(matches) != 1:
-            raise ValueError(f"{path} expected exactly one {required} block")
-        line, body = matches[0]
+    if path.stem in COMMANDS:
+        check_commands(path, blocks)
+    if path.stem in MANIFESTS:
+        line, body = required_block(path, blocks, "toml")
         try:
-            if required == "json":
-                check_preview(body)
-            elif tomllib.loads(body) != {"dependencies": MANIFESTS[path.stem]}:
-                raise ValueError("incorrect consumer dependencies")
+            manifest = tomllib.loads(body)
+        except tomllib.TOMLDecodeError as error:
+            raise ValueError(f"{path}:{line} invalid consumer manifest") from error
+        if manifest != {"dependencies": MANIFESTS[path.stem]}:
+            raise ValueError(f"{path}:{line} incorrect consumer dependencies")
+    if path.stem in {"host-integration", "control-preview"}:
+        line, body = required_block(path, blocks, "json")
+        if "\n" in body:
+            raise ValueError(f"{path}:{line} expected one JSON line")
+        try:
+            value = json.loads(body, object_pairs_hook=unique_object)
+            if path.stem == "host-integration":
+                check_connection(value)
+            else:
+                check_preview(value)
         except ValueError as error:
             raise ValueError(f"{path}:{line} {error}") from error
     return blocks
+
+
+def required_block(path, blocks, language):
+    matches = [(line, body) for _, tag, line, body in blocks if tag == language]
+    if len(matches) != 1:
+        raise ValueError(f"{path} expected exactly one {language} block")
+    return matches[0]
 
 
 def check_embeds(source):

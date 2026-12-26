@@ -82,7 +82,12 @@ async fn configure_future_registrations(
 }
 ```
 
-Inspect each report's `original` result and `application` separately.
+For every `change_preferences` call, inspect the returned `PreferenceReport`.
+Check `original` for the PATCH reply or failure. `Ok(None)` means no write.
+An acknowledged PATCH with failed readback keeps `original` as `Ok(Some(_))`,
+sets `observation_error`, leaves `current` and `matching_fields` absent and
+reports `OperationCompletion::Unconfirmed`. Reconcile with a fresh read before
+considering another write. Check `application` separately.
 Completion describes matching template fields. A false `config_in_sync`
 can still require an explicit restart.
 
@@ -213,12 +218,18 @@ async fn choose_future_and_existing_settings(
         .advanced_configuration(FolderAdvancedPatch::default()
             .hashers(2)
             .max_conflicts(10))?;
-    let future = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::FolderDefaults(&template), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+    let future = client.admin().change_preferences(
+        verysync_sidecar::admin::PreferenceChange::FolderDefaults(&template),
+        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+    ).await?;
+    // Inspect future.original, future.current and future.observation_error separately.
+    println!("Template readback: {:?}", future.completion());
     let current = client.folders().update_advanced_configuration(
         existing,
         &FolderAdvancedPatch::default().hashers(1),
     ).await?;
-    // Inspect both actual configurations and requested_fields_match values.
+    // Inspect current.configuration for the existing folder.
+    println!("Existing folder matches: {}", current.requested_fields_match);
     // Template edits affect new registrations; existing folders are independent.
     Ok(())
 }
@@ -359,10 +370,9 @@ and other remaining defaults retain separate controls.
 
 ## Future-folder versioning and archive locations
 
-`folders().default_versioning()`, `folders().set_default_versioning()` and
-`folders().set_default_archive_location()` use the same native policies and
-`VersionArchiveLocation` inputs as registered folders. They retain inactive and
-unknown parameters and return actual `FolderVersioningUpdate` readback. Scoped
+`folders().default_versioning()` reads a `FolderVersioningConfiguration`.
+The two setters below each issue an immediate, independent PATCH and return
+a `FolderVersioningUpdate`. They retain inactive and unknown parameters. Scoped
 default writes affect future registrations; existing folders keep their policy
 and archive selection. The SDK never migrates archived files, executes an
 external versioner command, cleans archives or restarts an instance implicitly.
@@ -381,7 +391,8 @@ async fn choose_future_retention(client: &Client) -> verysync_sidecar::Result<()
     let location = client.folders().set_default_archive_location(
         &VersionArchiveLocation::FolderDefault,
     ).await?;
-    // Inspect both actual configurations and requested_fields_match values.
+    println!("Policy matches: {}", actual.requested_fields_match);
+    println!("Location matches: {}", location.requested_fields_match);
     Ok(())
 }
 ```
@@ -395,10 +406,14 @@ unselected archives and normal restart. Seeded archives do not establish native
 production of remote-change history; those tests are separate.
 
 `ConfigurationSnapshot::set_folder_default_versioning()` and
-`folders().set_default_archive_location()` support explicit complete-document saves.
+`ConfigurationSnapshot::set_folder_default_archive_location()` edit only
+the in-memory document. Use these methods before a complete save. Calling
+a scoped setter on `client.folders()` instead can invalidate that snapshot.
 Complete native decoding can populate previously empty inactive versioning
 parameter maps on existing folders from current defaults. In that observed case,
-the complete-save receipt correctly reports `requested_fields_match == false`.
+the `replace_configuration` result reports `requested_fields_match == false`.
+With `save_configuration_and_verify`, inspect `scope_matches` and `completion()`
+on the `ConfigurationSaveReport`.
 Review actual readback; the SDK does not conceal normalization or retry a save.
 This differs from scoped default writes that preserve existing registrations.
 
@@ -419,6 +434,9 @@ async fn save_reviewed_configuration(client: &Client) -> verysync_sidecar::Resul
     let mut snapshot = client.admin().configuration().await?;
     snapshot.set_general_options(
         &GeneralOptionsPatch::default().keep_temporaries_hours(48),
+    )?;
+    snapshot.set_folder_default_archive_location(
+        &verysync_sidecar::files::VersionArchiveLocation::FolderDefault,
     )?;
     match client.admin().replace_configuration(&snapshot).await {
         Ok(receipt) => {
@@ -494,8 +512,8 @@ The global `GeneralOptionsPatch::overwrite_remote_device_names_on_connect`
 selection governs whether this tested native connection adopts the other
 participant's advertised name. A separate
 `DeviceAdvancedPatch::overwrite_remote_device_names_on_connect` selection is
-stored for one device. Both setters report actual configuration readback;
-readback alone does not establish name replacement.
+stored for one device. Check the global preference report and the device
+update separately. Matching settings alone do not establish name replacement.
 
 The isolated native test exercises all four combinations of the two booleans.
 After explicitly restarting the first core and establishing a fresh direct TCP
@@ -716,8 +734,9 @@ does not prove that reporting is globally absent. Platform conditions remain
 subject to the full final-source gate.
 
 `admin().change_preferences()` changes only explicit native crash settings. It checks
-fresh identity, sends one partial PATCH, and returns actual readback. The matching
-snapshot getter and `set_crash_reporting()` support reviewed complete saves too.
+fresh identity and sends at most one PATCH. Check `PreferenceReport::completion()`
+for matching fields. For a complete save, edit the snapshot locally with
+`ConfigurationSnapshot::set_crash_reporting()`.
 
 ```no_run
 use verysync_sidecar::{Client, admin::CrashReportingPatch};
@@ -742,8 +761,9 @@ upload and collector trust/authentication require separate evidence.
 
 `admin().system_preferences()` reads native event-audit, thumbnail and proxy selections.
 `admin().change_preferences()` sends only explicit fields, checks fresh identity
-and returns actual readback. Complete snapshots provide matching typed getters
-and edits. `NativePathSelection::Default` sends the native empty selector;
+and reports readback in `PreferenceReport::current` when available.
+Use `ConfigurationSnapshot::set_system_preferences()` for local snapshot edits.
+`NativePathSelection::Default` sends the native empty selector;
 `Path(TargetPath)` retains the target's syntax and rejects a different path style.
 The SDK does not open these target paths, move old data, create a proxy or change
 its management HTTP client's independent proxy policy. Debug omits paths, proxy
@@ -995,9 +1015,10 @@ not be decoded through the former unsigned fields. Partial and complete saves
 of `-1` and `-2` retain all five selections across explicit normal restarts.
 
 Native normalization remains visible. Selecting zero for `temp_index_min_blocks`
-returns the actual value `2` with `requested_fields_match == false`; the SDK does
-not replace that receipt with a match. The zero selections of the other four
-fields remain zero in this observation. Normal restart preserves those actual
+returns the actual value `2`. The replacement receipt reports
+`requested_fields_match == false`. For `change_preferences`, compare
+`matching_fields` with `selected_fields` and check `completion()`.
+The zero selections of the other four fields remain zero in this observation. Normal restart preserves those actual
 values. The case restores the complete original configuration and checks
 identity, original keys/certificates, caller bytes, unselected values and normal
 owned process-tree/state-lease exit. Other native platforms and final integrated

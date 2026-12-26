@@ -42,12 +42,19 @@ cargo run --locked --example owned_service -- --help
 
 Each host exits with **0** on success or `--help`, **2** for invalid input,
 and **1** for a runtime or recovery failure. Pass `--help` alone for usage
-without network or process activity. The status lines below are fixed.
+without network or process activity. Write fixed status lines to stdout and
+diagnostics to stderr. Flush readiness messages before waiting for input.
+Report invalid input as `Invalid input.` before any engine or network activity.
 Keep credentials, identifiers, paths, payloads and raw errors out of logs.
 
 ## H1 CLI diagnosis
 
-Run `cargo run --locked --example diagnose_instance` without arguments.
+Run the diagnostic without arguments.
+
+```sh
+cargo run --locked --example diagnose_instance
+```
+
 For both H1 and H2, send one UTF-8 JSON line on private standard input.
 Replace the placeholders privately with the management URL, API key and
 independently trusted device ID. Never pass the key as an argument.
@@ -57,17 +64,28 @@ independently trusted device ID. Never pass the key as an argument.
 ```
 
 The shared reader in `examples/common/host_connection.rs` rejects missing,
-duplicate or unknown fields. The client checks the fixed version and expected
-identity, then reads fresh system status. H1 prints `Diagnosis complete.`
-and exits. Neither borrowed host changes settings or stops the engine.
+duplicate or unknown fields and invalid types. H1 alone accepts an optional
+`folder_id` string in the same object. Validate it before connecting. After
+checking the fixed version and expected identity, H1 reads fresh system
+status and, if selected, calls `client.folders().status(&id)`. Print
+`Diagnosis complete.` only if all requested reads succeed.
+Neither borrowed host changes settings or stops the engine.
 
 ## H2 Desktop events
 
-Run `cargo run --locked --example desktop_events` with the same input.
+Use the three required connection fields above without `folder_id`.
+
+```sh
+cargo run --locked --example desktop_events
+```
+
 Establish a standard [event subscription](events.md) with a bounded queue
 and one reconnect attempt. Print `Subscribed.` after establishing the initial
-cursor. On a gap, refresh the affected view before trusting later updates.
-Report `Gap.` and `Reconnected.` separately. After the first event, print
+cursor. On a retryable disconnect, report `Gap.` and let the subscription
+recover from the same position. A disconnect alone advances no sequence ID.
+Report `Reconnected.` when the stream reconnects. A reconnect does not fill
+a missing sequence range. Refresh the affected view after a gap before
+trusting later updates. After the first event, print
 `Event received.` and close the subscription. A real desktop application
 should persist a cursor only after processing the corresponding item and
 any required refresh. Closing the view should close its subscription.
@@ -79,16 +97,29 @@ new private state directory under an existing private parent. Choose an
 unused explicit loopback HTTP port. See [Managed instances](managed-instances.md)
 for ownership and permissions.
 
+Obtain `PROGRAM_SHA256` from an independently trusted preparation receipt
+for the selected platform. Use `binary_sha256` for the unpacked executable.
+The release archive's `archive_sha256` covers different bytes. Never derive
+the expected value from the untrusted file being checked.
+
 ```sh
-cargo run --locked --example owned_service -- "$PROGRAM" "$PRIVATE_STATE" "$LOOPBACK_URL"
+cargo run --locked --example owned_service -- "$PROGRAM" "$PROGRAM_SHA256" "$PRIVATE_STATE" "$LOOPBACK_URL"
 ```
+
+Validate all four arguments before file or network I/O. Decode exactly 64
+ASCII hexadecimal digits (either case) into `[u8; 32]`. Reject malformed
+input with exit 2 without opening state or starting a child. Bind that digest
+with `LocalProgram::expected_sha256` before constructing `ManagedOptions`
+and calling `ManagedInstance::start`. A mismatch stops startup before any
+program execution. Print `Program digest mismatch.` and exit 1. State
+preparation may already have occurred, so retain the directory for inspection.
 
 Keep stdin open while the service runs. The host prints `Ready.` after
 authenticated readiness. A separate blocking reader accepts `stop` on a line
 or EOF to request shutdown. The host prints `Stopped.` only after unforced
 exit 0, process-tree termination and state release. Keep the state for reuse.
 
-If the engine exits with code 3 while serving, confirm an unforced exit,
+If the engine exits with code 3 before shutdown dispatch, confirm an unforced exit,
 a stopped tree and released state before calling `restart(None, options)`
 **once**. Confirm readiness and the same device identity before printing
 `Restarted.`. A second code 3 or failed recovery ends the host with code 1.
