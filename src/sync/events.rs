@@ -692,7 +692,11 @@ impl Client {
         let mut handoff = head.clone();
         let mut tail = Vec::new();
         if let Some(cursor) = oldest {
-            for wire in verified_tail(&client, cursor, options.batch_limit).await? {
+            let events = verified_tail(&client, cursor, options.batch_limit).await?;
+            if events.last().is_some_and(|last| last.id < head.last_id) {
+                return Err(invalid_batch());
+            }
+            for wire in events {
                 handoff.last_id = wire.id;
                 tail.push(std::sync::Arc::new(EventStreamItem::Event(
                     wire.into_event(handoff.clone()),

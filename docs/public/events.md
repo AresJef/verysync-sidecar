@@ -72,8 +72,10 @@ Its queue capacity controls only the upstream subscription. Set
 A slow reader never holds up the producer or other readers. If it falls
 behind the ring, only that reader receives a gap with
 `EventGapReason::SubscriberLagged`. Its position stays unchanged,
-`needs_resync()` becomes true and every `next().await` returns `None` until
-an in-place `resync().await` succeeds. Upstream gaps can affect every reader.
+and `needs_resync()` becomes true. The first `next().await` after the gap
+delivers the group's terminal error once if it is already available. Once
+a paused reader returns `None`, it keeps returning `None` until an in-place
+`resync().await` succeeds. Upstream gaps can affect every reader.
 
 ```rust,no_run
 use std::{sync::Arc, time::Duration};

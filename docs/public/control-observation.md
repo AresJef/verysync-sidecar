@@ -51,6 +51,8 @@ share a snapshot but count separately toward the member limit. Use
 You can mix in `Resume(position)` for saved Standard positions from this device
 without a peer. Each resumed reader first receives a continuity warning.
 The group reads at most one bounded history tail, so replay can have gaps.
+If a nonempty tail ends before the observed head, opening the group fails
+with `Error::InvalidResponse`.
 
 ```rust,no_run
 use verysync_sidecar::{Client, FolderId, Result};
@@ -98,8 +100,9 @@ connecting, even if only a few folders interest you.
 
 The first matching folder event, upstream gap, reconnect or resync request
 opens a fixed window. Further triggers share the batch without extending the
-deadline. Only one batch runs at a time. Set `refresh_coalesce_window` between
-10 ms and 5 s (default 50 ms). This window does not bound network latency.
+deadline. After the last reader for a folder drops, its events still reach
+other readers but no longer trigger a refresh. Only one batch runs at a time.
+Set `refresh_coalesce_window` between 10 ms and 5 s (default 50 ms). This window does not bound network latency.
 
 `reader.snapshot()` returns the latest `SharedFolderSnapshot` independently of
 event delivery. It can run ahead of the reader or still reflect an older batch.
@@ -142,7 +145,8 @@ async fn recover(
 position. Check `needs_resync()` before waiting again. Retry while the group
 is live when the folder is reported again or the reader can keep up.
 Cancellation or a failed read also leaves the reader paused. Check
-`snapshot().refresh` and `group.terminal_error()` for the cause. If the group
+`snapshot().refresh` and `group.terminal_error()` for the cause. The group publishes
+its terminal error before waking pending resync calls. If the group
 stops or fails before the reader accepts a successful reply, even a ready
 snapshot cannot advance the position. The reader returns
 `Error::EventSubscriptionFailure`. Open a new group from your saved positions.

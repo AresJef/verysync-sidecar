@@ -14,6 +14,17 @@ fn policy(capacity: usize) -> TestResult<FolderObservationGroupOptions> {
         .refresh_coalesce_window(INTERVAL)?)
 }
 
+fn batch_reads(script: &Script) -> usize {
+    script
+        .state
+        .lock()
+        .unwrap()
+        .reads
+        .iter()
+        .filter(|path| *path == "/rest/batch/db/status")
+        .count()
+}
+
 async fn item(reader: &mut SharedFolderObservation) -> TestResult<Arc<EventStreamItem>> {
     Ok(reader.next_within(WAIT).await?.ok_or("reader ended")??)
 }
@@ -107,6 +118,46 @@ async fn mixed_positions_replay_each_hole_then_join_the_same_live_stream() -> Te
 }
 
 #[tokio::test]
+async fn startup_rejects_a_nonempty_tail_ending_before_the_head() -> TestResult {
+    let origin = Origin::start().await?;
+    origin.script.record(5, OTHER, 1);
+    let tail = [2, 4].map(|id| {
+        json!({
+            "id":id, "type":"StateChanged", "time":"2026-11-27T00:00:00Z",
+            "data":{"folder":OTHER}
+        })
+    });
+    origin.script.state.lock().unwrap().startup_tail = Some(tail.into());
+    let starts = [
+        Current(FolderId::parse(OTHER)?),
+        resume(1, "unchanged-start")?,
+        resume(5, "unchanged-start")?,
+    ];
+    let result = origin
+        .client
+        .folders()
+        .observe_many(starts, policy(4)?)
+        .await;
+    assert!(matches!(result, Err(Error::InvalidResponse { .. })));
+    origin.quiet_window().await?;
+    let reads = origin.script.reads();
+    let polls: Vec<_> = reads
+        .iter()
+        .filter(|path| path.starts_with("/rest/events?"))
+        .collect();
+    assert_eq!(polls.len(), 2);
+    for (path, since) in polls.iter().zip(["0", "1"]) {
+        let url = url::Url::parse(&format!("http://localhost{path}"))?;
+        assert!(url
+            .query_pairs()
+            .any(|(key, value)| key == "since" && value == since));
+    }
+    assert!(!reads.iter().any(|path| path == "/rest/batch/db/status"));
+    origin.finish_for(true).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn unavailable_tail_reports_only_the_uncovered_interval() -> TestResult {
     let origin = Origin::start().await?;
     origin.script.record(5, OTHER, 1);
@@ -129,7 +180,7 @@ async fn unavailable_tail_reports_only_the_uncovered_interval() -> TestResult {
     Ok(())
 }
 
-async fn lagged(
+async fn overflow(
     origin: &Origin,
 ) -> TestResult<(
     FolderObservationGroup,
@@ -142,17 +193,191 @@ async fn lagged(
         .folders()
         .observe_many([start.clone(), start], policy(1)?)
         .await?;
-    let [mut slow, mut fast] = readers.try_into().unwrap();
+    let [slow, mut fast] = readers.try_into().unwrap();
     for id in 2..=3 {
         origin.script.record(id, OTHER, id);
         event(&mut fast, id).await?;
     }
+    Ok((group, slow, fast))
+}
+
+async fn lagged(
+    origin: &Origin,
+) -> TestResult<(
+    FolderObservationGroup,
+    SharedFolderObservation,
+    SharedFolderObservation,
+)> {
+    let (group, mut slow, fast) = overflow(origin).await?;
     gap(&mut slow, SubscriberLagged, 1).await?;
     assert!(slow.needs_resync());
     assert!(slow.next().await.is_none());
     assert!(slow.next_within(WAIT).await?.is_none());
     assert!(!fast.needs_resync());
     Ok((group, slow, fast))
+}
+
+#[tokio::test]
+async fn lag_precedes_terminal_error_unless_pause_already_returned_none() -> TestResult {
+    for already_paused in [false, true] {
+        let origin = Origin::start().await?;
+        let (group, mut slow, mut fast) = if already_paused {
+            lagged(&origin).await?
+        } else {
+            overflow(&origin).await?
+        };
+        let previous = slow.position().clone();
+        origin.script.state.lock().unwrap().unauthorized = true;
+        let cause = fast.next_within(WAIT).await?.unwrap().unwrap_err();
+        assert!(matches!(*cause, Error::Authentication { status: 401 }));
+        assert!(Arc::ptr_eq(&cause, &group.terminal_error().unwrap()));
+        if !already_paused {
+            gap(&mut slow, SubscriberLagged, 1).await?;
+            let error = slow.next_within(WAIT).await?.unwrap().unwrap_err();
+            assert!(Arc::ptr_eq(&error, &cause));
+        }
+        assert!(slow.next_within(WAIT).await?.is_none());
+        assert!(slow.next_within(WAIT).await?.is_none());
+        assert_eq!(slow.position(), &previous);
+        group.close().await?;
+        origin.finish_for(true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_batch_failure_is_visible_when_resync_wakes() -> TestResult {
+    for refusal in [Some(401), Some(403), None] {
+        let listener = http_wire::bind().await?;
+        let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
+        let script = Arc::new(Script {
+            state: Mutex::new(ScriptState::default()),
+            request_seen: Notify::new(),
+            snapshot_started: Notify::new(),
+            release_snapshot: Notify::new(),
+        });
+        script.record(1, SELECTED, 1);
+        let server = script.clone();
+        let task = ConcurrentHttpServer::start(listener, move |mut socket, bytes| {
+            let script = server.clone();
+            async move {
+                let batches = batch_reads(&script);
+                let (status, body) = match refusal {
+                    Some(status)
+                        if batches == 1 && bytes.starts_with(b"GET /rest/batch/db/status ") =>
+                    {
+                        (status, json!({}))
+                    }
+                    // The post-batch identity check observes a different device.
+                    None if batches == 2 && bytes.starts_with(b"GET /rest/system/status ") => {
+                        (200, json!({"myID":PEER,"startTime":"unchanged-start"}))
+                    }
+                    _ => return serve(socket, bytes, script).await,
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.to_string().len()
+                );
+                socket.write_all(response.as_bytes()).await?;
+                Ok(())
+            }
+        });
+        let client = Client::connect(
+            ConnectOptions::new(endpoint, ApiKey::new(KEY)?)
+                .expected_device_id(DeviceId::parse(ID)?)
+                .request_timeout(WAIT)?,
+        )
+        .await?;
+        let origin = Origin {
+            script,
+            client,
+            task,
+        };
+        let (group, mut slow, mut fast) = lagged(&origin).await?;
+        // Keep event polling out of the batch identity checks.
+        let (tx, mut gate) = tokio::sync::mpsc::unbounded_channel();
+        origin.script.state.lock().unwrap().poll_gate = Some(tx);
+        let blocked = blocked_polls(&mut gate, 1).await?;
+        let result = tokio::time::timeout(WAIT, slow.resync()).await?;
+        let cause = group
+            .terminal_error()
+            .expect("terminal cause at resync wake");
+        assert!(matches!(result, Err(Error::EventSubscriptionFailure)));
+        assert!(matches!(
+            (refusal, &*cause),
+            (Some(401), Error::Authentication { .. })
+                | (Some(403), Error::AccessDenied { .. })
+                | (None, Error::IdentityMismatch { .. })
+        ));
+        let error = fast.next_within(WAIT).await?.unwrap().unwrap_err();
+        assert!(Arc::ptr_eq(&cause, &error));
+        assert_eq!(slow.position().cursor().last_id, 1);
+        release_polls(blocked)?;
+        group.close().await?;
+        origin.finish_for(true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_folders_with_live_readers_trigger_refresh() -> TestResult {
+    let origin = Origin::start().await?;
+    origin
+        .script
+        .state
+        .lock()
+        .unwrap()
+        .folders
+        .push(OTHER.into());
+    let a = Current(FolderId::parse(SELECTED)?);
+    let b = Current(FolderId::parse(OTHER)?);
+    let (group, readers) = origin
+        .client
+        .folders()
+        .observe_many([a.clone(), a, b], policy(4)?)
+        .await?;
+    let [first, last, mut remaining] = readers.try_into().unwrap();
+    drop(first);
+    origin.script.record(2, SELECTED, 2);
+    event(&mut remaining, 2).await?;
+    until(|| {
+        remaining
+            .snapshot()
+            .snapshot
+            .unwrap()
+            .trigger_cursor
+            .last_id
+            == 2
+    })
+    .await?;
+    assert_eq!(batch_reads(&origin.script), 2);
+    drop(last);
+    origin.script.record(3, SELECTED, 3);
+    event(&mut remaining, 3).await?;
+    // Observe successive live poll cycles beyond the coalescing window.
+    let (tx, mut gate) = tokio::sync::mpsc::unbounded_channel();
+    origin.script.state.lock().unwrap().poll_gate = Some(tx);
+    for _ in 0..3 {
+        release_polls(blocked_polls(&mut gate, 1).await?)?;
+    }
+    origin.script.state.lock().unwrap().poll_gate = None;
+    assert_eq!(batch_reads(&origin.script), 2);
+    origin.script.record(4, OTHER, 4);
+    event(&mut remaining, 4).await?;
+    until(|| {
+        remaining
+            .snapshot()
+            .snapshot
+            .unwrap()
+            .trigger_cursor
+            .last_id
+            == 4
+    })
+    .await?;
+    assert_eq!(batch_reads(&origin.script), 3);
+    group.close().await?;
+    origin.finish_for(true).await?;
+    Ok(())
 }
 
 async fn until(mut condition: impl FnMut() -> bool) -> TestResult {
@@ -419,15 +644,7 @@ async fn duplicate_readers_share_failed_refresh_and_redact_private_data() -> Tes
     };
     assert!(Arc::ptr_eq(a, b));
     assert!(Arc::ptr_eq(&initial, first.snapshot.as_ref().unwrap()));
-    assert_eq!(
-        origin
-            .script
-            .reads()
-            .iter()
-            .filter(|r| *r == "/rest/batch/db/status")
-            .count(),
-        2
-    );
+    assert_eq!(batch_reads(&origin.script), 2);
     let debug = format!("{start:?} {options:?} {group:?} {readers:?} {first:?} {a:?} {initial:?}");
     for private in [
         KEY,

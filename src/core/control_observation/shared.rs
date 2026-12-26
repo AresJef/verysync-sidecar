@@ -250,6 +250,7 @@ pub struct SharedFolderObservation {
     snapshots: watch::Receiver<SharedFolderSnapshot>,
     requests: mpsc::Sender<Request>,
     paused: bool,
+    paused_none_delivered: bool,
     ended: bool,
 }
 
@@ -288,10 +289,19 @@ impl SharedFolderObservation {
     }
 
     /// Receive one ordered item or the shared terminal error once.
-    /// After SubscriberLagged, returns None until a successful resync.
+    /// The first call after SubscriberLagged delivers any known terminal error.
+    /// Once paused delivery returns None, it stays None until a successful resync.
     /// Cancellation does not advance the position.
     pub async fn next(&mut self) -> Option<std::result::Result<Arc<EventStreamItem>, Arc<Error>>> {
-        if self.paused || self.ended {
+        if self.ended || self.paused_none_delivered {
+            return None;
+        }
+        if self.paused {
+            if let Some(error) = self.lifetime.terminal.get() {
+                self.ended = true;
+                return Some(Err(error.clone()));
+            }
+            self.paused_none_delivered = true;
             return None;
         }
         let item = if let Some(item) = self.replay.next(&self.position.cursor) {
@@ -301,7 +311,9 @@ impl SharedFolderObservation {
             // exact bound even when the allocated ring is larger.
             // Check after waiting: a burst can arrive before this task wakes.
             match self.live.recv().await {
-                Ok(item) if self.live.len() < self.capacity => item,
+                Ok(item) if self.capacity.is_power_of_two() || self.live.len() < self.capacity => {
+                    item
+                }
                 Err(broadcast::error::RecvError::Closed) => {
                     self.ended = true;
                     return self.lifetime.terminal.get().cloned().map(Err);
@@ -373,6 +385,7 @@ impl SharedFolderObservation {
                 self.position.cursor = snapshot.trigger_cursor.clone();
                 self.live = live;
                 self.paused = false;
+                self.paused_none_delivered = false;
                 Ok(SharedFolderResyncOutcome::Resumed {
                     previous: Box::new(previous),
                     current: Box::new(self.position.clone()),
@@ -549,6 +562,7 @@ impl crate::folders::FoldersClient<'_> {
                 snapshots: sender.subscribe(),
                 requests: requests.clone(),
                 paused: false,
+                paused_none_delivered: false,
                 ended: false,
             });
         }
@@ -561,6 +575,8 @@ impl crate::folders::FoldersClient<'_> {
             window: options.window,
             capacity: options.ring_capacity,
             seq: 0,
+            active: None,
+            pending: Vec::new(),
         };
         let task = tokio::spawn(worker.run(subscription));
         Ok((
@@ -669,6 +685,9 @@ struct Worker {
     window: Duration,
     capacity: usize,
     seq: u64,
+    // Keep replies alive until run publishes any terminal cause.
+    active: Option<Round>,
+    pending: Vec<Request>,
 }
 
 impl Worker {
@@ -685,16 +704,18 @@ impl Worker {
         }
     }
 
-    fn finish(&self, round: Round, result: Result<Batch>) -> Result<()> {
+    fn finish(&mut self, result: Result<Batch>) -> Result<()> {
+        if let Err(
+            error @ (Error::Authentication { .. }
+            | Error::AccessDenied { .. }
+            | Error::IdentityMismatch { .. }),
+        ) = result
+        {
+            return Err(error);
+        }
+        let round = self.active.take().expect("completed read");
         let mut batch = match result {
             Ok(batch) => batch,
-            Err(
-                error @ (Error::Authentication { .. }
-                | Error::AccessDenied { .. }
-                | Error::IdentityMismatch { .. }),
-            ) => {
-                return Err(error);
-            }
             Err(error) => {
                 let changed = matches!(error, Error::EventGenerationChanged);
                 let cause = Arc::new(error);
@@ -742,26 +763,25 @@ impl Worker {
     }
 
     async fn pump(&mut self, subscription: &mut EventSubscription) -> Result<()> {
-        let mut pending: Vec<Request> = Vec::new();
         let mut deadline = None;
-        let mut active: Option<Round> = None;
         loop {
             tokio::select! {
                 _ = self.lifetime.stop.notified() => return Ok(()),
                 request = self.inbox.recv() => {
                     let Some(request) = request else { return Ok(()) };
-                    pending.retain(|r| !r.reply.is_closed());
-                    pending.push(request);
+                    self.pending.retain(|r| !r.reply.is_closed());
+                    self.pending.push(request);
                     deadline.get_or_insert_with(|| Instant::now() + self.window);
                 }
                 _ = async { tokio::time::sleep_until(deadline.expect("scheduled refresh")).await },
-                    if active.is_none() && deadline.is_some() => {
+                    if self.active.is_none() && deadline.is_some() => {
                     deadline = None;
-                    active = Some(self.begin(subscription.cursor().clone(), std::mem::take(&mut pending)));
+                    let requests = std::mem::take(&mut self.pending);
+                    self.active = Some(self.begin(subscription.cursor().clone(), requests));
                 }
-                result = async { active.as_mut().expect("in-flight read").read.as_mut().await },
-                    if active.is_some() => {
-                    self.finish(active.take().expect("completed read"), result)?;
+                result = async { self.active.as_mut().expect("in-flight read").read.as_mut().await },
+                    if self.active.is_some() => {
+                    self.finish(result)?;
                 }
                 received = subscription.next() => {
                     let item = received.ok_or(Error::EventSubscriptionFailure)??;
@@ -770,12 +790,14 @@ impl Worker {
                             EventGapReason::EngineStartTimeChanged | EventGapReason::CursorReset |
                             EventGapReason::ConnectionInterrupted | EventGapReason::ObservationChanged
                         ) {
-                            if let Some(round) = active.take() {
+                            if let Some(round) = self.active.take() {
                                 round.abort(gap.reason);
                             }
                         }
                     }
-                    if triggers_refresh(&item, |id| self.snapshots.contains_key(id)) {
+                    if triggers_refresh(&item, |id| {
+                        self.snapshots.get(id).is_some_and(|(_, sender)| !sender.is_closed())
+                    }) {
                         deadline.get_or_insert_with(|| Instant::now() + self.window);
                     }
                     self.seq = self.seq.saturating_add(1);
@@ -907,17 +929,18 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn lag_is_local_and_pause_preserves_position() {
-        let (stream, _) = broadcast::channel(3);
-        let (requests, mut inbox) = mpsc::channel(2);
-        let lifetime = Arc::new(Lifetime::new(2));
-        let reader = || SharedFolderObservation {
+    fn live_reader(
+        stream: &broadcast::Sender<Item>,
+        capacity: usize,
+        requests: &mpsc::Sender<Request>,
+        lifetime: &Arc<Lifetime>,
+    ) -> SharedFolderObservation {
+        SharedFolderObservation {
             lifetime: lifetime.clone(),
             position: position(),
             replay: Replay::default(),
             live: stream.subscribe(),
-            capacity: 3,
+            capacity,
             snapshots: watch::channel(SharedFolderSnapshot {
                 snapshot: None,
                 refresh: SharedFolderRefresh::NotReported,
@@ -925,8 +948,51 @@ mod tests {
             .1,
             requests: requests.clone(),
             paused: false,
+            paused_none_delivered: false,
             ended: false,
-        };
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_refill_of_exact_rings_does_not_signal_lag() {
+        for capacity in [1, FolderObservationGroupOptions::default().ring_capacity] {
+            let (stream, _) = broadcast::channel(capacity);
+            let (requests, _inbox) = mpsc::channel(1);
+            let lifetime = Arc::new(Lifetime::new(1));
+            let mut reader = live_reader(&stream, capacity, &requests, &lifetime);
+            let item = gap(
+                EventGapReason::ConnectionInterrupted,
+                &cursor(3),
+                &cursor(3),
+            );
+            let sent = item.clone();
+            let producer = tokio::spawn(async move {
+                for _ in 0..4096 {
+                    // Refill freed slots without ever overwriting an unread item.
+                    while stream.len() == capacity {
+                        tokio::task::yield_now().await;
+                    }
+                    stream.send(sent.clone()).unwrap();
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                for _ in 0..4096 {
+                    let received = reader.next().await.unwrap().unwrap();
+                    assert!(Arc::ptr_eq(&received, &item));
+                }
+                producer.await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn lag_is_local_and_pause_preserves_position() {
+        let (stream, _) = broadcast::channel(3);
+        let (requests, mut inbox) = mpsc::channel(2);
+        let lifetime = Arc::new(Lifetime::new(2));
+        let reader = || live_reader(&stream, 3, &requests, &lifetime);
         let mut healthy = reader();
         let mut slow = reader();
         for id in 4..=7 {
@@ -1022,6 +1088,7 @@ mod tests {
                 snapshots,
                 requests,
                 paused: true,
+                paused_none_delivered: true,
                 ended: false,
             };
             let mut resync = Box::pin(reader.resync());
