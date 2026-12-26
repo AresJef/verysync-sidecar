@@ -72,34 +72,30 @@ fn clean_exit(exit: &ManagedExit, code: i32) -> bool {
     exit.code == Some(code) && !exit.forced && exit.tree_stopped && exit.state_released
 }
 
-async fn shutdown(instance: &mut ManagedInstance) -> HostResult {
-    let report = instance
-        .shutdown(OperationOptions::new(Duration::from_secs(15)))
-        .await
-        .map_err(|_| STOP_FAILED)?;
-    if report
-        .confirmed_exit()
-        .is_some_and(|exit| clean_exit(exit, 0))
-    {
-        Ok(())
-    } else {
-        Err(STOP_FAILED)
+// Local failures do not authorize an HTTP shutdown. Terminate only this
+// caller-owned generation and keep cleanup uncertainty separate from the cause.
+async fn abort_owned(instance: &mut ManagedInstance, cause: &'static str) -> HostResult {
+    let cleanup = instance.force_stop(Duration::from_secs(15)).await;
+    if !cleanup.is_ok_and(|exit| exit.tree_stopped && exit.state_released) {
+        eprintln!("Owned process cleanup could not be confirmed.");
     }
+    Err(cause)
 }
 
-async fn ready(instance: &ManagedInstance, expected: &DeviceId, line: &'static str) -> HostResult {
+async fn ready(instance: &ManagedInstance, expected: &DeviceId, restarted: bool) -> HostResult {
     let status_read = instance
         .client()
         .system_status()
         .await
         .map_err(|error| match error {
             Error::IdentityMismatch { .. } => MISMATCH,
+            _ if restarted => UNEXPECTED,
             _ => "Readiness check failed.",
         })?;
     if &status_read.device_id != expected {
         return Err(MISMATCH);
     }
-    status(line)
+    status(if restarted { "Restarted." } else { "Ready." })
 }
 
 async fn serve(options: ManagedOptions) -> HostResult {
@@ -110,6 +106,7 @@ async fn serve(options: ManagedOptions) -> HostResult {
                 Error::ProgramRejected {
                     reason: "executable SHA-256 differs",
                 } => "Program digest mismatch.",
+                Error::IdentityMismatch { .. } => MISMATCH,
                 Error::ManagedStateInUse { .. } => "State busy.",
                 _ => "Engine startup failed.",
             })?;
@@ -122,27 +119,48 @@ async fn serve(options: ManagedOptions) -> HostResult {
         })
         .is_err()
     {
-        shutdown(&mut instance).await?;
-        return Err(INPUT_FAILED);
+        return abort_owned(&mut instance, INPUT_FAILED).await;
     }
 
     let mut restarted = false;
+    let mut stop_requested = false;
     loop {
-        let line = if restarted { "Restarted." } else { "Ready." };
-        if let Err(error) = ready(&instance, &identity, line).await {
-            shutdown(&mut instance).await?;
-            return Err(error);
+        if let Err(error) = ready(&instance, &identity, restarted).await {
+            return abort_owned(&mut instance, error).await;
         }
-        let exit = tokio::select! {
-            biased;
-            exit = instance.wait_for_exit() => exit.map_err(|_| UNEXPECTED)?,
-            request = &mut stop => {
-                shutdown(&mut instance).await?;
-                if !matches!(request, Ok(Ok(()))) {
-                    return Err(INPUT_FAILED);
+        // A stop consumed before dispatch still applies to the next generation.
+        let observed = if stop_requested {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                exit = instance.wait_for_exit() => Some(exit.map_err(|_| UNEXPECTED)?),
+                request = &mut stop => {
+                    if !matches!(request, Ok(Ok(()))) {
+                        return abort_owned(&mut instance, INPUT_FAILED).await;
+                    }
+                    stop_requested = true;
+                    None
                 }
+            }
+        };
+        let exit = if let Some(exit) = observed {
+            exit
+        } else {
+            let report = instance
+                .shutdown(OperationOptions::new(Duration::from_secs(15)))
+                .await
+                .map_err(|_| STOP_FAILED)?;
+            let exit = report.confirmed_exit().ok_or(STOP_FAILED)?;
+            if clean_exit(exit, 0) {
                 return status("Stopped.");
             }
+            // Never recover or replay a dispatched write. Before dispatch,
+            // classify the confirmed exit exactly as for wait_for_exit.
+            if report.request.dispatched {
+                return Err(STOP_FAILED);
+            }
+            exit.clone()
         };
         if restarted || !clean_exit(&exit, 3) {
             return Err(UNEXPECTED);
