@@ -1,5 +1,8 @@
 //! Request witnesses for continuation and folder-scoped snapshot reconciliation.
 
+#[path = "shared_observation.rs"]
+mod shared_observation;
+
 use crate::concurrent_http;
 use concurrent_http::ConcurrentHttpServer;
 use serde_json::{json, Value};
@@ -31,6 +34,14 @@ struct ScriptState {
     fail_event_reads: usize,
     fail_folder_reads: usize,
     hold_folder: bool,
+    omit_batch_row: bool,
+    batch_failure: bool,
+    unauthorized: bool,
+    hold_events: bool,
+    restart_after_poll: bool,
+    startup_tail: Option<Vec<Value>>,
+    poll_gate: Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,
+    folders: Vec<String>,
     indexed_files: u64,
     replacement_started_at: Option<&'static str>,
 }
@@ -65,6 +76,10 @@ struct Origin {
 
 impl Origin {
     async fn start() -> TestResult<Self> {
+        Self::with_limits(WAIT, 32).await
+    }
+
+    async fn with_limits(timeout: Duration, connections: usize) -> TestResult<Self> {
         let listener = http_wire::bind().await?;
         let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
         let script = Arc::new(Script {
@@ -75,12 +90,15 @@ impl Origin {
         });
         script.record(1, SELECTED, 1);
         let server_state = Arc::clone(&script);
-        let task = ConcurrentHttpServer::start(listener, move |socket, bytes| {
-            serve(socket, bytes, server_state.clone())
-        });
+        let task = ConcurrentHttpServer::with_limits(
+            listener,
+            Duration::from_secs(10),
+            connections,
+            move |socket, bytes| serve(socket, bytes, server_state.clone()),
+        );
         let options = ConnectOptions::new(endpoint, ApiKey::new(KEY)?)
             .expected_device_id(DeviceId::parse(ID)?)
-            .request_timeout(WAIT)?;
+            .request_timeout(timeout)?;
         let client = Client::connect(options).await?;
         Ok(Self {
             script,
@@ -101,19 +119,22 @@ impl Origin {
         Ok(count)
     }
     async fn finish(self) -> TestResult<usize> {
+        self.finish_for(false).await
+    }
+
+    async fn finish_for(self, shared: bool) -> TestResult<usize> {
         self.task.finish().await?;
         let requests = self.script.reads();
         assert!(requests.iter().all(|request| {
             let path = request.split('?').next().unwrap();
-            matches!(
-                path,
-                "/rest/system/version"
-                    | "/rest/system/status"
-                    | "/rest/events"
-                    | "/rest/db/status"
-                    | "/rest/db/completion"
-            )
+            match path {
+                "/rest/system/version" | "/rest/system/status" | "/rest/events" => true,
+                "/rest/batch/db/status" => shared,
+                "/rest/db/status" | "/rest/db/completion" => !shared,
+                _ => false,
+            }
         }));
+        let folders = &self.script.state.lock().unwrap().folders;
         assert!(requests
             .iter()
             .filter(|r| r.starts_with("/rest/db/"))
@@ -124,7 +145,11 @@ impl Origin {
                     .find(|(name, _)| name == "folder")
                     .unwrap()
                     .1;
-                folder == SELECTED
+                if folders.is_empty() {
+                    folder == SELECTED
+                } else {
+                    folders.iter().any(|id| id == &folder)
+                }
             }));
         Ok(requests.len())
     }
@@ -158,6 +183,7 @@ async fn serve(mut socket: TcpStream, bytes: Vec<u8>, script: Arc<Script>) -> Te
             .1
             .parse()?)
     };
+    let mut poll_release = None;
     let (status, body, held) = {
         let mut state = script.state.lock().unwrap();
         script.request_seen.notify_waiters();
@@ -172,11 +198,41 @@ async fn serve(mut socket: TcpStream, bytes: Vec<u8>, script: Arc<Script>) -> Te
                 json!({"version":"v2.33.2","os":"linux","arch":"amd64"}),
                 false,
             ),
-            ("GET", "/rest/system/status") => (
-                200,
-                json!({"myID":ID,"startTime":state.replacement_started_at.unwrap_or("unchanged-start")}),
-                false,
-            ),
+            ("GET", "/rest/system/status") => {
+                let start = state.replacement_started_at.unwrap_or("unchanged-start");
+                // With the batch held, only the event poll reads status. Switch
+                // after its closing status so both generation checks agree.
+                if state.restart_after_poll
+                    && state
+                        .reads
+                        .iter()
+                        .rev()
+                        .nth(1)
+                        .is_some_and(|r| r.starts_with("/rest/events?"))
+                {
+                    state.replacement_started_at = Some("replacement");
+                    state.restart_after_poll = false;
+                }
+                (200, json!({"myID":ID,"startTime":start}), false)
+            }
+            ("GET", "/rest/batch/db/status") => {
+                let held = std::mem::take(&mut state.hold_folder);
+                if state.batch_failure {
+                    (
+                        503,
+                        json!({"error":"private-response-body","path":"/private/synthetic-path"}),
+                        held,
+                    )
+                } else {
+                    let mut rows = json!({});
+                    if !state.omit_batch_row {
+                        for folder in state.folders.iter().map(String::as_str).chain([SELECTED]) {
+                            rows[folder] = json!({"state":"idle","localFiles":state.indexed_files});
+                        }
+                    }
+                    (200, rows, held)
+                }
+            }
             ("GET", "/rest/db/status") if state.fail_folder_reads != 0 => {
                 state.fail_folder_reads -= 1;
                 (503, json!({}), false)
@@ -199,6 +255,9 @@ async fn serve(mut socket: TcpStream, bytes: Vec<u8>, script: Arc<Script>) -> Te
                     false,
                 )
             }
+            ("GET", "/rest/events") if state.unauthorized => {
+                (401, json!({"error":"private-response-body"}), false)
+            }
             ("GET", "/rest/events") if state.fail_event_reads != 0 => {
                 state.fail_event_reads -= 1;
                 return Ok(());
@@ -206,20 +265,37 @@ async fn serve(mut socket: TcpStream, bytes: Vec<u8>, script: Arc<Script>) -> Te
             ("GET", "/rest/events") => {
                 let since = number("since")?;
                 let limit = number("limit")? as usize;
+                if let Some(gate) = &state.poll_gate {
+                    let (release, wait) = tokio::sync::oneshot::channel();
+                    gate.send(release).map_err(|_| "poll barrier closed")?;
+                    poll_release = Some(wait);
+                }
+                let mut empty = false;
+                if since > 0 {
+                    if let Some(tail) = state.startup_tail.take() {
+                        empty = tail.is_empty();
+                        if !empty {
+                            state.events = tail;
+                        }
+                    }
+                }
                 let matching: Vec<_> = state
                     .events
                     .iter()
-                    .filter(|row| row["id"].as_u64().unwrap() > since)
+                    .filter(|row| !empty && row["id"].as_u64().unwrap() > since)
                     .collect();
                 (
                     200,
                     json!(&matching[matching.len().saturating_sub(limit)..]),
-                    false,
+                    state.hold_events,
                 )
             }
             _ => return Err("unexpected observation request".into()),
         }
     };
+    if let Some(wait) = poll_release {
+        wait.await?;
+    }
     if held {
         script.snapshot_started.notify_one();
         script.release_snapshot.notified().await;
@@ -231,7 +307,12 @@ async fn serve(mut socket: TcpStream, bytes: Vec<u8>, script: Arc<Script>) -> Te
         socket.write_all(&body).await
     }
     .await;
-    if held || matches!(url.path(), "/rest/events" | "/rest/system/status") {
+    if held
+        || matches!(
+            url.path(),
+            "/rest/events" | "/rest/system/status" | "/rest/batch/db/status"
+        )
+    {
         concurrent_http::cancellable(sent)?;
     } else {
         sent?;

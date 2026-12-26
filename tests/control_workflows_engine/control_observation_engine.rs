@@ -464,3 +464,91 @@ async fn native_folder_observation_reopens_saved_cursor_after_owned_generation_c
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn native_shared_snapshots_match_individual_observations_after_a_scan() -> TestResult {
+    use verysync_sidecar::folders::{
+        FolderObservationGroupOptions, FolderObservationStart, SharedFolderRefresh,
+    };
+    let root = private_root()?;
+    let mut instance = open(root.path()).await?;
+    let client = instance.client().clone();
+    let ids = [
+        FolderId::parse("observed-first")?,
+        FolderId::parse("observed-second")?,
+    ];
+    for id in &ids {
+        let path = root.path().join(id.as_str());
+        std::fs::create_dir(&path)?;
+        std::fs::write(path.join("original.bin"), SAMPLE)?;
+        client
+            .folders()
+            .create(&CreateFolderOptions::new(
+                id.clone(),
+                TargetPath::local(path),
+            ))
+            .await?;
+        collected_files(&client, id).await?;
+    }
+    let (group, readers) = client
+        .folders()
+        .observe_many(
+            ids.iter().cloned().map(FolderObservationStart::Current),
+            FolderObservationGroupOptions::from_events(events()?),
+        )
+        .await?;
+    assert_eq!(readers.len(), ids.len());
+    for (reader, id) in readers.iter().zip(&ids) {
+        let individual = client.folders().observe(id, None, events()?).await?;
+        assert_eq!(reader.position().folder_id(), id);
+        assert_eq!(individual.snapshot().status.local_files, Some(1));
+        assert_eq!(
+            reader.snapshot().snapshot.unwrap().status.local_files,
+            individual.snapshot().status.local_files
+        );
+        individual.close().await?;
+    }
+    let added = root.path().join(ids[0].as_str()).join("second.bin");
+    std::fs::write(&added, SAMPLE)?;
+    client.folders().request_scan(&ids[0]).await?;
+    tokio::time::timeout(WAIT, async {
+        let mut poll = tokio::time::interval(SHORT);
+        loop {
+            poll.tick().await;
+            let state = readers[0].snapshot();
+            if matches!(state.refresh, SharedFolderRefresh::Read)
+                && state
+                    .snapshot
+                    .is_some_and(|s| s.status.local_files == Some(2))
+            {
+                break;
+            }
+        }
+    })
+    .await?;
+    for (reader, expected) in readers.iter().zip([2, 1]) {
+        assert_eq!(
+            client
+                .folders()
+                .status(reader.position().folder_id())
+                .await?
+                .local_files,
+            Some(expected)
+        );
+        assert_eq!(
+            reader.snapshot().snapshot.unwrap().status.local_files,
+            Some(expected)
+        );
+    }
+    assert!(group.terminal_error().is_none());
+    group.close().await?;
+    let exit = instance
+        .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
+        .await
+        .and_then(crate::lifecycle::confirmed_exit)?;
+    assert!(exit.code == Some(0) && exit.tree_stopped && exit.state_released && !exit.forced);
+    assert_eq!(std::fs::read(added)?, SAMPLE);
+    drop(instance);
+    root.close()?;
+    Ok(())
+}

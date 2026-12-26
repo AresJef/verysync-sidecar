@@ -6,6 +6,14 @@ use crate::{
 };
 use std::collections::BTreeMap;
 impl Client {
+    pub(crate) async fn read_batch_folder_status(
+        &self,
+    ) -> Result<BTreeMap<FolderId, FolderStatus>> {
+        self.connection
+            .get_json("read batch folder status", "rest/batch/db/status")
+            .await
+    }
+
     pub(crate) async fn folder_completion_snapshot(
         &self,
         folder: &FolderId,
@@ -173,10 +181,7 @@ impl crate::sync::SyncClient<'_> {
     /// coherent snapshot across subsequent requests or a batch transaction ID.
     pub async fn batch_folder_status(self) -> Result<BTreeMap<FolderId, FolderStatus>> {
         self.0.system_status().await?;
-        self.0
-            .connection
-            .get_json("read batch folder status", "rest/batch/db/status")
-            .await
+        self.0.read_batch_folder_status().await
     }
 
     /// Read one explicit page of local need. This does not launch a transfer.

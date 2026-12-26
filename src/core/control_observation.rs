@@ -244,20 +244,7 @@ impl FolderObservation {
 
         let pending = self.pending.as_ref().expect("a received update is pending");
         let cursor = self.events.cursor();
-        let refresh = match pending {
-            EventStreamItem::Event(event) => {
-                let id_field = match event.kind {
-                    EventKind::FolderPaused | EventKind::FolderResumed => "id",
-                    _ => "folder",
-                };
-                event
-                    .data()
-                    .get(id_field)
-                    .and_then(serde_json::Value::as_str)
-                    == Some(self.position.folder.as_str())
-            }
-            EventStreamItem::Gap(_) | EventStreamItem::Reconnected { .. } => true,
-        };
+        let refresh = triggers_refresh(pending, |id| id == self.position.folder.as_str());
         let refresh = if refresh {
             match read_folder_snapshot(&self.client, &self.position, cursor).await {
                 Ok(snapshot) => {
@@ -334,3 +321,23 @@ async fn read_folder_snapshot(
         engine_started_at: after.start_time,
     })
 }
+
+fn triggers_refresh(item: &EventStreamItem, selected: impl FnOnce(&str) -> bool) -> bool {
+    match item {
+        EventStreamItem::Event(event) => {
+            let field = match event.kind {
+                EventKind::FolderPaused | EventKind::FolderResumed => "id",
+                _ => "folder",
+            };
+            event
+                .data()
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(selected)
+        }
+        EventStreamItem::Gap(_) | EventStreamItem::Reconnected { .. } => true,
+    }
+}
+
+mod shared;
+pub use shared::*;
