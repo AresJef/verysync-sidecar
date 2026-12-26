@@ -30,8 +30,18 @@ impl ConcurrentHttpServer {
         timeout: Duration,
         handler: impl Fn(TcpStream, Vec<u8>) -> F + Send + Sync + 'static,
     ) -> Self {
+        Self::with_limits(listener, timeout, 32, handler)
+    }
+
+    /// Allow a bounded wave of simultaneous requests at a test barrier.
+    pub fn with_limits<F: Future<Output = Result> + Send + 'static>(
+        listener: TcpListener,
+        timeout: Duration,
+        max_active: usize,
+        handler: impl Fn(TcpStream, Vec<u8>) -> F + Send + Sync + 'static,
+    ) -> Self {
         let handler = std::sync::Arc::new(handler);
-        Self::serve(listener, move |mut stream| {
+        Self::serve(listener, max_active, move |mut stream| {
             let handler = handler.clone();
             async move {
                 let request = http_wire::request(&mut stream, 16384, Duration::from_secs(5));
@@ -50,7 +60,7 @@ impl ConcurrentHttpServer {
         handler: impl Fn(TcpStream) -> F + Send + Sync + 'static,
     ) -> Self {
         let handler = std::sync::Arc::new(handler);
-        Self::serve(listener, move |stream| {
+        Self::serve(listener, 32, move |stream| {
             let handler = handler.clone();
             async move {
                 tokio::time::timeout(Duration::from_secs(60), handler(stream)).await??;
@@ -61,6 +71,7 @@ impl ConcurrentHttpServer {
 
     fn serve<F: Future<Output = Result<usize>> + Send + 'static>(
         listener: TcpListener,
+        max_active: usize,
         handler: impl Fn(TcpStream) -> F + Send + Sync + 'static,
     ) -> Self {
         let (commands, mut rx) = mpsc::channel::<tokio::sync::oneshot::Sender<()>>(1);
@@ -72,7 +83,7 @@ impl ConcurrentHttpServer {
             let mut listener = listener;
             let handler = std::sync::Arc::new(handler);
             let serve = |active: &mut JoinSet<Result<usize>>, stream: TcpStream| -> Result {
-                if active.len() >= 32 {
+                if active.len() >= max_active {
                     return Err("fixture connection bound exceeded".into());
                 }
                 let handler = handler.clone();
