@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- Add `FoldersClient::observe_many` for fixed groups of folder readers sharing
+  one Standard event stream and batched status reads. A lagged reader can
+  resynchronize in place while other readers continue.
+
 ## [0.2.0] - 2026-12-23
 
 Version 0.2.0 is the first public release to combine the capabilities developed

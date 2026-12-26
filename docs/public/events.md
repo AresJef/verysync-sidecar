@@ -59,6 +59,51 @@ values, extra values, unknown names and the reported generation string. Real
 configuration events can include management credentials. Avoid logging or
 publishing `data()` and `extra()` indiscriminately.
 
+## Share Standard events across folders
+
+`FoldersClient::observe_many` uses one `EventSource::Standard` subscription
+and a bounded broadcast ring. See [group setup and batch recovery](control-observation.md#watch-several-folders-on-one-connection).
+Use `FolderObservationGroupOptions::default()` or pass a Standard policy
+without a resume cursor to `FolderObservationGroupOptions::from_events`.
+Its queue capacity controls only the upstream subscription. Set
+`ring_capacity` separately for 1–4096 live items (default 1024) and
+`max_members` for 1–1024 readers (default 256). Supply at least one start.
+
+A slow reader never holds up the producer or other readers. If it falls
+behind the ring, only that reader receives a gap with
+`EventGapReason::SubscriberLagged`. Its position stays unchanged,
+`needs_resync()` becomes true and every `next().await` returns `None` until
+an in-place `resync().await` succeeds. Upstream gaps can affect every reader.
+
+```rust,no_run
+use std::{sync::Arc, time::Duration};
+use verysync_sidecar::{Error, folders::SharedFolderObservation, sync::EventStreamItem};
+
+async fn wait_once(
+    reader: &mut SharedFolderObservation,
+    handle: impl FnOnce(&EventStreamItem),
+) -> Result<(), Arc<Error>> {
+    match reader.next_within(Duration::from_secs(2)).await {
+        Ok(Some(Ok(item))) => handle(&item),
+        Ok(Some(Err(cause))) => return Err(cause),
+        Ok(None) if reader.needs_resync() => eprintln!("Reader paused until resync"),
+        Ok(None) => eprintln!("Stream ended"),
+        Err(Error::Timeout { .. }) => eprintln!("Wait elapsed"),
+        Err(error) => return Err(Arc::new(error)),
+    }
+    Ok(())
+}
+```
+
+An outer `Err(Error::Timeout { .. })` ends only this wait. You can wait again
+without losing your position. An inner `Ok(Some(Err(cause)))` delivers the
+group's terminal `Arc<Error>` once, even when the cause is itself a timeout.
+Paused readers can inspect `group.terminal_error()` directly.
+
+Sharing cannot extend VerySync v2.33.2's native event history or guarantee
+continuity across interruptions. These offline examples check API usage.
+Confirm delivery and synchronization separately on isolated engines.
+
 ## Disk changes
 
 `Client::subscribe_events(EventOptions)` reads the separate fixed
