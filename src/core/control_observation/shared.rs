@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     future::Future,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
 };
@@ -173,8 +173,26 @@ impl fmt::Debug for SharedFolderResyncOutcome {
 
 struct Lifetime {
     readers: AtomicUsize,
+    stopping: AtomicBool,
     stop: Notify,
     terminal: OnceLock<Arc<Error>>,
+}
+
+impl Lifetime {
+    fn new(readers: usize) -> Self {
+        Self {
+            readers: AtomicUsize::new(readers),
+            stopping: AtomicBool::new(false),
+            stop: Notify::new(),
+            terminal: OnceLock::new(),
+        }
+    }
+
+    fn request_stop(&self) {
+        // Readers can adopt a queued reply before the worker polls the notification.
+        self.stopping.store(true, Ordering::Release);
+        self.stop.notify_one();
+    }
 }
 
 /// Owns the group's read task. **Dropping this handle stops every reader**,
@@ -189,7 +207,7 @@ pub struct FolderObservationGroup {
 impl FolderObservationGroup {
     /// Cancel all reads and wait for the upstream task to exit.
     pub async fn close(mut self) -> Result<()> {
-        self.lifetime.stop.notify_one();
+        self.lifetime.request_stop();
         self.task
             .take()
             .expect("group owns its task")
@@ -205,7 +223,7 @@ impl FolderObservationGroup {
 
 impl Drop for FolderObservationGroup {
     fn drop(&mut self) {
-        self.lifetime.stop.notify_one();
+        self.lifetime.request_stop();
     }
 }
 
@@ -248,7 +266,7 @@ impl fmt::Debug for SharedFolderObservation {
 impl Drop for SharedFolderObservation {
     fn drop(&mut self) {
         if self.lifetime.readers.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.lifetime.stop.notify_one();
+            self.lifetime.request_stop();
         }
     }
 }
@@ -317,7 +335,9 @@ impl SharedFolderObservation {
     }
 
     /// Rejoin after lag using a new batch read. Cancellation leaves this reader
-    /// paused. On a failed read inspect the snapshot's refresh or group terminal cause.
+    /// paused. If the group stops before a successful reply is adopted, this
+    /// returns [Error::EventSubscriptionFailure] without advancing the position.
+    /// On a failed read inspect the snapshot's refresh or group terminal cause.
     pub async fn resync(&mut self) -> Result<SharedFolderResyncOutcome> {
         if !self.paused {
             return Err(invalid("only a lagged reader can resynchronize"));
@@ -337,7 +357,15 @@ impl SharedFolderObservation {
             Reply::Missing => Ok(SharedFolderResyncOutcome::NotReported),
             Reply::Lagged => Ok(SharedFolderResyncOutcome::LaggedDuringResync),
             Reply::Ready(live, snapshot) => {
-                // A caller can leave the reply unpolled after the group commits.
+                // The snapshot remains valid even if the group stopped or the
+                // ring overflowed while this reply was waiting in the oneshot.
+                if live.is_closed()
+                    || self.requests.is_closed()
+                    || self.lifetime.terminal.get().is_some()
+                    || self.lifetime.stopping.load(Ordering::Acquire)
+                {
+                    return Err(Error::EventSubscriptionFailure);
+                }
                 if live.len() > self.capacity {
                     return Ok(SharedFolderResyncOutcome::LaggedDuringResync);
                 }
@@ -483,11 +511,7 @@ impl crate::folders::FoldersClient<'_> {
                 return Err(error);
             }
         };
-        let lifetime = Arc::new(Lifetime {
-            readers: AtomicUsize::new(starts.len()),
-            stop: Notify::new(),
-            terminal: OnceLock::new(),
-        });
+        let lifetime = Arc::new(Lifetime::new(starts.len()));
         let (stream, _) = broadcast::channel(options.ring_capacity);
         let (requests, inbox) = mpsc::channel(starts.len());
         let mut snapshots = BTreeMap::new();
@@ -887,11 +911,7 @@ mod tests {
     async fn lag_is_local_and_pause_preserves_position() {
         let (stream, _) = broadcast::channel(3);
         let (requests, mut inbox) = mpsc::channel(2);
-        let lifetime = Arc::new(Lifetime {
-            readers: AtomicUsize::new(2),
-            stop: Notify::new(),
-            terminal: OnceLock::new(),
-        });
+        let lifetime = Arc::new(Lifetime::new(2));
         let reader = || SharedFolderObservation {
             lifetime: lifetime.clone(),
             position: position(),
@@ -968,6 +988,91 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), lifetime.stop.notified())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delayed_ready_cannot_rejoin_a_stopped_group() {
+        enum Shutdown {
+            Requested,
+            EmptyRing,
+            BufferedRing,
+            Inbox,
+            Terminal,
+        }
+        for shutdown in [
+            Shutdown::Requested,
+            Shutdown::EmptyRing,
+            Shutdown::BufferedRing,
+            Shutdown::Inbox,
+            Shutdown::Terminal,
+        ] {
+            let (stream, live) = broadcast::channel(1);
+            let (requests, mut inbox) = mpsc::channel(1);
+            let (updates, snapshots) = watch::channel(SharedFolderSnapshot {
+                snapshot: None,
+                refresh: SharedFolderRefresh::NotReported,
+            });
+            let lifetime = Arc::new(Lifetime::new(1));
+            let mut reader = SharedFolderObservation {
+                lifetime: lifetime.clone(),
+                position: position(),
+                replay: Replay::default(),
+                live,
+                capacity: 1,
+                snapshots,
+                requests,
+                paused: true,
+                ended: false,
+            };
+            let mut resync = Box::pin(reader.resync());
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(resync.as_mut().poll(&mut context).is_pending());
+            let request = inbox.try_recv().unwrap();
+            let mut batch = Batch {
+                rows: BTreeMap::from([(
+                    request.folder.clone(),
+                    serde_json::from_str("{}").unwrap(),
+                )]),
+                started_at: SystemTime::now(),
+                observed_at: SystemTime::now(),
+                cursor: cursor(7),
+            };
+            let state = batch.take(&request.folder, None);
+            let snapshot = state.snapshot.clone().unwrap();
+            updates.send(state).unwrap();
+            assert!(request
+                .reply
+                .send(Ok(Reply::Ready(stream.subscribe(), snapshot.clone())))
+                .is_ok());
+
+            // Each shutdown signal must suffice even before the others become visible.
+            match shutdown {
+                Shutdown::Requested => lifetime.request_stop(),
+                Shutdown::EmptyRing => drop(stream),
+                Shutdown::BufferedRing => {
+                    stream
+                        .send(gap(EventGapReason::MissingEvents, &cursor(7), &cursor(8)))
+                        .unwrap();
+                    drop(stream);
+                }
+                Shutdown::Inbox => inbox.close(),
+                Shutdown::Terminal => lifetime
+                    .terminal
+                    .set(Arc::new(Error::Authentication { status: 401 }))
+                    .unwrap(),
+            }
+            assert!(matches!(resync.await, Err(Error::EventSubscriptionFailure)));
+            assert_eq!(reader.position(), &position());
+            assert!(reader.needs_resync());
+            assert!(reader.next().await.is_none());
+            assert!(Arc::ptr_eq(&reader.snapshot().snapshot.unwrap(), &snapshot));
+            if matches!(shutdown, Shutdown::Terminal) {
+                assert!(matches!(
+                    lifetime.terminal.get().map(Arc::as_ref),
+                    Some(Error::Authentication { status: 401 })
+                ));
+            }
+        }
     }
 
     #[test]
