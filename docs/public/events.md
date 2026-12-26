@@ -2,6 +2,7 @@
 
 Subscribe to watch changes on the selected VerySync v2.33.2 instance. A
 subscription belongs to the caller. Closing it leaves the program running.
+See [desktop event handling](host-integration.md#h2-desktop-events) for a host example.
 
 If events 2 and 4 arrive after the saved position 1, you receive event 2, a
 notice that event 3 is missing, then event 4. Your position moves to 2, 3 and 4
@@ -108,7 +109,8 @@ Confirm delivery and synchronization separately on isolated engines.
 
 ## Disk changes
 
-`Client::subscribe_events(EventOptions)` reads the separate fixed
+Pass `EventOptions::default().source(EventSource::Disk)?` to
+`Client::subscribe_events` to read the separate fixed
 `GET /rest/events/disk` buffer. It shares the bounded queue, cancellation,
 generation checks, finite read recovery and explicit gap notifications described
 here. Its cursors use `EventSource::Disk`; ordinary subscriptions use
@@ -116,7 +118,7 @@ here. Its cursors use `EventSource::Disk`; ordinary subscriptions use
 
 `EventKind::LocalChangeDetected` and `RemoteChangeDetected` identify native disk
 change records. Inspect `data()` explicitly for the target-native `path`,
-`folders().get` / `folderID`, `action`, file `type`, `label`, `modifiedBy` and
+`folder` / `folderID`, `action`, file `type`, `label`, `modifiedBy` and
 `modifiedTime`. Strings and unknown fields are retained without controller-side
 filesystem access, path normalization, timestamp conversion or identity
 expansion. A native `modifiedBy` short identifier is not a full `DeviceId`.

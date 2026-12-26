@@ -49,8 +49,10 @@ client.devices().update(peer, &DevicePatch::default()
 # Ok(()) }
 ```
 
-Settings return actual readback, separate from enforcement or transfer
-completion. Shared Client clones serialize mutations and recheck identity;
+For global bandwidth, inspect `PreferenceReport::original` and `current`.
+An acknowledged PATCH with failed readback leaves `completion()` unconfirmed
+and records `observation_error`. Stored limits do not prove enforcement or
+transfer completion. Shared Client clones serialize mutations and recheck identity;
 other writers still need coordination. Failed modifying readback or malformed
 post-priority responses have explicit unknown outcomes, without automatic retry.
 

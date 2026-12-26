@@ -1,6 +1,7 @@
 """Check target inference, offline execution and exit propagation."""
 from importlib import import_module
 import io
+from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -21,6 +22,39 @@ class FastChecks(unittest.TestCase):
         scripts = [call.args[0][3].name for call in run.call_args_list]
         self.assertEqual(scripts[0], "check-test-hygiene.py")
         self.assertCountEqual(scripts[1:], ["check-test-inventory.py", "check-repo-hygiene.py", "run-python-tests.py"])
+
+    def test_host_dispatch_is_explicit_and_runs_once(self):
+        archive = Path("..") / "published.crate"
+        for mode, flags, version in (("hosts", [], "1.89.0"), ("hosts", ["--toolchain", "1.99.1"], "1.99.1"),
+                                     ("local", [], "1.89.0")):
+            argv = ["fast", mode, *flags, "--baseline", str(archive)]
+            with self.subTest(mode=mode, flags=flags), patch.object(fast.sys, "argv", argv), \
+                    patch.object(fast, "local") as local, patch.object(fast.subprocess, "run") as run:
+                fast.main()
+                run.assert_called_once_with(
+                    [fast.sys.executable, "-B", "-S", fast.SCRIPTS / "check-host-consumers.py",
+                     "--toolchain", version, "--baseline", archive.absolute()], cwd=fast.ROOT, check=True)
+                if mode == "local":
+                    local.assert_called_once_with(fast.VERSIONS)
+                else:
+                    local.assert_not_called()
+
+    def test_plain_local_never_dispatches_hosts(self):
+        with patch.object(fast.sys, "argv", ["fast", "local"]), patch.object(fast, "guards"), \
+                patch.object(fast.subprocess, "run") as run:
+            fast.main()
+            self.assertTrue(run.called)
+            for call in run.call_args_list:
+                self.assertIn("cargo", call.args[0])
+                self.assertNotIn("--baseline", call.args[0])
+
+    def test_hosts_rejects_missing_or_internal_baseline(self):
+        for extra in ([], ["--baseline", str(fast.ROOT / "Cargo.toml")]):
+            with self.subTest(extra=extra):
+                result = subprocess.run([fast.sys.executable, "-B", "-S", fast.__file__, "hosts", *extra],
+                                        cwd=fast.ROOT, capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 1 if extra else 2)
+                self.assertIn(b"baseline", result.stderr)
 
     def test_counts_only_explicit_cargo_targets(self):
         for command, count, doc in (

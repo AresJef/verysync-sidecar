@@ -18,6 +18,13 @@ RUST = {"rust", "rust,no_run", "no_run", "rust,compile_fail", "compile_fail"}
 
 
 def discover(path, text):
+    """Keep the compiler and migration gates limited to Rust and history."""
+    for block in discover_all(path, text):
+        if block[1] in RUST or block[1] in HISTORY:
+            yield block
+
+
+def discover_all(path, text):
     group = "other"
     if path.stem in FORMER:
         group = "former"
@@ -40,7 +47,7 @@ def discover(path, text):
             if language in RUST or language in HISTORY:
                 if not any(line.strip() for line in body):
                     raise ValueError(f"{path}:{start} empty block")
-                yield group, language, start, "\n".join(body)
+            yield group, language, start, "\n".join(body)
             fence = None
         else:
             if tag not in RUST | OTHER and not (tag in HISTORY and group == "migration"):

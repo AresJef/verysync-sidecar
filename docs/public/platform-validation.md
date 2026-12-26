@@ -322,7 +322,7 @@ fixture and its limits. These focused results retain their original source
 identities and do not replace the complete integrated native matrix, resource
 gates, additional-platform or minimum-system acceptance.
 
-The [eight release lanes](ci-acceptance.md) include 29 engine jobs from
+The [ten release lanes](ci-acceptance.md) include 29 engine jobs from
 `.github/native-shards.json`. Four shards run on each standard profile.
 The catalog and four host jobs have separate required steps. Check the
 manifest at the tested commit, including any verified Tier 0 baseline.

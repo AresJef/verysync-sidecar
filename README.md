@@ -18,10 +18,18 @@ See the [0.1 to 0.2 migration guide](docs/public/migration-0.1-to-0.2.md) for im
 
 ## Quick start
 
-Start with [three tasks you can run from an empty Rust project](docs/public/first-success.md) or find
-an entry in the [SDK operation guide](docs/public/sdk-operations.md). The
-[stable 0.1.1 guide](https://github.com/AresJef/verysync-sidecar/blob/v0.1.1/docs/public/getting-started.md)
-is also available directly from the package page. A setting read back from the
+Add the published crate to your application's `Cargo.toml`.
+
+```toml
+[dependencies]
+verysync-sidecar = "0.2.0"
+```
+
+Cargo can select a compatible 0.2.x release. To reproduce 0.2.0, check the
+resolved version in your application's `Cargo.lock` and build with `--locked`.
+Start with [three tasks for an empty Rust project](docs/public/first-success.md),
+choose a [host integration](docs/public/host-integration.md), or look up an
+[SDK operation](docs/public/sdk-operations.md). A setting read back from the
 instance confirms the reported configuration. Check files and peer activity
 separately when you need to confirm a transfer.
 

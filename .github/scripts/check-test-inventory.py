@@ -10,6 +10,7 @@ import posixpath
 import re
 import shlex
 import stat
+import subprocess
 import sys
 import tomllib
 
@@ -26,6 +27,7 @@ from release_domains import CLOSE, RESOURCE, literal, tokens
 
 native = import_module("run-native-shard")
 GITHUB = ROOT / ".github"
+HOST_PROBE = ".github/scripts/host_consumer_probe/managed_host.rs"
 WIRE = ".github/diagnostics/hyperv-wire"
 PEER = ".github/diagnostics/windows-arm64-tun-peer"
 MANUAL = {
@@ -207,7 +209,9 @@ def test_sources(root, findings=None):
             relative = path.relative_to(root).as_posix()
             if base.name == ".github" and path.match("test_*.py"):
                 yield relative, path
-            elif path.suffix == ".rs" and (base.name != ".github" or relative.startswith(".github/diagnostics/")):
+            elif path.suffix == ".rs" and (
+                    base.name != ".github" or relative.startswith(".github/diagnostics/")
+                    or path.name == "managed_host.rs"):
                 yield relative, path
 
 
@@ -775,6 +779,13 @@ def package_consumers(jobs, entries):
     registered = {(e["target"], e["name"]) for e in entries if e["caller_kind"] == "package_consumer"}
     same(registered, PACKAGE_TESTS, "ignored package consumers")
     lines = mandatory(jobs, key, "Build clean MSRV consumers and exercise packaged examples", [])
+    host = (
+        'python3 -B -S .github/scripts/check-host-consumers.py --toolchain 1.89.0 '
+        '--ci-baseline "$RUNNER_TEMP/0.2.0.crate" --candidate "$RUNNER_TEMP/frozen/candidate.crate" '
+        '--identity "$RUNNER_TEMP/frozen/package.json" --evidence "$RUNNER_TEMP/host-consumers"'
+    )
+    require(lines[-1:] == [host], "missing unconditional host consumers")
+    lines = lines[:-1]
     require(lines[:2] == ["set -euo pipefail", "for profile in minimal default all; do"]
             and lines[-2:] == [")", "done"],
             "invalid package profile loop")
@@ -805,6 +816,21 @@ def package_consumers(jobs, entries):
     require(len(calls) == len(required) and lines.count("run_consumer_test() {") == 1
             and [shlex.split(line) for line in lines[end:end + len(calls)]] == calls,
             "invalid package consumers")
+    # Keep the remaining shell commands straight-line up to the outer loop terminator.
+    checks = [
+        """for expected in 'approval=false, modifying_requests=0' 'approval=true, modifying_requests=1'; do""",
+        'grep -F "p4 package consumer: $expected, redacted_output=true" "$proof/control_contract.log"',
+        "done",
+        "for scenario in applied_unanswered unapplied_unanswered acknowledged_and_applied "
+        "acknowledged_then_overwritten_independently acknowledged_with_failed_diagnostic_log; do",
+        r'grep -Fq "\"scenario\":\"$scenario\"" "$proof/control_reliability_engine.log"',
+        "done",
+        'python3 -B .github/scripts/check-consumer-storage-order.py output --listener "$VERYSYNC_TEST_RECOVERY_EXAMPLE" '
+        '--preview "$VERYSYNC_TEST_PREVIEW_EXAMPLE" | tee "$proof/output.jsonl"',
+        'grep -F \'"case": "C-preview-only"\' "$proof/output.jsonl"',
+    ]
+    require([" ".join(line.split()) for line in lines[end + len(calls):-2]] == checks,
+            "invalid package profile checks")
     lines = mandatory(jobs, key, "Verify packaged upgrade receipt contracts", ["shell: bash"])
     require(len(lines) == 3 and lines[0].startswith(
         "python3 -B -S .github/scripts/prepare-upgrade-receipt-consumer.py --toolchain 1.89.0 --sdk-completion ")
@@ -1590,6 +1616,10 @@ def inventory(data):
 def inputs():
     manifest = ROOT / "Cargo.toml"
     require(stat.S_ISREG(source_mode(ROOT, manifest)), "expected a regular Cargo.toml")
+    stage = subprocess.check_output(["git", "ls-files", "--stage", "--", HOST_PROBE],
+                                    cwd=ROOT, text=True, timeout=20)
+    require(re.fullmatch(r"100(?:644|755) [0-9a-f]+ 0\t" + re.escape(HOST_PROBE) + r"\n", stage),
+            "expected a tracked regular host probe")
     files = sources()
     workflows = {p.name: p.read_text("utf-8") for p in (GITHUB / "workflows").glob("*.yml")}
     workflows["action.yml"] = (GITHUB / "actions/prepare-native-shard/action.yml").read_text("utf-8")
@@ -1599,6 +1629,8 @@ def inputs():
 
 
 def check(files, policy, manifest, shards, workflows):
+    probes = [path for path in files if Path(path).name == "managed_host.rs"]
+    require(probes == [HOST_PROBE] and not files[HOST_PROBE].tests, "missing, moved or test-bearing host probe")
     for path in files:
         require(not re.fullmatch(r"tests/[^/]+/main\.rs", path), f"unsupported directory test crate {path}")
     crates = {Path(path).stem: graph(files, path) for path in files
