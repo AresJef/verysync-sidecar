@@ -1,5 +1,6 @@
 //! HTTP contracts for independent readers of a shared folder observation.
 use super::*;
+use std::collections::BTreeSet;
 use verysync_sidecar::folders::{
     FolderObservationGroup, FolderObservationGroupOptions,
     FolderObservationStart::{self, Current, Resume},
@@ -509,10 +510,14 @@ fn release_polls(blocked: Vec<Release>) -> TestResult {
 }
 
 async fn idle_gets(shared: bool) -> TestResult<usize> {
-    let origin = Origin::with_limits(WAIT, 256).await?;
-    let ids = (0..100)
+    const MEMBERS: usize = 100;
+    const OPENING: usize = 8;
+    let origin = Origin::with_limits(WAIT, MEMBERS + OPENING).await?;
+    let ids = (0..MEMBERS)
         .map(|i| FolderId::parse(&format!("idle-{i}")))
         .collect::<Result<Vec<_>, _>>()?;
+    let expected: BTreeSet<_> = ids.iter().cloned().collect();
+    assert_eq!(expected.len(), MEMBERS);
     origin.script.state.lock().unwrap().folders =
         ids.iter().map(|id| id.as_str().to_owned()).collect();
     let mut singles = Vec::new();
@@ -523,23 +528,42 @@ async fn idle_gets(shared: bool) -> TestResult<usize> {
             .folders()
             .observe_many(ids.into_iter().map(Current), policy(4)?)
             .await?;
-        assert_eq!(readers.len(), 100);
+        assert_eq!(readers.len(), MEMBERS);
+        assert_eq!(
+            readers
+                .iter()
+                .map(|r| r.position().folder_id().clone())
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
         assert!(readers
             .iter()
             .all(|r| matches!(r.snapshot().refresh, SharedFolderRefresh::Read)));
         group = Some((owner, readers));
         1
     } else {
-        let mut opening = tokio::task::JoinSet::new();
-        for id in ids {
-            let client = origin.client.clone();
-            let events = options()?;
-            opening.spawn(async move { client.folders().observe(&id, None, events).await });
+        // A subscription may already poll while its initial snapshot loads.
+        // Bound overlapping snapshots without dropping any active subscriptions.
+        for batch in ids.chunks(OPENING) {
+            let mut opening = tokio::task::JoinSet::new();
+            for id in batch {
+                let id = id.clone();
+                let client = origin.client.clone();
+                let events = options()?;
+                opening.spawn(async move { client.folders().observe(&id, None, events).await });
+            }
+            while let Some(result) = opening.join_next().await {
+                singles.push(result??);
+            }
         }
-        while let Some(result) = opening.join_next().await {
-            singles.push(result??);
-        }
-        assert_eq!(singles.len(), 100);
+        assert_eq!(singles.len(), MEMBERS);
+        assert_eq!(
+            singles
+                .iter()
+                .map(|r| r.position().folder_id().clone())
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
         singles.len()
     };
 
@@ -579,8 +603,36 @@ async fn idle_gets(shared: bool) -> TestResult<usize> {
 
 #[tokio::test]
 async fn hundred_folders_share_at_least_tenfold_fewer_idle_gets() -> TestResult {
-    let single = idle_gets(false).await?;
-    let shared = idle_gets(true).await?;
+    const CHILD: &str = "VERYSYNC_IDLE_POLL_COMPARISON_CHILD";
+    const RECEIPT: &str = "idle-poll-counts=";
+    // The barrier holds both ends of 100 TCP connections. Keep these descriptors
+    // out of the process running the other contracts in parallel.
+    let [single, shared]: [usize; 2] = if std::env::var_os(CHILD).is_some() {
+        let counts = tokio::time::timeout(Duration::from_secs(30), async {
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>([
+                idle_gets(false).await?,
+                idle_gets(true).await?,
+            ])
+        })
+        .await??;
+        println!("{RECEIPT}{}", json!(counts));
+        counts
+    } else {
+        let test = "control_observation_contract::shared_observation::hundred_folders_share_at_least_tenfold_fewer_idle_gets";
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .env(CHILD, "1")
+            .args(["--exact", test, "--nocapture"])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "poll comparison failed: {output:?}"
+        );
+        let stdout = String::from_utf8(output.stdout)?;
+        let mut receipts = stdout.lines().filter_map(|line| line.split_once(RECEIPT));
+        let (_, counts) = receipts.next().ok_or("missing idle poll comparison")?;
+        assert!(receipts.next().is_none());
+        serde_json::from_str(counts)?
+    };
     assert!(shared > 0 && single >= 10 * shared);
     println!(
         "100 folders, 3 idle rounds: single={single} GET, shared={shared} GET, reduction={}x",
