@@ -927,6 +927,8 @@ pub(crate) mod checkpoint {
         Mismatch,
         /// The registration, private entries or verified prefix failed validation.
         Invalid,
+        /// Publication has already begun. Inspect the destination before cleanup.
+        PublicationPending,
     }
 
     impl fmt::Display for DownloadCheckpointRejection {
@@ -936,6 +938,9 @@ pub(crate) mod checkpoint {
                 Self::Active => "Another operation holds the download checkpoint.",
                 Self::Mismatch => "The download checkpoint does not match this operation.",
                 Self::Invalid => "The download checkpoint could not be verified.",
+                Self::PublicationPending => {
+                    "Download publication has begun. Check the destination before cleanup."
+                }
             })
         }
     }
@@ -947,6 +952,13 @@ pub(crate) mod checkpoint {
             DownloadCheckpointRejection::Invalid,
         )
     }
+    fn active() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            DownloadCheckpointRejection::Active,
+        )
+    }
+
     fn mismatch() -> io::Error {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1108,15 +1120,25 @@ pub(crate) mod checkpoint {
         Ok(native::observed_file_stamp(file)?.identity)
     }
 
-    struct Registered {
+    struct RegistrationHandles {
         directory: File,
         lease: fs_safe::LockedFile,
+    }
+
+    struct Registered {
+        // Release both handles on scan cancellation. On Windows an open
+        // directory handle alone can prevent a subsequent discard.
+        handles: Option<RegistrationHandles>,
         header: Header,
         path: PathBuf,
         destination: PathBuf,
     }
 
     impl Registered {
+        fn handles(&self) -> io::Result<&RegistrationHandles> {
+            self.handles.as_ref().ok_or_else(invalid)
+        }
+
         fn read(
             parent: &Path,
             path: &Path,
@@ -1158,8 +1180,7 @@ pub(crate) mod checkpoint {
                 }
             }
             Ok(Self {
-                directory,
-                lease,
+                handles: Some(RegistrationHandles { directory, lease }),
                 header,
                 path: path.to_owned(),
                 destination,
@@ -1182,15 +1203,22 @@ pub(crate) mod checkpoint {
             })?;
             let marker = path.join(REGISTRATION);
             let file = if removal {
-                native::open_download_removal(&marker)?
+                #[cfg(windows)]
+                let file = native::open_download_removal(&marker).map_err(|err| {
+                    if native::download_registration_busy(&marker, &err) {
+                        active()
+                    } else {
+                        err
+                    }
+                })?;
+                #[cfg(unix)]
+                let file = native::open_download_removal(&marker)?;
+                file
             } else {
                 native::open_existing_private_writable(&marker)?
             };
             let lease = fs_safe::LockedFile::exclusive(file).map_err(|err| match err {
-                fs::TryLockError::WouldBlock => io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    DownloadCheckpointRejection::Active,
-                ),
+                fs::TryLockError::WouldBlock => active(),
                 fs::TryLockError::Error(err) => err,
             })?;
             Self::read(
@@ -1303,7 +1331,7 @@ pub(crate) mod checkpoint {
         lease: fs_safe::LockedFile,
     ) -> io::Result<Admission> {
         let registered = Registered::read(parent, path, directory, lease, None)?;
-        let current = progress(&registered.lease, &registered.header)?;
+        let current = progress(&registered.handles()?.lease, &registered.header)?;
         let leaves = registered.leaves(current.phase, false)?;
         if leaves
             .bytes
@@ -1317,51 +1345,63 @@ pub(crate) mod checkpoint {
         ))
     }
 
+    fn discard_error(operation: &'static str, err: io::Error) -> Error {
+        match err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<DownloadCheckpointRejection>())
+        {
+            Some(&reason) => Error::DownloadCheckpointRejected { reason },
+            None => local(operation, err),
+        }
+    }
+
     /// Discard one checkpoint under its exclusive lock, using the original absolute
     /// destination and a trusted, caller-controlled parent. Never removes the output.
     /// A damaged progress record permits only private, unshared payload links.
     /// Inspect staging again after an I/O failure before attempting further cleanup.
+    /// In latency-sensitive async contexts or on slow filesystems, invoke this
+    /// function inside [`tokio::task::spawn_blocking`].
     pub fn discard_download_checkpoint(
         destination: &Path,
         receipt: &DownloadCheckpoint,
     ) -> Result<DownloadStagingReclaim> {
-        let owned = match Registered::open(destination, receipt, true) {
+        let owned = match Registered::open(destination, receipt, true)
+            .map_err(|err| discard_error("verify the download checkpoint before removal", err))
+        {
             Ok(owned) => owned,
-            Err(err) => match err
-                .get_ref()
-                .and_then(|e| e.downcast_ref::<DownloadCheckpointRejection>())
-            {
-                Some(DownloadCheckpointRejection::Missing) => {
-                    return Ok(DownloadStagingReclaim::Missing)
-                }
-                Some(DownloadCheckpointRejection::Active) => {
-                    return Ok(DownloadStagingReclaim::Preserved(
-                        DownloadStagingState::Active,
-                    ))
-                }
-                _ => return Err(local("verify the download checkpoint before removal", err)),
-            },
+            Err(Error::DownloadCheckpointRejected {
+                reason: DownloadCheckpointRejection::Missing,
+            }) => return Ok(DownloadStagingReclaim::Missing),
+            Err(Error::DownloadCheckpointRejected {
+                reason: DownloadCheckpointRejection::Active,
+            }) => {
+                return Ok(DownloadStagingReclaim::Preserved(
+                    DownloadStagingState::Active,
+                ))
+            }
+            Err(err) => return Err(err),
         };
-        discard(owned).map_err(|err| local("remove private checkpoint staging", err))?;
+        discard(owned).map_err(|err| discard_error("remove private checkpoint staging", err))?;
         Ok(DownloadStagingReclaim::Reclaimed)
     }
 
     fn discard(owned: Registered) -> io::Result<()> {
         // Progress can only relax link admission. Damage never authorizes
         // external links and never prevents cleanup of a private-only payload.
-        let phase = match progress(&owned.lease, &owned.header) {
+        let phase = match progress(&owned.handles()?.lease, &owned.header) {
             Ok(current) => current.phase,
             Err(err) if err.kind() == io::ErrorKind::InvalidData => Phase::Transferring,
             Err(err) => return Err(err),
         };
         let leaves = owned.leaves(phase, true)?;
-        drop(check_staging_directory(&owned.path, &owned.directory)?);
+        let RegistrationHandles { directory, lease } = owned.handles.ok_or_else(invalid)?;
+        drop(check_staging_directory(&owned.path, &directory)?);
         if let Some(pending) = leaves.pending {
-            native::remove_download_entry(&owned.directory, &owned.path.join(PENDING), &pending)?;
+            native::remove_download_entry(&directory, &owned.path.join(PENDING), &pending)?;
         }
         OwnedStaging {
-            directory: owned.directory,
-            lease: owned.lease,
+            directory,
+            lease,
             part: leaves.part,
             anchor: leaves.anchor,
             bytes: 0,
@@ -1371,10 +1411,6 @@ pub(crate) mod checkpoint {
 
     // The client supplies authenticated metadata. Length-prefix each original
     // component instead of joining or normalizing remote path syntax.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "Used by the resumable client integration")
-    )]
     pub(crate) fn source_fingerprint(
         device: &crate::DeviceId,
         target_os: &str,
@@ -1401,11 +1437,6 @@ pub(crate) mod checkpoint {
         hash.finalize().into()
     }
 
-    // These crate-private entry points are consumed by the client in the next wave.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "Used by the resumable client integration")
-    )]
     mod writer {
         use super::*;
 
@@ -1425,6 +1456,8 @@ pub(crate) mod checkpoint {
             digest: Sha256,
             missing: Vec<u8>,
             stamp: native::FileStamp,
+            // Only a complete, independently read payload can skip the next scan.
+            verified: Option<native::FileStamp>,
             step: AdmissionStep,
         }
 
@@ -1510,12 +1543,34 @@ pub(crate) mod checkpoint {
             })
         }
 
-        fn hash_prefix(file: &mut File, length: u64) -> io::Result<Sha256> {
-            let mut digest = Sha256::new();
-            if io::copy(&mut file.take(length), &mut digest)? != length {
-                return Err(invalid());
+        fn hash_prefix(
+            file: &mut File,
+            digest: &mut Sha256,
+            mut remaining: u64,
+            cancelled: &mut impl FnMut() -> bool,
+        ) -> io::Result<()> {
+            if remaining == 0 {
+                return Ok(());
             }
-            Ok(digest)
+            let mut buffer = vec![0; 128 * 1024];
+            while remaining > 0 {
+                if cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let size = remaining.min(buffer.len() as u64) as usize;
+                let read = file.read(&mut buffer[..size])?;
+                if read == 0 {
+                    return Err(invalid());
+                }
+                digest.update(&buffer[..read]);
+                #[cfg(test)]
+                probe::record_hash(read);
+                remaining -= read as u64;
+                if cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+            }
+            Ok(())
         }
 
         impl Session {
@@ -1526,11 +1581,30 @@ pub(crate) mod checkpoint {
                 receipt: &DownloadCheckpoint,
                 source: Hash,
             ) -> io::Result<Self> {
+                Self::reopen_with(destination, receipt, source, |_| Ok(()), || false)
+            }
+
+            /// Notify the caller of either terminal phase before inspecting any payload.
+            pub(crate) fn reopen_with(
+                destination: &Path,
+                receipt: &DownloadCheckpoint,
+                source: Hash,
+                publication: impl FnOnce(Phase) -> io::Result<()>,
+                mut cancelled: impl FnMut() -> bool,
+            ) -> io::Result<Self> {
                 let owned = Registered::open(destination, receipt, false)?;
                 if owned.header.source != source {
                     return Err(mismatch());
                 }
-                let current = progress(&owned.lease, &owned.header)?;
+                let current = progress(&owned.handles()?.lease, &owned.header)?;
+                if current.phase != Phase::Transferring {
+                    publication(current.phase)?;
+                    if current.phase == Phase::CleanupPending {
+                        return Err(io::Error::other(
+                            DownloadCheckpointRejection::PublicationPending,
+                        ));
+                    }
+                }
                 let leaves = owned.leaves(current.phase, false)?;
                 let mut file = leaves.part.ok_or_else(invalid)?;
                 let stamp = native::observed_file_stamp(&file)?;
@@ -1539,13 +1613,14 @@ pub(crate) mod checkpoint {
                     return Err(invalid());
                 }
                 let mut missing = Vec::new();
-                let digest = if len == current.d {
-                    hash_prefix(&mut file, len)?
+                let mut digest = Sha256::new();
+                hash_prefix(&mut file, &mut digest, current.c, &mut cancelled)?;
+                if digest.clone().finalize()[..] != current.hash_c {
+                    return Err(invalid());
+                }
+                if len == current.d {
+                    hash_prefix(&mut file, &mut digest, len - current.c, &mut cancelled)?;
                 } else {
-                    let mut digest = hash_prefix(&mut file, current.c)?;
-                    if digest.clone().finalize()[..] != current.hash_c {
-                        return Err(invalid());
-                    }
                     let mut pending = leaves.pending.ok_or_else(invalid)?;
                     let size = current.d - current.c;
                     if pending.metadata()?.len() != size {
@@ -1562,15 +1637,16 @@ pub(crate) mod checkpoint {
                     }
                     batch.drain(..written);
                     missing = batch;
-                    digest
-                };
+                }
                 if digest.clone().finalize()[..] != current.hash_d
                     || native::observed_file_stamp(&file)? != stamp
                 {
                     return Err(invalid());
                 }
+                let verified = (len == owned.header.total).then_some(stamp);
                 Ok(Self {
                     owned,
+                    verified,
                     current,
                     digest,
                     missing,
@@ -1585,6 +1661,7 @@ pub(crate) mod checkpoint {
             pub(crate) fn offset(&self) -> u64 {
                 self.current.d
             }
+            #[cfg(test)]
             pub(crate) fn limit(&self) -> u64 {
                 self.owned.header.limit
             }
@@ -1677,7 +1754,7 @@ pub(crate) mod checkpoint {
             fn sync_registration(&self) -> io::Result<()> {
                 #[cfg(test)]
                 probe::observe(probe::Point::RegistrationSync)?;
-                self.owned.lease.sync_all()
+                self.owned.handles()?.lease.sync_all()
             }
 
             fn record(&mut self, next: Progress) -> io::Result<()> {
@@ -1687,7 +1764,7 @@ pub(crate) mod checkpoint {
                     return Err(invalid());
                 }
                 let raw = encode::<SLOT>(&next)?;
-                let mut lease = &*self.owned.lease;
+                let mut lease = &*self.owned.handles()?.lease;
                 lease.seek(SeekFrom::Start((HEADER + index * SLOT) as u64))?;
                 lease.write_all(&raw)?;
                 self.sync_registration()?;
@@ -1755,25 +1832,45 @@ pub(crate) mod checkpoint {
             /// Verify the actual bytes and destination before the caller's
             /// cancellation gate. The link itself remains no-replacement.
             pub(crate) fn preflight(&mut self) -> io::Result<()> {
+                self.preflight_with(|| false)
+            }
+
+            pub(crate) fn preflight_with(
+                &mut self,
+                mut cancelled: impl FnMut() -> bool,
+            ) -> io::Result<()> {
                 if self.step != AdmissionStep::Writing
                     || (self.offset(), self.digest()) != self.expected()
                 {
                     return Err(invalid());
                 }
-                let mut file = self.payload(false)?;
-                let digest = hash_prefix(&mut file, self.offset())?;
-                if digest.finalize()[..] != self.digest()
-                    || native::observed_file_stamp(&file)? != self.stamp
-                {
-                    return Err(invalid());
+                self.step = AdmissionStep::ReopenRequired;
+                let mut file = self.payload(true)?;
+                if self.verified != Some(self.stamp) {
+                    let mut digest = Sha256::new();
+                    if let Err(err) =
+                        hash_prefix(&mut file, &mut digest, self.offset(), &mut cancelled)
+                    {
+                        drop(self.owned.handles.take());
+                        return Err(err);
+                    }
+                    if digest.finalize()[..] != self.digest() {
+                        return Err(invalid());
+                    }
                 }
+                file.sync_all()?;
+                drop(file);
+                self.check_publication()?;
+                self.step = AdmissionStep::Preflighted;
+                Ok(())
+            }
+
+            fn check_publication(&self) -> io::Result<()> {
+                self.payload(false)?;
                 self.checked_parent()?;
                 match fs::symlink_metadata(&self.owned.destination) {
                     Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        self.step = AdmissionStep::Preflighted;
-                        Ok(())
-                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
                     Err(err) => Err(err),
                 }
             }
@@ -1785,7 +1882,7 @@ pub(crate) mod checkpoint {
                 }
                 drop(check_staging_directory(
                     &self.owned.path,
-                    &self.owned.directory,
+                    &self.owned.handles()?.directory,
                 )?);
                 Ok(parent)
             }
@@ -1806,6 +1903,7 @@ pub(crate) mod checkpoint {
                     return Err(invalid());
                 }
                 self.step = AdmissionStep::ReopenRequired;
+                self.check_publication()?;
                 self.terminal(Phase::PublicationPending)?;
                 self.step = AdmissionStep::Linking;
                 Ok(())
@@ -1820,7 +1918,7 @@ pub(crate) mod checkpoint {
                 let parent = self.checked_parent()?;
                 let _source = self.payload(false)?;
                 native::link_download(
-                    &self.owned.directory,
+                    &self.owned.handles()?.directory,
                     &self.owned.path.join(PART),
                     &parent,
                     &self.owned.destination,
@@ -1849,10 +1947,6 @@ pub(crate) mod checkpoint {
             }
         }
     }
-    #[cfg_attr(
-        not(test),
-        allow(unused_imports, reason = "Resumable client entry points")
-    )]
     pub(crate) use writer::{prepare, Session};
     #[cfg(test)]
     mod probe {
@@ -1868,6 +1962,7 @@ pub(crate) mod checkpoint {
 
         #[derive(Default)]
         struct Trace {
+            hashed: usize,
             events: Vec<Point>,
             fail: Option<Point>,
             exit: Option<Point>,
@@ -1880,11 +1975,20 @@ pub(crate) mod checkpoint {
         pub(super) fn arm(fail: Option<Point>, exit: Option<Point>) {
             TRACE.with(|trace| {
                 *trace.borrow_mut() = Trace {
+                    hashed: 0,
                     events: Vec::new(),
                     fail,
                     exit,
                 }
             });
+        }
+
+        pub(super) fn record_hash(bytes: usize) {
+            TRACE.with(|trace| trace.borrow_mut().hashed += bytes);
+        }
+
+        pub(super) fn hashed() -> usize {
+            TRACE.with(|trace| trace.borrow().hashed)
         }
 
         pub(super) fn events() -> Vec<Point> {
@@ -1915,12 +2019,226 @@ pub(crate) mod checkpoint {
         fn setup(root: &Path, data: &[u8]) -> (PathBuf, DownloadCheckpoint, Session) {
             let destination = root.join("output");
             let hash = Sha256::digest(data).into();
-            let receipt = prepare(&destination, data.len() as u64, hash, 100, SOURCE)
+            let limit = 100.max(data.len() as u64);
+            let receipt = prepare(&destination, data.len() as u64, hash, limit, SOURCE)
                 .unwrap_or_else(|failure| panic!("{}", failure.error));
             let mut session = Session::reopen(&destination, &receipt, SOURCE).unwrap();
-            assert_eq!(session.limit(), 100);
+            assert_eq!(session.limit(), limit);
             session.confirm_source(data.len() as u64, hash).unwrap();
             (destination, receipt, session)
+        }
+
+        #[test]
+        fn discard_distinguishes_active_mismatched_and_invalid_checkpoints() {
+            let root = tempfile::tempdir().unwrap();
+            let (output, receipt, session) = setup(root.path(), b"x");
+            assert_eq!(
+                discard_download_checkpoint(&output, &receipt).unwrap(),
+                DownloadStagingReclaim::Preserved(DownloadStagingState::Active)
+            );
+            drop(session);
+            let mut wrong = receipt.clone();
+            wrong.0[17] ^= 1;
+            assert!(matches!(
+                discard_download_checkpoint(&output, &wrong),
+                Err(Error::DownloadCheckpointRejected {
+                    reason: DownloadCheckpointRejection::Mismatch
+                })
+            ));
+            let stranger = receipt.staging_id().directory(root.path()).join("stranger");
+            fs::write(&stranger, b"keep").unwrap();
+            assert!(matches!(
+                discard_download_checkpoint(&output, &receipt),
+                Err(Error::DownloadCheckpointRejected {
+                    reason: DownloadCheckpointRejection::Invalid
+                })
+            ));
+            assert_eq!(fs::read(&stranger).unwrap(), b"keep");
+            fs::remove_file(stranger).unwrap();
+            discard_download_checkpoint(&output, &receipt).unwrap();
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn unlocked_registration_handle_preserves_windows_sharing_error() -> io::Result<()> {
+            use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+            let root = tempfile::tempdir()?;
+            let (output, receipt, writer) = setup(root.path(), b"x");
+            drop(writer);
+            let marker = receipt
+                .staging_id()
+                .directory(root.path())
+                .join(REGISTRATION);
+            let held = native::open_existing_private_writable(&marker)?;
+            let Err(Error::LocalIo { source, .. }) = discard_download_checkpoint(&output, &receipt)
+            else {
+                panic!("an unlocked handle is not an active checkpoint");
+            };
+            assert_eq!(source.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+            drop(held);
+            discard_download_checkpoint(&output, &receipt).unwrap();
+            Ok(())
+        }
+
+        #[test]
+        fn terminal_phase_precedes_reads_and_cleanup_needs_no_payload() -> io::Result<()> {
+            for remove_part in [true, false] {
+                let root = tempfile::tempdir()?;
+                let (output, receipt, mut writer) = setup(root.path(), b"abc");
+                writer.commit(b"abc", || false)?;
+                writer.preflight()?;
+                writer.begin_publication()?;
+                writer.link()?;
+                drop(writer);
+                let notified = std::cell::Cell::new(None);
+                let mut writer = Session::reopen_with(
+                    &output,
+                    &receipt,
+                    SOURCE,
+                    |phase| {
+                        notified.set(Some(phase));
+                        Ok(())
+                    },
+                    || {
+                        assert_eq!(notified.get(), Some(Phase::PublicationPending));
+                        false
+                    },
+                )?;
+                assert_eq!(notified.take(), Some(Phase::PublicationPending));
+                let (total, hash) = writer.expected();
+                writer.confirm_source(total, hash)?;
+                assert!(writer.link().is_err());
+                writer.finish_publication()?;
+                if remove_part {
+                    fs::remove_file(receipt.staging_id().directory(root.path()).join(PART))?;
+                } else {
+                    fs::write(&output, b"changed")?;
+                }
+                let error = Session::reopen_with(
+                    &output,
+                    &receipt,
+                    SOURCE,
+                    |phase| {
+                        notified.set(Some(phase));
+                        Ok(())
+                    },
+                    || panic!("cleanup must not scan the payload"),
+                )
+                .err()
+                .unwrap();
+                assert_eq!(notified.get(), Some(Phase::CleanupPending));
+                assert_eq!(
+                    error.downcast::<DownloadCheckpointRejection>().unwrap(),
+                    DownloadCheckpointRejection::PublicationPending
+                );
+                discard_download_checkpoint(&output, &receipt).unwrap();
+                assert_eq!(
+                    fs::read(output)?,
+                    if remove_part {
+                        b"abc".as_slice()
+                    } else {
+                        b"changed"
+                    }
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn interrupted_scans_release_the_lease_before_reading_the_whole_payload() -> io::Result<()>
+        {
+            let root = tempfile::tempdir()?;
+            let data = vec![42; 1024 * 1024];
+            let (output, receipt, mut writer) = setup(root.path(), &data);
+            writer.commit(&data, || false)?;
+            probe::arm(None, None);
+            let cancel_after_read = || probe::hashed() > 0;
+            let err = writer.preflight_with(cancel_after_read).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+            assert!((1..data.len()).contains(&probe::hashed()));
+            assert!(writer.begin_publication().is_err());
+            probe::arm(None, None);
+            let err = Session::reopen_with(
+                &output,
+                &receipt,
+                SOURCE,
+                |_| panic!("unexpected publication"),
+                cancel_after_read,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+            assert!((1..data.len()).contains(&probe::hashed()));
+            probe::arm(None, None);
+            let mut recovered = Session::reopen(&output, &receipt, SOURCE)?;
+            assert_eq!(probe::hashed(), data.len());
+            recovered.confirm_source(data.len() as u64, Sha256::digest(&data).into())?;
+            recovered.preflight()?;
+            assert_eq!(probe::hashed(), data.len());
+            drop(recovered);
+            assert_eq!(
+                discard_download_checkpoint(&output, &receipt).unwrap(),
+                DownloadStagingReclaim::Reclaimed
+            );
+            drop(writer);
+            Ok(())
+        }
+
+        #[test]
+        fn publication_rechecks_destination_before_recording_intent() -> io::Result<()> {
+            let root = tempfile::tempdir()?;
+            let (output, receipt, mut writer) = setup(root.path(), b"x");
+            writer.commit(b"x", || false)?;
+            writer.preflight()?;
+            fs::write(&output, b"keep")?;
+            assert_eq!(
+                writer.begin_publication().unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert!(writer.link().is_err());
+            drop(writer);
+            assert_eq!(
+                Session::reopen(&output, &receipt, SOURCE)?.phase(),
+                Phase::Transferring
+            );
+            assert_eq!(fs::read(output)?, b"keep");
+            Ok(())
+        }
+
+        #[test]
+        fn full_payload_rejects_consistent_slots_with_a_false_prefix_hash() -> io::Result<()> {
+            let root = tempfile::tempdir()?;
+            let (output, receipt, mut writer) = setup(root.path(), b"ab");
+            writer.commit(b"a", || false)?;
+            writer.commit(b"b", || false)?;
+            drop(writer);
+            let directory = receipt.staging_id().directory(root.path());
+            let mut file = native::open_existing_private_writable(&directory.join(REGISTRATION))?;
+            for index in 0..2 {
+                let start = SeekFrom::Start((HEADER + index * SLOT) as u64);
+                file.seek(start)?;
+                let mut raw = [0; SLOT];
+                file.read_exact(&mut raw)?;
+                let mut slot: Progress = decode(&raw)?;
+                if index == 0 {
+                    slot.hash_d[0] ^= 1;
+                } else {
+                    slot.hash_c[0] ^= 1;
+                }
+                file.seek(start)?;
+                file.write_all(&encode::<SLOT>(&slot)?)?;
+            }
+            drop(file);
+            let owned = Registered::open(&output, &receipt, false)?;
+            let current = progress(&owned.handles()?.lease, &owned.header)?;
+            assert_eq!(current.hash_d, Hash::from(Sha256::digest(b"ab")));
+            drop(owned);
+            let error = Session::reopen(&output, &receipt, SOURCE).err().unwrap();
+            assert_eq!(
+                error.downcast::<DownloadCheckpointRejection>().unwrap(),
+                DownloadCheckpointRejection::Invalid
+            );
+            Ok(())
         }
 
         #[test]
@@ -2212,8 +2530,8 @@ pub(crate) mod checkpoint {
             let (output, receipt, mut session) = setup(root.path(), b"x");
             session.commit(b"x", || false).unwrap();
             session.preflight().unwrap();
-            fs::write(&output, b"keep").unwrap();
             session.begin_publication().unwrap();
+            fs::write(&output, b"keep").unwrap();
             assert_eq!(
                 session.link().unwrap_err().kind(),
                 io::ErrorKind::AlreadyExists

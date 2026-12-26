@@ -454,6 +454,19 @@ pub(in crate::managed) fn open_movable_copy_lock(path: &Path) -> io::Result<File
     )
 }
 
+/// A conflicting handle alone does not establish ownership. Probe the same
+/// exclusive lock as the writer without requesting deletion or changing data.
+pub(in crate::managed) fn download_registration_busy(path: &Path, error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+        && open_existing_private_writable(path).is_ok_and(|file| {
+            matches!(
+                crate::internal::fs_safe::LockedFile::exclusive(file),
+                Err(std::fs::TryLockError::WouldBlock)
+            )
+        })
+}
+
 pub(in crate::managed) fn open_download_removal(path: &Path) -> io::Result<File> {
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
     open_for_removal(path, FILE_SHARE_READ | FILE_SHARE_DELETE)
