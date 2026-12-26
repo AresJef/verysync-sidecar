@@ -229,6 +229,8 @@ pub enum EventGapReason {
     BatchUnavailable,
     /// Status reads before and after the event snapshot disagreed on generation.
     ObservationChanged,
+    /// One shared reader fell behind its bounded ring and must resynchronize.
+    SubscriberLagged,
 }
 
 impl fmt::Display for EventGapReason {
@@ -246,6 +248,8 @@ impl fmt::Display for EventGapReason {
                 "The connection stopped providing updates. Check the current state of the operation you were watching.",
             Self::BatchUnavailable =>
                 "A previously available batch of updates could not be retrieved. Read the current state.",
+            Self::SubscriberLagged =>
+                "This reader missed buffered updates. Resynchronize it before reading more events.",
             Self::ObservationChanged =>
                 "VerySync's reported start time changed while reading updates. Read the current state again.",
         })
@@ -313,16 +317,12 @@ impl EventOptions {
     }
     /// Resume this cursor. Identity is checked before subscription network reads.
     pub fn resume_from(mut self, cursor: EventCursor) -> Result<Self> {
-        if cursor.last_id >= i64::MAX as u64
-            || cursor
-                .engine_started_at
-                .as_ref()
-                .is_some_and(|value| !crate::client::valid_generation(value))
-        {
-            return Err(invalid_options());
-        }
+        validate_cursor(&cursor)?;
         self.cursor = Some(cursor);
         Ok(self)
+    }
+    pub(crate) fn is_standard(&self) -> bool {
+        self.source == EventSource::Standard
     }
     pub(crate) fn has_resume_cursor(&self) -> bool {
         self.cursor.is_some()
@@ -369,6 +369,18 @@ impl EventOptions {
         Ok(self)
     }
 }
+pub(crate) fn validate_cursor(cursor: &EventCursor) -> Result<()> {
+    if cursor.last_id >= i64::MAX as u64
+        || cursor
+            .engine_started_at
+            .as_ref()
+            .is_some_and(|value| !crate::client::valid_generation(value))
+    {
+        return Err(invalid_options());
+    }
+    Ok(())
+}
+
 fn invalid_options() -> Error {
     Error::InvalidConfiguration {
         reason: "event option is outside its documented bound",
@@ -448,7 +460,7 @@ pub(crate) struct WireEvent {
     extra: BTreeMap<String, serde_json::Value>,
 }
 impl WireEvent {
-    fn into_event(self, mut cursor: EventCursor) -> EngineEvent {
+    pub(crate) fn into_event(self, mut cursor: EventCursor) -> EngineEvent {
         cursor.last_id = self.id;
         let kind = match self.name.as_str() {
             "ConfigSaved" => EventKind::ConfigurationSaved,
@@ -607,14 +619,19 @@ impl EventConnection {
         }
     }
 }
+fn require_runtime() -> Result<()> {
+    tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
+        reason: "event subscriptions require a Tokio runtime with I/O and timers",
+    })?;
+    Ok(())
+}
+
 async fn subscribe(
     client: EventConnection,
     source: EventSource,
     options: EventOptions,
 ) -> Result<(EventSubscription, EventCursor)> {
-    tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
-        reason: "event subscriptions require a Tokio runtime with I/O and timers",
-    })?;
+    require_runtime()?;
     if let Some(cursor) = &options.cursor {
         if cursor.source != source {
             return Err(Error::InvalidConfiguration {
@@ -631,20 +648,64 @@ async fn subscribe(
     verify_version(&client).await?;
     let latest = head(&client, &source).await?;
     let cursor = options.cursor.clone().unwrap_or_else(|| latest.clone());
+    let subscription = start_subscription(client, options, cursor, latest.clone());
+    Ok((subscription, latest))
+}
+
+fn start_subscription(
+    client: EventConnection,
+    options: EventOptions,
+    cursor: EventCursor,
+    latest: EventCursor,
+) -> EventSubscription {
     let (sender, receiver) = mpsc::channel(options.queue_capacity);
-    let worker_cursor = cursor.clone();
-    let worker_head = latest.clone();
-    let task = tokio::spawn(async move {
-        run(client, options, worker_cursor, worker_head, sender).await;
-    });
-    Ok((
-        EventSubscription {
-            receiver,
-            task: Some(task),
-            cursor,
-        },
-        latest,
-    ))
+    let task = tokio::spawn(run(client, options, cursor.clone(), latest, sender));
+    EventSubscription {
+        receiver,
+        task: Some(task),
+        cursor,
+    }
+}
+
+/// The subscription cursor is the final handoff, which can be newer than the head.
+pub(crate) struct SharedStartup {
+    pub(crate) head: EventCursor,
+    pub(crate) tail: Vec<std::sync::Arc<EventStreamItem>>,
+    pub(crate) subscription: EventSubscription,
+}
+
+impl Client {
+    pub(crate) async fn shared_startup(
+        &self,
+        options: EventOptions,
+        resumes: &[&EventCursor],
+    ) -> Result<SharedStartup> {
+        require_runtime()?;
+        let client = EventConnection::Management(self.clone());
+        verify_version(&client).await?;
+        let head = head(&client, &EventSource::Standard).await?;
+        let oldest = resumes
+            .iter()
+            .copied()
+            .filter(|p| p.engine_started_at == head.engine_started_at && p.last_id < head.last_id)
+            .min_by_key(|p| p.last_id);
+        let mut handoff = head.clone();
+        let mut tail = Vec::new();
+        if let Some(cursor) = oldest {
+            for wire in verified_tail(&client, cursor, options.batch_limit).await? {
+                handoff.last_id = wire.id;
+                tail.push(std::sync::Arc::new(EventStreamItem::Event(
+                    wire.into_event(handoff.clone()),
+                )));
+            }
+        }
+        let subscription = start_subscription(client, options, handoff.clone(), handoff);
+        Ok(SharedStartup {
+            head,
+            tail,
+            subscription,
+        })
+    }
 }
 
 async fn verify_version(client: &EventConnection) -> Result<()> {
@@ -674,6 +735,33 @@ async fn gap(
     )
     .await
 }
+async fn verified_tail(
+    client: &EventConnection,
+    cursor: &EventCursor,
+    limit: usize,
+) -> Result<Vec<WireEvent>> {
+    let events = client
+        .event_wire(&cursor.source, cursor.last_id, limit)
+        .await?;
+    if client.system_status().await?.start_time != cursor.engine_started_at {
+        return Err(Error::EventGenerationChanged);
+    }
+    if events
+        .first()
+        .is_some_and(|first| first.id <= cursor.last_id)
+    {
+        return Err(invalid_batch());
+    }
+    Ok(events)
+}
+
+pub(crate) fn missing_before(cursor: &EventCursor, id: u64) -> Option<EventCursor> {
+    (id > cursor.last_id.saturating_add(1)).then(|| EventCursor {
+        last_id: id - 1,
+        ..cursor.clone()
+    })
+}
+
 async fn batch(
     client: &EventConnection,
     options: &EventOptions,
@@ -695,20 +783,10 @@ async fn batch(
         }
         *cursor = latest;
     } else if latest.last_id > cursor.last_id {
-        let events = client
-            .event_wire(&cursor.source, cursor.last_id, options.batch_limit)
-            .await?;
-        if client.system_status().await?.start_time != cursor.engine_started_at {
-            return Err(Error::EventGenerationChanged);
-        }
-        if let Some(first) = events.first() {
-            if first.id <= cursor.last_id {
-                return Err(invalid_batch());
-            }
+        let events = verified_tail(client, cursor, options.batch_limit).await?;
+        if !events.is_empty() {
             for wire in events {
-                if wire.id > cursor.last_id.saturating_add(1) {
-                    let mut resume = cursor.clone();
-                    resume.last_id = wire.id - 1;
+                if let Some(resume) = missing_before(cursor, wire.id) {
                     if !gap(sender, EventGapReason::MissingEvents, cursor, &resume).await {
                         return Ok(false);
                     }

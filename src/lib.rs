@@ -123,6 +123,11 @@ pub mod operation {
     pub use crate::control_observation::FolderObservationRefresh;
     pub use crate::control_observation::FolderObservationSnapshot;
     pub use crate::control_observation::FolderObservationUpdate;
+    pub use crate::control_observation::{
+        FolderObservationGroup, FolderObservationGroupOptions, FolderObservationStart,
+        SharedFolderObservation, SharedFolderRefresh, SharedFolderResyncOutcome,
+        SharedFolderSnapshot,
+    };
     pub use crate::control_operation::ControlOperationEvent;
     pub use crate::control_operation::ControlOperationKind;
     pub use crate::control_operation::ControlOperationReceipt;

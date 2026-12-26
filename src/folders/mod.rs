@@ -514,3 +514,8 @@ pub use crate::status::FolderStatus;
 /// Borrowed folders operations sharing the connection and mutation lock.
 #[derive(Clone, Copy)]
 pub struct FoldersClient<'a>(pub(crate) &'a crate::Client);
+
+pub use crate::control_observation::{
+    FolderObservationGroup, FolderObservationGroupOptions, FolderObservationStart,
+    SharedFolderObservation, SharedFolderRefresh, SharedFolderResyncOutcome, SharedFolderSnapshot,
+};
