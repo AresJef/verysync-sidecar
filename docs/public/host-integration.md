@@ -58,6 +58,9 @@ cargo run --locked --example diagnose_instance
 For both H1 and H2, send one UTF-8 JSON line on private standard input.
 Replace the placeholders privately with the management URL, API key and
 independently trusted device ID. Never pass the key as an argument.
+Use HTTP with a literal loopback IP and an explicit port from 1 through 65535,
+for example `http://127.0.0.1:49152` or `http://[::1]:49152`. All three hosts
+reject hostnames, non-loopback addresses and port zero before connecting.
 
 ```json
 {"endpoint":"<endpoint>","api_key":"<api-key>","expected_device_id":"<device-id>"}
@@ -65,7 +68,7 @@ independently trusted device ID. Never pass the key as an argument.
 
 The shared reader in `examples/common/host_connection.rs` rejects missing,
 duplicate or unknown fields and invalid types. H1 alone accepts an optional
-`folder_id` string in the same object. Validate it before connecting. After
+`folder_id` string in the same object. Close stdin after the H1 line. After
 checking the fixed version and expected identity, H1 reads fresh system
 status and, if selected, calls `client.folders().status(&id)`. Print
 `Diagnosis complete.` only if all requested reads succeed.
@@ -79,16 +82,28 @@ Use the three required connection fields above without `folder_id`.
 cargo run --locked --example desktop_events
 ```
 
-Establish a standard [event subscription](events.md) with a bounded queue
-and one reconnect attempt. Print `Subscribed.` after establishing the initial
-cursor. On a retryable disconnect, report `Gap.` and let the subscription
-recover from the same position. A disconnect alone advances no sequence ID.
-Report `Reconnected.` when the stream reconnects. A reconnect does not fill
-a missing sequence range. Refresh the affected view after a gap before
-trusting later updates. After the first event, print
-`Event received.` and close the subscription. A real desktop application
-should persist a cursor only after processing the corresponding item and
-any required refresh. Closing the view should close its subscription.
+Keep stdin open after the JSON line. By default the standard
+[event subscription](events.md) starts at the current position. To resume,
+add a field such as `"resume_after":{"engine_started_at":"2026-01-01T00:00:00Z","last_id":7}`.
+Use the exact nonblank start time and last processed sequence number from
+a standard cursor for the expected device. The number must be an integer
+from 0 through 9223372036854775806. Omit the field if no start time is available.
+The host validates the cursor with `EventOptions::resume_from` before connecting.
+
+After `Subscribed.`, the host keeps consuming events through a bounded queue.
+Each `Events applied: N.` line counts one more event in this run, starting at 1.
+Every `Gap.` marks the view stale, including the initial
+`ResumedContinuityUnverified` notice on resume. The view reads
+`client.system_status()` and prints `Refreshed.` before acknowledging the gap.
+A failed refresh ends the run without advancing the processed cursor.
+The subscription allows one reconnect attempt. `Reconnected.` reports
+restored connectivity and adds nothing to the count.
+
+The host keeps its processed cursor in memory. Save it privately in a real
+application only after the view acknowledges the update. Send `stop` on a
+line or close stdin to finish, even when idle or waiting for the view.
+The host closes the subscription and joins the consumer before printing
+`Stopped.`. Pending updates may remain unacknowledged.
 
 ## H3 Owned service
 
@@ -114,12 +129,26 @@ and calling `ManagedInstance::start`. A mismatch stops startup before any
 program execution. Print `Program digest mismatch.` and exit 1. State
 preparation may already have occurred, so retain the directory for inspection.
 
+Check `failure.dispatch()` alongside `failure.cause()` on startup failure.
+Before dispatch, `State busy.` identifies the library lease and
+`Engine lock held.` identifies the native lock. Leave both locks intact.
+For `Engine startup failed after dispatch.` or `Engine startup dispatch uncertain.`,
+verify process and state ownership before considering another start.
+
 Keep stdin open while the service runs. The host prints `Ready.` after
 authenticated readiness. A separate blocking reader accepts `stop` on a line
 or EOF to request shutdown. The host prints `Stopped.` only after unforced
 exit 0, process-tree termination and state release. Keep the state for reuse.
 
-If the engine exits with code 3 before shutdown dispatch, confirm an unforced exit,
+A shutdown request takes priority over a simultaneous exit. Once the host
+requests shutdown it never restarts, even if the engine exits with code 3
+before the shutdown request reaches the transport. An unconfirmed shutdown
+or a dispatched request followed by an abnormal exit reports
+`Shutdown could not be confirmed.`. A confirmed nonzero exit before dispatch
+reports `Unexpected engine exit.`.
+
+If the engine exits with code 3 before the host requests shutdown,
+confirm an unforced exit,
 a stopped tree and released state before calling `restart(None, options)`
 **once**. Confirm readiness and the same device identity before printing
 `Restarted.`. A second code 3 or failed recovery ends the host with code 1.
@@ -137,5 +166,5 @@ cursor until you have established what happened.
 | F2 · Unexpected device | `Device mismatch.` | Stop before further reads. Verify the endpoint and expected ID independently. Never adopt the returned ID automatically. |
 | F3 · Established stream exhausted its reconnect budget | `Reconnect budget exhausted.` | Restore connectivity, check identity and refresh current state. Resume from the last processed cursor only if it still applies. |
 | F4 · HTTP 403 on the next event poll after subscription | `Event access denied.` | Treat access denial as terminal even with a retry left. Leave the cursor unchanged, omit the response body and check permissions with the owner. |
-| F5 · Private state already in use | `State busy.` | Leave the owner running. Wait for its confirmed shutdown or choose fresh private state with a separate identity. Never remove a live lock. |
+| F5 · Library lease already held | `State busy.` | Leave the owner running. Wait for its confirmed shutdown or choose fresh private state with a separate identity. Never remove a live lock. |
 | F6 · Engine exited with code 9 after readiness | `Unexpected engine exit.` | Do not restart automatically. Verify tree exit and state release, investigate the failure privately and decide whether a new start is safe. |

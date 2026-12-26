@@ -1,21 +1,25 @@
-//! Private input and fixed diagnostics for hosts borrowing an existing instance.
-use serde::de::{Error as _, MapAccess, Visitor};
-use serde::Deserializer;
-use std::fmt;
+//! Private host input and fixed diagnostics.
+use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::future::Future;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
+use tokio::sync::oneshot;
+use verysync_sidecar::sync::{EventCursor, EventOptions, EventSource};
 use verysync_sidecar::{ApiKey, ConnectOptions, DeviceId, Error, FolderId, ManagementEndpoint};
 
+/// Host outcomes contain only public diagnostics.
 pub type HostResult<T = ()> = Result<T, &'static str>;
 
-pub fn status(line: &'static str) -> HostResult {
+/// Write and flush one public status message.
+pub fn status(line: &str) -> HostResult {
     let mut output = io::stdout().lock();
     writeln!(output, "{line}")
         .and_then(|()| output.flush())
         .map_err(|_| "Output failed.")
 }
 
+/// Translate private SDK errors into fixed messages.
 pub fn diagnostic(error: Error) -> &'static str {
     match error {
         Error::Authentication { .. } => "Authentication failed.",
@@ -24,86 +28,173 @@ pub fn diagnostic(error: Error) -> &'static str {
     }
 }
 
-struct ConnectionFields {
-    allow_folder: bool,
+/// Require an explicit HTTP loopback address and nonzero port.
+pub fn loopback_endpoint(address: &str) -> Option<ManagementEndpoint> {
+    let (scheme, authority) = address.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    // Require a literal IP and port before URL parsing can normalize the input.
+    let socket = authority
+        .strip_suffix('/')
+        .unwrap_or(authority)
+        .parse::<std::net::SocketAddr>()
+        .ok()?;
+    if !socket.ip().is_loopback() || socket.port() == 0 {
+        return None;
+    }
+    ManagementEndpoint::http(address).ok()
 }
 
-impl<'de> Visitor<'de> for ConnectionFields {
-    type Value = (ConnectOptions, Option<FolderId>);
+/// Failure to start or read the stop listener.
+pub const INPUT_FAILED: &str = "Stop input failed.";
 
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a connection object")
-    }
+// A blocked reader must never hold the engine or delay runtime exit.
+/// Listen for stop or EOF independently of the Tokio runtime.
+pub fn stop_listener() -> HostResult<oneshot::Receiver<io::Result<()>>> {
+    let (sender, receiver) = oneshot::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = sender.send(read_stop());
+        })
+        .map_err(|_| INPUT_FAILED)?;
+    Ok(receiver)
+}
 
-    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let mut endpoint = None;
-        let mut key = None;
-        let mut device = None;
-        let mut folder = None;
-        while let Some(name) = map.next_key::<String>()? {
-            let slot = match name.as_str() {
-                "endpoint" => &mut endpoint,
-                "api_key" => &mut key,
-                "expected_device_id" => &mut device,
-                "folder_id" if self.allow_folder => &mut folder,
-                _ => return Err(M::Error::custom("Unexpected field.")),
-            };
-            if slot.is_some() {
-                return Err(M::Error::custom("Duplicate field."));
-            }
-            *slot = Some(map.next_value::<String>()?);
+fn read_stop() -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let count = input.by_ref().take(4097).read_line(&mut line)?;
+        if count > 4096 {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        let endpoint = endpoint.ok_or_else(|| M::Error::missing_field("endpoint"))?;
-        let key = key.ok_or_else(|| M::Error::missing_field("api_key"))?;
-        let device = device.ok_or_else(|| M::Error::missing_field("expected_device_id"))?;
-        let endpoint = ManagementEndpoint::http(&endpoint).map_err(M::Error::custom)?;
-        let key = ApiKey::new(&key).map_err(M::Error::custom)?;
-        let device = DeviceId::parse(&device).map_err(M::Error::custom)?;
-        let folder = folder
-            .as_deref()
-            .map(FolderId::parse)
-            .transpose()
-            .map_err(M::Error::custom)?;
-        Ok((
-            ConnectOptions::new(endpoint, key).expected_device_id(device),
-            folder,
-        ))
+        if count == 0 || line.trim() == "stop" {
+            return Ok(());
+        }
     }
 }
 
-fn read_connection(allow_folder: bool) -> Option<(ConnectOptions, Option<FolderId>)> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResumeAfter {
+    engine_started_at: String,
+    last_id: u64,
+}
+
+// Derived structs also accept positional arrays. Require JSON objects here.
+struct Object<T>(std::marker::PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+    type Value = T;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+        T::deserialize(MapAccessDeserializer::new(map))
+    }
+}
+
+fn resume<'de, D: Deserializer<'de>>(input: D) -> Result<Option<ResumeAfter>, D::Error> {
+    input
+        .deserialize_map(Object(std::marker::PhantomData))
+        .map(Some)
+}
+
+// Optional fields may be omitted, but an explicit null is invalid.
+fn folder<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Connection {
+    endpoint: String,
+    api_key: String,
+    expected_device_id: String,
+    #[serde(default, deserialize_with = "folder")]
+    folder_id: Option<String>,
+    #[serde(default, deserialize_with = "resume")]
+    resume_after: Option<ResumeAfter>,
+}
+
+fn connection(require_eof: bool) -> Option<(ConnectOptions, DeviceId, Connection)> {
     const LIMIT: u64 = 64 * 1024;
     let mut input = String::new();
-    // Require EOF so a second record cannot be mistaken for trailing whitespace.
-    io::stdin()
-        .lock()
-        .take(LIMIT + 1)
-        .read_to_string(&mut input)
-        .ok()?;
+    let mut reader = io::stdin().lock().take(LIMIT + 1);
+    if require_eof {
+        reader.read_to_string(&mut input).ok()?;
+    } else {
+        reader.read_line(&mut input).ok()?;
+    }
     if input.len() > LIMIT as usize {
         return None;
     }
     let mut lines = input.lines();
     let mut json = serde_json::Deserializer::from_str(lines.next()?);
-    let connection = json
-        .deserialize_map(ConnectionFields { allow_folder })
+    let fields: Connection = json
+        .deserialize_map(Object(std::marker::PhantomData))
         .ok()?;
     json.end().ok()?;
-    lines
-        .all(|line| line.trim().is_empty())
-        .then_some(connection)
+    if lines.any(|line| !line.trim().is_empty()) {
+        return None;
+    }
+    let endpoint = loopback_endpoint(&fields.endpoint)?;
+    let key = ApiKey::new(&fields.api_key).ok()?;
+    let device = DeviceId::parse(&fields.expected_device_id).ok()?;
+    let options = ConnectOptions::new(endpoint, key).expected_device_id(device.clone());
+    Some((options, device, fields))
 }
 
-pub async fn run<F: Future<Output = HostResult>>(
+/// Read one diagnostic request through EOF.
+pub fn diagnosis() -> Option<(ConnectOptions, Option<FolderId>)> {
+    let (options, _, fields) = connection(true)?;
+    if fields.resume_after.is_some() {
+        return None;
+    }
+    let folder = fields
+        .folder_id
+        .as_deref()
+        .map(FolderId::parse)
+        .transpose()
+        .ok()?;
+    Some((options, folder))
+}
+
+/// Read one subscription request and leave stdin open for stop.
+pub fn events() -> Option<(ConnectOptions, EventOptions)> {
+    let (options, device_id, fields) = connection(false)?;
+    if fields.folder_id.is_some() {
+        return None;
+    }
+    let mut events = EventOptions::default().reconnect_attempts(1).ok()?;
+    if let Some(saved) = fields.resume_after {
+        events = events
+            .resume_from(EventCursor {
+                source: EventSource::Standard,
+                device_id,
+                engine_started_at: Some(saved.engine_started_at),
+                last_id: saved.last_id,
+            })
+            .ok()?;
+    }
+    Some((options, events))
+}
+
+/// Handle command-line usage and exit codes for a borrowed connection.
+pub async fn run<T, F: Future<Output = HostResult>>(
     usage: &'static str,
-    allow_folder: bool,
-    host: impl FnOnce(ConnectOptions, Option<FolderId>) -> F,
+    read_connection: fn() -> Option<(ConnectOptions, T)>,
+    host: impl FnOnce(ConnectOptions, T) -> F,
 ) -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let result = match args.next() {
         Some(arg) if arg == "--help" && args.next().is_none() => status(usage),
-        None => match read_connection(allow_folder) {
-            Some((options, folder)) => host(options, folder).await,
+        None => match read_connection() {
+            Some((options, extra)) => host(options, extra).await,
             None => return invalid_input(),
         },
         _ => return invalid_input(),
