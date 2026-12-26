@@ -827,7 +827,8 @@ async fn forward_checkpoint(
     Ok(sent)
 }
 
-#[tokio::test]
+// Keep connection drivers running during synchronous multi-GiB fixture verification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verified_download_native_checkpoint_resumes_one_gibibyte() -> TestResult {
     use verysync_sidecar::managed::{inspect_download_staging, DownloadCheckpoint};
     let root = tempfile::Builder::new().prefix("vslarge-").tempdir()?;
