@@ -46,8 +46,13 @@ it is sent explicitly. Values above `i32::MAX` are rejected before I/O for
 portability across native integer widths. This setter shares the existing
 identity check, clone mutation lock, single PATCH and actual readback. An absent
 or null reported maximum remains `None` and cannot produce a matching receipt
-for a selected value. A malformed readback after the write produces
-`MutationOutcomeUnknown`. Existing connections are not promised to be evicted
+for a selected value. After an acknowledged PATCH, a malformed readback leaves
+`PreferenceReport::original` at `Ok(Some(_))` and `current` at `None`.
+Inspect `observation_error` and `completion()` even when the call returns
+`Ok`. Completion is `Unconfirmed` in this case. Read the settings again
+before considering another change. The SDK never retries the write.
+
+Existing connections are not promised to be evicted
 when a cap is lowered. One device pair can use multiple underlying connections;
 do not equate a connection limit with a device limit.
 
@@ -102,7 +107,7 @@ support. Enabling discovery in an application can emit network traffic.
 
 
 Official tracker registration and controlled disconnect use an explicitly opted-in
-specialist fixture; see [official tracker validation](https://github.com/AresJef/verysync-sidecar/blob/v0.1.0/docs/public/official-tracker-validation.md).
+specialist fixture; see [official tracker validation](official-tracker-validation.md).
 They remain separate from private-peer networking and cross-WAN acceptance.
 
 

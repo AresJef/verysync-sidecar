@@ -126,7 +126,10 @@ identity/existence guards and single-write behavior. Replacing the advanced
 subpatch replaces only that selected group. The native `selfed` flag neither
 changes a certificate identity nor proves official-account ownership.
 If selected advanced values have an invalid native type after an acknowledged
-create, update or template write, the result is `MutationOutcomeUnknown`.
+device create or update, the result is `MutationOutcomeUnknown`. For a template
+PATCH through `change_preferences`, inspect `PreferenceReport::original` and
+`observation_error`. An acknowledged write with unreadable settings leaves
+`current` absent and `completion()` unconfirmed. Reconcile before another write.
 
 With VerySync v2.33.2 on the six standard macOS, Windows and Linux AMD64/ARM64
 profiles, three isolated instances sharing one group verified native

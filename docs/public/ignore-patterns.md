@@ -83,9 +83,10 @@ holds the shared clone lock, authenticates the current identity, reads the actua
 template, sends one complete PUT retaining unknown values, and compares the full
 typed readback. Independent writers are not one transaction. A failed readback
 after a possible write is `MutationOutcomeUnknown`; no write is retried.
-`ConfigurationSnapshot::default_ignore_patterns` and
-`folders().set_default_ignore_patterns` also support an explicit complete configuration
-save. Empty lines clear the template without rewriting existing ignore files.
+For a complete save, read `ConfigurationSnapshot::default_ignore_patterns`
+and edit the snapshot with `ConfigurationSnapshot::set_default_ignore_patterns`.
+The `folders().set_default_ignore_patterns` call above issues its own PUT
+and can make an earlier snapshot stale. Empty lines clear the template without rewriting existing ignore files.
 
 Saving a template does not establish parsing or automatic folder inheritance.
 On the six tested native v2.33.2 macOS, Windows and Linux AMD64/ARM64 profiles,

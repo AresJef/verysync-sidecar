@@ -69,11 +69,23 @@ and depend on `verysync-sidecar`, `serde` with `derive`, `serde_json`, and `toki
 with `macros` and `rt-multi-thread`. Enable `verysync-sidecar`'s default TLS
 feature if you use HTTPS. Supply one JSON line using a private input stream. Its
 `connection` contains `endpoint`, `api_key`, and `expected_device_id`, and can
-include `ca_pem` for HTTPS. Include `folders().get` with `id` and at least one of
+include `ca_pem` for HTTPS. Include `folder` with `id` and at least one of
 `label` or `paused`. Use `folders` for an ordered array of additional folders.
-These are processed after `folders().get` and before a `listener` with the new native
+These are processed after `folder` and before a `listener` with the new native
 `bind` authority.
 For a listener change you can give a separately trusted `readback` connection.
+
+### Private preview input
+
+Replace the angle-bracket values in this single JSON line privately. Use two
+distinct test folder IDs and a new loopback authority such as `127.0.0.1:28385`.
+Supply full management URLs for the current and readback endpoints and verify
+both against the same independently obtained device ID.
+
+```json
+{"connection":{"endpoint":"<endpoint>","api_key":"<api-key>","expected_device_id":"<device-id>"},"folder":{"id":"<folder-id>","label":"Reports"},"folders":[{"id":"<second-folder-id>","paused":true}],"listener":{"bind":"<bind>"},"readback":{"endpoint":"<readback-endpoint>","api_key":"<api-key>","expected_device_id":"<device-id>"}}
+```
+
 Inspect the redacted preview. Write `apply` on a second line to submit it, or
 end the input to leave the settings as they are. Output describes the original
 submission before reading the current listener. A complete 401 or 403 refusal

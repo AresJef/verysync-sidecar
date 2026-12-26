@@ -1,5 +1,7 @@
 # Managed instances
 
+See [the owned service example](host-integration.md#h3-owned-service) for startup, recovery and shutdown.
+
 Use `ManagedInstance` when your application should start and stop a dedicated
 VerySync program. Choose a private state directory and matching official binary.
 A normal shutdown confirms the owned program has exited. Inspect the state and
@@ -37,8 +39,8 @@ async fn open_dedicated(
 The caller supplies a Tokio runtime with I/O/timers, an absolute executable path,
 an absolute state path whose parent already exists, and an explicit endpoint.
 On Unix use `state.join("gui.sock")`; the portable socket path limit is checked.
-HTTP(S) uses a literal loopback IP and an explicit nondefault port, with no proxy
-prefix or TLS. Startup does not discover a running instance or choose a default
+HTTP(S) uses a literal loopback IP and an explicit nondefault port, without a path
+prefix. HTTPS requires the `tls` feature and trusted server certificates. Startup does not discover a running instance or choose a default
 management address. State must be representable losslessly by the program's
 UTF-8 configuration protocol; local filesystem operations retain native paths.
 
@@ -73,7 +75,7 @@ checked before execution. The default version policy requires exactly v2.33.2;
 `ManagedOptions::version_policy(VersionPolicy::AllowUnverified)` explicitly permits
 other versions while retaining identity, schema and authentication checks.
 The authenticated management version must equal the actual CLI version. See
-[program upgrades](https://github.com/AresJef/verysync-sidecar/blob/v0.1.0/docs/public/program-upgrades.md) for separate snapshot/transition gates.
+[program upgrades](program-upgrades.md) for separate snapshot/transition gates.
 Keep a caller-provided executable stable while starting it: an external writer
 can replace its bytes after inspection. CLI credentials travel through private
 stdin/configuration, never command-line arguments or ordinary Debug output.
@@ -422,10 +424,9 @@ failed startup requests its own exact cleanup; an immediate retry can find its
 lease still busy while that cleanup completes. There is no automatic retry,
 credential replacement, data reset or rollback. Zero total deadlines do nothing.
 
-This owned operation uses normal shutdown followed by explicit startup. It does
-not claim a typed implementation of the official `POST /rest/system/restart`
-route for borrowed instances; that direct system action remains separately
-tracked in the complete capability inventory.
+The owned restart manages the replacement process. On a borrowed instance,
+`client.admin().request_restart()` sends `POST /rest/system/restart` and
+leaves process supervision and readiness checks to the owner.
 
 Native tests record startup/restart UI observations separately from authenticated
 readiness: macOS queries the owned process group's CGWindow/AppKit registration;

@@ -68,7 +68,7 @@ receiving device.
 When preparing a receive-encrypted replica, establish the association and
 set the password with the peer and folder paused before marking the encrypted
 peer untrusted. Use explicit, matching folder IDs for the tested v2.33.2
-configuration described in [Configuration](https://github.com/AresJef/verysync-sidecar/blob/v0.1.0/docs/public/configuration.md).
+configuration described in [Configuration](configuration.md).
 
 `devices().pending_devices()` and `devices().dismiss_pending()` provide a typed surface for
 the fixed engine's pending-device route. Native validation currently observes

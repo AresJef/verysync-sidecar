@@ -190,8 +190,9 @@ have their own credentials and should be managed separately.
 
 `admin().ldap_configuration()` reads the actual native address, bind template, transport,
 verification flag and optional search fields. `admin().change_preferences()` PATCHes
-only explicit `LdapPatch` fields and returns actual readback while retaining other
-settings. This operation performs no directory bind and leaves GUI mode unchanged.
+only explicit `LdapPatch` fields while retaining other settings. Check
+`PreferenceReport::current` for readback. If it is missing, inspect `original`
+and `observation_error` before changing authentication mode. This operation performs no directory bind and leaves GUI mode unchanged.
 `admin().set_gui_auth_mode()` separately selects static or LDAP authentication, reconciling
 the API-key connection across native GUI reload. These writes are independent;
 callers coordinate other writers and inspect both readbacks before logging in.

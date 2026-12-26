@@ -30,8 +30,12 @@ effects from the report. Saving it separately does not submit another Run.
 ## Read a private receipt
 
 Run the [reopen_receipt example](../../examples/reopen_receipt.rs) from the
-matching development checkout or copy it into an application using the same
-0.2.0 package. Set `VERYSYNC_EXAMPLE_API_KEY` locally for management reads.
+matching checkout, or copy the version from your selected package to
+`examples/reopen_receipt.rs` in your application. Use the
+[first project dependencies](first-success.md#set-up-an-empty-project)
+for the 0.2.0 archive example. When copying the example from this guide's
+source revision, also add `serde_json = "1"` for the `current-program`
+outcome report. Set `VERYSYNC_EXAMPLE_API_KEY` locally for management reads.
 Use the address and expected device from a trusted source.
 
 ```sh
