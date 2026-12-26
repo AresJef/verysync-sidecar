@@ -780,3 +780,45 @@ mod preparation {
         }
     }
 }
+
+// The caller controls the parent and may select it through a symlink.
+// Private children still go through retain_private_directory.
+pub(in crate::managed) fn download_parent(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path)
+}
+
+#[allow(unsafe_code)]
+pub(in crate::managed) fn link_download(
+    staging: &File,
+    source: &Path,
+    parent: &File,
+    destination: &Path,
+) -> io::Result<()> {
+    use std::{ffi::CString, os::fd::AsRawFd, os::unix::ffi::OsStrExt};
+    fn leaf(path: &Path) -> io::Result<CString> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing download filename"))?;
+        Ok(CString::new(name.as_bytes())?)
+    }
+    let source = leaf(source)?;
+    let destination = leaf(destination)?;
+    // SAFETY: Both anchored descriptors and both NUL-terminated single names
+    // live through linkat. Zero flags neither follow nor replace a link.
+    if unsafe {
+        libc::linkat(
+            staging.as_raw_fd(),
+            source.as_ptr(),
+            parent.as_raw_fd(),
+            destination.as_ptr(),
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}

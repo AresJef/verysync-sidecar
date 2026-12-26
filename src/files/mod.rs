@@ -328,6 +328,9 @@ pub use crate::file_transfers::VerifiedDownloadOptions;
 pub use crate::file_transfers::VerifiedDownloadReport;
 pub use crate::file_transfers::VerifiedUploadOutcome;
 pub use crate::file_transfers::VerifiedUploadReport;
+pub use crate::managed::{
+    discard_download_checkpoint, DownloadCheckpoint, DownloadCheckpointRejection,
+};
 
 /// Borrowed files operations sharing the connection and mutation lock.
 #[derive(Clone, Copy)]

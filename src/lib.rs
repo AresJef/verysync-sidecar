@@ -77,6 +77,9 @@ use managed::{upgrade_receipt, upgrades};
 use network::{relay, remote_management, transports};
 use sync::{events, local_sync, local_sync_events, local_sync_workflows, sync_observation};
 
+pub use crate::managed::{
+    discard_download_checkpoint, DownloadCheckpoint, DownloadCheckpointRejection,
+};
 pub use auth::{ApiKey, DeviceId};
 pub use client::local_api;
 pub use client::{

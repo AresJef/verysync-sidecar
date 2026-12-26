@@ -454,6 +454,19 @@ pub(in crate::managed) fn open_movable_copy_lock(path: &Path) -> io::Result<File
     )
 }
 
+/// A conflicting handle alone does not establish ownership. Probe the same
+/// exclusive lock as the writer without requesting deletion or changing data.
+pub(in crate::managed) fn download_registration_busy(path: &Path, error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+        && open_existing_private_writable(path).is_ok_and(|file| {
+            matches!(
+                crate::internal::fs_safe::LockedFile::exclusive(file),
+                Err(std::fs::TryLockError::WouldBlock)
+            )
+        })
+}
+
 pub(in crate::managed) fn open_download_removal(path: &Path) -> io::Result<File> {
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
     open_for_removal(path, FILE_SHARE_READ | FILE_SHARE_DELETE)
@@ -548,9 +561,22 @@ pub(in crate::managed) fn open_snapshot_input(path: &Path) -> io::Result<File> {
 }
 
 pub(in crate::managed) fn open_observed_resource(path: &Path, directory: bool) -> io::Result<File> {
+    observe_resource(path, directory, FILE_SHARE_READ)
+}
+
+pub(in crate::managed) fn download_output(path: &Path) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+    observe_resource(
+        path,
+        false,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+
+fn observe_resource(path: &Path, directory: bool, sharing: u32) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(sharing)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     let metadata = file.metadata()?;
@@ -1334,4 +1360,30 @@ mod preparation {
             Ok(())
         }
     }
+}
+
+// Follow the caller's directory alias. Never pin its ancestors or prevent
+// unrelated downloads from opening, writing or renaming their own entries.
+pub(in crate::managed) fn download_parent(path: &Path) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    if !file.metadata()?.is_dir() {
+        return Err(io::Error::other("expected a download parent directory"));
+    }
+    Ok(file)
+}
+
+pub(in crate::managed) fn link_download(
+    _staging: &File,
+    source: &Path,
+    _parent: &File,
+    destination: &Path,
+) -> io::Result<()> {
+    // The private directory and checked non-reparse source are held without
+    // delete sharing by the caller. CreateHardLink never replaces an entry.
+    std::fs::hard_link(source, destination)
 }

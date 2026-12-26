@@ -18,6 +18,12 @@ impl EndpointClientConfig<'_> {
             transport,
         } = self;
         let builder = crate::client::management_builder()
+            // Preserve wire headers and bytes even when a downstream crate
+            // enables reqwest decoders through Cargo feature unification.
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())

@@ -55,7 +55,10 @@ pub use shutdown::ManagedLifecycleEffect;
 pub use shutdown::ManagedShutdownReport;
 pub(crate) use shutdown::{ShutdownAdmission, ShutdownRequestTracking};
 mod state;
-mod transfer_staging;
+pub(crate) mod transfer_staging;
+pub use transfer_staging::checkpoint::{
+    discard_download_checkpoint, DownloadCheckpoint, DownloadCheckpointRejection,
+};
 pub use transfer_staging::{
     inspect_download_staging, reclaim_download_staging, DownloadStagingEntry, DownloadStagingId,
     DownloadStagingReclaim, DownloadStagingState,

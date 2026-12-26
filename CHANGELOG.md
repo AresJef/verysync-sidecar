@@ -5,6 +5,10 @@
 - Add `FoldersClient::observe_many` for fixed groups of folder readers sharing
   one Standard event stream and batched status reads. A lagged reader can
   resynchronize in place while other readers continue.
+- Resume verified single-file downloads across processes with a private
+  49-byte checkpoint receipt. Request only the missing range, detect source
+  changes and reconcile pending publication without replacing a destination.
+  Existing single-call downloads retain their behavior.
 
 ## [0.2.0] - 2026-12-23
 

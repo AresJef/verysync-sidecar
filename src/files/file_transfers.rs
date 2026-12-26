@@ -155,6 +155,8 @@ impl VerifiedDownloadOptions {
 
     /// Permit one suffix request after an interrupted response, provided the
     /// authenticated source digest and the staged prefix are still verified.
+    /// This applies only to single-call downloads. Checkpoint preparation
+    /// rejects this option with [crate::Error::InvalidConfiguration].
     pub fn resume_once(mut self) -> Self {
         self.resume = true;
         self
@@ -193,6 +195,22 @@ pub struct VerifiedDownloadReport {
 }
 
 impl VerifiedDownloadReport {
+    pub(crate) fn empty() -> Self {
+        Self {
+            completed: None,
+            staged_bytes: 0,
+            data_requests: 0,
+            source_sha256: None,
+            resumed_range: None,
+            initial_error: None,
+            error: None,
+            cleanup_error: None,
+            partial: None,
+            publication_entered: false,
+            destination_check_failed: false,
+        }
+    }
+
     /// Read the outcome of this verified download. The local file is written
     /// only after verification. The engine receives no modifying request.
     pub fn operation_summary(&self) -> crate::OperationSummary<'_, Option<&ResourceDownload>> {
