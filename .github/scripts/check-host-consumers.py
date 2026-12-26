@@ -36,7 +36,7 @@ BATCH = EVENTS + "?since=7&limit=256&timeout=0"
 STARTED = "2026-01-01T00:00:00Z"
 EXPECTED = {
     "H2-idle", "H2-idle-eof", "H3-stop-exit", "F5-engine-lock", "F3-cursor", "F3-resume",
-    "H1", "H1-folder", "H2", "H2-gap", "H3", "preview", "preview-invalid",
+    "H1", "H1-folder", "H2", "H2-gap", "H2-gap-denied", "H3", "preview", "preview-invalid",
     "F1", "F2", "F3", "F4-cursor", "F4", "F5", "F6",
     "F1-recovered", "F2-recovered", "F3-recovered", "F4-recovered",
     "F5-recovered", "F6-recovered", "H2-folder",
@@ -443,6 +443,10 @@ class Borrowed:
         if path == VERSION:
             return 200, dict(version="v2.33.2", os="linux", arch="amd64")
         if path == STATUS:
+            # The SDK checks the generation immediately after the batch.
+            # Refuse the subsequent view read so premature success is observable.
+            if self.case == "H2-gap-denied" and [row[1] for row in self.ledger[-2:]] == [BATCH, STATUS]:
+                return 403, self.body
             return 200, {"myID": self.identity, "startTime": STARTED}
         if path == "/rest/db/status":
             return 200, {"state": "idle"}
@@ -456,10 +460,10 @@ class Borrowed:
                 if self.case in ("F3", "F3-cursor") and self.polls in (2, 4):
                     return None, None
                 advanced = self.case in ("F3-recovered", "F3-resume") or (
-                    self.polls > 1 and self.case in ("H2", "H2-gap", "F4-recovered"))
+                    self.polls > 1 and self.case in ("H2", "H2-gap", "H2-gap-denied", "F4-recovered"))
                 ids = [9 if advanced else 7]
             elif target == BATCH:
-                ids = [9] if self.case == "H2-gap" else [8, 9]
+                ids = [9] if self.case in ("H2-gap", "H2-gap-denied") else [8, 9]
             else:
                 return 400, {}
             return 200, [{"id": sequence, "type": "StateChanged", "time": STARTED,
@@ -535,11 +539,19 @@ class Borrowed:
                 expected[index] = ("GET", HEAD, True, None, True, False)
         if case in ("F4", "F4-cursor"):
             expected[-1] = ("GET", HEAD, True, 403, True, False)
+        if case == "H2-gap-denied":
+            expected[-1] = ("GET", STATUS, True, 403, True, False)
         if case in ("F3-recovered", "F3-resume"):
             batch = routes.index(BATCH)
             if len(self.ledger) > batch and self.ledger[batch][1] == STATUS:
                 expected[batch:batch + 2] = reversed(expected[batch:batch + 2])
         require(self.ledger == expected, "unexpected borrowed request sequence")
+
+    def gap_cases(self, line, routes):
+        self.run("H2-gap", "desktop_events", line, routes,
+                 ["Subscribed.", "Gap.", "Refreshed.", "Events applied: 1.", "Stopped."])
+        self.run("H2-gap-denied", "desktop_events", line, routes,
+                 ["Subscribed.", "Gap."], 1, "Event access denied.")
 
     def matrix(self):
         diagnosis = "diagnose_instance"
@@ -567,8 +579,7 @@ class Borrowed:
         applied = ["Events applied: 1.", "Events applied: 2."]
         received = ["Subscribed.", *applied, "Stopped."]
         self.run("H2", desktop, line, success, received)
-        self.run("H2-gap", desktop, line, success + [STATUS],
-                 ["Subscribed.", "Gap.", "Refreshed.", applied[0], "Stopped."])
+        self.gap_cases(line, success + [STATUS])
         for case in ("H2-idle", "H2-idle-eof"):
             self.run(case, desktop, line, initial + poll + [STATUS], ["Subscribed.", "Stopped."])
         interrupted = initial + poll + [STATUS, VERSION, STATUS, HEAD, STATUS] + poll + [STATUS]

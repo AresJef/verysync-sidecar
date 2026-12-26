@@ -259,7 +259,7 @@ class HostConsumers(unittest.TestCase):
 
     def test_missing_duplicate_skipped_or_empty_matrix_fails(self):
         rows = [dict(id=case, result="passed") for case in sorted(driver.EXPECTED)]
-        self.assertEqual(len(rows), 46)
+        self.assertEqual(len(rows), 47)
         driver.verify_cases(rows)
         for invalid in ([], rows[1:], rows + rows[:1], rows[1:] + rows[1:2],
                         [dict(rows[0], result="skipped"), *rows[1:]]):
@@ -305,6 +305,60 @@ class HostConsumers(unittest.TestCase):
                     self.assertNotIn(sentinel.encode(), response.read(4096))
         self.assertEqual(len(fixture.ledger), 4)
         driver.check_private(repr(fixture.ledger).encode(), [fixture.key, sentinel])
+
+    def test_denied_view_read_rejects_premature_refresh(self):
+        program = """
+import http.client
+import json
+import sys
+
+connection = json.loads(sys.stdin.readline())
+client = http.client.HTTPConnection(connection["endpoint"].removeprefix("http://"), timeout=5)
+routes = json.loads(sys.argv[1])
+print("Subscribed.", flush=True)
+for index, route in enumerate(routes):
+    if index == len(routes) - 1:
+        print("Gap.", flush=True)
+        if sys.argv[2] == "early":
+            print("Refreshed.", flush=True)
+    client.request("GET", route, headers={"X-API-Key": connection["api_key"]})
+    response = client.getresponse()
+    response.read(4096)
+    if response.status == 403:
+        print("Event access denied.", file=sys.stderr)
+        sys.exit(1)
+if sys.argv[2] != "early":
+    print("Refreshed.", flush=True)
+print("Events applied: 1.", flush=True)
+sys.stdin.read()
+print("Stopped.", flush=True)
+"""
+        routes = [driver.VERSION, driver.STATUS, driver.VERSION, driver.STATUS, driver.HEAD,
+                  driver.STATUS, driver.STATUS, driver.HEAD, driver.STATUS, driver.BATCH,
+                  driver.STATUS, driver.STATUS]
+        host = driver.host
+
+        def consumer(command, markers):
+            args = [driver.sys.executable, "-I", "-S", "-c", program, json.dumps(routes), mode]
+            return host(args, markers)
+
+        def check(_args):
+            with fixture.endpoint(False) as fixture.address:
+                line = json.dumps(dict(endpoint="http://" + fixture.address, api_key=fixture.key))
+                fixture.gap_cases(line, routes)
+
+        for mode, expected in (("normal", 0), ("early", 1)):
+            fixture = driver.Borrowed(self.root, [], [])
+            with self.subTest(mode=mode), patch.object(driver, "host", side_effect=consumer), \
+                    patch.object(driver, "check", side_effect=check), \
+                    patch.object(driver.sys, "argv", ["hosts"]), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(driver.main(), expected)
+                self.assertEqual(len(fixture.ledger), 12)
+                self.assertEqual(fixture.ledger[-1], ("GET", driver.STATUS, True, 403, True, False))
+                if expected:
+                    self.assertEqual(json.loads(errors.getvalue())["error"], "unexpected host output")
+                else:
+                    self.assertEqual(errors.getvalue(), "")
 
     def test_resume_requires_cursor_batch_and_refresh(self):
         fixture = driver.Borrowed(self.root, [], [])
