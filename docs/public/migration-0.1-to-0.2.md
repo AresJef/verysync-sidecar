@@ -64,7 +64,7 @@ async fn inspect(client: &Client) -> Result<()> {
 }
 ```
 
-The 29 crate-root exports are `ApiKey`, `BASELINE_ENGINE_VERSION`, `Client`, `ConnectOptions`, `DeviceId`, `DownloadOptions`, `EndpointKind`, `EngineVersion`, `Error`, `FolderId`, `InstanceInfo`, `LocalProgram`, `ManagedInstance`, `ManagedOptions`, `ManagementEndpoint`, `ManagementProxy`, `ManagementTransport`, `OfficialProgram`, `OperationCompletion`, `OperationOptions`, `OperationSummary`, `PathStyle`, `PinnedVersion`, `ProgramCache`, `ProgramTarget`, `Result`, `TargetPath`, `VersionCompatibility`, `VersionPolicy`.
+The 32 crate-root exports are `ApiKey`, `BASELINE_ENGINE_VERSION`, `Client`, `ConnectOptions`, `DeviceId`, `DownloadCheckpoint`, `DownloadCheckpointRejection`, `DownloadOptions`, `EndpointKind`, `EngineVersion`, `Error`, `FolderId`, `InstanceInfo`, `LocalProgram`, `ManagedInstance`, `ManagedOptions`, `ManagementEndpoint`, `ManagementProxy`, `ManagementTransport`, `OfficialProgram`, `OperationCompletion`, `OperationOptions`, `OperationSummary`, `PathStyle`, `PinnedVersion`, `ProgramCache`, `ProgramTarget`, `Result`, `TargetPath`, `VersionCompatibility`, `VersionPolicy`, `discard_download_checkpoint`.
 DownloadOptions and ProgramCache require the download feature.
 Import specialized names from the twelve public modules. The following
 crosswalk groups the 287 capability inventory rows by the ten architecture

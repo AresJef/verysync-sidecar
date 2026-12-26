@@ -9,6 +9,9 @@
   49-byte checkpoint receipt. Request only the missing range, detect source
   changes and reconcile pending publication without replacing a destination.
   Existing single-call downloads retain their behavior.
+- Add host integration examples for diagnostics, desktop events and owned
+  services. Check the public guides and host examples against the published
+  0.2.0 API and the candidate package.
 
 ## [0.2.0] - 2026-12-23
 
