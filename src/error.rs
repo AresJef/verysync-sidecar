@@ -290,6 +290,13 @@ pub enum Error {
         /// A description that excludes the supplied identifier.
         reason: &'static str,
     },
+    /// The authenticated length or SHA-256 differs from the sealed download.
+    DownloadSourceChanged,
+    /// A private checkpoint could not be admitted for transfer.
+    DownloadCheckpointRejected {
+        /// The credential-free reason supplied by checkpoint validation.
+        reason: crate::DownloadCheckpointRejection,
+    },
     /// A file transfer input or response violates its explicit safety contract.
     ResourceTransferRejected {
         /// A description excluding file paths, URLs and upstream response bytes.
@@ -408,6 +415,9 @@ impl fmt::Debug for Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
+            Self::DownloadSourceChanged =>
+                "The source file changed. Check the selected version before preparing another download.",
+            Self::DownloadCheckpointRejected { reason } => return fmt::Display::fmt(reason, formatter),
             Self::ResourceTransferRejected { reason } => {
                 let summary = match *reason {
                     "resource exceeded the explicit transfer byte bound"
@@ -629,6 +639,7 @@ fn explain_unknown_outcome(formatter: &mut fmt::Formatter<'_>, operation: &str) 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::DownloadCheckpointRejected { reason } => Some(reason),
             Self::LocalIo { source, .. } => Some(source),
             Self::Transport { source, .. } => Some(source),
             Self::MutationOutcomeUnknown { source, .. }
