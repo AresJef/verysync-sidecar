@@ -155,8 +155,8 @@ impl VerifiedDownloadOptions {
 
     /// Permit one suffix request after an interrupted response, provided the
     /// authenticated source digest and the staged prefix are still verified.
-    /// This applies only to single-call downloads. Each explicit checkpoint
-    /// attempt requests at most one interval.
+    /// This applies only to single-call downloads. Checkpoint preparation
+    /// rejects this option with [crate::Error::InvalidConfiguration].
     pub fn resume_once(mut self) -> Self {
         self.resume = true;
         self

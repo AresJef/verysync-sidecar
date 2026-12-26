@@ -111,7 +111,9 @@ to proceed. Archives and caller-selected byte ranges use separate entry points.
 If the waiting task was aborted or its process exited before returning a
 report, call `inspect_download_staging` with the absolute destination parent.
 It lists staging owned by an active download, returned to a caller, abandoned,
-or of unverified ownership. Read the current state before deciding what to do.
+of unverified ownership, or idle with a valid v2 checkpoint
+(`DownloadStagingState::Checkpointed`). Resume or discard a checkpoint with
+its receipt. Read the current state before deciding what to do.
 For an abandoned operation, pass its identifier and the same parent to
 `reclaim_download_staging`. Reclamation checks ownership again and preserves
 any published destination. Review entries with unverified ownership manually.
@@ -134,7 +136,9 @@ to your application.
 
 For a large regular file, prepare a v2 checkpoint in a trusted directory that
 supports hard links. Preparation checks the authenticated metadata and byte
-limit without fetching the body. Save the **49 original receipt bytes once**
+limit without fetching the body. Omit `resume_once` here. Preparation rejects
+that single-call option with `Error::InvalidConfiguration` before any I/O.
+Save the **49 original receipt bytes once**
 in durable private application storage before the first body request. Keep
 them out of logs. Retain the original device, resource path and absolute
 destination alongside the receipt. A later process can reconnect and use the
@@ -168,13 +172,20 @@ if let Some(error) = report.cleanup_error {
 
 Each attempt checks the local prefix and compares the source's total length
 and full SHA-256 with the sealed version. A change to `modified` alone is
-irrelevant. A changed version returns `Error::DownloadSourceChanged` and
-preserves staging. Review the new source before preparing a fresh download.
+irrelevant. The client checks the engine version, OS and device identity
+before reading checkpoint metadata. A changed length or digest returns
+`Error::DownloadSourceChanged { staging_id, data_requests }` and preserves
+staging. The count covers body requests in this attempt only. A missing
+source (HTTP 404) returns `Error::Http`. A non-regular file returns
+`Error::ResourceTransferRejected`. Review the source before preparing a
+fresh download.
 A rejected receipt or local binding returns `Error::DownloadCheckpointRejected`.
 Check the original paths, receipt and any active writer.
 
 The client requests only the missing inclusive interval and requires HTTP 206
-with one exact Content-Range. An empty file needs no body request. There is
+with one exact Content-Range. Both full and partial verified downloads
+request identity encoding and accept only an absent Content-Encoding or
+a single `identity` value. An empty checkpoint needs no body request. There is
 no automatic suffix retry. Budget each `OperationOptions` for engine checksum
 reads, local rehashing, transfer, disk sync and publication. A single reusable
 write-ahead log holds up to 4 MiB. Writing each batch to the log and then the
@@ -188,12 +199,16 @@ publication wins, an interrupted wait returns `Error::MutationOutcomeUnknown`.
 Check the destination and digest before taking further action. Reopening a
 pending publication can confirm an existing link to the verified file. It
 never repeats that link or replaces a different file. A missing or occupied
-target leaves the outcome uncertain.
+target leaves the outcome uncertain. After publication is confirmed, a
+cleanup failure, timeout or cancellation appears in `report.cleanup_error`
+and the report still records the completed download.
 
 Success normally removes private staging. After confirming publication or
 choosing to abandon the transfer, call
 `verysync_sidecar::discard_download_checkpoint(output, &saved)` for remaining
-staging. Keep the receipt if cleanup fails or preserves an active writer.
+staging. This call is synchronous. In latency-sensitive async code or on
+slow filesystems, run it through `tokio::task::spawn_blocking`. Keep the
+receipt if cleanup fails or preserves an active writer.
 Discard leaves the destination intact. The v1 `download_file_and_verify`
 and `resume_once` behavior is unchanged. A v1 partial file cannot serve as a
 v2 checkpoint.

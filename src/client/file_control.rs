@@ -11,15 +11,31 @@ impl Client {
         algorithm: Option<ResourceChecksum>,
     ) -> Result<(ResourceInfo, u16, Vec<u8>)> {
         self.system_status().await?;
+        self.fetch_resource_metadata(path, algorithm, None).await
+    }
+
+    // The caller authenticates the target before choosing the request budget.
+    pub(super) async fn fetch_resource_metadata(
+        &self,
+        path: &ResourcePath,
+        algorithm: Option<ResourceChecksum>,
+        budget: Option<std::time::Duration>,
+    ) -> Result<(ResourceInfo, u16, Vec<u8>)> {
         let operation = "read resource metadata";
         let mut url = self.resource_url("rest/f/api/resources", path)?;
         if let Some(algorithm) = algorithm {
             url.query_pairs_mut()
                 .append_pair("checksum", algorithm.name());
         }
+        let mut request = self
+            .connection
+            .authorized_request(reqwest::Method::GET, url, None);
+        if let Some(budget) = budget {
+            request = request.timeout(budget);
+        }
         let (status, body) = self
             .connection
-            .request_bytes(operation, reqwest::Method::GET, url, None, false)
+            .request_prepared(operation, request, false)
             .await?;
         let value = serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse {
             operation,

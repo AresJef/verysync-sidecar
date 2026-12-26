@@ -69,24 +69,19 @@ impl Client {
         path: &ResourcePath,
         context: &OperationContext,
     ) -> Result<SourceVersion> {
-        // The engine computes the whole digest before it sends metadata.
-        self.system_status().await?;
-        let operation = "read resource metadata";
-        let mut url = self.resource_url("rest/f/api/resources", path)?;
-        url.query_pairs_mut()
-            .append_pair("checksum", ResourceChecksum::Sha256.name());
-        let request = self
-            .connection
-            .authorized_request(reqwest::Method::GET, url, None)
-            .timeout(remaining_budget(context)?);
-        let (status, body) = self
-            .connection
-            .request_prepared(operation, request, false)
+        let observed = self.observe_control_identity().await?;
+        if observed.engine_version().os != self.instance().version.os {
+            return Err(Error::InvalidConfiguration {
+                reason: "the target operating system changed since connection",
+            });
+        }
+        let (metadata, status, body) = self
+            .fetch_resource_metadata(
+                path,
+                Some(ResourceChecksum::Sha256),
+                Some(remaining_budget(context)?),
+            )
             .await?;
-        let metadata = serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse {
-            operation,
-            response: ResponseDiagnostic::new(status, body.clone()),
-        })?;
         SourceVersion::from_metadata(metadata, status, body)
     }
 }
@@ -153,6 +148,7 @@ impl Client {
         let mut request = self
             .connection
             .authorized_request(reqwest::Method::GET, url, None)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .timeout(remaining);
         if let Some(range) = range {
             request = request.header("Range", format!("bytes={}-{}", range.first(), range.last()));
@@ -167,6 +163,18 @@ impl Client {
             return Err(
                 read_refused_download(&mut response, self.connection.response_limit).await?,
             );
+        }
+        let mut encodings = response
+            .headers()
+            .get_all(reqwest::header::CONTENT_ENCODING)
+            .iter();
+        if let Some(encoding) = encodings.next() {
+            if !encoding.as_bytes().eq_ignore_ascii_case(b"identity") || encodings.next().is_some()
+            {
+                return Err(rejected(
+                    "the verified file response requires identity encoding",
+                ));
+            }
         }
         let allowed_length = if let Some(range) = range {
             validate_suffix(response.status(), response.headers(), range, source.bytes)?;
@@ -232,7 +240,7 @@ impl crate::files::FilesClient<'_> {
                 report.source_sha256 = Some(version.sha256);
             }
             version.check_limits(options.max_bytes, options.expected_sha256)?;
-            let (staging, file) = prepare_staging(&context, windows_sharing_retry_delay, || {
+            let (staging, file) = prepare_staging(&context, single_call_token, windows_sharing_retry_delay, || {
                 let output_path = destination.to_path_buf();
                 async move {
                     tokio::task::spawn_blocking(move || DownloadStaging::allocate(&output_path))
@@ -336,13 +344,18 @@ impl crate::files::FilesClient<'_> {
     }
 }
 
-async fn prepare_staging<F>(
+fn single_call_token((staging, _): &(DownloadStaging, File)) -> crate::DownloadStagingToken {
+    staging.token()
+}
+
+async fn prepare_staging<T, F>(
     context: &OperationContext,
+    token: impl Fn(&T) -> crate::DownloadStagingToken,
     retry_delay: impl Fn(&Error, usize) -> Option<Duration>,
     mut prepare: impl FnMut() -> F,
-) -> Result<(DownloadStaging, File)>
+) -> Result<T>
 where
-    F: Future<Output = std::result::Result<(DownloadStaging, File), StagingSetupFailure>>,
+    F: Future<Output = std::result::Result<T, StagingSetupFailure>>,
 {
     let mut attempt = 0_u16;
     loop {
@@ -361,9 +374,9 @@ where
         }
         attempt = attempt.saturating_add(1);
         let failure = match prepare().await {
-            Ok((staging, file)) => {
-                context.note_download_staging_ready(attempt, staging.token());
-                return Ok((staging, file));
+            Ok(prepared) => {
+                context.note_download_staging_ready(attempt, token(&prepared));
+                return Ok(prepared);
             }
             Err(failure) => failure,
         };
@@ -595,7 +608,8 @@ impl PublicationGuard {
 
 impl Drop for PublicationGuard {
     fn drop(&mut self) {
-        self.cancel();
+        // A detached blocking scan must also stop after a terminal reopen.
+        self.0.store(CANCELLED, Ordering::Release);
     }
 }
 
@@ -637,14 +651,20 @@ impl crate::files::FilesClient<'_> {
     ///
     /// Use an absolute output filename in a trusted directory. Save the returned
     /// receipt privately before calling [Self::download_from_checkpoint]. The
-    /// byte limit and optional expected digest apply at preparation. No suffix
-    /// retry is implicit, even when the options specify a single-call retry.
+    /// byte limit and optional expected digest apply at preparation. The single-call
+    /// [VerifiedDownloadOptions::resume_once] option is rejected before any I/O.
     pub async fn prepare_resumable_download(
         self,
         path: &ResourcePath,
         destination: &Path,
         options: VerifiedDownloadOptions,
     ) -> Result<DownloadCheckpoint> {
+        if options.resume {
+            return Err(Error::InvalidConfiguration {
+                reason: "resume_once applies only to single-call verified downloads",
+            });
+        }
+        checkpoint::parent_path(destination).map_err(checkpoint_error)?;
         self.0
             .validate_download(destination, Some(options.max_bytes))?;
         let context = options.operation.start()?;
@@ -661,17 +681,29 @@ impl crate::files::FilesClient<'_> {
                 let version = self.0.checkpoint_version(path, &context).await?;
                 version.check_limits(options.max_bytes, options.expected_sha256)?;
                 let source = self.0.download_fingerprint(path);
-                let destination = destination.to_owned();
-                blocking(move || {
-                    checkpoint::prepare(
-                        &destination,
-                        version.bytes,
-                        version.sha256,
-                        options.max_bytes,
-                        source,
-                    )
-                    .map_err(|failure| failure.error)
-                })
+                prepare_staging(
+                    &context,
+                    DownloadCheckpoint::token,
+                    windows_sharing_retry_delay,
+                    || {
+                        let output = destination.to_owned();
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                checkpoint::prepare(
+                                    &output,
+                                    version.bytes,
+                                    version.sha256,
+                                    options.max_bytes,
+                                    source,
+                                )
+                            })
+                            .await
+                            .map_err(|err| {
+                                local("join the private staging setup", io::Error::other(err))
+                            })?
+                        }
+                    },
+                )
                 .await
             })
             .await;
@@ -720,10 +752,15 @@ impl Client {
         path: &ResourcePath,
         context: &OperationContext,
         session: &Session,
+        receipt: &DownloadCheckpoint,
+        data_requests: u32,
     ) -> Result<SourceVersion> {
         let version = self.checkpoint_version(path, context).await?;
         if (version.bytes, version.sha256) != session.expected() {
-            return Err(Error::DownloadSourceChanged);
+            return Err(Error::DownloadSourceChanged {
+                staging_id: receipt.staging_id(),
+                data_requests,
+            });
         }
         Ok(version)
     }
@@ -742,21 +779,25 @@ impl Client {
         let mut report = VerifiedDownloadReport::empty();
         let (mut session, version, response) = context
             .wait(context.deadline, DOWNLOAD, async {
-                let mut session = blocking(move || {
-                    Session::reopen(&output, &ticket, source).map_err(checkpoint_error)
-                })
-                .await?;
-                if session.phase() != Phase::Transferring {
-                    // A previous process already crossed the irreversible boundary.
-                    enter_publication(&guard.0)?;
-                    if session.phase() == Phase::CleanupPending {
-                        return Err(rejected(
-                            "check the published output before discarding the private checkpoint",
-                        ));
-                    }
-                }
+                let state = guard.0.clone();
+                let mut session =
+                    checkpoint_io(context, guard, DOWNLOAD, false, move |cancelled| {
+                        Session::reopen_with(
+                            &output,
+                            &ticket,
+                            source,
+                            |_| {
+                                // A previous process entered publication. Mark uncertainty
+                                // before examining any private leaf or hashing the prefix.
+                                enter_publication(&state)
+                                    .map_err(|_| io::ErrorKind::Interrupted.into())
+                            },
+                            cancelled,
+                        )
+                    })
+                    .await?;
                 let version = self
-                    .check_checkpoint_source(path, context, &session)
+                    .check_checkpoint_source(path, context, &session, receipt, 0)
                     .await?;
                 let session = blocking(move || {
                     session
@@ -790,13 +831,27 @@ impl Client {
         context.phase(OperationPhase::Verifying);
         context
             .wait(context.deadline, PUBLISH, async {
-                if report.data_requests != 0 {
-                    // Check for a same-length replacement before attributing a bad
-                    // digest to corrupted data. Recheck successful transfers too.
-                    self.check_checkpoint_source(path, context, &session)
-                        .await?;
+                let matches_source = session.digest() == version.sha256;
+                if matches_source && session.phase() == Phase::Transferring {
+                    session = checkpoint_io(context, guard, PUBLISH, false, move |cancelled| {
+                        session.preflight_with(cancelled)?;
+                        Ok(session)
+                    })
+                    .await?;
                 }
-                if session.digest() != version.sha256 {
+                // On a digest mismatch distinguish a live replacement from corrupt
+                // bytes. A complete reopened prefix was already read before admission.
+                if report.data_requests != 0 {
+                    self.check_checkpoint_source(
+                        path,
+                        context,
+                        &session,
+                        receipt,
+                        report.data_requests.into(),
+                    )
+                    .await?;
+                }
+                if !matches_source {
                     return Err(rejected(
                         "the received file does not match the selected source SHA-256",
                     ));
@@ -815,33 +870,72 @@ impl Client {
             media_type,
             content_range: None,
         });
-        let output = destination.to_owned();
-        let ticket = receipt.clone();
-        let cleanup = context
-            .wait(
-                context.deadline,
-                PUBLISH,
-                blocking(
-                    move || match crate::discard_download_checkpoint(&output, &ticket)? {
-                        crate::DownloadStagingReclaim::Reclaimed
-                        | crate::DownloadStagingReclaim::Missing => Ok(()),
-                        crate::DownloadStagingReclaim::Preserved(_) => {
-                            Err(Error::DownloadCheckpointRejected {
-                                reason: DownloadCheckpointRejection::Active,
-                            })
-                        }
-                    },
-                ),
-            )
-            .await;
-        match cleanup {
-            Err(error @ (Error::Timeout { .. } | Error::OperationWaitCancelled { .. })) => {
-                return Err(error)
-            }
-            result => report.cleanup_error = result.err(),
-        }
-        Ok(report)
+        Ok(cleanup_published(report, destination, receipt, context).await)
     }
+}
+
+async fn cleanup_published(
+    mut report: VerifiedDownloadReport,
+    destination: &Path,
+    receipt: &DownloadCheckpoint,
+    context: &OperationContext,
+) -> VerifiedDownloadReport {
+    let output = destination.to_owned();
+    let ticket = receipt.clone();
+    report.cleanup_error = context
+        .wait(
+            context.deadline,
+            PUBLISH,
+            blocking(
+                move || match crate::discard_download_checkpoint(&output, &ticket)? {
+                    crate::DownloadStagingReclaim::Reclaimed
+                    | crate::DownloadStagingReclaim::Missing => Ok(()),
+                    crate::DownloadStagingReclaim::Preserved(_) => {
+                        Err(Error::DownloadCheckpointRejected {
+                            reason: DownloadCheckpointRejection::Active,
+                        })
+                    }
+                },
+            ),
+        )
+        .await
+        .err();
+    report
+}
+
+// Keep the cause observed by the blocking task even if the caller resets
+// its watch signal before the filesystem operation returns Interrupted.
+async fn checkpoint_io<T: Send + 'static>(
+    context: &OperationContext,
+    guard: &PublicationGuard,
+    operation: &'static str,
+    flushing_cancel: bool,
+    work: impl FnOnce(&dyn Fn() -> bool) -> io::Result<T> + Send + 'static,
+) -> Result<T> {
+    let state = guard.0.clone();
+    let deadline = context.deadline;
+    let signal = context.cancelled_on().filter(|_| !flushing_cancel);
+    blocking(move || {
+        let interruption = std::cell::Cell::new(None);
+        let result = work(&|| {
+            let cause = if state.load(Ordering::Acquire) == CANCELLED
+                || signal.as_ref().is_some_and(|signal| *signal.borrow())
+            {
+                Error::OperationWaitCancelled { operation }
+            } else if Instant::now() >= deadline {
+                Error::Timeout { operation }
+            } else {
+                return false;
+            };
+            interruption.set(Some(cause));
+            true
+        });
+        result.map_err(|err| match (err.kind(), interruption.take()) {
+            (io::ErrorKind::Interrupted, Some(cause)) => cause,
+            _ => checkpoint_error(err),
+        })
+    })
+    .await
 }
 
 async fn publish_checkpoint(
@@ -853,7 +947,6 @@ async fn publish_checkpoint(
     let deadline = context.deadline;
     let signal = context.cancelled_on();
     session = blocking(move || {
-        session.preflight().map_err(checkpoint_error)?;
         if signal.is_some_and(|signal| *signal.borrow()) {
             return Err(Error::OperationWaitCancelled { operation: PUBLISH });
         }
@@ -893,37 +986,17 @@ async fn commit_batch(
     guard: &PublicationGuard,
     flushing_cancel: bool,
 ) -> Result<Session> {
-    let state = guard.0.clone();
     let deadline = context.deadline;
-    let signal = context.cancelled_on();
-    let commit = blocking(move || {
-        let interrupted = || {
-            if state.load(Ordering::Acquire) == CANCELLED
-                || (!flushing_cancel && signal.as_ref().is_some_and(|signal| *signal.borrow()))
-            {
-                Some(Error::OperationWaitCancelled {
-                    operation: DOWNLOAD,
-                })
-            } else if Instant::now() >= deadline {
-                Some(Error::Timeout {
-                    operation: DOWNLOAD,
-                })
-            } else {
-                None
-            }
-        };
-        session
-            .commit(&batch, || interrupted().is_some())
-            .map_err(|err| {
-                if err.kind() == io::ErrorKind::Interrupted {
-                    if let Some(error) = interrupted() {
-                        return error;
-                    }
-                }
-                checkpoint_error(err)
-            })?;
-        Ok(session)
-    });
+    let commit = checkpoint_io(
+        context,
+        guard,
+        DOWNLOAD,
+        flushing_cancel,
+        move |cancelled| {
+            session.commit(&batch, cancelled)?;
+            Ok(session)
+        },
+    );
     if flushing_cancel {
         // The signal stopped the network read. Allow this one pending batch
         // through, still subject to the hard deadline and future drop.
@@ -1061,7 +1134,8 @@ mod publication_tests {
                 source,
             )
             .map_err(|failure| failure.error)?;
-            let mut session = Session::reopen(&output, &receipt, source).unwrap();
+            let mut session =
+                Session::reopen_with(&output, &receipt, source, |_| Ok(()), || false).unwrap();
             session.confirm_source(BATCH_SIZE as u64, digest).unwrap();
             let context = OperationOptions::new(Duration::from_secs(30)).start()?;
             let guard = PublicationGuard::default();
@@ -1129,7 +1203,9 @@ mod publication_tests {
             // A dropped waiter can leave the final sync holding the lease.
             let reopened = timeout(Duration::from_secs(5), async {
                 loop {
-                    match Session::reopen(&output, &receipt, source).map_err(checkpoint_error) {
+                    match Session::reopen_with(&output, &receipt, source, |_| Ok(()), || false)
+                        .map_err(checkpoint_error)
+                    {
                         Err(Error::DownloadCheckpointRejected {
                             reason: DownloadCheckpointRejection::Active,
                         }) => tokio::task::yield_now().await,
@@ -1220,7 +1296,8 @@ mod publication_tests {
         let digest = Sha256::digest(b"abcdef").into();
         let receipt =
             checkpoint::prepare(&output, 6, digest, 6, source).map_err(|failure| failure.error)?;
-        let mut session = Session::reopen(&output, &receipt, source).unwrap();
+        let mut session =
+            Session::reopen_with(&output, &receipt, source, |_| Ok(()), || false).unwrap();
         session.confirm_source(6, digest).unwrap();
         let (_sender, signal) = tokio::sync::watch::channel(true);
         let context = OperationOptions::new(Duration::from_secs(5))
@@ -1237,7 +1314,8 @@ mod publication_tests {
             },
         )
         .await?;
-        let session = Session::reopen(&output, &receipt, source).unwrap();
+        let session =
+            Session::reopen_with(&output, &receipt, source, |_| Ok(()), || false).unwrap();
         assert_eq!(session.offset(), 3);
         assert_eq!(session.digest(), <[u8; 32]>::from(Sha256::digest(b"abc")));
         let mut session = session;
@@ -1253,7 +1331,8 @@ mod publication_tests {
             },
         )
         .await?;
-        let session = Session::reopen(&output, &receipt, source).unwrap();
+        let session =
+            Session::reopen_with(&output, &receipt, source, |_| Ok(()), || false).unwrap();
         assert_eq!(session.offset(), 4);
         assert_eq!(session.digest(), <[u8; 32]>::from(Sha256::digest(b"abcd")));
         drop(session);
@@ -1273,23 +1352,123 @@ mod publication_tests {
         let digest = Sha256::digest([]).into();
         let receipt =
             checkpoint::prepare(&output, 0, digest, 1, source).map_err(|failure| failure.error)?;
-        let mut session = Session::reopen(&output, &receipt, source).unwrap();
+        let mut session =
+            Session::reopen_with(&output, &receipt, source, |_| Ok(()), || false).unwrap();
         session.confirm_source(0, digest).unwrap();
         let context = OperationOptions::new(Duration::from_secs(5)).start()?;
         let guard = PublicationGuard::default();
+        session.preflight_with(|| false).unwrap();
         assert!(guard.cancel());
         assert!(matches!(
             publish_checkpoint(session, &context, &guard).await,
             Err(Error::OperationWaitCancelled { .. })
         ));
         assert!(!output.exists());
-        let session = Session::reopen(&output, &receipt, source).unwrap();
+        let session =
+            Session::reopen_with(&output, &receipt, source, |_| Ok(()), || false).unwrap();
         assert_eq!(session.phase(), Phase::Transferring);
         drop(session);
         assert_eq!(
             crate::discard_download_checkpoint(&output, &receipt)?,
             crate::DownloadStagingReclaim::Reclaimed
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_checkpoint_reads_release_the_writer_and_keep_the_cause() -> Result<()> {
+        let source = [8; 32];
+        let digest = Sha256::digest(b"data").into();
+        for cancel in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let output = root.path().join("output");
+            let receipt = checkpoint::prepare(&output, 4, digest, 4, source)
+                .map_err(|failure| failure.error)?;
+            let mut writer =
+                Session::reopen_with(&output, &receipt, source, |_| Ok(()), || false).unwrap();
+            writer.confirm_source(4, digest).unwrap();
+            writer.commit(b"data", || false).unwrap();
+            let (_sender, signal) = tokio::sync::watch::channel(cancel);
+            let mut context = OperationOptions::new(Duration::from_secs(5))
+                .cancel_wait_on(signal)
+                .start()?;
+            if !cancel {
+                context.deadline = Instant::now();
+            }
+            let guard = PublicationGuard::default();
+            let verify = checkpoint_io(&context, &guard, PUBLISH, false, move |stop| {
+                writer.preflight_with(stop)
+            })
+            .await;
+            let ticket = receipt.clone();
+            let path = output.clone();
+            let reopen = checkpoint_io(&context, &guard, DOWNLOAD, false, move |stop| {
+                Session::reopen_with(&path, &ticket, source, |_| Ok(()), stop).map(drop)
+            })
+            .await;
+            for result in [verify, reopen] {
+                if cancel {
+                    assert!(matches!(result, Err(Error::OperationWaitCancelled { .. })));
+                } else {
+                    assert!(matches!(result, Err(Error::Timeout { .. })));
+                }
+            }
+            assert_eq!(
+                crate::discard_download_checkpoint(&output, &receipt)?,
+                crate::DownloadStagingReclaim::Reclaimed
+            );
+            assert!(!output.exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_cleanup_preserves_confirmed_publication() -> Result<()> {
+        let source = [8; 32];
+        let digest = Sha256::digest([]).into();
+        for cancel in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let output = root.path().join("output");
+            let receipt = checkpoint::prepare(&output, 0, digest, 1, source)
+                .map_err(|failure| failure.error)?;
+            let mut writer =
+                Session::reopen_with(&output, &receipt, source, |_| Ok(()), || false).unwrap();
+            writer.confirm_source(0, digest).unwrap();
+            writer.preflight_with(|| false).unwrap();
+            writer.begin_publication().unwrap();
+            writer.link().unwrap();
+            writer.finish_publication().unwrap();
+            let mut report = VerifiedDownloadReport::empty();
+            report.completed = Some(ResourceDownload {
+                bytes: 0,
+                sha256: digest,
+                media_type: None,
+                content_range: None,
+            });
+            let (_sender, signal) = tokio::sync::watch::channel(cancel);
+            let mut context = OperationOptions::new(Duration::from_secs(5))
+                .cancel_wait_on(signal)
+                .start()?;
+            if !cancel {
+                context.deadline = Instant::now();
+            }
+            let report = cleanup_published(report, &output, &receipt, &context).await;
+            assert_eq!(report.completion(), crate::OperationCompletion::Completed);
+            assert!(report.error.is_none());
+            if cancel {
+                assert!(matches!(
+                    report.cleanup_error,
+                    Some(Error::OperationWaitCancelled { .. })
+                ));
+            } else {
+                assert!(matches!(report.cleanup_error, Some(Error::Timeout { .. })));
+            }
+            assert_eq!(
+                crate::discard_download_checkpoint(&output, &receipt)?,
+                crate::DownloadStagingReclaim::Reclaimed
+            );
+            assert_eq!(std::fs::read(output).unwrap(), b"");
+        }
         Ok(())
     }
 
@@ -1345,7 +1524,7 @@ mod publication_tests {
         let (release, released) = tokio::sync::oneshot::channel();
         let mut released = Some(released);
         let mut attempts = 0;
-        let download = prepare_staging(&context, sharing_retry_delay, || {
+        let download = prepare_staging(&context, single_call_token, sharing_retry_delay, || {
             attempts += 1;
             let attempt = attempts;
             if let Some(first_attempt) = first_attempt.take() {
@@ -1500,6 +1679,7 @@ mod publication_tests {
             let mut error = Some(error);
             let result = prepare_staging(
                 &context,
+                single_call_token,
                 |error, retries| {
                     sharing_retry_delay(error, retries).map(|delay| {
                         if exceeds_deadline {
@@ -1545,21 +1725,26 @@ mod publication_tests {
             let target = root.path().join("selected.bin");
             let context = OperationOptions::new(Duration::from_secs(2)).start()?;
             let mut attempts = 0;
-            let result = prepare_staging(&context, windows_sharing_retry_delay, || {
-                attempts += 1;
-                std::future::ready(if attempts == 1 {
-                    Err(StagingSetupFailure {
-                        error: local(
-                            "register the private download before receiving data",
-                            io::Error::from_raw_os_error(raw_error),
-                        ),
-                        staging_id: None,
-                        rollback_complete,
+            let result = prepare_staging(
+                &context,
+                single_call_token,
+                windows_sharing_retry_delay,
+                || {
+                    attempts += 1;
+                    std::future::ready(if attempts == 1 {
+                        Err(StagingSetupFailure {
+                            error: local(
+                                "register the private download before receiving data",
+                                io::Error::from_raw_os_error(raw_error),
+                            ),
+                            staging_id: None,
+                            rollback_complete,
+                        })
+                    } else {
+                        DownloadStaging::allocate(&target)
                     })
-                } else {
-                    DownloadStaging::allocate(&target)
-                })
-            })
+                },
+            )
             .await;
             let retried = cfg!(windows) && raw_error == 32 && rollback_complete;
             assert_eq!(attempts, if retried { 2 } else { 1 });
@@ -1584,10 +1769,15 @@ mod publication_tests {
         let mut context = OperationOptions::new(Duration::from_secs(2)).start()?;
         context.deadline = tokio::time::Instant::now();
         let mut attempts = 0;
-        let result = prepare_staging(&context, windows_sharing_retry_delay, || {
-            attempts += 1;
-            std::future::ready(Err(rejected("unexpected staging attempt").into()))
-        })
+        let result = prepare_staging(
+            &context,
+            single_call_token,
+            windows_sharing_retry_delay,
+            || {
+                attempts += 1;
+                std::future::ready(Err(rejected("unexpected staging attempt").into()))
+            },
+        )
         .await;
         assert_eq!(attempts, 0);
         assert!(matches!(
@@ -1607,18 +1797,23 @@ mod publication_tests {
             .cancel_wait_on(receiver)
             .start()?;
         let mut attempts = 0;
-        let result = prepare_staging(&context, windows_sharing_retry_delay, || {
-            attempts += 1;
-            cancel.send_replace(true);
-            std::future::ready(Err(StagingSetupFailure {
-                error: local(
-                    "register the private download before receiving data",
-                    io::Error::from_raw_os_error(32),
-                ),
-                staging_id: None,
-                rollback_complete: true,
-            }))
-        })
+        let result = prepare_staging(
+            &context,
+            single_call_token,
+            windows_sharing_retry_delay,
+            || {
+                attempts += 1;
+                cancel.send_replace(true);
+                std::future::ready(Err(StagingSetupFailure {
+                    error: local(
+                        "register the private download before receiving data",
+                        io::Error::from_raw_os_error(32),
+                    ),
+                    staging_id: None,
+                    rollback_complete: true,
+                }))
+            },
+        )
         .await;
         assert_eq!(attempts, 1);
         assert!(matches!(
@@ -1653,23 +1848,28 @@ mod publication_tests {
         );
         let context = OperationOptions::new(Duration::from_secs(10)).start()?;
         let mut attempts = 0;
-        let (staging, file) = prepare_staging(&context, windows_sharing_retry_delay, || {
-            attempts += 1;
-            let outcome = DownloadStaging::allocate(&target);
-            if attempts == 1 {
-                drop(held.take());
-                let Err(failure) = &outcome else {
-                    panic!("the first native registration must be refused");
-                };
-                assert!(failure.rollback_complete);
-                let Error::LocalIo { source, .. } = &failure.error else {
-                    panic!("the first attempt must expose the observed Windows error");
-                };
-                assert_eq!(source.raw_os_error(), Some(32));
-                assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
-            }
-            std::future::ready(outcome)
-        })
+        let (staging, file) = prepare_staging(
+            &context,
+            single_call_token,
+            windows_sharing_retry_delay,
+            || {
+                attempts += 1;
+                let outcome = DownloadStaging::allocate(&target);
+                if attempts == 1 {
+                    drop(held.take());
+                    let Err(failure) = &outcome else {
+                        panic!("the first native registration must be refused");
+                    };
+                    assert!(failure.rollback_complete);
+                    let Error::LocalIo { source, .. } = &failure.error else {
+                        panic!("the first attempt must expose the observed Windows error");
+                    };
+                    assert_eq!(source.raw_os_error(), Some(32));
+                    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+                }
+                std::future::ready(outcome)
+            },
+        )
         .await?;
         assert_eq!(attempts, 2);
         assert!(staging.path.is_file() && !target.exists());

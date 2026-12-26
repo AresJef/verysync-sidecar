@@ -395,7 +395,12 @@ pub enum Error {
         operation: &'static str,
     },
     /// The authenticated length or SHA-256 differs from the sealed download.
-    DownloadSourceChanged,
+    DownloadSourceChanged {
+        /// Identifier of the retained private download.
+        staging_id: crate::managed::DownloadStagingId,
+        /// Body requests made by this attempt before detecting the change.
+        data_requests: u32,
+    },
     /// A private checkpoint could not be admitted for transfer.
     DownloadCheckpointRejected {
         /// The credential-free reason supplied by checkpoint validation.
@@ -415,7 +420,7 @@ impl fmt::Debug for Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::DownloadSourceChanged =>
+            Self::DownloadSourceChanged { .. } =>
                 "The source file changed. Check the selected version before preparing another download.",
             Self::DownloadCheckpointRejected { reason } => return fmt::Display::fmt(reason, formatter),
             Self::ResourceTransferRejected { reason } => {

@@ -48,6 +48,7 @@ async fn prepare(output: &Path, data: &[u8]) -> TestResult<DownloadCheckpoint> {
     let server = ScriptedServer::start(vec![
         linux_version(),
         identity(),
+        linux_version(),
         identity(),
         metadata(data, "initial"),
     ])
@@ -62,7 +63,7 @@ async fn prepare(output: &Path, data: &[u8]) -> TestResult<DownloadCheckpoint> {
         )
         .await?;
     assert!(server.wire.snapshot().bodies.is_empty());
-    assert_eq!(server.finish().await?.len(), 4);
+    assert_eq!(server.finish().await?.len(), 5);
     Ok(receipt)
 }
 
@@ -70,6 +71,7 @@ fn attempt(data: &[u8]) -> Vec<Reply> {
     vec![
         linux_version(),
         identity(),
+        linux_version(),
         identity(),
         metadata(data, "later"),
     ]
@@ -102,6 +104,9 @@ async fn check_range(
     };
     assert_eq!(raw.written_body_bytes, sent);
     let request = requests[raw.request_no - 1].to_ascii_lowercase();
+    assert!(request
+        .lines()
+        .any(|line| line == "accept-encoding: identity"));
     let ranges: Vec<_> = request
         .lines()
         .filter(|line| line.starts_with("range:"))
@@ -128,6 +133,7 @@ async fn complete_suffix(root: &Path, receipt: &DownloadCheckpoint) -> TestResul
     replies.extend([
         identity(),
         body(&bytes, CUT),
+        linux_version(),
         identity(),
         metadata(&bytes, "final"),
     ]);
@@ -203,16 +209,17 @@ async fn source_drift_preserves_the_prefix_and_replacement_is_rechecked() -> Tes
         let server = ScriptedServer::start(vec![
             linux_version(),
             identity(),
+            linux_version(),
             identity(),
             metadata(drift, "initial"),
         ])
         .await?;
         assert!(matches!(
             resume(&server, &output, &receipt, budget()).await,
-            Err(Error::DownloadSourceChanged)
+            Err(Error::DownloadSourceChanged { staging_id, data_requests: 0 }) if staging_id == receipt.staging_id()
         ));
         assert!(server.wire.snapshot().bodies.is_empty());
-        assert_eq!(server.finish().await?.len(), 4);
+        assert_eq!(server.finish().await?.len(), 5);
         assert_eq!(snapshot()?, before);
         assert!(!output.try_exists()?);
     }
@@ -220,13 +227,14 @@ async fn source_drift_preserves_the_prefix_and_replacement_is_rechecked() -> Tes
     replies.extend([
         identity(),
         body(&replacement, CUT),
+        linux_version(),
         identity(),
         metadata(&replacement, "later"),
     ]);
     let server = ScriptedServer::start(replies).await?;
     assert!(matches!(
         resume(&server, &output, &receipt, budget()).await,
-        Err(Error::DownloadSourceChanged)
+        Err(Error::DownloadSourceChanged { staging_id, data_requests: 1 }) if staging_id == receipt.staging_id()
     ));
     check_range(server, CUT, TOTAL, TOTAL - CUT).await?;
     assert_eq!(fs::read(part)?, replacement);
@@ -297,7 +305,7 @@ async fn empty_file_publishes_without_a_body_and_rejects_a_different_destination
     let report = resume(&server, &output, &receipt, budget()).await?;
     assert_eq!(report.completed.unwrap().bytes, 0);
     assert_eq!(report.data_requests, 0);
-    assert_eq!(server.finish().await?.len(), 4);
+    assert_eq!(server.finish().await?.len(), 5);
     assert_eq!(fs::metadata(output)?.len(), 0);
     assert!(inspect_download_staging(root.path())?.is_empty());
     Ok(())
@@ -377,6 +385,7 @@ async fn interrupted_final_source_check_leaves_a_verified_prefix_without_publica
         replies.extend([
             identity(),
             body(bytes, 0),
+            linux_version(),
             identity(),
             metadata(bytes, "final"),
         ]);
@@ -389,7 +398,7 @@ async fn interrupted_final_source_check_leaves_a_verified_prefix_without_publica
         let server = ScriptedServer::start(attempt(bytes)).await?;
         let report = resume(&server, &output, &receipt, budget()).await?;
         assert_eq!(report.data_requests, 0);
-        assert_eq!(server.finish().await?.len(), 4);
+        assert_eq!(server.finish().await?.len(), 5);
         assert_eq!(fs::read(&output)?, bytes);
     }
     Ok(())
@@ -423,7 +432,7 @@ async fn pending_publication_never_relinks_and_interruption_preserves_uncertaint
         }
         let server = ScriptedServer::start(attempt(&[])).await?;
         let result = resume(&server, &output, &receipt, budget()).await;
-        assert_eq!(server.finish().await?.len(), 4);
+        assert_eq!(server.finish().await?.len(), 5);
         if target == "linked" {
             let report = result?;
             assert!(report.completed.is_some() && report.cleanup_error.is_none());
@@ -440,5 +449,288 @@ async fn pending_publication_never_relinks_and_interruption_preserves_uncertaint
             }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_options_and_output_leaf_are_checked_before_io() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (done, exited) = tokio::sync::oneshot::channel();
+    let server =
+        ScriptedServer::watch_for_extra_requests(vec![linux_version(), identity()], exited).await?;
+    let client = Client::connect(server.options()?).await?;
+    let output = root.path().join("output");
+    let options = || VerifiedDownloadOptions::new(10, budget());
+    assert!(matches!(
+        client
+            .files()
+            .prepare_resumable_download(&item()?, &output, options().resume_once())
+            .await,
+        Err(Error::InvalidConfiguration { .. })
+    ));
+    assert!(matches!(
+        client
+            .files()
+            .prepare_resumable_download(&item()?, &output.join("."), options())
+            .await,
+        Err(Error::DownloadCheckpointRejected { .. })
+    ));
+    assert_eq!(fs::read_dir(root.path())?.count(), 0);
+    done.send(()).map_err(|_| "unexpected request")?;
+    assert_eq!(server.finish().await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reused_connection_rejects_engine_drift_before_metadata() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let output = root.path().join("output");
+    let receipt = prepare(&output, b"original").await?;
+    for changed_os in [false, true] {
+        let mut replies = vec![linux_version(), identity()];
+        for _ in 0..2 {
+            if changed_os {
+                replies.push(Reply::json(
+                    serde_json::json!({"version":"v2.33.2","os":"darwin","arch":"amd64"}),
+                ));
+                replies.push(identity());
+            } else {
+                replies.push(Reply::json(
+                    serde_json::json!({"version":"v2.34.0","os":"linux","arch":"amd64"}),
+                ));
+            }
+        }
+        let (done, exited) = tokio::sync::oneshot::channel();
+        let server = ScriptedServer::watch_for_extra_requests(replies, exited).await?;
+        let client = Client::connect(server.options()?).await?;
+        let preparation = client
+            .files()
+            .prepare_resumable_download(
+                &item()?,
+                &root.path().join("other"),
+                VerifiedDownloadOptions::new(10, budget()),
+            )
+            .await
+            .unwrap_err();
+        let reopen = client
+            .files()
+            .download_from_checkpoint(&item()?, &output, &receipt, budget())
+            .await
+            .unwrap_err();
+        for error in [preparation, reopen] {
+            if changed_os {
+                assert!(matches!(error, Error::InvalidConfiguration { .. }));
+            } else {
+                assert!(matches!(error, Error::IncompatibleVersion { .. }));
+            }
+        }
+        done.send(()).map_err(|_| "unexpected request")?;
+        let requests = server.finish().await?;
+        assert!(requests
+            .iter()
+            .all(|request| request.starts_with("GET /prefix/rest/system/")));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.contains("/rest/system/version"))
+                .count(),
+            3
+        );
+        assert_eq!(one_entry(root.path())?.id, receipt.staging_id());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn verified_intervals_reject_encoded_bytes_before_writing() -> TestResult {
+    let bytes = b"abcdef";
+    for encoding in [
+        "gzip",
+        "gzip, identity",
+        "identity\r\nContent-Encoding: identity",
+        "idéntity",
+    ] {
+        for suffix in [false, true] {
+            let root = tempfile::tempdir()?;
+            let output = root.path().join("output");
+            let mut reply = body(bytes, 0);
+            let mut replies = if suffix {
+                attempt(bytes)
+            } else {
+                reply.status = 200;
+                reply.headers.clear();
+                vec![
+                    linux_version(),
+                    identity(),
+                    identity(),
+                    metadata(bytes, "initial"),
+                ]
+            };
+            reply
+                .headers
+                .push_str(&format!("Content-Encoding: {encoding}\r\n"));
+            replies.extend([identity(), reply]);
+            let server = ScriptedServer::start(replies).await?;
+            let error = if suffix {
+                let receipt = prepare(&output, bytes).await?;
+                resume(&server, &output, &receipt, budget())
+                    .await
+                    .unwrap_err()
+            } else {
+                let client = Client::connect(server.options()?).await?;
+                let report = client
+                    .files()
+                    .download_file_and_verify(
+                        &item()?,
+                        &output,
+                        VerifiedDownloadOptions::new(10, budget()),
+                    )
+                    .await?;
+                assert_eq!(report.staged_bytes, 0);
+                report.error.ok_or("encoded full response accepted")?
+            };
+            assert!(matches!(error, Error::ResourceTransferRejected { .. }));
+            let requests = server.finish().await?;
+            assert!(requests
+                .last()
+                .unwrap()
+                .to_ascii_lowercase()
+                .lines()
+                .any(|line| line == "accept-encoding: identity"));
+            assert_eq!(
+                fs::metadata(staged_file(root.path(), &one_entry(root.path())?.id))?.len(),
+                0
+            );
+            assert!(!output.try_exists()?);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn final_source_change_stops_publication_of_matching_bytes() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let output = root.path().join("output");
+    let bytes = b"original";
+    let receipt = prepare(&output, bytes).await?;
+    let mut replies = attempt(bytes);
+    let mut interval = body(bytes, 0);
+    interval.headers.push_str("Content-Encoding: IdEnTiTy\r\n");
+    replies.extend([
+        identity(),
+        interval,
+        linux_version(),
+        identity(),
+        metadata(b"replaced", "final"),
+    ]);
+    let server = ScriptedServer::start(replies).await?;
+    let error = resume(&server, &output, &receipt, budget())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::DownloadSourceChanged { staging_id, data_requests: 1 } if *staging_id == receipt.staging_id())
+    );
+    let rendered = format!("{error} {error:?}");
+    assert!(
+        !rendered.contains("output")
+            && !rendered.contains("original")
+            && !rendered.contains("replaced")
+    );
+    check_range(server, 0, bytes.len(), bytes.len()).await?;
+    assert!(!output.try_exists()?);
+    assert_eq!(
+        fs::read(staged_file(root.path(), &receipt.staging_id()))?,
+        bytes
+    );
+    assert_eq!(
+        discard_download_checkpoint(&output, &receipt)?,
+        DownloadStagingReclaim::Reclaimed
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_reopen_reports_uncertainty_before_payload_inspection() -> TestResult {
+    use verysync_sidecar::DownloadCheckpointRejection;
+    for cleanup in [false, true] {
+        let root = tempfile::tempdir()?;
+        let output = root.path().join("output");
+        let receipt = prepare(&output, &[]).await?;
+        let part = staged_file(root.path(), &receipt.staging_id());
+        super::checkpoint_disk::mark_publication_pending(&part)?;
+        if cleanup {
+            // Advance the independent empty-file fixture by one terminal record.
+            let marker = part.with_file_name("registration");
+            let mut image = fs::read(&marker)?;
+            let (published, next) = image[8192..].split_at_mut(4096);
+            let size = u16::from_le_bytes([published[1], published[2]]) as usize;
+            let record = std::str::from_utf8(&published[3..3 + size])?
+                .replace("\"generation\":1", "\"generation\":2")
+                .replace("PublicationPending", "CleanupPending");
+            next[0] = published[0];
+            next[1..3].copy_from_slice(&u16::try_from(record.len())?.to_le_bytes());
+            next[3..3 + record.len()].copy_from_slice(record.as_bytes());
+            let (payload, checksum) = next.split_at_mut(4096 - 32);
+            checksum.copy_from_slice(&Sha256::digest(payload));
+            fs::write(marker, image)?;
+        }
+        fs::remove_file(&part)?;
+        fs::write(&output, b"replacement")?;
+        let (done, exited) = tokio::sync::oneshot::channel();
+        let server =
+            ScriptedServer::watch_for_extra_requests(vec![linux_version(), identity()], exited)
+                .await?;
+        let error = resume(&server, &output, &receipt, budget())
+            .await
+            .unwrap_err();
+        let Error::MutationOutcomeUnknown { source, .. } = error else {
+            return Err(format!("lost terminal phase: {error:?}").into());
+        };
+        if cleanup {
+            assert!(matches!(
+                *source,
+                Error::DownloadCheckpointRejected {
+                    reason: DownloadCheckpointRejection::PublicationPending
+                }
+            ));
+        }
+        done.send(()).map_err(|_| "unexpected request")?;
+        assert_eq!(server.finish().await?.len(), 2);
+        assert_eq!(fs::read(&output)?, b"replacement");
+        assert!(!part.try_exists()?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn preflight_refuses_an_occupied_target_before_the_final_source_read() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let output = root.path().join("output");
+    let bytes = b"original";
+    let receipt = prepare(&output, bytes).await?;
+    let mut replies = attempt(bytes);
+    replies.extend([identity(), body(bytes, 0)]);
+    let (ready, arrived) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let gate = (replies.len(), ready, wait);
+    let server = ScriptedServer::with_controls(replies, None, Some(gate)).await?;
+    let occupy = async {
+        arrived.await?;
+        fs::File::create_new(&output)?.write_all(b"keep")?;
+        release.send(()).map_err(|_| "lost interval gate")?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let (result, occupied) = tokio::join!(resume(&server, &output, &receipt, budget()), occupy);
+    occupied?;
+    assert!(
+        matches!(result, Err(Error::LocalIo { source, .. }) if source.kind() == std::io::ErrorKind::AlreadyExists)
+    );
+    check_range(server, 0, bytes.len(), bytes.len()).await?;
+    assert_eq!(fs::read(&output)?, b"keep");
+    assert_eq!(
+        fs::read(staged_file(root.path(), &receipt.staging_id()))?,
+        bytes
+    );
     Ok(())
 }

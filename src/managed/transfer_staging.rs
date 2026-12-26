@@ -901,9 +901,13 @@ pub(crate) mod checkpoint {
 
         /// Identify the corresponding private directory in staging inventory.
         pub fn staging_id(&self) -> DownloadStagingId {
+            DownloadStagingId(self.token().to_string())
+        }
+
+        pub(crate) fn token(&self) -> DownloadStagingToken {
             let mut bytes = [0; 16];
             bytes.copy_from_slice(&self.0[1..17]);
-            DownloadStagingId(DownloadStagingToken::from_bytes(bytes).to_string())
+            DownloadStagingToken::from_bytes(bytes)
         }
 
         fn new(token: DownloadStagingToken, header: &[u8]) -> Self {
@@ -1293,7 +1297,7 @@ pub(crate) mod checkpoint {
         }
     }
 
-    fn parent_path(destination: &Path) -> io::Result<&Path> {
+    pub(crate) fn parent_path(destination: &Path) -> io::Result<&Path> {
         let output = destination
             .file_name()
             .ok_or_else(mismatch)?
@@ -1576,14 +1580,6 @@ pub(crate) mod checkpoint {
         impl Session {
             /// Validate local data without changing it. Recheck the remote source
             /// before calling confirm_source, even when only a suffix is missing.
-            pub(crate) fn reopen(
-                destination: &Path,
-                receipt: &DownloadCheckpoint,
-                source: Hash,
-            ) -> io::Result<Self> {
-                Self::reopen_with(destination, receipt, source, |_| Ok(()), || false)
-            }
-
             /// Notify the caller of either terminal phase before inspecting any payload.
             pub(crate) fn reopen_with(
                 destination: &Path,
@@ -1831,10 +1827,6 @@ pub(crate) mod checkpoint {
 
             /// Verify the actual bytes and destination before the caller's
             /// cancellation gate. The link itself remains no-replacement.
-            pub(crate) fn preflight(&mut self) -> io::Result<()> {
-                self.preflight_with(|| false)
-            }
-
             pub(crate) fn preflight_with(
                 &mut self,
                 mut cancelled: impl FnMut() -> bool,
@@ -1851,6 +1843,7 @@ pub(crate) mod checkpoint {
                     if let Err(err) =
                         hash_prefix(&mut file, &mut digest, self.offset(), &mut cancelled)
                     {
+                        drop(file);
                         drop(self.owned.handles.take());
                         return Err(err);
                     }
@@ -2022,7 +2015,8 @@ pub(crate) mod checkpoint {
             let limit = 100.max(data.len() as u64);
             let receipt = prepare(&destination, data.len() as u64, hash, limit, SOURCE)
                 .unwrap_or_else(|failure| panic!("{}", failure.error));
-            let mut session = Session::reopen(&destination, &receipt, SOURCE).unwrap();
+            let mut session =
+                Session::reopen_with(&destination, &receipt, SOURCE, |_| Ok(()), || false).unwrap();
             assert_eq!(session.limit(), limit);
             session.confirm_source(data.len() as u64, hash).unwrap();
             (destination, receipt, session)
@@ -2086,7 +2080,7 @@ pub(crate) mod checkpoint {
                 let root = tempfile::tempdir()?;
                 let (output, receipt, mut writer) = setup(root.path(), b"abc");
                 writer.commit(b"abc", || false)?;
-                writer.preflight()?;
+                writer.preflight_with(|| false)?;
                 writer.begin_publication()?;
                 writer.link()?;
                 drop(writer);
@@ -2170,10 +2164,11 @@ pub(crate) mod checkpoint {
             assert_eq!(err.kind(), io::ErrorKind::Interrupted);
             assert!((1..data.len()).contains(&probe::hashed()));
             probe::arm(None, None);
-            let mut recovered = Session::reopen(&output, &receipt, SOURCE)?;
+            let mut recovered =
+                Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false)?;
             assert_eq!(probe::hashed(), data.len());
             recovered.confirm_source(data.len() as u64, Sha256::digest(&data).into())?;
-            recovered.preflight()?;
+            recovered.preflight_with(|| false)?;
             assert_eq!(probe::hashed(), data.len());
             drop(recovered);
             assert_eq!(
@@ -2189,7 +2184,7 @@ pub(crate) mod checkpoint {
             let root = tempfile::tempdir()?;
             let (output, receipt, mut writer) = setup(root.path(), b"x");
             writer.commit(b"x", || false)?;
-            writer.preflight()?;
+            writer.preflight_with(|| false)?;
             fs::write(&output, b"keep")?;
             assert_eq!(
                 writer.begin_publication().unwrap_err().kind(),
@@ -2198,7 +2193,7 @@ pub(crate) mod checkpoint {
             assert!(writer.link().is_err());
             drop(writer);
             assert_eq!(
-                Session::reopen(&output, &receipt, SOURCE)?.phase(),
+                Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false)?.phase(),
                 Phase::Transferring
             );
             assert_eq!(fs::read(output)?, b"keep");
@@ -2233,7 +2228,9 @@ pub(crate) mod checkpoint {
             let current = progress(&owned.handles()?.lease, &owned.header)?;
             assert_eq!(current.hash_d, Hash::from(Sha256::digest(b"ab")));
             drop(owned);
-            let error = Session::reopen(&output, &receipt, SOURCE).err().unwrap();
+            let error = Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false)
+                .err()
+                .unwrap();
             assert_eq!(
                 error.downcast::<DownloadCheckpointRejection>().unwrap(),
                 DownloadCheckpointRejection::Invalid
@@ -2248,7 +2245,13 @@ pub(crate) mod checkpoint {
                 let root = std::env::current_dir()?;
                 let receipt = DownloadCheckpoint::from_bytes(&fs::read(root.join("receipt"))?)
                     .map_err(io::Error::other)?;
-                let mut writer = Session::reopen(&root.join("output"), &receipt, SOURCE)?;
+                let mut writer = Session::reopen_with(
+                    &root.join("output"),
+                    &receipt,
+                    SOURCE,
+                    |_| Ok(()),
+                    || false,
+                )?;
                 let (total, hash) = writer.expected();
                 writer.confirm_source(total, hash)?;
                 let point = match role.to_str() {
@@ -2283,7 +2286,8 @@ pub(crate) mod checkpoint {
                     b"abc"
                 };
                 probe::arm(None, None);
-                let mut writer = Session::reopen(&output, &receipt, SOURCE)?;
+                let mut writer =
+                    Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false)?;
                 assert_eq!(writer.offset(), 3);
                 assert!(writer.confirm_source(data.len() as u64, [0; 32]).is_err());
                 assert!(probe::events().is_empty());
@@ -2305,7 +2309,7 @@ pub(crate) mod checkpoint {
                 } else {
                     assert_eq!(probe::events(), [RegistrationSync, PayloadSync]);
                 }
-                writer.preflight()?;
+                writer.preflight_with(|| false)?;
                 writer.begin_publication()?;
                 assert_eq!(probe::events(), [RegistrationSync]);
                 writer.link()?;
@@ -2327,7 +2331,8 @@ pub(crate) mod checkpoint {
                     let directory = receipt.staging_id().directory(root.path());
                     let part = directory.join(PART);
                     native::open_existing_private_writable(&part)?.set_len(length)?;
-                    let mut writer = Session::reopen(&output, &receipt, SOURCE)?;
+                    let mut writer =
+                        Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false)?;
                     let (total, hash) = writer.expected();
                     probe::arm(Some(failure), None);
                     assert_eq!(
@@ -2344,7 +2349,7 @@ pub(crate) mod checkpoint {
                     probe::arm(None, None);
                     assert!(writer.confirm_source(total, hash).is_err());
                     assert!(writer.commit(b"def", || false).is_err());
-                    assert!(writer.preflight().is_err());
+                    assert!(writer.preflight_with(|| false).is_err());
                     assert!(writer.begin_publication().is_err());
                     assert!(writer.link().is_err());
                     assert!(probe::events().is_empty());
@@ -2361,17 +2366,20 @@ pub(crate) mod checkpoint {
             let root = tempfile::tempdir()?;
             let (output, receipt, mut writer) = setup(root.path(), b"abc");
             writer.commit(b"abc", || false)?;
-            writer.preflight()?;
+            writer.preflight_with(|| false)?;
             writer.begin_publication()?;
             writer.link()?;
             drop(writer);
             probe::arm(None, None);
-            assert!(Session::reopen(&output, &receipt, SOURCE)?
-                .finish_publication()
-                .is_err());
+            assert!(
+                Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false)?
+                    .finish_publication()
+                    .is_err()
+            );
             assert!(probe::events().is_empty());
             for failure in [Some(RegistrationSync), Some(PayloadSync), None] {
-                let mut writer = Session::reopen(&output, &receipt, SOURCE)?;
+                let mut writer =
+                    Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false)?;
                 assert_eq!(writer.phase(), Phase::PublicationPending);
                 let (total, hash) = writer.expected();
                 probe::arm(failure, None);
@@ -2407,11 +2415,12 @@ pub(crate) mod checkpoint {
             let (output, receipt, mut session) = setup(root.path(), b"");
             assert_eq!(session.offset(), 0);
             assert!(session.commit(&[], || false).is_err());
-            session.preflight().unwrap();
+            session.preflight_with(|| false).unwrap();
             session.begin_publication().unwrap();
             session.link().unwrap();
             drop(session);
-            let session = Session::reopen(&output, &receipt, SOURCE).unwrap();
+            let session =
+                Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false).unwrap();
             assert_eq!(session.phase(), Phase::PublicationPending);
             assert_eq!(
                 native::observed_file_stamp(&File::open(&output).unwrap())
@@ -2440,14 +2449,15 @@ pub(crate) mod checkpoint {
                 .unwrap()
                 .set_len(4)
                 .unwrap();
-            let mut session = Session::reopen(&output, &receipt, SOURCE).unwrap();
+            let mut session =
+                Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false).unwrap();
             assert!(session.confirm_source(6, [9; 32]).is_err());
             assert_eq!(fs::read(&part).unwrap(), b"abcd");
             session
                 .confirm_source(6, Sha256::digest(b"abcdef").into())
                 .unwrap();
             assert_eq!(fs::read(&part).unwrap(), b"abcdef");
-            session.preflight().unwrap();
+            session.preflight_with(|| false).unwrap();
             session.begin_publication().unwrap();
             session.link().unwrap();
             session.finish_publication().unwrap();
@@ -2477,7 +2487,7 @@ pub(crate) mod checkpoint {
             marker.write_all(&[0xff]).unwrap();
             drop(marker);
             fs::write(directory.join(PART), b"broken").unwrap();
-            assert!(Session::reopen(&output, &receipt, SOURCE).is_err());
+            assert!(Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false).is_err());
             assert_eq!(
                 inspect_download_staging(root.path()).unwrap()[0].state,
                 DownloadStagingState::Unverified
@@ -2508,7 +2518,9 @@ pub(crate) mod checkpoint {
                 receipt
             );
             assert!(DownloadCheckpoint::from_bytes(&receipt.as_bytes()[..48]).is_err());
-            assert!(Session::reopen(&output, &receipt, [0; 32]).is_err());
+            assert!(
+                Session::reopen_with(&output, &receipt, [0; 32], |_| Ok(()), || false).is_err()
+            );
             assert!(discard_download_checkpoint(&root.path().join("other"), &receipt).is_err());
             let mut other = receipt.clone();
             other.0[48] ^= 1;
@@ -2519,7 +2531,7 @@ pub(crate) mod checkpoint {
             assert!(discard_download_checkpoint(&output, &receipt).is_err());
             fs::remove_file(unexpected).unwrap();
             fs::remove_file(path.join(PENDING)).unwrap();
-            assert!(Session::reopen(&output, &receipt, SOURCE).is_err());
+            assert!(Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false).is_err());
             assert!(!path.join(PENDING).exists());
             discard_download_checkpoint(&output, &receipt).unwrap();
         }
@@ -2529,7 +2541,7 @@ pub(crate) mod checkpoint {
             let root = tempfile::tempdir().unwrap();
             let (output, receipt, mut session) = setup(root.path(), b"x");
             session.commit(b"x", || false).unwrap();
-            session.preflight().unwrap();
+            session.preflight_with(|| false).unwrap();
             session.begin_publication().unwrap();
             fs::write(&output, b"keep").unwrap();
             assert_eq!(
@@ -2558,7 +2570,8 @@ pub(crate) mod checkpoint {
                 .confirm_source(3, Sha256::digest(b"abc").into())
                 .is_err());
             drop(session);
-            let session = Session::reopen(&output, &receipt, SOURCE).unwrap();
+            let session =
+                Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false).unwrap();
             assert_eq!(session.offset(), 1);
             drop(session);
             discard_download_checkpoint(&output, &receipt).unwrap();
@@ -2572,10 +2585,10 @@ pub(crate) mod checkpoint {
             drop(session);
             let directory = receipt.staging_id().directory(root.path());
             fs::write(directory.join(PART), b"x").unwrap();
-            assert!(Session::reopen(&output, &receipt, SOURCE).is_err());
+            assert!(Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false).is_err());
             fs::write(directory.join(PART), b"a").unwrap();
             fs::write(directory.join(PENDING), b"abd").unwrap();
-            assert!(Session::reopen(&output, &receipt, SOURCE).is_err());
+            assert!(Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false).is_err());
             assert_eq!(fs::read(directory.join(PART)).unwrap(), b"a");
             discard_download_checkpoint(&output, &receipt).unwrap();
         }
@@ -2599,7 +2612,7 @@ pub(crate) mod checkpoint {
             file.seek(start).unwrap();
             file.write_all(&encode::<SLOT>(&slot).unwrap()).unwrap();
             drop(file);
-            assert!(Session::reopen(&output, &receipt, SOURCE).is_err());
+            assert!(Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false).is_err());
             fs::hard_link(directory.join(PART), &output).unwrap();
             assert!(discard_download_checkpoint(&output, &receipt).is_err());
             fs::remove_file(&output).unwrap();
@@ -2613,7 +2626,7 @@ pub(crate) mod checkpoint {
             let alias = root.path().join("alias");
             std::os::unix::fs::symlink(root.path(), &alias).unwrap();
             let (output, receipt, mut session) = setup(&alias, b"");
-            session.preflight().unwrap();
+            session.preflight_with(|| false).unwrap();
             session.begin_publication().unwrap();
             let other = tempfile::tempdir().unwrap();
             fs::remove_file(&alias).unwrap();
