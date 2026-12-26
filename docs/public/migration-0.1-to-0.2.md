@@ -7,6 +7,13 @@ compatible ranges. The exact `libc = "=0.2.186"` pin protects the Linux MIPS
 socket ABI. Building the crate still leaves program installation and startup
 under host control. The validated engine remains v2.33.2.
 
+## Optional addition for 0.2.x (unreleased)
+
+Existing single-folder watches need no changes. To share one Standard stream,
+use [`FoldersClient::observe_many`](control-observation.md#watch-several-folders-on-one-connection)
+with peer-free positions and keep the group handle alive. A reader that reports
+`SubscriberLagged` needs an explicit `resync` before it can continue.
+
 ## Identify the starting API
 
 * A covers the published 0.1.0 tag.
