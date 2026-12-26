@@ -1827,10 +1827,11 @@ pub(crate) mod checkpoint {
 
             /// Verify the actual bytes and destination before the caller's
             /// cancellation gate. The link itself remains no-replacement.
+            /// Return true if the payload was reread after source admission.
             pub(crate) fn preflight_with(
                 &mut self,
                 mut cancelled: impl FnMut() -> bool,
-            ) -> io::Result<()> {
+            ) -> io::Result<bool> {
                 if self.step != AdmissionStep::Writing
                     || (self.offset(), self.digest()) != self.expected()
                 {
@@ -1838,7 +1839,8 @@ pub(crate) mod checkpoint {
                 }
                 self.step = AdmissionStep::ReopenRequired;
                 let mut file = self.payload(true)?;
-                if self.verified != Some(self.stamp) {
+                let rescanned = self.verified != Some(self.stamp);
+                if rescanned {
                     let mut digest = Sha256::new();
                     if let Err(err) =
                         hash_prefix(&mut file, &mut digest, self.offset(), &mut cancelled)
@@ -1855,7 +1857,7 @@ pub(crate) mod checkpoint {
                 drop(file);
                 self.check_publication()?;
                 self.step = AdmissionStep::Preflighted;
-                Ok(())
+                Ok(rescanned)
             }
 
             fn check_publication(&self) -> io::Result<()> {
@@ -2168,7 +2170,7 @@ pub(crate) mod checkpoint {
                 Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false)?;
             assert_eq!(probe::hashed(), data.len());
             recovered.confirm_source(data.len() as u64, Sha256::digest(&data).into())?;
-            recovered.preflight_with(|| false)?;
+            assert!(!recovered.preflight_with(|| false)?);
             assert_eq!(probe::hashed(), data.len());
             drop(recovered);
             assert_eq!(

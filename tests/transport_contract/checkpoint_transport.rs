@@ -734,3 +734,85 @@ async fn preflight_refuses_an_occupied_target_before_the_final_source_read() -> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn replayed_final_batch_requires_fresh_source_evidence_after_reread() -> TestResult {
+    let bytes = b"abcdef";
+    for retained in [0, 3, bytes.len()] {
+        let root = tempfile::tempdir()?;
+        let output = root.path().join("output");
+        let receipt = prepare(&output, bytes).await?;
+        let part = staged_file(root.path(), &receipt.staging_id());
+
+        // Keep a real committed final batch by refusing its final metadata read.
+        let mut replies = attempt(bytes);
+        replies.extend([
+            identity(),
+            body(bytes, 0),
+            linux_version(),
+            identity(),
+            Reply::status(404),
+        ]);
+        let server = ScriptedServer::start(replies).await?;
+        assert!(matches!(resume(&server, &output, &receipt, budget()).await,
+            Err(Error::Http { response }) if response.status() == 404));
+        check_range(server, 0, bytes.len(), bytes.len()).await?;
+        assert!(!output.try_exists()?);
+        assert_eq!(fs::read(&part)?, bytes);
+        assert_eq!(fs::read(part.with_file_name("pending.batch"))?, bytes);
+
+        // Model a crash before, during or after appending the logged bytes.
+        if retained < bytes.len() {
+            fs::File::options()
+                .write(true)
+                .open(&part)?
+                .set_len(retained as u64)?;
+        }
+        let mut replies = attempt(bytes);
+        let (ready, arrived) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let gate = (replies.len(), ready, wait);
+        if retained < bytes.len() {
+            replies.extend([
+                linux_version(),
+                identity(),
+                metadata(b"ghijkl", "replacement"),
+            ]);
+        }
+        let server = ScriptedServer::with_deferred_reply(replies, gate).await?;
+        let before_admission = async {
+            arrived.await?;
+            assert_eq!(fs::read(&part)?, bytes[..retained]);
+            release.send(()).map_err(|_| "lost metadata gate")?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let (result, observed) = tokio::join!(
+            resume(&server, &output, &receipt, budget()),
+            before_admission
+        );
+        observed?;
+        assert!(server.wire.snapshot().bodies.is_empty());
+        let requests = server.finish().await?;
+        if retained == bytes.len() {
+            assert_eq!(requests.len(), 5);
+            let report = result?;
+            assert_eq!(report.data_requests, 0);
+            assert!(report.completed.is_some() && report.cleanup_error.is_none());
+            assert_eq!(fs::read(&output)?, bytes);
+        } else {
+            assert_eq!(requests.len(), 8);
+            assert!(
+                matches!(result, Err(Error::DownloadSourceChanged { staging_id, data_requests: 0 })
+                if staging_id == receipt.staging_id())
+            );
+            assert!(!output.try_exists()?);
+            assert_eq!(fs::read(&part)?, bytes);
+            assert_eq!(one_entry(root.path())?.id, receipt.staging_id());
+            assert_eq!(
+                discard_download_checkpoint(&output, &receipt)?,
+                DownloadStagingReclaim::Reclaimed
+            );
+        }
+    }
+    Ok(())
+}

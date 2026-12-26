@@ -832,16 +832,19 @@ impl Client {
         context
             .wait(context.deadline, PUBLISH, async {
                 let matches_source = session.digest() == version.sha256;
+                let mut rescanned = false;
                 if matches_source && session.phase() == Phase::Transferring {
-                    session = checkpoint_io(context, guard, PUBLISH, false, move |cancelled| {
-                        session.preflight_with(cancelled)?;
-                        Ok(session)
-                    })
-                    .await?;
+                    (session, rescanned) =
+                        checkpoint_io(context, guard, PUBLISH, false, move |cancelled| {
+                            let reread = session.preflight_with(cancelled)?;
+                            Ok((session, reread))
+                        })
+                        .await?;
                 }
-                // On a digest mismatch distinguish a live replacement from corrupt
-                // bytes. A complete reopened prefix was already read before admission.
-                if report.data_requests != 0 {
+                // Replaying the last logged batch can require a full reread
+                // after admission without a body request. Also check live drift
+                // before attributing a mismatched digest to corrupt bytes.
+                if report.data_requests != 0 || rescanned {
                     self.check_checkpoint_source(
                         path,
                         context,
@@ -1397,7 +1400,7 @@ mod publication_tests {
             }
             let guard = PublicationGuard::default();
             let verify = checkpoint_io(&context, &guard, PUBLISH, false, move |stop| {
-                writer.preflight_with(stop)
+                writer.preflight_with(stop).map(drop)
             })
             .await;
             let ticket = receipt.clone();
