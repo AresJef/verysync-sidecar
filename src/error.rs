@@ -290,13 +290,6 @@ pub enum Error {
         /// A description that excludes the supplied identifier.
         reason: &'static str,
     },
-    /// The authenticated length or SHA-256 differs from the sealed download.
-    DownloadSourceChanged,
-    /// A private checkpoint could not be admitted for transfer.
-    DownloadCheckpointRejected {
-        /// The credential-free reason supplied by checkpoint validation.
-        reason: crate::DownloadCheckpointRejection,
-    },
     /// A file transfer input or response violates its explicit safety contract.
     ResourceTransferRejected {
         /// A description excluding file paths, URLs and upstream response bytes.
@@ -400,6 +393,13 @@ pub enum Error {
     OperationWaitCancelled {
         /// The operation the caller stopped waiting for.
         operation: &'static str,
+    },
+    /// The authenticated length or SHA-256 differs from the sealed download.
+    DownloadSourceChanged,
+    /// A private checkpoint could not be admitted for transfer.
+    DownloadCheckpointRejected {
+        /// The credential-free reason supplied by checkpoint validation.
+        reason: crate::DownloadCheckpointRejection,
     },
 }
 

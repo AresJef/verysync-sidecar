@@ -69,10 +69,10 @@ pub enum DownloadStagingState {
     RetainedByCaller,
     /// The registered download ended without returning this staging to its caller.
     Abandoned,
-    /// An idle resumable download has a valid registration and private entries.
-    Checkpointed,
     /// The registration, file identity, or current access could not be established.
     Unverified,
+    /// An idle resumable download has a valid registration and private entries.
+    Checkpointed,
 }
 
 /// One read-only inventory result from a caller-controlled destination directory.
