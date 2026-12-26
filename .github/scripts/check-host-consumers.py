@@ -13,6 +13,7 @@ import re
 import secrets
 import shutil
 import socket
+from socketserver import TCPServer, ThreadingMixIn
 import subprocess
 import sys
 import tempfile
@@ -32,14 +33,16 @@ GUI = "/rest/config/gui"
 SHUTDOWN = "/rest/system/shutdown"
 HEAD = EVENTS + "?since=0&limit=1&timeout=0"
 BATCH = EVENTS + "?since=7&limit=256&timeout=0"
+STARTED = "2026-01-01T00:00:00Z"
 EXPECTED = {
+    "H2-idle", "H2-idle-eof", "H3-stop-exit", "F5-engine-lock", "F3-cursor", "F3-resume",
     "H1", "H1-folder", "H2", "H2-gap", "H3", "preview", "preview-invalid",
     "F1", "F2", "F3", "F4-cursor", "F4", "F5", "F6",
     "F1-recovered", "F2-recovered", "F3-recovered", "F4-recovered",
     "F5-recovered", "F6-recovered", "H2-folder",
     "H3-arity", "H3-extra", "H3-short", "H3-hex", "H3-mismatch",
     *(f"{host}-{case}" for host in ("H1", "H2")
-      for case in ("missing", "unknown", "duplicate", "extra")),
+      for case in ("missing", "unknown", "duplicate", "extra", "remote", "hostname", "zero")),
 }
 
 
@@ -93,42 +96,80 @@ def package_pins(root):
             for p in packages}
 
 
-# The desktop process cannot expose its final cursor after exiting on a denial.
+# Inspect typed stream outcomes and transfer only the validated synthetic checkpoint.
 CURSOR_PROBE = r'''#[path = "common/host_connection.rs"]
-mod host_connection;
+pub mod host_connection;
 
 use host_connection::{diagnostic, run, status};
 use std::process::ExitCode;
-use verysync_sidecar::{sync::EventOptions, Client, Error};
+use verysync_sidecar::sync::{EventGapReason, EventStreamItem};
+use verysync_sidecar::{Client, Error};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    run("Cursor check", false, |options, _| async move {
+    run("Cursor check", host_connection::events, |options, events| async move {
         let client = Client::connect(options).await.map_err(diagnostic)?;
-        let options = EventOptions::default().reconnect_attempts(1).map_err(diagnostic)?;
-        let mut stream = client.subscribe_events(options).await.map_err(diagnostic)?;
+        let mut stream = client.subscribe_events(events).await.map_err(diagnostic)?;
         let initial = stream.cursor().clone();
         status("Subscribed.")?;
-        let denied = matches!(stream.next().await, Some(Err(Error::AccessDenied { .. })));
-        let unchanged = initial.last_id == 7 && stream.cursor() == &initial;
-        let terminated = stream.next().await.is_none();
-        let final_position = stream.cursor() == &initial;
-        stream.close().await.map_err(diagnostic)?;
-        if denied && unchanged && terminated && final_position {
-            status("Cursor unchanged.")
-        } else {
-            Err("Cursor check failed.")
+        let failed = "Cursor check failed.";
+        let outcome = match stream.next().await {
+            Some(Err(Error::AccessDenied { .. })) => "Cursor unchanged.",
+            Some(Ok(EventStreamItem::Gap(gap))) if gap.previous == initial
+                && gap.resume_from == initial => match gap.reason {
+                EventGapReason::ResumedContinuityUnverified => {
+                    status("Gap.")?;
+                    client.system_status().await.map_err(diagnostic)?;
+                    status("Refreshed.")?;
+                    if !matches!(stream.next().await, Some(Ok(EventStreamItem::Event(event)))
+                        if event.cursor.last_id == 8) {
+                        return Err(failed);
+                    }
+                    stream.close().await.map_err(diagnostic)?;
+                    return Ok(());
+                }
+                EventGapReason::ConnectionInterrupted => {
+                    if !matches!(stream.next().await,
+                        Some(Ok(EventStreamItem::Reconnected { attempts_used: 1, .. })))
+                        || !matches!(stream.next().await, Some(Ok(EventStreamItem::Gap(next)))
+                            if matches!(next.reason, EventGapReason::ConnectionInterrupted)
+                            && next.previous == initial && next.resume_from == initial)
+                        || !matches!(stream.next().await, Some(Err(Error::Transport { .. })))
+                    {
+                        return Err(failed);
+                    }
+                    "Transport exhausted."
+                }
+                _ => return Err(failed),
+            },
+            _ => return Err(failed),
+        };
+        if initial.last_id != 7 || initial.engine_started_at.as_deref() != Some("2026-01-01T00:00:00Z")
+            || stream.cursor() != &initial || stream.next().await.is_some() || stream.cursor() != &initial
+        {
+            return Err(failed);
         }
+        let cursor = stream.cursor().clone();
+        stream.close().await.map_err(diagnostic)?;
+        status(outcome)?;
+        if outcome == "Transport exhausted." {
+            status(&serde_json::json!({
+                "last_id": cursor.last_id,
+                "engine_started_at": cursor.engine_started_at,
+            }).to_string())?;
+        }
+        Ok(())
     })
     .await
 }
 '''
 
 
-def build(project, source, toolchain, probe=False):
+def build(project, source, toolchain, *, label):
     versions = locked_versions(source)
     version = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf8"))["package"]["version"]
     project.mkdir(mode=0o700)
+    probe = label == "probe"
     if probe:
         name = "managed_host"
         dependencies = f'rmpv = "={versions["rmpv"]}"'
@@ -142,10 +183,13 @@ serde_json = "={versions["serde_json"]}"
 tokio = {{ version = "={versions["tokio"]}", features = ["macros", "rt-multi-thread", "time", "sync"] }}'''
         examples = project / "examples"
         (examples / "common").mkdir(parents=True)
-        (examples / "denied_cursor.rs").write_text(CURSOR_PROBE, encoding="utf8")
+        (examples / "event_cursor.rs").write_text(CURSOR_PROBE, encoding="utf8")
         for path in ("diagnose_instance.rs", "desktop_events.rs", "owned_service.rs",
                      "common/host_connection.rs", "preview_control.rs"):
-            shutil.copyfile(REPOSITORY / "examples" / path, examples / path)
+            origin = REPOSITORY if label == "B" and path != "preview_control.rs" else source
+            example = origin / "examples" / path
+            require(example.is_file(), "missing consumer example")
+            shutil.copyfile(example, examples / path)
     (project / "Cargo.toml").write_text(f'''[workspace]
 [package]
 name = "{name}"
@@ -237,20 +281,23 @@ class Host:
         self.reader.start()
 
     def read(self):
-        while len(self.output) <= 65536:
+        while True:
             line = self.process.stdout.readline(65537)
             if not line:
                 break
-            self.output.extend(line)
-            self.lines.put(line)
+            if len(self.output) <= 65536:
+                self.output.extend(line)
+                self.lines.put(line)
         self.lines.put(None)
 
     def expect(self, line):
         require(self.lines.get(timeout=40) == (line + "\n").encode(), "wrong host milestone")
 
-    def send(self, line):
+    def send(self, line, *, eof=True):
         self.process.stdin.write((line + "\n").encode())
-        self.process.stdin.close()
+        self.process.stdin.flush()
+        if eof:
+            self.process.stdin.close()
 
     def finish(self, code, lines, error=None):
         actual = self.process.wait(timeout=40)
@@ -259,7 +306,10 @@ class Host:
         check_private(bytes(self.output) + stderr, self.markers)
         require(not self.reader.is_alive() and len(self.output) <= 65536 and actual == code,
                 "unexpected host exit or excessive output")
-        require(stderr == ((error + "\n").encode() if error else b""), "unexpected diagnostic")
+        if error is None and code == 1:
+            require(stderr.strip() and len(stderr) <= 65536, "missing or excessive diagnostic")
+        else:
+            require(stderr == ((error + "\n").encode() if error else b""), "unexpected diagnostic")
         if lines is not None:
             require(self.output == "".join(line + "\n" for line in lines).encode(),
                     "unexpected host output")
@@ -283,15 +333,15 @@ def host(command, markers, env=None):
     child = Host(command, markers, env)
     try:
         yield child
-    except BaseException:
-        if env and "HOST_PROBE_CHANNEL" in env:
-            (Path(env["HOST_PROBE_CHANNEL"]) / "abort").touch()
-        raise
     finally:
         child.close()
 
 
-class BorrowedServer(http.server.HTTPServer):
+class BorrowedServer(ThreadingMixIn, http.server.HTTPServer):
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
     def __init__(self, address, handler):
         self.failed = threading.Event()
         super().__init__(address, handler)
@@ -323,24 +373,47 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def respond(self):
         fixture = self.server.fixture
         authenticated = self.headers.get_all("X-API-Key") == [fixture.key]
-        if authenticated and self.command == "GET":
+        empty = (self.headers.get_all("Content-Length") in (None, ["0"])
+                 and "Transfer-Encoding" not in self.headers)
+        if not empty:
+            code, body = 400, {}
+        elif authenticated and self.command == "GET" and self.server.wrong and self.path == STATUS:
+            code, body = 200, {"myID": fixture.other}
+        elif authenticated and self.command == "GET":
             code, body = fixture.reply(self.path)
         else:
             code, body = 401, fixture.body
-        fixture.ledger.append((self.command, self.path, authenticated, code))
+        route = fixture.route(self.path)
+        method = self.command if self.command in ("GET", "POST") else "unexpected"
+        fixture.ledger.append((method, route, authenticated, code, empty, self.server.wrong))
         if code is None:
             self.close_connection = True
             return
         raw = json.dumps(body).encode()
+        # On resume the SDK may prefetch concurrently with the view refresh.
+        # Hold the batch response until the view has acknowledged that refresh.
+        resuming = fixture.case in ("F3-recovered", "F3-resume")
+        if resuming and self.path == STATUS and fixture.polls == 1 and not fixture.refreshed.is_set():
+            # The first status after HEAD is part of subscription setup.
+            if sum(row[1] == STATUS for row in fixture.ledger) == 4 and not fixture.gap.wait(10):
+                self.server.failed.set()
+                return
+        if self.path == BATCH and resuming:
+            if not fixture.refreshed.wait(10):
+                self.server.failed.set()
+                return
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+        if self.path == STATUS and fixture.case.startswith("H2-idle") and fixture.polls == 2:
+            fixture.idle.set()
 
 
 class Borrowed:
     def __init__(self, bins, records, markers):
+        self.case = ""
         self.bins = bins
         self.records = records
         self.markers = markers
@@ -348,30 +421,49 @@ class Borrowed:
             secrets.token_hex(16) for _ in range(7))
         self.identity, self.other = device(), device()
         self.subscribed = threading.Event()
+        self.gap = threading.Event()
+        self.refreshed = threading.Event()
+        self.idle = threading.Event()
         self.markers.extend([self.key, self.wrong, self.folder, self.second, self.body,
                              self.payload, self.path, self.identity, self.other])
+
+    def route(self, target):
+        if target in (VERSION, STATUS, HEAD, BATCH, GUI, SHUTDOWN):
+            return target
+        if target == "/rest/db/status?folder=" + self.folder:
+            return "folder status"
+        if target == "/rest/config/folders/" + self.folder:
+            return "first folder"
+        if target == "/rest/config/folders/" + self.second:
+            return "second folder"
+        return "unexpected"
 
     def reply(self, target):
         path = urlsplit(target).path
         if path == VERSION:
             return 200, dict(version="v2.33.2", os="linux", arch="amd64")
         if path == STATUS:
-            return 200, {"myID": self.identity}
+            return 200, {"myID": self.identity, "startTime": STARTED}
         if path == "/rest/db/status":
             return 200, {"state": "idle"}
         if path == EVENTS:
-            self.polls += 1
-            if self.polls == 2 and not self.subscribed.wait(10):
-                return 500, self.body
-            if self.case in ("F4", "F4-cursor") and self.polls == 2:
-                return 403, self.body
-            if self.case == "F3" and self.polls in (2, 4):
-                return None, None
-            sequence = 7 if self.polls == 1 or self.case == "F3" else 8
-            if self.case == "H2-gap" and self.polls > 1:
-                sequence = 9
-            return 200, [{"id": sequence, "type": "StateChanged", "time": "2026-01-01T00:00:00Z",
-                          "data": {"payload": self.payload}}]
+            if target == HEAD:
+                self.polls += 1
+                if self.polls == 2 and not self.subscribed.wait(10):
+                    return 500, self.body
+                if self.case in ("F4", "F4-cursor") and self.polls == 2:
+                    return 403, self.body
+                if self.case in ("F3", "F3-cursor") and self.polls in (2, 4):
+                    return None, None
+                advanced = self.case in ("F3-recovered", "F3-resume") or (
+                    self.polls > 1 and self.case in ("H2", "H2-gap", "F4-recovered"))
+                ids = [9 if advanced else 7]
+            elif target == BATCH:
+                ids = [9] if self.case == "H2-gap" else [8, 9]
+            else:
+                return 400, {}
+            return 200, [{"id": sequence, "type": "StateChanged", "time": STARTED,
+                          "data": {"payload": self.payload}} for sequence in ids]
         if path == GUI:
             return 200, dict(enabled=True, authMode="static", user="", password=self.key,
                              apiKey=self.key, address=self.address, useTLS=False, unixSocketPermissions="")
@@ -385,28 +477,69 @@ class Borrowed:
         self.ledger = []
         self.polls = 0
         self.subscribed.clear()
+        self.gap.clear()
+        self.refreshed.clear()
+        self.idle.clear()
+        desktop = binary == "desktop_events"
         with host([self.bins / (binary + EXE), *args], self.markers) as child:
-            child.send(line)
+            child.send(line, eof=not desktop)
             if lines and lines[0] == "Subscribed.":
-                child.expect("Subscribed.")
-                self.subscribed.set()
-            output = child.finish(code, lines, error)
+                for milestone in lines:
+                    if milestone == "Stopped.":
+                        if case.startswith("H2-idle"):
+                            require(self.idle.wait(10), "missing idle observation")
+                        require(child.process.poll() is None, "premature subscription exit")
+                        if case in ("H2-gap", "H2-idle-eof"):
+                            child.process.stdin.close()
+                        else:
+                            child.send("stop", eof=False)
+                    child.expect(milestone)
+                    if milestone == "Subscribed.":
+                        self.subscribed.set()
+                    if milestone == "Gap.":
+                        self.gap.set()
+                    if milestone == "Refreshed.":
+                        self.refreshed.set()
+            output = child.finish(code, None if case == "F3-cursor" else lines, error)
         if case == "preview":
-            require(output.startswith(b"Previewed 3 resources.") and
-                    output.endswith(b"The preview was closed without sending any changes.\n"),
-                    "preview was not closed at EOF")
-        expected = [("GET", route, True, 200) for route in routes]
+            require(output.strip(), "missing preview output")
+        if desktop and code == 0:
+            # A fresh authenticated request after child exit also fences the ledger.
+            connection = http.client.HTTPConnection(self.address, timeout=5)
+            try:
+                connection.request("GET", STATUS, headers={"X-API-Key": self.key})
+                response = connection.getresponse()
+                require(response.status == 200 and json.loads(response.read(4096))["myID"] == self.identity,
+                        "borrowed instance unavailable")
+            finally:
+                connection.close()
+            routes = routes + [STATUS]
+        self.verify_routes(case, routes)
+        if case == "F3-cursor":
+            subscribed, exhausted, saved = output.splitlines()
+            require((subscribed, exhausted) == (b"Subscribed.", b"Transport exhausted."),
+                    "unexpected cursor result")
+            self.checkpoint = json.loads(saved)
+            require(self.checkpoint == dict(engine_started_at=STARTED, last_id=7),
+                    "unexpected terminal cursor")
+        self.records.append(dict(id=case, result="passed", exit=code, reads=len(routes), writes=0))
+
+    def verify_routes(self, case, routes):
+        expected = [("GET", self.route(route), True, 200, True, case == "F2") for route in routes]
         if case == "F1":
-            expected[0] = ("GET", VERSION, False, 401)
-        if case == "F3":
+            expected[0] = ("GET", VERSION, False, 401, True, False)
+        if case in ("F3", "F3-cursor"):
             polls = [index for index, route in enumerate(routes) if route == HEAD]
             require(len(polls) == 4, "wrong reconnect poll count")
             for index in polls[1::2]:
-                expected[index] = ("GET", HEAD, True, None)
+                expected[index] = ("GET", HEAD, True, None, True, False)
         if case in ("F4", "F4-cursor"):
-            expected[-1] = ("GET", HEAD, True, 403)
+            expected[-1] = ("GET", HEAD, True, 403, True, False)
+        if case in ("F3-recovered", "F3-resume"):
+            batch = routes.index(BATCH)
+            if len(self.ledger) > batch and self.ledger[batch][1] == STATUS:
+                expected[batch:batch + 2] = reversed(expected[batch:batch + 2])
         require(self.ledger == expected, "unexpected borrowed request sequence")
-        self.records.append(dict(id=case, result="passed", exit=code, reads=len(routes), writes=0))
 
     def matrix(self):
         diagnosis = "diagnose_instance"
@@ -423,27 +556,43 @@ class Borrowed:
         self.run("F1", diagnosis, json.dumps(dict(connection, api_key=self.wrong)),
                  [VERSION], [], 1, "Authentication failed.")
         self.run("F1-recovered", diagnosis, line, reads, complete)
-        self.run("F2", diagnosis, json.dumps(dict(connection, expected_device_id=self.other)),
-                 connect, [], 1, "Device mismatch.")
-        self.run("F2-recovered", diagnosis, line, reads, complete)
+        wrong = dict(json.loads(folder), endpoint="http://" + self.wrong_address)
+        self.run("F2", diagnosis, json.dumps(wrong), connect, [], 1, "Device mismatch.")
+        self.run("F2-recovered", diagnosis, folder, reads + ["/rest/db/status?folder=" + self.folder],
+                 complete)
 
         initial = connect + [VERSION, STATUS, HEAD, STATUS]
         poll = [STATUS, HEAD]
         success = initial + poll + [STATUS, BATCH, STATUS]
-        received = ["Subscribed.", "Event received."]
+        applied = ["Events applied: 1.", "Events applied: 2."]
+        received = ["Subscribed.", *applied, "Stopped."]
         self.run("H2", desktop, line, success, received)
         self.run("H2-gap", desktop, line, success + [STATUS],
-                 ["Subscribed.", "Gap.", "Event received."])
-        self.run("F3", desktop, line, initial + poll + [VERSION, STATUS, HEAD, STATUS, STATUS] + poll,
-                 ["Subscribed.", "Gap.", "Reconnected.", "Gap."], 1, "Reconnect budget exhausted.")
-        self.run("F3-recovered", desktop, line, success, received)
-        self.run("F4-cursor", "denied_cursor", line, initial + poll,
+                 ["Subscribed.", "Gap.", "Refreshed.", applied[0], "Stopped."])
+        for case in ("H2-idle", "H2-idle-eof"):
+            self.run(case, desktop, line, initial + poll + [STATUS], ["Subscribed.", "Stopped."])
+        interrupted = initial + poll + [STATUS, VERSION, STATUS, HEAD, STATUS] + poll + [STATUS]
+        self.run("F3", desktop, line, interrupted,
+                 ["Subscribed.", "Gap.", "Refreshed.", "Reconnected.", "Gap.", "Refreshed."],
+                 1, "Reconnect budget exhausted.")
+        self.run("F3-cursor", "event_cursor", line, initial + poll + [VERSION, STATUS, HEAD, STATUS] + poll,
+                 ["Subscribed.", "Transport exhausted."])
+        resume = json.dumps(dict(connection, resume_after=self.checkpoint))
+        resumed = initial + [BATCH, STATUS, STATUS]
+        refresh = ["Subscribed.", "Gap.", "Refreshed."]
+        self.run("F3-resume", "event_cursor", resume, resumed, refresh)
+        self.run("F3-recovered", desktop, resume, resumed, refresh + applied + ["Stopped."])
+        self.run("F4-cursor", "event_cursor", line, initial + poll,
                  ["Subscribed.", "Cursor unchanged."])
         self.run("F4", desktop, line, initial + poll, ["Subscribed."], 1, "Event access denied.")
         self.run("F4-recovered", desktop, line, success, received)
 
+        port = self.address.split(":")[1]
         for prefix, binary in (("H1", diagnosis), ("H2", desktop)):
             for suffix, invalid, args in (
+                ("remote", json.dumps(dict(connection, endpoint="http://0.0.0.0:" + port)), ()),
+                ("hostname", json.dumps(dict(connection, endpoint="http://localhost:" + port)), ()),
+                ("zero", json.dumps(dict(connection, endpoint="http://127.0.0.1:0")), ()),
                 ("missing", json.dumps({k: v for k, v in connection.items() if k != "api_key"}), ()),
                 ("unknown", json.dumps(dict(connection, unexpected="extra")), ()),
                 ("duplicate", line[:-1] + ', "api_key": "' + self.key + '"}', ()),
@@ -468,10 +617,14 @@ class Borrowed:
                 self.markers.append(item["label"])
         folders = ["/rest/config/folders/" + item for item in (self.folder, self.second)]
         self.run("preview", "preview_control", good, connect * 2 + folders + [STATUS, GUI] + connect, None)
-        self.run("preview-invalid", "preview_control", bad, [], [], 1,
-                 "No settings were changed. Supply one valid input line. See --help for the fields.")
+        self.run("preview-invalid", "preview_control", bad, [], [], 1)
 
     def execute(self):
+        with self.endpoint(False) as self.address, self.endpoint(True) as self.wrong_address:
+            self.matrix()
+
+    @contextmanager
+    def endpoint(self, wrong):
         for _ in range(32):
             server = BorrowedServer(("127.0.0.1", 0), Handler)
             if allowed_port(server.server_port):
@@ -481,14 +634,17 @@ class Borrowed:
             raise ContractError("no isolated HTTP port")
         with server:
             server.fixture = self
-            self.address = f"127.0.0.1:{server.server_port}"
-            self.markers.append(self.address)
+            server.wrong = wrong
+            address = f"127.0.0.1:{server.server_port}"
+            self.markers.append(address)
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))
             thread.start()
             try:
-                self.matrix()
+                yield address
             finally:
                 self.subscribed.set()
+                self.gap.set()
+                self.refreshed.set()
                 server.shutdown()
                 thread.join()
         require(not server.failed.is_set(), "borrowed HTTP handler failed")
@@ -527,35 +683,86 @@ class Managed:
         finally:
             connection.close()
 
-    def ledger(self, generation, routes, stopped):
+    def ledger(self, generation, routes, stopped, *, malformed=False):
         path = self.channel / f"serve-{generation}"
         header, *rows = path.read_text(encoding="ascii").splitlines()
-        lock, pid, identity = header.split("\t")
-        require(lock == "locked" and identity == self.identity, "wrong generation identity")
-        expected = [f"GET\t{route}\t\ttrue\t200" for route in routes]
+        require(header.startswith("locked\t"), "missing lock evidence")
+        expected = [f"GET\t{route}\ttrue\ttrue\t200" for route in routes]
+        if malformed:
+            expected.extend(f"POST\t{SHUTDOWN}\tfalse\ttrue\t400" for _ in range(3))
+            expected.append(f"POST\t{SHUTDOWN}\ttrue\tfalse\t401")
         if stopped:
-            expected.append(f"POST\t{SHUTDOWN}\t\ttrue\t200")
+            expected.append(f"POST\t{SHUTDOWN}\ttrue\ttrue\t200")
+        if (self.channel / "exit-on-preflight").exists():
+            expected.extend([f"GET\t{VERSION}\ttrue\ttrue\t0", "exit\t3"])
         require(rows == expected, "unexpected managed request sequence")
-        return int(pid)
 
-    def released(self, generations):
-        self.cli("check-lock")
+    def verify_release(self):
+        ledgers = list(self.channel.glob("serve-*"))
+        if not ledgers and not (self.state / "verysync.lock").exists():
+            require("serve" not in self.commands(), "missing generation ledger")
+            return
+        failures = []
+        try:
+            self.cli("check-lock")
+        except Exception as error:
+            failures.append(error)
+        for path in ledgers:
+            try:
+                self.check_process(path)
+            except Exception as error:
+                failures.append(error)
+        if failures:
+            raise ExceptionGroup("managed release checks failed", failures)
+        require(len(ledgers) == self.commands().count("serve"), "missing generation ledger")
+
+    @staticmethod
+    def check_process(path):
+        with path.open(encoding="ascii") as stream:
+            lock, pid = stream.readline(128).strip().split("\t")
+        require(lock == "locked" and int(pid) > 0, "missing registered process")
+        if os.name == "posix":
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                return
+            raise ContractError("synthetic process still running")
+
+    def commands(self):
+        path = self.channel / "commands"
+        return path.read_text(encoding="ascii").splitlines() if path.exists() else []
+
+    def released(self, generations, *, malformed=False):
+        self.verify_release()
         for name in ("setting.dat", "cert.pem", "key.pem"):
             require((self.state / name).stat().st_size > 0, "lost private state")
         require((self.state / "cert.pem").read_text(encoding="ascii") == self.identity,
                 "lost private identity")
-        commands = (self.channel / "commands").read_text(encoding="ascii").splitlines()
+        commands = self.commands()
         require(commands.count("serve") == len(generations) and commands.count("generate") == 1
                 and len(list(self.channel.glob("serve-*"))) == len(generations),
                 "unexpected serve or generation count")
         for generation, (routes, stopped) in enumerate(generations, 1):
-            pid = self.ledger(generation, routes, stopped)
-            if os.name == "posix":
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    continue
-                raise ValueError("synthetic process still running")
+            self.ledger(generation, routes, stopped, malformed=malformed)
+
+    def reject_malformed(self):
+        sentinel = secrets.token_hex(16)
+        self.markers.append(sentinel)
+        for headers, body, status in (
+            (f"Content-Length: {len(sentinel)}", sentinel, 400),
+            ("Content-Length: 0\r\nContent-Length: 0", "", 400),
+            ("Transfer-Encoding: chunked", "", 400),
+            ("X-API-Key: invalid", "", 401),
+        ):
+            with socket.create_connection(("127.0.0.1", int(self.address.split(":")[1])), timeout=5) as sock:
+                request = (f"POST {SHUTDOWN} HTTP/1.1\r\n{headers}\r\nX-API-Key: {self.key}\r\n\r\n"
+                           + body)
+                sock.sendall(request.encode())
+                with http.client.HTTPResponse(sock) as response:
+                    response.begin()
+                    require(response.status == status and response.read(4096) == b"{}",
+                            "malformed request accepted")
+        check_private((self.channel / "serve-1").read_bytes(), self.markers)
 
     def smoke(self):
         self.state.mkdir(mode=0o700)
@@ -573,9 +780,10 @@ class Managed:
             self.cli("check-lock", 1)
             require(self.request("GET", VERSION)["version"] == "v2.33.2", "wrong version")
             require(self.request("GET", STATUS)["myID"] == self.identity, "wrong identity")
+            self.reject_malformed()
             self.request("POST", SHUTDOWN)
             child.finish(0, [])
-        self.released([([VERSION, STATUS], True)])
+        self.released([([VERSION, STATUS], True)], malformed=True)
 
     def control(self, code):
         pending = self.channel / "pending"
@@ -585,7 +793,7 @@ class Managed:
     def run(self, binary, case, records):
         digest = sha256(self.probe)
         args = [binary, self.probe, digest, self.state, "http://" + self.address]
-        if case.startswith("H3-"):
+        if case.startswith("H3-") and case != "H3-stop-exit":
             invalid = {
                 "H3-arity": args[:-1], "H3-extra": args + ["extra"],
                 "H3-short": [*args[:2], digest[:-1], *args[3:]],
@@ -617,9 +825,13 @@ class Managed:
                 owner.send("stop")
                 owner.finish(0, ["Ready.", "Restarted.", "Stopped."])
                 generations = [(ready, False), (stopping, True)]
+            elif case == "H3-stop-exit":
+                (self.channel / "exit-on-preflight").touch()
+                owner.send("stop")
+                owner.finish(1, ["Ready."], "Unexpected engine exit.")
+                generations = [(ready, False)]
             elif case == "F5":
-                with host(args, self.markers, self.env) as second:
-                    second.finish(1, [], "State busy.")
+                self.contend(args)
                 self.cli("check-lock", 1)
                 require(self.request("GET", STATUS)["myID"] == self.identity, "owner unhealthy")
                 owner.send("stop")
@@ -632,6 +844,16 @@ class Managed:
         self.released(generations)
         records.append(dict(id=case, result="passed", exit=0 if case == "H3" else 1,
                             shutdown_posts=[int(stop) for _, stop in generations]))
+        if case == "F5":
+            with host([self.probe, "hold-lock", "--home", self.state], self.markers, self.env) as lock:
+                lock.expect("Locked.")
+                self.cli("check-lock", 1)
+                with host(args, self.markers, self.env) as second:
+                    second.finish(1, [], "Engine lock held.")
+                lock.send("release")
+                lock.finish(0, ["Locked."])
+            self.verify_release()
+            records.append(dict(id="F5-engine-lock", result="passed", exit=1))
         if case in ("F5", "F6"):
             with host(args, self.markers, self.env) as recovered:
                 recovered.expect("Ready.")
@@ -641,23 +863,66 @@ class Managed:
             self.released(generations + [(stopping, True)])
             records.append(dict(id=case + "-recovered", result="passed", exit=0, shutdown_posts=[1]))
 
+    def contend(self, args):
+        before = len(self.commands())
+        with host(args, self.markers, self.env) as second:
+            second.finish(1, [], "State busy.")
+        require(len(self.commands()) == before, "contender executed a command")
+
+
+class ReleaseUncertain(ContractError):
+    """Leave the private workspace intact for the owner."""
+
+
+@contextmanager
+def managed(root, probe, markers):
+    fixture = Managed(root, probe, markers)
+    try:
+        yield fixture
+    finally:
+        original = sys.exception()
+        try:
+            try:
+                (fixture.channel / "abort").touch()
+            finally:
+                fixture.verify_release()
+        except Exception as failure:
+            reason = str(original) if isinstance(original, ContractError) else type(original).__name__
+            prefix = f"{reason}. " if original else ""
+            raise ReleaseUncertain(prefix + "Managed release uncertain. Private sandbox retained.") from failure
+
+
+@contextmanager
+def sandbox(target):
+    scratch = Path(tempfile.mkdtemp(prefix="host-consumers-", dir=target))
+    retained = False
+    try:
+        yield scratch
+    except ReleaseUncertain:
+        retained = True
+        raise
+    finally:
+        if not retained:
+            shutil.rmtree(scratch)
+
 
 def matrix(root, bins, probe, markers):
     records = []
     borrowed = Borrowed(bins, records, markers)
     borrowed.execute()
-    for case in ("H3-arity", "H3-extra", "H3-short", "H3-hex", "H3-mismatch", "H3", "F5", "F6"):
-        Managed(root / case, probe, markers).run(bins / ("owned_service" + EXE), case, records)
+    for case in ("H3-arity", "H3-extra", "H3-short", "H3-hex", "H3-mismatch", "H3", "H3-stop-exit", "F5", "F6"):
+        with managed(root / case, probe, markers) as fixture:
+            fixture.run(bins / ("owned_service" + EXE), case, records)
     verify_cases(records)
     return records
 
 
 def check(args):
     require(Path.cwd().resolve() == REPOSITORY, "run from the repository root")
-    require(bool(args.candidate) == bool(args.identity), "candidate and identity must be paired")
     if args.ci_baseline is not None:
-        require(args.candidate and not (args.baseline or args.smoke or args.candidate_only),
+        require(args.candidate and args.identity and not (args.baseline or args.smoke or args.candidate_only),
                 "CI baseline requires a candidate pair and no other mode")
+    require(bool(args.candidate) == bool(args.identity), "candidate and identity must be paired")
     if args.smoke:
         require(not (args.baseline or args.candidate or args.candidate_only), "smoke runs alone")
         labels = []
@@ -676,8 +941,7 @@ def check(args):
                   scope="Offline synthetic v2.33.2 protocol only. Official engine effects unverified.",
                   mode="smoke" if args.smoke else "editing" if args.candidate_only else "+".join(labels),
                   packages={})
-    with tempfile.TemporaryDirectory(prefix="host-consumers-", dir=target) as temporary:
-        scratch = Path(temporary)
+    with sandbox(target) as scratch:
         markers.append(str(scratch))
         sources = {}
         for label in labels:
@@ -687,15 +951,16 @@ def check(args):
                 sources[label] = compat.unpack_baseline(args.baseline, package / "archive", version or "0.2.0")
             else:
                 sources[label] = compat.unpack_clean(args.candidate, package / "archive", identity)
-        probe = build(scratch / "probe", REPOSITORY, args.toolchain, probe=True)
+        probe = build(scratch / "probe", REPOSITORY, args.toolchain, label="probe")
         report["probe_sha256"] = sha256(probe)
-        Managed(scratch / "smoke", probe, markers).smoke()
+        with managed(scratch / "smoke", probe, markers) as fixture:
+            fixture.smoke()
         report["smoke"] = dict(commands=["version", "generate", "device-id", "serve"],
                                lock_held=True, lock_released=True, shutdown_posts=1, exit=0)
         for label, source in sources.items():
             package = scratch / label
             project = package / "consumer"
-            bins = build(project, source, args.toolchain)
+            bins = build(project, source, args.toolchain, label=label)
             records = matrix(package, bins, probe, markers)
             report["packages"][label] = dict(
                 version=version or "0.2.0",

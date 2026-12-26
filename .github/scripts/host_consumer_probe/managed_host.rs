@@ -65,7 +65,13 @@ fn generate(home: &Path, channel: &Path) -> Result<()> {
     Ok(())
 }
 
-fn respond(mut stream: TcpStream, key: &str, identity: &str, ledger: &mut File) -> Result<bool> {
+fn respond(
+    mut stream: TcpStream,
+    key: &str,
+    identity: &str,
+    ledger: &mut File,
+    preflight: bool,
+) -> Result<bool> {
     let timeout = Some(Duration::from_secs(5));
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
@@ -75,20 +81,29 @@ fn respond(mut stream: TcpStream, key: &str, identity: &str, ledger: &mut File) 
     let mut fields = line.split_ascii_whitespace();
     let method = fields.next().ok_or("missing method")?;
     let target = fields.next().ok_or("missing target")?;
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let mut authenticated = false;
+    let mut api_key = None;
+    let mut has_length = false;
+    let mut empty = true;
+    let mut complete = false;
     for header in reader.lines() {
         let header = header?;
         if header.is_empty() {
+            complete = true;
             break;
         }
-        if let Some((name, value)) = header.split_once(':') {
-            if name.eq_ignore_ascii_case("X-API-Key") {
-                authenticated = value.trim() == key;
-            }
+        let (name, value) = header.split_once(':').ok_or("invalid header")?;
+        if name.eq_ignore_ascii_case("X-API-Key") {
+            api_key = Some(api_key.is_none() && value.trim() == key);
+        } else if name.eq_ignore_ascii_case("Content-Length") {
+            empty &= !has_length && value.trim() == "0";
+            has_length = true;
+        } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
+            empty = false;
         }
     }
-    let (status, body) = match (method, path) {
+    let authenticated = api_key == Some(true);
+    let (status, body) = match (method, target) {
+        _ if !complete || !empty => (400, "{}".to_string()),
         _ if !authenticated => (401, "{}".to_string()),
         ("GET", "/rest/system/version") => (
             200,
@@ -98,10 +113,25 @@ fn respond(mut stream: TcpStream, key: &str, identity: &str, ledger: &mut File) 
         ("POST", "/rest/system/shutdown") => (200, "{}".to_string()),
         _ => (404, "{}".to_string()),
     };
-    writeln!(
-        ledger,
-        "{method}\t{path}\t{query}\t{authenticated}\t{status}"
-    )?;
+    let route = match (method, target) {
+        ("GET", "/rest/system/version" | "/rest/system/status")
+        | ("POST", "/rest/system/shutdown") => format!("{method}\t{target}"),
+        _ => "unexpected".to_owned(),
+    };
+    let status_code = if preflight { 0 } else { status };
+    writeln!(ledger, "{route}\t{empty}\t{authenticated}\t{status_code}")?;
+    if preflight {
+        if status != 200 || target != "/rest/system/version" {
+            return Err("unexpected preflight".into());
+        }
+        // Wait for cancellation of the read-only check. The SDK can then
+        // observe exit during its confirmation phase without dispatching.
+        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+        if stream.read(&mut [0])? != 0 {
+            return Err("unexpected preflight data".into());
+        }
+        return Ok(true);
+    }
     write!(stream, "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
     stream.flush()?;
     Ok(status == 200 && method == "POST")
@@ -126,13 +156,16 @@ fn serve(home: &Path, channel: &Path, lock: File) -> Result<u8> {
     }
     let key = config["4"]["6"].as_str().ok_or("missing credential")?;
     let identity = text(&home.join("cert.pem"))?;
+    if identity != text(&channel.join("identity"))? {
+        return Err("wrong generation identity".into());
+    }
     let listener = TcpListener::bind(address)?;
     listener.set_nonblocking(true)?;
     let generation = (1..=8)
         .find(|index| !channel.join(format!("serve-{index}")).exists())
         .ok_or("unexpected generation")?;
     let mut ledger = private_file(&channel.join(format!("serve-{generation}")))?;
-    writeln!(ledger, "locked\t{}\t{identity}", process::id())?;
+    writeln!(ledger, "locked\t{}", process::id())?;
     let control = channel.join(format!("exit-{generation}"));
     loop {
         if channel.join("abort").try_exists()? {
@@ -148,7 +181,12 @@ fn serve(home: &Path, channel: &Path, lock: File) -> Result<u8> {
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false)?;
-                if respond(stream, key, &identity, &mut ledger)? {
+                let preflight = channel.join("exit-on-preflight").try_exists()?;
+                if respond(stream, key, &identity, &mut ledger, preflight)? {
+                    if preflight {
+                        writeln!(ledger, "exit\t3")?;
+                        return Ok(3);
+                    }
                     return Ok(0);
                 }
             }
@@ -165,6 +203,12 @@ fn run() -> Result<u8> {
     let mut args = env::args_os().skip(1);
     let command = args.next().ok_or("missing command")?;
     let command = command.to_str().ok_or("invalid command")?;
+    if !matches!(
+        command,
+        "check-lock" | "hold-lock" | "version" | "generate" | "device-id" | "serve"
+    ) {
+        return Err("unsupported command".into());
+    }
     if command != "check-lock" {
         writeln!(
             OpenOptions::new()
@@ -196,6 +240,12 @@ fn run() -> Result<u8> {
         };
     }
     match command {
+        "hold-lock" => {
+            let lock = open_lock()?;
+            lock.try_lock()?;
+            println!("Locked.");
+            io::stdin().read_exact(&mut [0])?;
+        }
         "version" => println!("verysync v2.33.2"),
         "generate" => generate(&home, &channel)?,
         "device-id" => println!("{}", text(&home.join("cert.pem"))?),

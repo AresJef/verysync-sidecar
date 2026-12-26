@@ -1,5 +1,5 @@
 """Offline contract checks for the synthetic host driver."""
-from contextlib import chdir, redirect_stderr
+from contextlib import chdir, closing, redirect_stderr
 import importlib
 import io
 import json
@@ -96,11 +96,12 @@ class HostConsumers(unittest.TestCase):
                 driver.select_packages(version, baseline)
 
     def test_ci_baseline_follows_verified_candidate_version(self):
-        baseline = self.root / "published.crate"
+        repository, external = self.baseline_layout()
+        baseline = external / "published.crate"
         baseline.touch()
         argv = ["hosts", "--ci-baseline", str(baseline), "--candidate", "candidate", "--identity", "id"]
         for version, expected in (("0.2.0", ["B", "C"]), ("0.2.1", ["C"])):
-            with self.subTest(version=version), patch.object(driver.sys, "argv", argv), \
+            with chdir(repository), self.subTest(version=version), patch.object(driver.sys, "argv", argv), \
                     patch.object(driver.compat, "candidate_identity", return_value={"version": version}), \
                     patch.object(driver, "checkout", return_value=("commit", "tree")), \
                     patch.object(driver.compat, "unpack_baseline") as published, \
@@ -115,14 +116,19 @@ class HostConsumers(unittest.TestCase):
                 self.assertEqual(build.call_args.args[2], "1.89.0")
 
     def test_ci_baseline_requires_exclusive_candidate_pair(self):
+        repository, external = self.baseline_layout()
+        baseline = external / "published.crate"
+        baseline.touch()
         candidate = ["--candidate", "candidate"]
         identity = ["--identity", "id"]
         for extra in ([], candidate, identity, candidate + identity + ["--smoke"],
                       candidate + identity + ["--candidate-only"], candidate + identity + ["--baseline", "b"]):
-            argv = ["hosts", "--ci-baseline", "published", *extra]
-            with self.subTest(extra=extra), patch.object(driver.sys, "argv", argv), \
-                    patch.object(driver.compat, "candidate_identity") as verify, redirect_stderr(io.StringIO()):
+            argv = ["hosts", "--ci-baseline", str(baseline), *extra]
+            with chdir(repository), self.subTest(extra=extra), patch.object(driver.sys, "argv", argv), \
+                    patch.object(driver.compat, "candidate_identity") as verify, redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(driver.main(), 1)
+                self.assertEqual(json.loads(errors.getvalue())["error"],
+                                 "CI baseline requires a candidate pair and no other mode")
                 verify.assert_not_called()
 
     def test_unfinished_headers_expire_without_client_close(self):
@@ -168,12 +174,16 @@ class HostConsumers(unittest.TestCase):
     def test_consumer_uses_only_its_own_lock_and_minimal_features(self):
         examples = self.root / "examples"
         (examples / "common").mkdir(parents=True)
-        for item in ("diagnose_instance.rs", "desktop_events.rs", "owned_service.rs",
-                     "common/host_connection.rs", "preview_control.rs"):
+        items = ("diagnose_instance.rs", "desktop_events.rs", "owned_service.rs",
+                 "common/host_connection.rs", "preview_control.rs")
+        for item in items:
             (examples / item).touch()
         for index in (1, 2):
             source = self.root / f"archive-{index}"
-            source.mkdir()
+            (source / "examples/common").mkdir(parents=True)
+            label = "B" if index == 1 else "C"
+            for item in items:
+                (source / "examples" / item).write_text("archive", encoding="utf8")
             (source / "Cargo.toml").write_text('[package]\nversion="0.2.0"\n', encoding="utf8")
             locked = f"1.54.{index}"
             dependencies = ["serde", "serde_json", "tokio"]
@@ -200,7 +210,19 @@ class HostConsumers(unittest.TestCase):
 
             with patch.object(driver, "REPOSITORY", self.root), patch.object(
                     driver.subprocess, "run", side_effect=cargo):
-                driver.build(project, source, "1.99.1")
+                driver.build(project, source, "1.99.1", label=label)
+            for item in items:
+                archived = label == "C" or item == "preview_control.rs"
+                self.assertEqual((project / "examples" / item).read_text(encoding="utf8"),
+                                 "archive" if archived else "")
+                if archived:
+                    path = source / "examples" / item
+                    path.unlink()
+                    with self.subTest(label=label, missing=item), patch.object(driver, "REPOSITORY", self.root), \
+                            patch.object(driver.subprocess, "run") as command, self.assertRaises(driver.ContractError):
+                        driver.build(self.root / f"missing-{index}-{path.stem}", source, "1.99.1", label=label)
+                    command.assert_not_called()
+                    path.write_text("archive", encoding="utf8")
             manifest = tomllib.loads((project / "Cargo.toml").read_text(encoding="utf8"))
             deps = manifest["dependencies"]
             self.assertEqual(set(deps), {"verysync-sidecar", *dependencies})
@@ -237,7 +259,7 @@ class HostConsumers(unittest.TestCase):
 
     def test_missing_duplicate_skipped_or_empty_matrix_fails(self):
         rows = [dict(id=case, result="passed") for case in sorted(driver.EXPECTED)]
-        self.assertEqual(len(rows), 34)
+        self.assertEqual(len(rows), 46)
         driver.verify_cases(rows)
         for invalid in ([], rows[1:], rows + rows[:1], rows[1:] + rows[1:2],
                         [dict(rows[0], result="skipped"), *rows[1:]]):
@@ -250,3 +272,116 @@ class HostConsumers(unittest.TestCase):
         address, port = driver.authority().split(":")
         self.assertEqual(address, "127.0.0.1")
         self.assertTrue(driver.allowed_port(int(port)))
+
+    def test_bind_never_resolves_names(self):
+        fixture = driver.Borrowed(self.root, [], [])
+        with patch.object(socket, "getfqdn", side_effect=AssertionError), \
+                patch.object(socket, "gethostbyaddr", side_effect=AssertionError), \
+                patch.object(fixture, "matrix") as matrix:
+            fixture.execute()
+            matrix.assert_called_once()
+            self.assertNotEqual(fixture.address, fixture.wrong_address)
+
+    def test_borrowed_refuses_bodies_and_ambiguous_headers(self):
+        fixture = driver.Borrowed(self.root, [], [])
+        sentinel = "synthetic-body"
+        fixture.ledger = []
+        with fixture.endpoint(False) as address:
+            for header, body, code in (
+                (f"Content-Length: {len(sentinel)}", sentinel, 400),
+                ("Content-Length: 0\r\ncontent-length: 0", "", 400),
+                ("Transfer-Encoding: chunked", "", 400),
+                ("x-api-key: invalid", "", 401),
+            ):
+                with self.subTest(code=code), closing(driver.http.client.HTTPConnection(address, timeout=5)) as client:
+                    client.putrequest("GET", driver.STATUS)
+                    for field in header.split("\r\n"):
+                        name, value = field.split(": ")
+                        client.putheader(name, value)
+                    client.putheader("X-API-Key", fixture.key)
+                    client.endheaders(body.encode())
+                    response = client.getresponse()
+                    self.assertEqual(response.status, code)
+                    self.assertNotIn(sentinel.encode(), response.read(4096))
+        self.assertEqual(len(fixture.ledger), 4)
+        driver.check_private(repr(fixture.ledger).encode(), [fixture.key, sentinel])
+
+    def test_resume_requires_cursor_batch_and_refresh(self):
+        fixture = driver.Borrowed(self.root, [], [])
+        routes = [driver.VERSION, driver.STATUS, driver.VERSION, driver.STATUS, driver.HEAD,
+                  driver.STATUS, driver.BATCH, driver.STATUS, driver.STATUS, driver.STATUS]
+        for omitted in (6, 7):
+            fixture.ledger = [("GET", route, True, 200, True, False)
+                              for index, route in enumerate(routes) if index != omitted]
+
+            def verify(_args):
+                fixture.verify_routes("F3-recovered", routes)
+
+            with self.subTest(omitted=omitted), patch.object(driver, "check", side_effect=verify), \
+                    patch.object(driver.sys, "argv", ["hosts"]), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(driver.main(), 1)
+                self.assertEqual(json.loads(errors.getvalue())["error"], "unexpected borrowed request sequence")
+
+    def test_busy_contender_requires_lease_diagnostic_and_no_commands(self):
+        fixture = driver.Managed(self.root / "owner", self.root / "probe", [])
+        commands = fixture.channel / "commands"
+        commands.write_text("serve\n", encoding="ascii")
+        for message, execute in (
+            ("Engine lock held.", False),
+            ("Engine startup failed after dispatch.", False),
+            ("Engine startup dispatch uncertain.", False),
+            ("State busy.", True),
+        ):
+            program = "import sys\n"
+            if execute:
+                program += "with open(sys.argv[1], 'a') as commands: commands.write('version\\n')\n"
+            program += "print(sys.argv[2], file=sys.stderr)\nsys.exit(1)"
+            with self.subTest(message=message), self.assertRaises(driver.ContractError):
+                fixture.contend([driver.sys.executable, "-I", "-S", "-c", program, commands, message])
+            self.assertFalse((fixture.channel / "abort").exists())
+
+    def test_owner_failure_checks_all_registered_generations_before_cleanup(self):
+        program = """
+import os
+from pathlib import Path
+import sys
+
+channel = Path(os.environ["HOST_PROBE_CHANNEL"])
+generation = int(sys.argv[1])
+with (channel / "commands").open("a", encoding="ascii") as commands:
+    commands.write("serve\\n")
+(channel / f"serve-{generation}").write_text(f"locked\\t{os.getpid()}\\n", encoding="ascii")
+print("Ready." if generation == 1 else "Restarted.", flush=True)
+sys.stdin.read()
+"""
+        for count in (1, 2):
+            owners = []
+            with self.subTest(generations=count), patch.object(driver.Managed, "cli") as cli, \
+                    patch.object(driver.Managed, "check_process", wraps=driver.Managed.check_process) as check_pid:
+                with self.assertRaisesRegex(driver.ContractError, "forced assertion"), driver.sandbox(self.root) as scratch:
+                    with driver.managed(scratch / "owner", self.root / "probe", []) as fixture:
+                        for generation in range(1, count + 1):
+                            args = [driver.sys.executable, "-I", "-S", "-c", program, str(generation)]
+                            with driver.host(args, [], fixture.env) as child:
+                                owners.append(child.process)
+                                child.expect("Ready." if generation == 1 else "Restarted.")
+                                if generation == count:
+                                    raise driver.ContractError("forced assertion")
+                self.assertEqual([owner.poll() for owner in owners], [0] * count)
+                cli.assert_called_once_with("check-lock")
+                self.assertEqual(check_pid.call_count, count)
+                self.assertFalse(scratch.exists())
+
+    def test_uncertain_release_preserves_private_sandbox_and_original_failure(self):
+        with patch.object(driver.Managed, "cli", side_effect=OSError(str(self.root))), \
+                patch.object(driver.os, "kill", side_effect=ProcessLookupError):
+            with self.assertRaises(driver.ReleaseUncertain) as raised, driver.sandbox(self.root) as scratch:
+                with driver.managed(scratch / "owner", self.root / "probe", []) as fixture:
+                    (fixture.channel / "serve-1").write_text("locked\t101\n", encoding="ascii")
+                    raise driver.ContractError("forced assertion")
+        self.assertIn("forced assertion", str(raised.exception))
+        self.assertIn("release uncertain", str(raised.exception))
+        self.assertNotIn(str(self.root), str(raised.exception))
+        self.assertTrue((fixture.channel / "abort").is_file())
+        if driver.os.name == "posix":
+            self.assertEqual(scratch.stat().st_mode & 0o077, 0)
