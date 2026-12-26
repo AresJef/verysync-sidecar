@@ -1,6 +1,11 @@
 use super::{identity, linux_version, Reply, ScriptedServer, TestResult, ID};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    process::{Child, Command},
+    time::Duration,
+};
 use verysync_sidecar::{
     files::ResourcePath, files::ResourceVolumeId, files::VerifiedDownloadOptions,
     managed::inspect_download_staging, managed::reclaim_download_staging,
@@ -153,6 +158,40 @@ async fn staging_distinguishes_live_handed_off_abandoned_and_repeated_cleanup() 
     Ok(())
 }
 
+#[cfg(unix)]
+#[path = "checkpoint_disk.rs"]
+mod checkpoint_disk;
+
+#[test]
+fn checkpoint_receipt_requires_exact_framing_and_redacts_both_fields() -> TestResult {
+    use verysync_sidecar::managed::{DownloadCheckpoint, DownloadCheckpointRejection};
+
+    let mut raw = [0xab; 49];
+    raw[0] = 2;
+    raw[17..].fill(0xcd);
+    let receipt = DownloadCheckpoint::from_bytes(&raw)?;
+    assert_eq!(receipt.as_bytes(), &raw);
+    let other = DownloadCheckpoint::from_bytes(&[2; 49])?;
+    assert!(format!("{receipt:?}") == format!("{other:?}"));
+    assert!(format!("{receipt:#?}") == format!("{other:#?}"));
+    for debug in [format!("{receipt:?}"), format!("{receipt:#?}")] {
+        let debug = debug.to_ascii_lowercase();
+        for fragment in ["abababab", "cdcdcdcd", "171, 171", "205, 205"] {
+            assert!(!debug.contains(fragment));
+        }
+    }
+    let invalid = Err(DownloadCheckpointRejection::Invalid);
+    for length in [0, 1, 16, 17, 48] {
+        assert_eq!(DownloadCheckpoint::from_bytes(&raw[..length]), invalid);
+    }
+    assert_eq!(DownloadCheckpoint::from_bytes(&[2; 50]), invalid);
+    for magic in [0, 1, 3, 255] {
+        raw[0] = magic;
+        assert_eq!(DownloadCheckpoint::from_bytes(&raw), invalid);
+    }
+    Ok(())
+}
+
 const CHILD_ROOT: &str = "VERYSYNC_STAGE_PROCESS_TEST_ROOT";
 
 #[tokio::test]
@@ -160,6 +199,10 @@ const CHILD_ROOT: &str = "VERYSYNC_STAGE_PROCESS_TEST_ROOT";
 async fn staging_process_fixture() -> TestResult {
     let root = std::env::var_os(CHILD_ROOT).ok_or("missing staging fixture root")?;
     let root = std::path::PathBuf::from(root);
+    #[cfg(unix)]
+    if root.join("checkpoint-phase").try_exists()? {
+        return checkpoint_disk::hold_writer(&root);
+    }
     let (fixture, entered, release) = start_download().await?;
     let client = Client::connect(fixture.options()?).await?;
     let path = ResourcePath::root(ResourceVolumeId::parse("test-volume")?, PathStyle::Unix)
@@ -193,35 +236,19 @@ async fn staging_process_fixture() -> TestResult {
     Err("the process test was expected to terminate this writer".into())
 }
 
-#[test]
-fn staging_reopens_after_the_actual_writer_process_exits() -> TestResult {
-    use std::process::{Child, Command};
+const CHILD: &str = "download_staging_contracts::staging_process_fixture";
 
-    struct OwnedChild(Child);
-    impl Drop for OwnedChild {
-        fn drop(&mut self) {
-            if matches!(self.0.try_wait(), Ok(None)) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
+struct OwnedChild(Child);
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
     }
+}
 
-    let root = tempfile::tempdir()?;
-    let mut child = OwnedChild(
-        Command::new(std::env::current_exe()?)
-            .args([
-                "--ignored",
-                "--exact",
-                "download_staging_contracts::staging_process_fixture",
-                "--nocapture",
-            ])
-            .env(CHILD_ROOT, root.path())
-            .stdout(tempfile::tempfile()?)
-            .stderr(tempfile::tempfile()?)
-            .spawn()?,
-    );
-    let ready = root.path().join("writer-ready");
+fn wait_for_writer(child: &mut OwnedChild, ready: &Path) -> TestResult {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !ready.is_file() {
         assert!(
@@ -234,6 +261,22 @@ fn staging_reopens_after_the_actual_writer_process_exits() -> TestResult {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    Ok(())
+}
+
+#[test]
+fn staging_reopens_after_the_actual_writer_process_exits() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut child = OwnedChild(
+        Command::new(std::env::current_exe()?)
+            .args(["--ignored", "--exact", CHILD, "--nocapture"])
+            .env(CHILD_ROOT, root.path())
+            .stdout(tempfile::tempfile()?)
+            .stderr(tempfile::tempfile()?)
+            .spawn()?,
+    );
+    let ready = root.path().join("writer-ready");
+    wait_for_writer(&mut child, &ready)?;
     let active = one_entry(root.path())?;
     assert_eq!(active.state, DownloadStagingState::Active);
     let staged = staged_file(root.path(), &active.id);
